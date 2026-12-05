@@ -32,12 +32,9 @@ if /i not "%mode%"=="warm" (
   )
 )
 
-if defined VICTORY_RUNNER (
-  set "runner=%VICTORY_RUNNER%"
-) else (
-  set "runner=%~dp0target\release\victory.exe"
-  if not exist "%runner%" set "runner=%~dp0victory.exe"
-)
+set "runner=%~dp0target\release\victory.exe"
+if not exist "%runner%" set "runner=%~dp0victory.exe"
+if defined VICTORY_RUNNER set "runner=%VICTORY_RUNNER%"
 if not exist "%runner%" (
   echo Binary not found. Build first with: 1>&2
   echo   cargo build --release --locked -p victory 1>&2
