@@ -1,0 +1,15 @@
+DarlingLucia v2 — Third-Party Library Notices
+=============================================
+
+DarlingLucia v2 is distributed under the GNU General Public License, version 3
+or later (GPL-3.0-or-later). See LICENSE for the full license text and
+README.md for full upstream project and contributor credits.
+
+Third-Party Libraries Included in Source Tree
+---------------------------------------------
+
+- Direct3D 12 Memory Allocator (D3D12MA) by AMD (`crates/larp-gpu/d3d12ma/`):
+  MIT License (see header in `crates/larp-gpu/d3d12ma/D3D12MemAlloc.h`).
+
+- mimalloc (`mimalloc` crate / Microsoft mimalloc allocator):
+  MIT License.

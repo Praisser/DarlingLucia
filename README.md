@@ -1,85 +1,107 @@
-# DarlingLucia
+# DarlingLucia v2
 
-Native performance overhaul fork of [VIctory](https://github.com/Marvisak/VIctory), built for high native frame rates, low submit-thread latency, and low VRAM/RAM usage (8 GB VRAM / 16 GB RAM safe).
+**DarlingLucia v2** is an open-source, clean-room Windows Direct3D 12 Xbox Series compatibility runtime and native GUI launcher, rebased onto [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS) (`v2.0.2`, [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp) 2.0 architecture) with cherry-picked GPU hot-path optimizations and full 8 GB VRAM / 16 GB RAM stability.
 
-> **No game files, proprietary SDK DLLs, or assets are included.** Supply your own Xbox Series dump. Licensed under **GPL-3.0-or-later** ([`LICENSE`](LICENSE)).
+> **Clean-room project:** Contains zero proprietary files, binaries, assets, or decryption keys. Point it at a local Xbox Series / GDK title directory (`<title_dir>\<title_exe>`). Licensed under **GPL-3.0-or-later** ([`LICENSE`](LICENSE)).
+
+---
+
+## What's New in DarlingLucia v2
+
+- **Modern `larp` 2.0 / `MiniXS` v2.0.2 core:** UMA heap-feed & pooled texture streaming (`0.1 ms` copies, `0.1 ms` copyback), `mimalloc` allocator, `#1256` VRAM trim & eviction caps (stays cleanly under 6 GB VRAM on 8 GB GPUs), automatic VRAM-tier stream budgets, and **86 embedded HLSL replacement shaders** compiled directly into `DarlingLucia.exe`.
+- **Cherry-picked GPU hot-path wins:**
+  - **Fixed-function state deduplication** (`gamingwithhomie/larp` PR #1557): elides redundant `IASetPrimitiveTopology`, `RSSetViewports`, `RSSetScissorRects`, `OMSetBlendFactor`, `OMSetStencilRef`, and `OMSetDepthBounds` calls on the command list.
+  - **Ray tracing prebuild & recording optimizations** (from `Larper_krighz`): cached TLAS/BLAS prebuild sizes without per-job geometry cloning, single bulk descriptor reads, batched `map_read()`, direct `ID3D12GraphicsCommandList7` dispatch (eliminating per-call COM casts), decode SRV deduplication, hoisted per-batch TLAS `live()` scratch uploads, and coalesced targeted UAV barriers.
+  - **Contiguous copy coalescing & batched texture events** (from `Larper_krighz`): merges contiguous `heapfeed::send` buffer copies and batches `texevents::tried_batch` under a single lock.
+- **Native Win32 GUI Launcher (`darlinglucia-launcher.exe`):** Zero external GUI dependencies, DXGI GPU & VRAM auto-detection, one-click presets (Series S / Series X, DLSS / Native, Frame Gen, Ray Tracing, FPS cap), one-click Agility SDK / DLSS / FSR setup, shader preloading, live console output, and sanitized log bundling.
+- **Fixed `Play-DarlingLucia.cmd`:** Clean CLI launcher with automatic runtime discovery and built-in `get-d3d12`, `get-dlss`, `get-fsr`, `preload`, `nv-profile`, and `zip-logs` commands.
 
 ---
 
 ## Requirements
 
-- Windows 10/11 x64
-- CPU with **AVX2**
-- Direct3D 12 GPU with **Shader Model 6.6** and **Mesh Shader** support (8 GB+ VRAM recommended)
-- Rust toolchain (pinned in `rust-toolchain.toml`) + MSVC C++ Build Tools & Windows SDK
+- **OS:** Windows 10 / 11 x64
+- **CPU:** x86-64 with **AVX2**
+- **GPU:** Direct3D 12 GPU with **Shader Model 6.6** and **Mesh Shader** support (8 GB+ VRAM recommended)
+- **Build tools (from source):**
+  - Rust toolchain pinned in `rust-toolchain.toml` + MSVC C++ Build Tools & Windows SDK
+  - DirectX Shader Compiler (`dxc.exe`, from Windows SDK or Vulkan SDK) to compile the 86 embedded replacement shaders at build time
 
 ---
 
-## 1. Build
+## 1. Build from Source
 
 ```powershell
-cargo build --release --locked -p victory
+$env:DXC = (Get-Command dxc.exe).Source
+cargo build --release --locked --bin DarlingLucia --bin darlinglucia-launcher
 ```
 
-Produces `target\release\victory.exe`.
+Produces:
+- `target\release\DarlingLucia.exe` (runtime)
+- `target\release\darlinglucia-launcher.exe` (native GUI launcher)
+
+Run verification checks:
+
+```powershell
+cargo xtask policy
+cargo test --locked -p darlinglucia-launcher
+cargo test --locked -p larp-gpu --lib
+```
 
 ---
 
-## 2. Pre-Build Shaders (Recommended Before First Run)
+## 2. First-Time Setup (Agility SDK + Optional Upscalers)
 
-Translate all game shaders into the cache **before** your first launch so the game does not stall compiling shaders during gameplay (takes a few minutes, once per build):
+Install the Microsoft Direct3D 12 Agility SDK (`D3D12\D3D12Core.dll`) once beside `DarlingLucia.exe`:
 
-```powershell
-$env:VICTORY_GAME_DIR = 'D:\Path\To\YourDump'
-.\Play-DarlingLucia.cmd shaders
-```
-
-*(Always run `shaders` through `Play-DarlingLucia.cmd shaders` rather than calling `victory.exe shaders` directly — shader cache keys include translator flags such as `VICTORY_WAVE_PAIRS` and `VICTORY_AMBIENT*`, and the launcher guarantees the cache directory and flags match 100%.)*
-
-Optional: after an initial run with `$env:VICTORY_PIPELINE_BOOK = '1'`, you can also pre-warm D3D12 driver pipelines ahead of benchmarking with `.\Play-DarlingLucia.cmd warm` (also let the first launch settle its driver DXCache before capturing benchmark numbers).
+- **In the GUI launcher:** Click **Setup D3D12** (and optionally **Setup DLSS** on NVIDIA or **Setup FSR** on AMD/Intel).
+- **Or via CLI:**
+  ```powershell
+  .\Play-DarlingLucia.cmd get-d3d12
+  # Optional:
+  .\Play-DarlingLucia.cmd get-dlss
+  .\Play-DarlingLucia.cmd get-fsr
+  ```
+- **NVIDIA GPUs (recommended once as Administrator):** Raise the driver shader heap to prevent `0x887A0005` Device Lost errors (`--mb 1024` for 8 GB GPUs, `--mb 2048` for 12 GB+ GPUs):
+  ```powershell
+  .\Play-DarlingLucia.cmd nv-profile --mb 1024 --exe DarlingLucia.exe
+  ```
 
 ---
 
 ## 3. Run
 
+### Option A — Native GUI Launcher (Recommended)
+
+1. Run `darlinglucia-launcher.exe`.
+2. Click **Browse...** next to **Game folder** and select your local `<title_exe>` (or place the title folder path in `game-dir.txt`).
+3. Keep **Auto (Recommended for GPU)** or pick a preset (e.g. **Series S · 1080p · DLSS Quality** for 8 GB GPUs).
+4. Optional: click **Preload Shaders** once before your first play session to warm the shader cache.
+5. Click **▶ Play**.
+
+### Option B — Command Line (`Play-DarlingLucia.cmd`)
+
 ```powershell
-$env:VICTORY_GAME_DIR = 'D:\Path\To\YourDump'
-# Optional (NVIDIA GPUs — enables DLSS Quality Preset K):
-# $env:VICTORY_STREAMLINE_DIR = 'D:\Path\To\Streamline\bin\x64'
-.\Play-DarlingLucia.cmd
+.\Play-DarlingLucia.cmd "<title_dir>"
 ```
 
-Or pass the dump folder directly:
+Or run `DarlingLucia.exe play` directly for full CLI control:
 
 ```powershell
-.\Play-DarlingLucia.cmd "D:\Path\To\YourDump"
+.\DarlingLucia.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
 ```
 
-### Default Settings (PortWatch Lab Compliant)
-- **Output / Render:** 4K (`3840x2160`) output, 1440p (`2560x1440`, 67% / Quality) internal render
-- **Upscaling:** NVIDIA **DLSS Quality** (Preset K) when `VICTORY_STREAMLINE_DIR` is set; otherwise stock Series X 1440p → 4K (66.7%) temporal upscaling (works on AMD, NVIDIA, Intel; keep RSR/NIS off)
-- **Ray Tracing:** **OFF** by default for highest native FPS (to test with Ray Tracing ON, set `$env:VICTORY_RT_RESOLVE = '1'` and `$env:VICTORY_ACTIVATE_RAYS = '1'` before running `Play-DarlingLucia.cmd`)
-- **Frame Generation:** Strictly **OFF** (`VICTORY_FRAMEGEN=0`, `VICTORY_FSR_FRAMEGEN=0`)
-- **Process name (for frame-time logs):** `victory.exe`
-- **Shader cache:** `%LOCALAPPDATA%\VIctory\cache-darlinglucia` (override with `VICTORY_CACHE_DIR`)
-- **16 GB+ VRAM GPUs (optional):** Set `$env:VICTORY_TILED_MB = '4096'` (default `2048` fits 8 GB VRAM)
-
----
-
-## Key Optimizations Included
-
-- **Parallel D3D12 command prelude & `Step::Host` fills** (`wide_each`), lock-free `shadow::wide` countdown, LPT-sorted `refresh_front`
-- **Parallel off-lock `tiled::land_merge` + GPU==CPU fast-skip** and **parallel `tiled::hash_pages`** on a card-side tiled VRAM image (`VICTORY_TILED=1`, `VICTORY_TILED_FILLS=1`)
-- **Zero-copy `R9G9B9E5` relaxed format casting** (`VICTORY_RELAXED_CAST=1`) eliminating >500k two-hop texture alias copies
-- **Sharded cross-frame descriptor staging cache** (`VICTORY_SYNC_MAKE_CACHE=1`, ~64.5% hit rate), **descriptor sync 5-pack**, and **FxHash** across hot draw/submit/descriptor maps
-- **Async texture readback worker** (`VICTORY_TEXBACK_ASYNC=1`), **4-slot pipelined Copy Queue** (`VICTORY_UPLOAD_AHEAD=1`), **O(1) `TextureQueue` due-index**, **sharded deferred retirement**, and **async `BuryPool` COM drops**
-- **BAR1 write-combined buffer path** (`VICTORY_WC_BAR=1`, `VICTORY_STRIDES_BAR=1`), **upload/readback buffer pooling**, **DirectStorage C-SCAN disk elevator**, **parallel chunked BCPack decompression**, and **buffered read-ahead archive I/O**
-- **Series X 4K/1440p DLSS Quality (Preset K)** support (`streamline.rs`, `native_1440p.rs`)
+See [Setup & Quickstart](docs/setup-and-quickstart.md), [Environment Variables](docs/environment-variables.md), [Controls & Input](docs/controls-and-input.md), and [Troubleshooting & Crashes](docs/troubleshooting-and-crashes.md) for full documentation.
 
 ---
 
 ## Credits & License
 
-Licensed under **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)).
+Licensed under **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)). See [`NOTICE`](NOTICE) for bundled third-party MIT library notices (`D3D12MA`, `mimalloc`).
 
-Built on [Marvisak/VIctory](https://github.com/Marvisak/VIctory), incorporating foundational work and cherry-picked fixes from [fxceless/victory-fork](https://github.com/fxceless/victory-fork), [DexNom/VIctory](https://github.com/DexNom/VIctory), [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD), [FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY), `codec-d/cool_fox`, and `krighz`.
+All upstream projects and contributors whose open-source work powers **DarlingLucia v2** are credited here:
+
+- **Core v2 foundation:** [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS) (`v2.0.2`), [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp) (including PR #1557 fixed-function state deduplication and upstream PRs `#139`, `#140`, `#153`, `#240`, `#246`, `#247`, `#259`, `#263`, `#271`, `#274`–`#277`, `#290`, `#301`, `#306`, `#309`, `#320`, `#335`, `#376`, `#432`, `#452`, `#515`, `#518`, `#519`, `#525`, `#526`, `#531`, `#590`, `#593`–`#595`, `#600`, `#608`, `#637`–`#642`, `#654`, `#655`, `#708`, `#716`, `#719`, `#722`, `#724`, `#727`, `#728`, `#741`, `#745`, `#746`, `#761`, `#774`, `#778`, `#795`, `#803`–`#805`, `#809`, `#811`, `#814`, `#820`, `#821`, `#939`, `#1090`, `#1135`, `#1329`, `#1436`, `#1475`, `#1492`, `#1549`, `#1560`, `#1576`, `#1585`, `#1586`, `#1629`, `#1640`, `#1662`, `#1679`, `#1751`).
+- **Cherry-picked GPU optimizations:** `krighz` (`Larper_krighz`, GPL-3.0-or-later) — TLAS/BLAS prebuild caches, in-place `size_job`, bulk build descriptor reads, batched `map_read()`, decode SRV dedup, hoisted TLAS `live()` upload, coalesced targeted UAV barriers, contiguous `heapfeed` copy coalescing, and batched `texevents::tried_batch`.
+- **Upstream community contributors & forks:** `CNF`, `Darner` (`TrustNo1` / `tyr0nsur`), [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd), [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop), [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3), `ZerefDragnee1l`, `brunofgmag`, `erdtreefaithful`, `ambrosia-works`, `jfmmm`, `dot-mike`, `Kal0s-design`, `beamdotdev`, `RussianSanta12`, `java1202`, `SophieTheDoe`, `smacket-dev`, `HolyRoses`, `Tuxeeee`, `owsware`, and `Zettrox`.
+- **Original DarlingLucia v1 lineage:** [`Marvisak/VIctory`](https://github.com/Marvisak/VIctory), `fxceless/victory-fork`, `DexNom/VIctory`, `Belobug/VIctory-Belobug-AMD` (`beloooo`), `FQY55kai/ZJOU-VICTORY`, `codec-d/cool_fox`, `readmet3xt-lab/foxhound`, and `avatarmanz/VIctory-7900XTX`.
