@@ -13,7 +13,13 @@
   - **Fixed-function state deduplication** (`gamingwithhomie/larp` PR #1557): elides redundant `IASetPrimitiveTopology`, `RSSetViewports`, `RSSetScissorRects`, `OMSetBlendFactor`, `OMSetStencilRef`, and `OMSetDepthBounds` calls on the command list.
   - **Ray tracing prebuild & recording optimizations** (from `Larper_krighz`): cached TLAS/BLAS prebuild sizes without per-job geometry cloning, single bulk descriptor reads, batched `map_read()`, direct `ID3D12GraphicsCommandList7` dispatch (eliminating per-call COM casts), decode SRV deduplication, hoisted per-batch TLAS `live()` scratch uploads, and coalesced targeted UAV barriers.
   - **Contiguous copy coalescing & batched texture events** (from `Larper_krighz`): merges contiguous `heapfeed::send` buffer copies and batches `texevents::tried_batch` under a single lock.
-- **Native Win32 GUI Launcher (`darlinglucia-launcher.exe`):** Zero external GUI dependencies, DXGI GPU & VRAM auto-detection, one-click presets (Series S / Series X, DLSS / Native, Frame Gen, Ray Tracing, FPS cap), one-click Agility SDK / DLSS / FSR setup, shader preloading, live console output, and sanitized log bundling.
+- **Cherry-picked upstream fixes & optimizations** (from [`larpcity/larp`](https://github.com/larpcity/larp)):
+  - **SSR 4×4 reflection fix (`9b3d8db`)**: correctly rounds reciprocals feeding `ceil`/`floor`/`trunc` so NVIDIA GPUs stop resolving screen-space reflections in 4×4 squares on water, boats, and glass.
+  - **Descriptor, RT, audio, loader, and cache hardening (`fd0e1aa`, `e94d3ce`, `c5afd02`, `4d6b1c2`, `1cfbb4d`, `3e6c00c`)**: spatial audio fallback, packed RT index-buffer sizing, null-view sampler safety, stack-timer clamp, concurrent pipeline-cache hit recovery, and zero-alloc copyback deduplication.
+- **Original DarlingLucia Desktop Launchers & Aile In-Game Mod Menu:**
+  - **WPF Desktop Launcher (`launcher-wpf/`)**: Pitch-black Windows WPF launcher with moving particle backdrop, saved color picker, embedded Poppins typography, mouse-following spotlight cards, render-scale estimator, DLSS Preset K/E/M & FSR 3 selectors, VRAM streaming budget, session FPS logs, working-profile recovery, and `--self-test`. Build with `.\launcher-wpf\Build.ps1`.
+  - **Rust `eframe`/`egui` Launcher (`apps/darlinglucia-launcher/`)**: Library, Shader Warm-up, Mods manager, and Past Runs FPS chart.
+  - **Aile Native D3D12 In-Game Mod Menu (`F4` / `Insert`)**: Zero-idle-overhead swapchain overlay with live search, favorites, activity log, Left/Center/Right placement, live runtime controls, and verified gameplay hooks (world clock, freeze clock, sector-encoded teleport, vehicle flip).
 - **Fixed `Play-DarlingLucia.cmd`:** Clean CLI launcher with automatic runtime discovery and built-in `get-d3d12`, `get-dlss`, `get-fsr`, `preload`, `nv-profile`, and `zip-logs` commands.
 
 ---

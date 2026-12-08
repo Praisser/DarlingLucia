@@ -103,6 +103,12 @@ namespace DarlingLuciaTest
             try
             {
                 Application app = new Application();
+                app.DispatcherUnhandledException += delegate(object s, DispatcherUnhandledExceptionEventArgs e)
+                {
+                    try { File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "launcher-crash.log"), e.Exception.ToString()); } catch { }
+                    MessageBox.Show(e.Exception.ToString(), "DarlingLucia Launcher Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    e.Handled = true;
+                };
                 Window view;
                 using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("Launcher.xaml"))
                 using (StreamReader markup = new StreamReader(resource))
@@ -132,10 +138,11 @@ namespace DarlingLuciaTest
             }
             catch (Exception ex)
             {
+                try { File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "launcher-crash.log"), ex.ToString()); } catch { }
                 if (args.Length > 0 && args[0] == "--self-test")
                     File.WriteAllText(Path.Combine(Path.GetTempPath(), "DarlingLucia-Test-self-test.txt"), ex.ToString());
                 else
-                    MessageBox.Show(ex.Message, "DarlingLucia Test Launcher", MessageBoxButton.OK, MessageBoxImage.Error);
+                    MessageBox.Show(ex.ToString(), "DarlingLucia Launcher Error", MessageBoxButton.OK, MessageBoxImage.Error);
                 return 1;
             }
         }
