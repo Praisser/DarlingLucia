@@ -251,7 +251,22 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 type Handle = *mut c_void;
 type File = *mut c_void;
 
+static SKIP_BINK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn set_skip_bink_live(on: bool) {
+    SKIP_BINK_OVERRIDE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn skip_bink_live() -> bool {
+    skip_bink_enabled()
+}
+
 fn skip_bink_enabled() -> bool {
+    match SKIP_BINK_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_SKIP_BINK").is_ok_and(|v| {

@@ -351,6 +351,10 @@ fn step_perf_key(
 /// press shows or hides the panel. The title is not given the key.
 fn perf_key(keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if crate::modmenu::uses_f3() {
+        HELD.store(false, Ordering::Relaxed);
+        return keys;
+    }
     let (toggled, keys) = step_perf_key(&HELD, keys);
     if toggled {
         larp_gpu::overlay::perf::toggle();
@@ -430,7 +434,8 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
         (X, menu::RESET),
         (Y, menu::RESET_ALL),
     ];
-    let mut held = menu_keys_held(keys);
+    let keyboard_held = menu_keys_held(keys);
+    let mut held = keyboard_held;
     for pad in pads.iter().flatten() {
         // Controller toggle for the F1 / F10 settings menu (Issue #32):
         // View + Menu (Back+Start / Create+Options) or LB + RB + View.
@@ -455,6 +460,9 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     }
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let anything = !keys.is_empty() || pad_pressed;
+    if crate::modmenu::input(held, keyboard_held, anything, &raw_vks) {
+        return true;
+    }
     menu::input_with_keys(held, anything, &raw_vks)
 }
 

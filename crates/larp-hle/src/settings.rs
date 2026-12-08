@@ -156,6 +156,49 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the F1 / F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
+fn test_frame_cap(opt: &Opt) -> String {
+    opt.queued
+        .map(|pick| opt.text(pick))
+        .or_else(|| opt.env.as_ref().map(|(text, _)| text.clone()))
+        .unwrap_or_else(|| opt.text(opt.running))
+}
+
+pub(crate) fn test_frame_cap_status() -> Option<String> {
+    let state = state();
+    let s = state.as_ref().filter(|s| s.live && s.applied)?;
+    let opt = s.opts.iter().find(|opt| opt.def.key == "frame_rate")?;
+    Some(test_frame_cap(opt))
+}
+
+/// Route the test overlay through the same live settings queue as F10.
+pub(crate) fn test_set_frame_cap(step: i32, fixed: Option<u32>) -> Result<String, &'static str> {
+    let mut state = state();
+    let s = state.as_mut().filter(|s| s.live && s.applied).ok_or("Live settings are unavailable")?;
+    let index = s.opts.iter().position(|opt| opt.def.key == "frame_rate").ok_or("Frame cap is unavailable")?;
+    let opt = &mut s.opts[index];
+    let choices = opt.def.choices;
+    let pick = if let Some(value) = fixed {
+        choices.iter().position(|choice| choice.value == f64::from(value)).ok_or("Unsupported frame cap")?
+    } else {
+        let current = opt.queued.flatten().map(|i| choices[i].value).or_else(|| opt.written()).or(opt.title);
+        let index = choices.iter().position(|choice| Some(choice.value) == current);
+        match index {
+            Some(index) => (index as i32 + if step < 0 { -1 } else { 1 }).rem_euclid(choices.len() as i32) as usize,
+            None if step < 0 => choices.len() - 1,
+            None => 0,
+        }
+    };
+    // An explicit test-menu action takes over from the launcher's initial cap.
+    opt.env = None;
+    if opt.wanted == Some(pick) {
+        opt.queued = Some(Some(pick));
+        QUEUED.store(true, Ordering::Release);
+    } else {
+        menu::change(s, index, Some(pick));
+    }
+    Ok(choices[pick].text.to_owned())
+}
+
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
 }

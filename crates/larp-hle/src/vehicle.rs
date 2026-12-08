@@ -199,6 +199,10 @@ fn should_hook_auto_center(mode: AutoCenterMode, mousehook_active: bool) -> bool
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
+    let known = blake3_hex.to_ascii_lowercase().starts_with(KNOWN_BUILD);
+    if known {
+        BASE.store(base, Ordering::Release);
+    }
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = should_hook_auto_center(ac_mode, crate::mousehook::active());
@@ -207,13 +211,12 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !driving && !hook_auto_center && !weapon_read && !flight_keys {
         return;
     }
-    if !blake3_hex.to_ascii_lowercase().starts_with(KNOWN_BUILD) {
+    if !known {
         tracing::warn!(
             "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
         );
         return;
     }
-    BASE.store(base, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
@@ -669,6 +672,41 @@ unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
             return None;
         }
         Some(((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned())
+    }
+}
+
+/// Returns the mapped title image base when the supported build is loaded.
+pub(crate) fn image_base() -> usize {
+    BASE.load(Ordering::Acquire)
+}
+
+/// Returns `true` when the supported build is in active gameplay (not paused or in menus).
+pub(crate) fn in_gameplay() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
+}
+
+/// Returns the pointer-checked local player entity address when in active gameplay.
+pub(crate) fn local_player_ptr() -> Option<u64> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: `BASE` is only set for the validated supported build; pointers are checked.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        (ptr_ok(player) && ((player + 0x30) as *const u8).read() == ENTITY_TYPE_PED).then_some(player)
+    }
+}
+
+/// Returns the pointer-checked vehicle entity the local player currently occupies, if any.
+pub(crate) fn current_vehicle_ptr() -> Option<u64> {
+    let base = BASE.load(Ordering::Acquire);
+    let player = local_player_ptr()?;
+    // SAFETY: `player` was validated as a live ped in `local_player_ptr`.
+    unsafe {
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        vehicle_ped_is_in(base, player, handle)
     }
 }
 
