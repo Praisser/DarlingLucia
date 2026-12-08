@@ -984,8 +984,6 @@ impl MenuState {
                 self.scroll = 0;
                 if p == Page::Mods {
                     self.mods_cache = scan_mods_folder();
-                } else if p == Page::Aile(Tab::Player) {
-                    gameplay::probe_player_once();
                 }
             }
             ActionId::TogglePerfHud => {

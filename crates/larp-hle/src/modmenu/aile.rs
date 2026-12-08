@@ -34,14 +34,14 @@ impl Tab {
 
     pub(super) fn reason(self) -> &'static str {
         match self {
-            Self::Player => "This runtime has no verified player-state write API.",
-            Self::Vehicles => "Flip upright is wired; spawning and repair need verified vehicle APIs.",
-            Self::Weapons => "This runtime has no verified loadout or inventory API.",
-            Self::World => "Time of day and freeze clock are wired; weather and traffic need verified APIs.",
-            Self::Teleport => "Named locations, Save, Go to saved, and Return are wired; waypoint needs a verified API.",
-            Self::Characters => "This runtime has no verified character streaming or appearance API.",
-            Self::Missions => "This runtime has no verified mission-state or checkpoint API.",
-            Self::Adult => "This runtime has no verified adult-character eligibility or appearance API.",
+            Self::Player => "Requires a native script-thread invoker or .asi trainer in mods\\.",
+            Self::Vehicles => "Requires a native script-thread invoker or .asi trainer in mods\\.",
+            Self::Weapons => "Requires a native script-thread invoker or .asi trainer in mods\\.",
+            Self::World => "Time of day, Freeze clock, and Reset are live; weather and traffic need a script invoker.",
+            Self::Teleport => "Requires a native script-thread invoker or .asi trainer in mods\\.",
+            Self::Characters => "Requires a native script-thread invoker or .asi trainer in mods\\.",
+            Self::Missions => "Requires a native script-thread invoker or .asi trainer in mods\\.",
+            Self::Adult => "Requires a native script-thread invoker and compatible appearance pack.",
         }
     }
 

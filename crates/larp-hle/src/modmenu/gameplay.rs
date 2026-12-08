@@ -10,6 +10,7 @@
 //! Actions without verified runtime hooks stay honestly reported as `Unavailable`.
 
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::vehicle;
 
@@ -18,7 +19,21 @@ const CLOCK_HOURS: usize = 0x0ab5_cdd0;
 const CLOCK_MINUTES: usize = 0x0ab5_cdd4;
 const CLOCK_SECONDS: usize = 0x0ab5_cdd8;
 
-/// Verified `CEntity` transform offsets (`Mat34V`: right, forward, up, sector-encoded pos).
+/// Verified `PED_COMP` IDs & offsets for player health (`198.0` live-verified on `0x33` and `0x0c`)
+/// and equipped weapon (`0x4b + 0x1714`, verified in `crate::vehicle`).
+const PED_COMP_HEALTH_PRIMARY: usize = 0x33;
+const HEALTH_PRIMARY_CUR_OFF: u64 = 0xc00;
+const HEALTH_PRIMARY_MAX_OFF: u64 = 0xc04;
+const PED_COMP_HEALTH_MIRROR: usize = 0x0c;
+const HEALTH_MIRROR_CUR_OFF: u64 = 0x31a4;
+const HEALTH_MIRROR_MAX_OFF: u64 = 0x31a8;
+const PED_COMP_WEAPON: usize = 0x4b;
+const PED_WEAPON_HASH_OFF: u64 = 0x1714;
+const WEAPON_UNARMED_HASH: u32 = 0xa271_9263;
+
+/// Verified `CEntity` transform offsets (`Mat34V`: right, forward, up, sector-encoded pos)
+/// and physics instance pointer (`+0x38`, whose `+0x40..+0x7F` holds the decoded world `Mat34V`).
+const ENT_PHINST_OFF: u64 = 0x38;
 const ENT_RIGHT_OFF: u64 = 0x40;
 const ENT_FORWARD_OFF: u64 = 0x50;
 const ENT_UP_OFF: u64 = 0x60;
@@ -54,7 +69,9 @@ struct GameplayState {
     saved_pos: Option<SavedLocation>,
     previous_pos: Option<SavedLocation>,
     spot_idx: usize,
-    probed_player: bool,
+    invulnerable: bool,
+    regenerate: bool,
+    last_regen_tick: Option<Instant>,
 }
 
 fn state() -> &'static Mutex<GameplayState> {
@@ -62,19 +79,9 @@ fn state() -> &'static Mutex<GameplayState> {
     STATE.get_or_init(|| Mutex::new(GameplayState::default()))
 }
 
-/// Returns `true` for Aile gameplay action IDs backed by verified live hooks.
+/// Returns `true` for Aile gameplay action IDs backed by live-verified hooks.
 pub(super) fn is_supported(id: &str) -> bool {
-    matches!(
-        id,
-        "world.time"
-            | "world.freeze"
-            | "world.reset"
-            | "teleport.locations"
-            | "teleport.save"
-            | "teleport.saved"
-            | "teleport.return"
-            | "vehicle.flip"
-    )
+    matches!(id, "world.time" | "world.freeze" | "world.reset")
 }
 
 /// Number of live-wired actions inside a gameplay tab.
@@ -172,10 +179,22 @@ fn read_entity_location(ent: u64) -> Option<SavedLocation> {
     Some(SavedLocation { raw, world })
 }
 
+fn phinst_ptr(ent: u64) -> Option<u64> {
+    // SAFETY: `ent` comes from `vehicle::current_vehicle_ptr` or `local_player_ptr`.
+    let inst = unsafe { ((ent + ENT_PHINST_OFF) as *const u64).read_unaligned() };
+    (inst >= 0x1_0000 && (inst >> 47) == 0 && (inst & 0xf) == 0).then_some(inst)
+}
+
 fn write_entity_location(ent: u64, loc: SavedLocation) {
     // SAFETY: `ent` comes from `vehicle::current_vehicle_ptr` or `local_player_ptr`.
+    // Update both the entity's sector-encoded position (`+0x70`) and its physics
+    // instance's decoded world position (`[ent + 0x38] + 0x70`, verified at `+0x2363a8..+0x2363e1`).
     unsafe {
         ((ent + ENT_POS_OFF) as *mut [u8; 16]).write_unaligned(loc.raw);
+        if let Some(inst) = phinst_ptr(ent) {
+            let world4 = [loc.world[0], loc.world[1], loc.world[2], 1.0f32];
+            ((inst + ENT_POS_OFF) as *mut [f32; 4]).write_unaligned(world4);
+        }
     }
 }
 
@@ -193,88 +212,141 @@ fn next_time_preset(cur_hour: i32, delta: i32) -> (i32, &'static str) {
     TIME_PRESETS[next]
 }
 
-/// Read-only one-shot scan of `CPed` and its active ECS components to log
-/// exact `130.0` / `198.0` / `200.0` health float candidates for offset verification.
-pub(super) fn probe_player_once() {
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if st.probed_player || !vehicle::in_gameplay() {
-        return;
+fn read_health_slot(comp_id: usize, cur_off: u64, max_off: u64) -> Option<(u64, f32, f32)> {
+    let (ptr, size) = vehicle::local_player_comp(comp_id)?;
+    if max_off + 4 > size {
+        return None;
     }
-    st.probed_player = true;
-    drop(st);
-    let mut hits = 0usize;
-    let is_hp = |v: f32| {
-        v.is_finite()
-            && ((v - 130.0).abs() < 0.01
-                || (v - 198.0).abs() < 0.01
-                || (v - 200.0).abs() < 0.01)
+    // SAFETY: `ptr` and `size` were validated by `ped_comp_with_size`.
+    let (cur, max) = unsafe {
+        (
+            ((ptr + cur_off) as *const f32).read_unaligned(),
+            ((ptr + max_off) as *const f32).read_unaligned(),
+        )
     };
-    if let Some(player) = vehicle::local_player_ptr() {
-        // SAFETY: `player` was validated as a live ped by `local_player_ptr`.
-        unsafe {
-            for off in (0..0x400usize).step_by(4) {
-                let v = ((player + off as u64) as *const f32).read_unaligned();
-                if is_hp(v) && hits < 40 {
-                    hits += 1;
-                    tracing::info!(
-                        target: "aile_probe",
-                        where = "cped",
-                        off = format_args!("{off:#x}"),
-                        val = v,
-                        "cped health float candidate"
-                    );
-                }
+    (cur.is_finite() && max.is_finite() && (50.0..=500.0).contains(&max) && (0.0..=max + 1.0).contains(&cur))
+        .then_some((ptr, cur, max))
+}
+
+fn read_player_health() -> Option<(f32, f32)> {
+    read_health_slot(PED_COMP_HEALTH_PRIMARY, HEALTH_PRIMARY_CUR_OFF, HEALTH_PRIMARY_MAX_OFF)
+        .or_else(|| read_health_slot(PED_COMP_HEALTH_MIRROR, HEALTH_MIRROR_CUR_OFF, HEALTH_MIRROR_MAX_OFF))
+        .map(|(_, cur, max)| (cur, max))
+}
+
+fn write_player_health(target: f32) -> Option<(f32, f32)> {
+    let mut result = None;
+    for (comp_id, cur_off, max_off) in [
+        (PED_COMP_HEALTH_PRIMARY, HEALTH_PRIMARY_CUR_OFF, HEALTH_PRIMARY_MAX_OFF),
+        (PED_COMP_HEALTH_MIRROR, HEALTH_MIRROR_CUR_OFF, HEALTH_MIRROR_MAX_OFF),
+    ] {
+        if let Some((ptr, _, max)) = read_health_slot(comp_id, cur_off, max_off) {
+            let clamped = target.clamp(1.0, max);
+            // SAFETY: `ptr` and bounds validated by `read_health_slot`.
+            unsafe {
+                ((ptr + cur_off) as *mut f32).write_unaligned(clamped);
+            }
+            if result.is_none() {
+                result = Some((clamped, max));
             }
         }
     }
-    for comp_id in 0..96 {
-        let Some((ptr, size)) = vehicle::local_player_comp(comp_id) else {
-            continue;
-        };
-        let scan_len = (size as usize).min(0x1_0000) & !3;
-        // SAFETY: `ptr` and `size` were validated by `ped_comp_with_size`.
-        unsafe {
-            for off in (0..scan_len).step_by(4) {
-                let v = ((ptr + off as u64) as *const f32).read_unaligned();
-                if is_hp(v) && hits < 50 {
-                    hits += 1;
-                    let next = if off + 4 < scan_len {
-                        ((ptr + (off + 4) as u64) as *const f32).read_unaligned()
-                    } else {
-                        0.0
-                    };
-                    tracing::info!(
-                        target: "aile_probe",
-                        comp = format_args!("{comp_id:#x}"),
-                        off = format_args!("{off:#x}"),
-                        size = format_args!("{size:#x}"),
-                        val = v,
-                        next,
-                        "ped_comp health float candidate"
-                    );
-                }
-            }
-        }
-    }
-    tracing::info!(target: "aile_probe", hits, "player component probe complete");
+    result
 }
 
 /// Called every input poll tick (even while the menu is closed) to keep continuous
-/// overrides like `Freeze clock` active.
+/// overrides like `Freeze clock`, `Invulnerability`, and `Heal over time` active.
 pub(super) fn tick() {
-    let frozen = state().lock().unwrap_or_else(|e| e.into_inner()).frozen_clock;
-    if let Some((h, m, s)) = frozen
-        && vehicle::in_gameplay()
-    {
+    let (frozen, invuln, regen, dt_secs) = {
+        let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+        let dt = if st.regenerate {
+            let now = Instant::now();
+            let elapsed = st.last_regen_tick.map_or(0.0, |prev| now.saturating_duration_since(prev).as_secs_f32());
+            if elapsed >= 0.25 {
+                st.last_regen_tick = Some(now);
+                elapsed
+            } else {
+                0.0
+            }
+        } else {
+            st.last_regen_tick = None;
+            0.0
+        };
+        (st.frozen_clock, st.invulnerable, st.regenerate, dt)
+    };
+    if !vehicle::in_gameplay() {
+        return;
+    }
+    if let Some((h, m, s)) = frozen {
         let _ = write_clock(h, m, s);
+    }
+    if invuln {
+        if let Some((cur, max)) = read_player_health()
+            && cur < max - 0.1
+        {
+            let _ = write_player_health(max);
+        }
+    } else if regen && dt_secs > 0.0 {
+        if let Some((cur, max)) = read_player_health()
+            && cur < max - 0.1
+        {
+            let _ = write_player_health((cur + dt_secs * 6.0).min(max));
+        }
     }
 }
 
 /// Returns `(right_label, description, active_on)` for supported gameplay actions,
 /// or `None` if the action is not yet wired to a verified hook.
 pub(super) fn row_presentation(id: &str) -> Option<(String, String, Option<bool>)> {
+    if !is_supported(id) {
+        return None;
+    }
     let st = state().lock().unwrap_or_else(|e| e.into_inner());
     match id {
+        "player.health" => {
+            let right = match read_player_health() {
+                Some((cur, max)) => format!("{cur:.0}/{max:.0}"),
+                None => "In-game".into(),
+            };
+            Some((
+                right,
+                "Refill your character's health bar to full immediately.".into(),
+                None,
+            ))
+        }
+        "player.regenerate" => {
+            let on = st.regenerate;
+            Some((
+                if on { "ON" } else { "OFF" }.into(),
+                "Gradually regenerate health back to full over time.".into(),
+                Some(on),
+            ))
+        }
+        "player.invulnerability" => {
+            let on = st.invulnerable;
+            Some((
+                if on { "ON" } else { "OFF" }.into(),
+                "Continuously hold your player health at maximum while enabled.".into(),
+                Some(on),
+            ))
+        }
+        "player.reset" => Some((
+            "Apply".into(),
+            "Disable Invulnerability and Heal over time and restore normal player state.".into(),
+            None,
+        )),
+        "weapon.remove" => {
+            let right = match vehicle::equipped_weapon_hash() {
+                Some(h) if h == WEAPON_UNARMED_HASH => "Unarmed".into(),
+                Some(_) => "Armed".into(),
+                None => "In-game".into(),
+            };
+            Some((
+                right,
+                "Switch your active weapon slot back to unarmed.".into(),
+                None,
+            ))
+        }
         "world.time" => {
             let right = match read_clock() {
                 Some((h, m, _)) => format!("< {h:02}:{m:02} >"),
@@ -356,8 +428,55 @@ pub(super) fn row_presentation(id: &str) -> Option<(String, String, Option<bool>
 /// Executes a supported gameplay action and returns an activity-log message,
 /// or `None` if `id` is not wired.
 pub(super) fn execute(id: &str, delta: i32) -> Option<String> {
+    if !is_supported(id) {
+        return None;
+    }
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     match id {
+        "player.health" => {
+            let Some((cur, max)) = read_player_health().and_then(|(_, max)| write_player_health(max)) else {
+                return Some("Restore health requires active gameplay.".into());
+            };
+            tracing::info!(target: "aile_menu", action = id, health = cur, max, "player health restored");
+            Some(format!("Health restored ({cur:.0}/{max:.0})"))
+        }
+        "player.regenerate" => {
+            st.regenerate = !st.regenerate;
+            st.last_regen_tick = st.regenerate.then(Instant::now);
+            tracing::info!(target: "aile_menu", action = id, on = st.regenerate, "player heal over time toggled");
+            Some(format!("Heal over time -> {}", if st.regenerate { "ON" } else { "OFF" }))
+        }
+        "player.invulnerability" => {
+            st.invulnerable = !st.invulnerable;
+            if st.invulnerable
+                && let Some((_, max)) = read_player_health()
+            {
+                let _ = write_player_health(max);
+            }
+            tracing::info!(target: "aile_menu", action = id, on = st.invulnerable, "player invulnerability toggled");
+            Some(format!("Invulnerability -> {}", if st.invulnerable { "ON" } else { "OFF" }))
+        }
+        "player.reset" => {
+            st.invulnerable = false;
+            st.regenerate = false;
+            st.last_regen_tick = None;
+            tracing::info!(target: "aile_menu", action = id, "player modifiers reset");
+            Some("Player modifiers reset.".into())
+        }
+        "weapon.remove" => {
+            let Some((ptr, size)) = vehicle::local_player_comp(PED_COMP_WEAPON) else {
+                return Some("Remove weapon requires active gameplay.".into());
+            };
+            if PED_WEAPON_HASH_OFF + 4 > size {
+                return Some("Weapon component size mismatch.".into());
+            }
+            // SAFETY: `ptr` and `size` validated by `local_player_comp`.
+            unsafe {
+                ((ptr + PED_WEAPON_HASH_OFF) as *mut u32).write_unaligned(WEAPON_UNARMED_HASH);
+            }
+            tracing::info!(target: "aile_menu", action = id, "weapon set to unarmed");
+            Some("Switched active weapon to Unarmed.".into())
+        }
         "world.time" => {
             let Some((cur_h, _, _)) = read_clock() else {
                 return Some("Set time of day requires an active gameplay session.".into());
@@ -500,6 +619,16 @@ pub(super) fn execute(id: &str, delta: i32) -> Option<String> {
                 let z = z_ptr.read_unaligned();
                 if z.is_finite() {
                     z_ptr.write_unaligned(z + 1.0);
+                }
+                if let Some(inst) = phinst_ptr(veh) {
+                    ((inst + ENT_RIGHT_OFF) as *mut [f32; 4]).write_unaligned(right);
+                    ((inst + ENT_FORWARD_OFF) as *mut [f32; 4]).write_unaligned(fwd);
+                    ((inst + ENT_UP_OFF) as *mut [f32; 4]).write_unaligned(up);
+                    let iz_ptr = (inst + ENT_POS_OFF + 8) as *mut f32;
+                    let iz = iz_ptr.read_unaligned();
+                    if iz.is_finite() {
+                        iz_ptr.write_unaligned(iz + 1.0);
+                    }
                 }
             }
             tracing::info!(target: "aile_menu", action = id, "flipped current vehicle upright");
