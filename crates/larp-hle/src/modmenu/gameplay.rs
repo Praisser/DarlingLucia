@@ -54,6 +54,7 @@ struct GameplayState {
     saved_pos: Option<SavedLocation>,
     previous_pos: Option<SavedLocation>,
     spot_idx: usize,
+    probed_player: bool,
 }
 
 fn state() -> &'static Mutex<GameplayState> {
@@ -190,6 +191,72 @@ fn next_time_preset(cur_hour: i32, delta: i32) -> (i32, &'static str) {
     let step = if delta < 0 { -1 } else { 1 };
     let next = (nearest as i32 + step).rem_euclid(TIME_PRESETS.len() as i32) as usize;
     TIME_PRESETS[next]
+}
+
+/// Read-only one-shot scan of `CPed` and its active ECS components to log
+/// exact `130.0` / `198.0` / `200.0` health float candidates for offset verification.
+pub(super) fn probe_player_once() {
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    if st.probed_player || !vehicle::in_gameplay() {
+        return;
+    }
+    st.probed_player = true;
+    drop(st);
+    let mut hits = 0usize;
+    let is_hp = |v: f32| {
+        v.is_finite()
+            && ((v - 130.0).abs() < 0.01
+                || (v - 198.0).abs() < 0.01
+                || (v - 200.0).abs() < 0.01)
+    };
+    if let Some(player) = vehicle::local_player_ptr() {
+        // SAFETY: `player` was validated as a live ped by `local_player_ptr`.
+        unsafe {
+            for off in (0..0x400usize).step_by(4) {
+                let v = ((player + off as u64) as *const f32).read_unaligned();
+                if is_hp(v) && hits < 40 {
+                    hits += 1;
+                    tracing::info!(
+                        target: "aile_probe",
+                        where = "cped",
+                        off = format_args!("{off:#x}"),
+                        val = v,
+                        "cped health float candidate"
+                    );
+                }
+            }
+        }
+    }
+    for comp_id in 0..96 {
+        let Some((ptr, size)) = vehicle::local_player_comp(comp_id) else {
+            continue;
+        };
+        let scan_len = (size as usize).min(0x1_0000) & !3;
+        // SAFETY: `ptr` and `size` were validated by `ped_comp_with_size`.
+        unsafe {
+            for off in (0..scan_len).step_by(4) {
+                let v = ((ptr + off as u64) as *const f32).read_unaligned();
+                if is_hp(v) && hits < 50 {
+                    hits += 1;
+                    let next = if off + 4 < scan_len {
+                        ((ptr + (off + 4) as u64) as *const f32).read_unaligned()
+                    } else {
+                        0.0
+                    };
+                    tracing::info!(
+                        target: "aile_probe",
+                        comp = format_args!("{comp_id:#x}"),
+                        off = format_args!("{off:#x}"),
+                        size = format_args!("{size:#x}"),
+                        val = v,
+                        next,
+                        "ped_comp health float candidate"
+                    );
+                }
+            }
+        }
+    }
+    tracing::info!(target: "aile_probe", hits, "player component probe complete");
 }
 
 /// Called every input poll tick (even while the menu is closed) to keep continuous

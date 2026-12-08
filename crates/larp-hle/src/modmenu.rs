@@ -984,6 +984,8 @@ impl MenuState {
                 self.scroll = 0;
                 if p == Page::Mods {
                     self.mods_cache = scan_mods_folder();
+                } else if p == Page::Aile(Tab::Player) {
+                    gameplay::probe_player_once();
                 }
             }
             ActionId::TogglePerfHud => {
@@ -1344,8 +1346,7 @@ mod tests {
 
     #[test]
     fn navigation_favorites_and_search_work() {
-        let mut st = MenuState::default();
-        st.open = true;
+        let mut st = MenuState { open: true, ..MenuState::default() };
         assert_eq!(st.page, Page::Main);
         assert_eq!(st.rows().len(), 10);
         assert_eq!(st.rows()[1].label, "Vehicle Spawner");

@@ -710,6 +710,17 @@ pub(crate) fn current_vehicle_ptr() -> Option<u64> {
     }
 }
 
+/// Returns `(ptr, elem_size)` for a live ECS component on the local player ped, if present.
+pub(crate) fn local_player_comp(comp_id: usize) -> Option<(u64, u64)> {
+    let base = BASE.load(Ordering::Acquire);
+    let player = local_player_ptr()?;
+    // SAFETY: `player` was validated as a live ped in `local_player_ptr`.
+    unsafe {
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        ped_comp_with_size(base, handle, comp_id)
+    }
+}
+
 /// Returns the local player's currently equipped weapon hash from ECS component
 /// `0x4b` (`+0x1714`), or `None` when out of play or on unsupported builds.
 pub fn equipped_weapon_hash() -> Option<u32> {

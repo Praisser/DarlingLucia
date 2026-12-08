@@ -18,7 +18,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    "py", "cpp", "h", "def", "views", "interface", "ini", "ftl",
+    "py", "cpp", "h", "def", "views", "interface", "ini", "ftl", "cs", "xaml",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -35,10 +35,20 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/larp-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/larp-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    (
+        "launcher-wpf/Fonts/Poppins-Regular.ttf",
+        "SIL OFL 1.1 open-source Poppins font embedded by launcher-wpf/Build.ps1",
+    ),
+    (
+        "launcher-wpf/Fonts/Poppins-SemiBold.ttf",
+        "SIL OFL 1.1 open-source Poppins font embedded by launcher-wpf/Build.ps1",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
