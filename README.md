@@ -52,41 +52,47 @@ Install the D3D12 Agility SDK (`D3D12\D3D12Core.dll`) beside `DarlingLucia.exe` 
 
 ## Tested Settings & Performance Reference
 
-> **Important — 1st Run May Not Give Optimal Results:**  
-> On your **first launch** (or after moving `DarlingLucia.exe` to a new folder or updating your GPU driver), the D3D12 driver cache, pipeline cache, and DirectStorage store compile cold (~**3× slower** pipeline creation with extra stutters and lower FPS). Always judge performance on your **2nd+ run from the same folder** (or run **Warm up shaders / `--preload`** first).
+> **Note — 1st Run May Not Give Optimal Results:**  
+> Your **first launch** (or moving `DarlingLucia.exe` to a new folder / updating GPU drivers) compiles shaders and caches cold, causing lower FPS and extra stutters. Judge FPS on your **2nd+ run from the same folder** (or click **Warm up shaders** / `--preload` first).
 
-Measured in matched live gameplay runs on an **AMD Ryzen 7 6800H (8C/16T), NVIDIA RTX 3070 Laptop GPU (8 GB VRAM, locked to 1500 MHz), 16 GB RAM, Windows 11 x64**. FPS varies strongly by scene (~30 FPS open water vs. 17–18 FPS dense 5,000+ draw city driving), so compare settings within similar draw counts.
+### Test PC Specs
+- **CPU:** AMD Ryzen 7 6800H (8C / 16T)
+- **GPU:** NVIDIA RTX 3070 Laptop (8 GB VRAM, clock locked at 1500 MHz)
+- **RAM:** 16 GB · **OS:** Windows 11 x64
 
 ### Recommended `Low spec` Quick Preset (Built Into WPF Launcher)
 
-| Setting | Launcher Value | CLI / Env Equivalent | Why It Helps |
-| :--- | :--- | :--- | :--- |
-| **Resolution** | `720p · 1280 × 720` | `--res 720p` | Lowers render & target memory load |
-| **Upscaler / Preset** | `DLSS Performance` · `Preset K` | `--dlss performance --set LARP_DLSS_PRESET=K` | Clean edges (~1 FPS cost vs. Ultra Performance) |
-| **Object Detail Distance (LOD)** | `50%` | `--set LARP_LOD_SCALE=0.5` | Cuts draws ~4,920 → ~3,418 (**+3.7 FPS**) |
-| **Texture Detail** | `One level down` | `--set "LARP_TEXTURE_DETAIL=1 level down"` | Cuts ~75% nearest-mip VRAM, eases 16 GB RAM pressure |
-| **Recording Workers** | `6` | `--set LARP_SUBRENDER_WORKERS=6` | Lowest p99 stutter on 8-core CPUs |
-| **Audio Reverb** | `Off, dry sound (saves CPU)` | `--set LARP_DSP_CONVOLVE=dry` | Skips CPU FFT convolution at matched loudness (**+2.8 FPS**) |
-| **Streaming Budget** | `2048 MiB` | `--stream-budget 2048` | Prevents 16 GB commit crashes without starving streaming |
-| **Hardware Ray Tracing** | `Off` | `--set LARP_HW_RT=0` | Saves CPU BVH & GPU RT overhead |
-| **Frame Generation** | `Off` | `--framegen off` | Avoids halos & skipped animations at 20–25 base FPS |
+| Setting | Launcher Value | Why It Helps |
+| :--- | :--- | :--- |
+| **Resolution** | `720p` (`1280 × 720`) | Lower render & memory load |
+| **Upscaler / Preset** | `DLSS Performance` · `Preset K` | Clean edges with strong FPS |
+| **Object Detail Distance (LOD)** | `50%` | Cuts draw calls ~30% |
+| **Texture Detail** | `One level down` | Cuts VRAM & 16 GB RAM pressure |
+| **Recording Workers** | `6` | Smoothest frame pacing on 8-core CPUs |
+| **Audio Reverb** | `Off, dry sound` | Saves CPU while keeping normal audio volume |
+| **Streaming Budget** | `2048 MiB` | Safe for 16 GB RAM without unloaded roads/buildings |
+| **Ray Tracing / Frame Gen** | `Off` | Best stability and responsiveness |
 
-### Measured Playtest Reference Table
+### FPS & Draw-Call Comparison
 
-| Configuration / Change Tested | Median FPS | Present p99 | Median Draws | Verdict / Notes |
-| :--- | :---: | :---: | :---: | :--- |
-| **Baseline (8 workers, default LOD/textures/reverb)** | 17.0 | 135.2 ms | 6,414 | Early heavy-scene baseline |
-| **5 recording workers** (`LARP_SUBRENDER_WORKERS=5`) | 17.1 | 140.0 ms | 6,214 | Worse p99 than 6 workers |
-| **6 recording workers** (`LARP_SUBRENDER_WORKERS=6`) | 16.45 | **105.6 ms** | 6,090 | **Adopted** — lowest p99 stutter on 8 cores |
-| **World LOD hold at 50%** (`LARP_LOD_SCALE=0.5`) | **24.3** *(vs 20.55)* | ~91 ms | **3,418** *(vs 4,920)* | **Adopted** — largest single draw-call & FPS win |
-| **Texture detail 1 level down** | **24.8** | 107.9 ms | 4,934 | **Adopted** — cheapest VRAM/RAM & FPS win |
-| **Dry reverb** (`LARP_DSP_CONVOLVE=dry`) | **23.3** *(vs 20.5)* | 106.9 ms | 5,079 | **Adopted** — loudness fix keeps vehicle audio normal |
-| **Combined `Low spec` preset (DLSS Performance)** | **22.6** *(vs 20.5)* | 100.4 ms | 3,742 | **Adopted** — balanced Low spec preset |
-| **Combined `Low spec` preset (DLSS Ultra Perf)** | **23.9** | 62.7 ms | ~3,500 | ~1 FPS faster at lower internal resolution |
-| **1080p DLSS Quality + Hardware RT ON (`2048 MiB`)** | **20.5** *(21.1 mean / 28.5 max)* | ~106 ms | 4,513 | Viable visual preset (~5.06 GB VRAM, 0 dropped PSOs) |
-| **All 5 experimental `perf_flags` ON** | 21.4 *(vs 21.0)* | 101.5 ms | — | **Not promoted** — within noise; remain opt-in (`OFF`) |
-| **Streaming pool `1536 MiB` / `1024 MiB`** | 28.6–29.9 *(starved)* | 84–98 ms | 780–4,048 | **Not recommended** — missing roads/buildings & `TileHeap` crashes |
-| **Frame Generation 2× (FSR 3.1.6 / MVFG)** | 25.1–25.9 *(~43–47 disp.)* | 96.7–98.7 ms | — | **Not recommended** — halos & skipped animations at ~25 base FPS |
+| Build Setting | Median FPS | Draws / Frame | Takeaway |
+| :--- | :---: | :---: | :--- |
+| **Default settings** *(1080p DLSS Quality, default LOD/textures/reverb)* | **14.5 FPS** | 6,414 | Baseline |
+| **720p + default LOD / textures / reverb** | **20.1 FPS** | 5,926 | Lower res alone still hits draw-call limit |
+| **LOD 50% enabled** | **24.3 FPS** | **3,418** | Biggest win (~30% fewer draws) |
+| **Texture detail 1 level down** | **24.8 FPS** | 4,934 | Lower VRAM & RAM pressure |
+| **Dry audio reverb (CPU bypass)** | **23.3 FPS** | 5,079 | Frees CPU with normal audio |
+| **Full `Low spec` preset (DLSS Performance)** | **22.6 FPS** *(~30 open water)* | 3,742 | Best all-around laptop preset |
+| **Full `Low spec` preset (DLSS Ultra Perf)** | **23.9 FPS** | ~3,500 | ~1 FPS faster, softer image |
+| **1080p DLSS Quality + Ray Tracing ON (`2048 MiB`)** | **20.5 FPS** *(28.5 max)* | 4,513 | Best visuals (~5 GB VRAM) |
+
+*(FPS varies by area: ~30 FPS in open areas / water, 17–22 FPS in heavy city driving. For deeper profiling data and dead ends, see [`AGENTS.md`](AGENTS.md).)*
+
+### Testing & Feedback
+If you test this build, open an issue or share:
+1. Your **CPU / GPU / VRAM / RAM**
+2. Which preset you used (**Low spec**, **Performance**, or **Recommended**)
+3. Your **2nd-run FPS** (city driving vs. open area) and any crashes or visual bugs
 
 ---
 
