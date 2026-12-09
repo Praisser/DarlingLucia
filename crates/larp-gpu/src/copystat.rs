@@ -486,7 +486,7 @@ fn system_memory() -> (u64, u64) {
 
 /// Asks which of the pages in `asked` (address, answer) are in physical
 /// memory and adds the bytes each stands for (kind, bytes) to its kind.
-fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64; 10]) {
+fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, present: &mut [u64]) {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: our own process; `asked` holds that many entries of two
@@ -520,12 +520,33 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
 /// query of a region of gigabytes holds up other threads' memory calls
 /// for its length (89 ms for the 6.2 GB pool), so it runs with every
 /// sixth memory line only.
+/// Whether an address lies in the binary's allocator's memory (mimalloc's
+/// arenas), set by the binary in diagnostics builds: the memory map names
+/// those allocations ours instead of "other".
+static ALLOCATOR_OWNS: std::sync::OnceLock<fn(usize) -> bool> = std::sync::OnceLock::new();
+
+/// Set by the binary before anything is allocated in earnest.
+pub fn set_allocator_owns(owns: fn(usize) -> bool) {
+    let _ = ALLOCATOR_OWNS.set(owns);
+}
+
 fn log_memory_map() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let set: Vec<String> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("MIMALLOC_"))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        tracing::debug!(
+            "memory map: the allocator's settings from the environment: {}",
+            if set.is_empty() { "none (mimalloc's defaults)".to_owned() } else { set.join(" ") }
+        );
+    });
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
         VirtualQuery,
     };
-    const KINDS: [&str; 10] = [
+    const KINDS: [&str; 11] = [
         "the title's heaps (private, console addresses)",
         "views of the title's pages (mapped, console addresses)",
         "the title's page pool (mapped, 1 GB and more)",
@@ -536,6 +557,7 @@ fn log_memory_map() {
         "other private allocations under 1 MB",
         "files and other mappings at host addresses",
         "programs and libraries",
+        "the Rust allocator's arenas (mimalloc, ours)",
     ];
     /// Console addresses lie below this.
     const HOST: usize = 1 << 40;
@@ -593,14 +615,16 @@ fn log_memory_map() {
             4
         } else if r.5 & PAGE_WRITECOMBINE != 0 {
             5
+        } else if ALLOCATOR_OWNS.get().is_some_and(|owns| owns(r.0)) {
+            10
         } else if size >= 1 << 20 {
             6
         } else {
             7
         }
     };
-    let mut committed = [0u64; 10];
-    let mut present = [0u64; 10];
+    let mut committed = [0u64; KINDS.len()];
+    let mut present = [0u64; KINDS.len()];
     let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
     let mut stands: Vec<(usize, u64)> = Vec::with_capacity(4096);
     for r in regions.iter().filter(|r| r.3) {
@@ -637,7 +661,7 @@ fn log_memory_map() {
     let mut by_allocation: HashMap<usize, (usize, u64)> = HashMap::new();
     for r in regions.iter().filter(|r| r.3) {
         let k = kind(r);
-        if k == 5 || k == 6 {
+        if k == 5 || k == 6 || k == 10 {
             by_allocation.entry(r.0).or_insert((k, 0)).1 += r.2 as u64;
         }
     }
@@ -656,7 +680,11 @@ fn log_memory_map() {
             format!(
                 "{n} of {:.2} MB{}: {} MB",
                 size as f64 / (1 << 20) as f64,
-                if k == 5 { " write-combined" } else { "" },
+                match k {
+                    5 => " write-combined",
+                    10 => " mimalloc",
+                    _ => "",
+                },
                 bytes >> 20
             )
         })

@@ -1179,22 +1179,42 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     }
 }
 
-/// The least free physical RAM, in MiB, for making new host copies
-/// (`LARP_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
-/// Low resident RAM can hit `E_OUTOFMEMORY` even while commit charge still
-/// appears plentiful.
+/// The least free physical RAM, in MiB, for making new card-side shadow
+/// copies. The default keeps one eighth of installed RAM free, clamped to
+/// 768-4,096 MiB; `LARP_HOST_RAM_FLOOR_MB` overrides it and `0` turns the
+/// gate off. Low resident RAM can hit `E_OUTOFMEMORY` even while commit
+/// charge still appears plentiful.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()))
+    *FLOOR.get_or_init(|| {
+        let configured = std::env::var("LARP_HOST_RAM_FLOOR_MB").ok();
+        let total = configured
+            .as_deref()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_none()
+            .then(total_physical_ram)
+            .flatten();
+        let floor = host_ram_floor_from(configured.as_deref(), total);
+        tracing::info!(floor_mb = floor, "host RAM floor for new card-side shadow copies (LARP_HOST_RAM_FLOOR_MB)");
+        floor
+    })
 }
 
-/// `LARP_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
-/// (default 768, junk reads as the default).
-fn host_ram_floor_from(value: Option<&str>) -> u64 {
+/// `LARP_HOST_RAM_FLOOR_MB`'s value: a numeric override, or the default
+/// from installed RAM ([`host_ram_floor_default`]) when absent or junk.
+fn host_ram_floor_from(value: Option<&str>, total_phys: Option<u64>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(768)
+        .unwrap_or_else(|| host_ram_floor_default(total_phys))
         .min(1 << 26)
+}
+
+/// One eighth of physical RAM, at least the historical 768 MiB and at most
+/// 4 GiB, so large hosts are not over-reserved.
+fn host_ram_floor_default(total_phys: Option<u64>) -> u64 {
+    const MIN_MB: u64 = 768;
+    const MAX_MB: u64 = 4_096;
+    total_phys.map_or(MIN_MB, |bytes| (bytes / (8 << 20)).clamp(MIN_MB, MAX_MB))
 }
 
 /// Whether new host copies may be made with `avail` bytes of free
@@ -1217,11 +1237,16 @@ mod host_ram_floor_tests {
     use super::*;
 
     #[test]
-    fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
-        assert_eq!(host_ram_floor_from(None), 768);
-        assert_eq!(host_ram_floor_from(Some("512")), 512);
-        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
-        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+    fn the_ram_floor_scales_with_installed_memory_and_can_be_overridden() {
+        assert_eq!(host_ram_floor_from(None, None), 768);
+        assert_eq!(host_ram_floor_from(None, Some(4 << 30)), 768);
+        assert_eq!(host_ram_floor_from(None, Some(8 << 30)), 1_024);
+        assert_eq!(host_ram_floor_from(None, Some(16 << 30)), 2_048);
+        assert_eq!(host_ram_floor_from(None, Some(32 << 30)), 4_096);
+        assert_eq!(host_ram_floor_from(None, Some(64 << 30)), 4_096);
+        assert_eq!(host_ram_floor_from(Some("512"), Some(32 << 30)), 512);
+        assert_eq!(host_ram_floor_from(Some(" 0 "), Some(32 << 30)), 0);
+        assert_eq!(host_ram_floor_from(Some("soon"), Some(16 << 30)), 2_048);
     }
 
     #[test]

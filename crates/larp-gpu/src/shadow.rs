@@ -1824,6 +1824,54 @@ pub(crate) fn let_go_idle() {
     let_go_idle_with(crate::host::now_ms(), crate::host::available_physical_ram());
 }
 
+/// The most bytes of copies [`let_go_idle`] hands the reaper in one batch.
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 << 20;
+
+/// Groups retired items into batches of at most [`IDLE_SHADOW_BATCH_BYTES`]
+/// (an item larger than that is a batch alone), in order.
+fn batch_shadow_chunks<T>(items: Vec<T>, len_of: impl Fn(&T) -> u64, mut emit: impl FnMut(usize, Vec<T>)) {
+    let mut batch: Vec<T> = Vec::new();
+    let mut batch_bytes: usize = 0;
+    for item in items {
+        let len = usize::try_from(len_of(&item)).unwrap_or(usize::MAX);
+        if !batch.is_empty() && batch_bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+            emit(batch_bytes, std::mem::take(&mut batch));
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(len);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(batch_bytes, batch);
+    }
+}
+
+#[cfg(test)]
+mod batch_shadow_chunks_tests {
+    use super::batch_shadow_chunks;
+
+    #[test]
+    fn batches_are_at_most_16_mib_and_keep_every_item() {
+        const MIB: u64 = 1 << 20;
+        let mut none: Vec<(usize, Vec<u64>)> = Vec::new();
+        batch_shadow_chunks(Vec::<u64>::new(), |&x| x, |b, v| none.push((b, v)));
+        assert!(none.is_empty());
+        let mut batches = Vec::new();
+        batch_shadow_chunks(vec![6 * MIB; 5], |&x| x, |b, v| batches.push((b, v)));
+        let m = |n: u64| (n * MIB) as usize;
+        assert_eq!(
+            batches,
+            vec![(m(12), vec![6 * MIB; 2]), (m(12), vec![6 * MIB; 2]), (m(6), vec![6 * MIB])]
+        );
+        let mut mixed = Vec::new();
+        batch_shadow_chunks(vec![4 * MIB, 20 * MIB, 8 * MIB, 8 * MIB], |&x| x, |b, v| mixed.push((b, v)));
+        assert_eq!(
+            mixed,
+            vec![(m(4), vec![4 * MIB]), (m(20), vec![20 * MIB]), (m(16), vec![8 * MIB, 8 * MIB])]
+        );
+    }
+}
+
 /// Inner implementation of [`let_go_idle`] accepting explicit clock and
 /// available-RAM inputs for deterministic unit testing.
 fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
@@ -1868,13 +1916,16 @@ fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
-    for shadow in gone {
+    for shadow in &gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
     }
+    // Hand off release-only Shadow drops to the bounded reaper once
+    // in-flight submissions complete (never blocks the submit thread), in
+    // batches of at most 16 MiB so its lock is taken once a batch.
+    batch_shadow_chunks(gone, |s| s.len, |batch_bytes, batch| {
+        crate::host::retire_release(batch_bytes, batch);
+    });
 
     // Prune dead Weak<Shadow> entries from CARDED even when card_dirty is inactive,
     // so dead control blocks and backing Vec capacity do not accumulate indefinitely.

@@ -170,6 +170,36 @@ static ASKED: AtomicU64 = AtomicU64::new(0);
 /// in bytes; both 0 while the title's stands (nothing is lent).
 static OWN: AtomicU64 = AtomicU64::new(0);
 static LOWERED: AtomicU64 = AtomicU64::new(0);
+/// The title's own pool budget when the small-allocation reserve is on
+/// ([`small_reserve_native_ceiling`]), else `0`.
+static NATIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// Largest hand-out that may use the small-allocation reserve (256 KiB:
+/// 64 KiB small pages, UI and map tiles, gallery thumbnails); large world
+/// textures and geometry stay bounded by the lowered pool budget.
+const SMALL_RESERVE_MAX_ALLOC: u64 = 256 << 10;
+/// Headroom above a lowered pool budget kept for small hand-outs only,
+/// never past the title's own budget.
+const SMALL_RESERVE_BYTES: u64 = 128 << 20;
+
+/// The ceiling for the small-allocation reserve: on only for an explicit
+/// `--stream-budget` with the card's budget known; an automatic budget or
+/// an unknown card budget gets none (`0`).
+fn small_reserve_native_ceiling(source: BudgetSource, own: u64, process_budget: u64) -> u64 {
+    if source == BudgetSource::Set && process_budget > 0 { own } else { 0 }
+}
+
+/// The pool ceiling for a hand-out of `bytes`: a small one may go up to
+/// [`SMALL_RESERVE_BYTES`] past a lowered `budget` (never past
+/// `native_budget`), so the map screen's and the UI's small pieces are not
+/// starved when the world's streaming has filled the pool.
+fn budget_limit_for(bytes: u64, budget: u64, native_budget: u64) -> u64 {
+    if bytes <= SMALL_RESERVE_MAX_ALLOC && native_budget > budget {
+        budget.saturating_add(SMALL_RESERVE_BYTES).min(native_budget)
+    } else {
+        budget
+    }
+}
 /// The most the budget may be lent up to in the title's streaming pause
 /// held now, set at the pause's first loan; 0 while none is lent in one.
 static CEILING: AtomicU64 = AtomicU64::new(0);
@@ -355,6 +385,10 @@ fn resolved_output_pixels() -> u64 {
         .unwrap_or(0)
 }
 
+/// The largest of the title's category budgets [`scale_category_budgets`]
+/// leaves at the title's size (capped at the new pool budget).
+const SMALL_CATEGORY: u64 = 16 << 20;
+
 /// Scales the title's `CATEGORIES` budgets when lowering the pool from `own_pool`
 /// to `new_pool`, protecting non-texture categories (`1..CATEGORIES`: vehicles,
 /// buildings, geometry, animations, map) at `>= 85%` of their title budgets while
@@ -391,6 +425,14 @@ pub(crate) fn scale_category_budgets(
         }
     } else {
         out[1..].copy_from_slice(&desired[1..]);
+    }
+    // Small categories keep the title's budget, capped at the new pool:
+    // lowered with the pool (1 to 16 MB at the title's), the map screen can
+    // stay on its loading screen for good. Category 0 gives up the difference.
+    for i in 1..CATEGORIES {
+        if own_cats[i] <= SMALL_CATEGORY {
+            out[i] = own_cats[i].min(new_pool);
+        }
     }
 
     let final_non_tex_sum: u64 = out[1..].iter().copied().sum();
@@ -613,6 +655,14 @@ fn lower_budget() {
     unsafe { (t.budget as *mut u64).write_volatile(effective) };
     OWN.store(own, Relaxed);
     LOWERED.store(effective, Relaxed);
+    let reserve_ceiling = small_reserve_native_ceiling(effective_source, own, process);
+    NATIVE_BUDGET.store(reserve_ceiling, Relaxed);
+    if reserve_ceiling > effective {
+        tracing::info!(
+            reserve_mb = (budget_limit_for(SMALL_RESERVE_MAX_ALLOC, effective, reserve_ceiling) - effective) >> 20,
+            "streamed memory: hand-outs of at most 256 KiB may use a reserve above the lowered pool budget"
+        );
+    }
     record_effective_budget(effective, effective_source);
     let mb = |cats: &[u64; CATEGORIES]| {
         cats.iter()
@@ -1154,7 +1204,9 @@ impl State {
         // At or past it: a budget stepping back from a loan stands at the
         // use, never under it ([`repaid`]), but no small page may take the
         // use past it.
-        if t.used() >= t.budget() && !t.lend(PAGE as u64) {
+        // A small page may use the small-allocation reserve ([`budget_limit_for`]).
+        let limit = budget_limit_for(PAGE as u64, t.budget(), NATIVE_BUDGET.load(Relaxed));
+        if t.used() >= limit && !t.lend(PAGE as u64) {
             add(REFUSED_BUDGET, 1);
             return None;
         }
@@ -1278,7 +1330,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     }
     let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
     t.repay();
-    if t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
+    let limit = budget_limit_for(total, t.budget(), NATIVE_BUDGET.load(Relaxed));
+    if t.used().wrapping_add(total) > limit && !t.lend(total) {
         t.starve();
         add(REFUSED_BUDGET, 1);
         return false;
@@ -1705,6 +1758,41 @@ mod tests {
             resolve_effective_budget(0, false, false, 0, 0, false, px_1080, title_own),
             Some((title_own, BudgetSource::Title))
         );
+    }
+
+    #[test]
+    fn small_alloc_reserve_protects_small_handouts_without_raising_large_cap() {
+        const KIB: u64 = 1 << 10;
+        const MIB: u64 = 1 << 20;
+        let (lowered, native) = (2048 * MIB, 3977 * MIB);
+        assert_eq!(budget_limit_for(64 * KIB, lowered, native), (2048 + 128) * MIB);
+        assert_eq!(budget_limit_for(256 * KIB, lowered, native), (2048 + 128) * MIB);
+        assert_eq!(budget_limit_for(320 * KIB, lowered, native), lowered);
+        assert_eq!(budget_limit_for(4 * MIB, lowered, native), lowered);
+        assert_eq!(budget_limit_for(64 * KIB, native, 0), native);
+        assert_eq!(budget_limit_for(64 * KIB, native, native), native);
+        assert_eq!(budget_limit_for(64 * KIB, native - 32 * MIB, native), native);
+        assert_eq!(small_reserve_native_ceiling(BudgetSource::Set, native, 7250 * MIB), native);
+        assert_eq!(small_reserve_native_ceiling(BudgetSource::Auto, native, 7250 * MIB), 0);
+        assert_eq!(small_reserve_native_ceiling(BudgetSource::Set, native, 0), 0);
+    }
+
+    #[test]
+    fn small_category_budgets_keep_the_titles_when_the_pool_is_lowered() {
+        const MB: u64 = 1 << 20;
+        let own_cats = [1029 * MB, 96 * MB, 100 * MB, 80 * MB, 100 * MB, 16 * MB, 8 * MB, 16 * MB, MB, 0];
+        let (own, asked) = (3977 * MB, 2048 * MB);
+        let out = scale_category_budgets(own, asked, own_cats);
+        assert_eq!(&out[5..], &own_cats[5..], "the small categories keep the title's");
+        for i in 1..5 {
+            assert!(out[i] < own_cats[i] && out[i] & 0xFFFF == 0);
+        }
+        let uniform: u64 =
+            own_cats.iter().map(|&c| ((u128::from(c) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF).sum();
+        assert!(out.iter().sum::<u64>() <= uniform, "the total stays in the lowered envelope");
+        // A small category never passes the pool's budget.
+        let tiny = scale_category_budgets(own, 8 * MB, own_cats);
+        assert!(tiny[5..].iter().all(|&c| c <= 8 * MB));
     }
 
     #[test]

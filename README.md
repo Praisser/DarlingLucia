@@ -82,7 +82,7 @@ Install the D3D12 Agility SDK (`D3D12\D3D12Core.dll`) beside `DarlingLucia.exe` 
 | **LOD 50% enabled** | **24.3 FPS** | **3,418** | Biggest win (~30% fewer draws) |
 | **Texture detail 1 level down** | **24.8 FPS** | 4,934 | Lower VRAM & RAM pressure |
 | **Dry audio reverb (CPU bypass)** | **23.3 FPS** | 5,079 | Frees CPU with normal audio |
-| **Full `Low spec` preset (DLSS Performance)** | **22.6 FPS** *(~30 open water)* | 3,742 | Best all-around laptop preset |
+| **Full `Low spec` preset (DLSS Performance, `v2.1.1`)** | **22.6–30 FPS** | 2,660–3,742 | Best all-around 16 GB laptop preset (**~13.1 GiB** commit, down −2.1 GiB) |
 | **Full `Low spec` preset (DLSS Ultra Perf)** | **23.9 FPS** | ~3,500 | ~1 FPS faster, softer image |
 | **1080p DLSS Quality + Ray Tracing ON (`2048 MiB`)** | **20.5 FPS** *(28.5 max)* | 4,513 | Best visuals (~5 GB VRAM) |
 
@@ -131,6 +131,6 @@ Licensed under **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE
 
 Built on the open-source work of:
 - **Core v2.1 foundation:** [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS) (`v2.1.1-rc.6`, `63258cf`; v2.0 was built on `v2.0.2`) and [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp)
-- **Upstream fixes & features:** [`larpcity/larp`](https://github.com/larpcity/larp) (SSR 4×4 fix, RT/descriptor/cache/loader fixes, world LOD hold `#1937` with addresses from `ToLIManl/VIctory-Hydra`, audio reverb bypass `#2023`; in v2.1 the WaitOnAddress fence wait `#4477`, per-copy heap refresh stamp `#4178`, DirectStorage real-time priority `#4014` and NVIDIA profile lookup by executable path `#4313`)
+- **Upstream fixes & features:** [`larpcity/larp`](https://github.com/larpcity/larp) (SSR 4×4 fix, RT/descriptor/cache/loader fixes, world LOD hold `#1937` with addresses from `ToLIManl/VIctory-Hydra`, audio reverb bypass `#2023`; in v2.1 the WaitOnAddress fence wait `#4477`, per-copy heap refresh stamp `#4178`, DirectStorage real-time priority `#4014` and NVIDIA profile lookup by executable path `#4313`; for lower RAM, small stream categories keeping the title's budgets `#3895`, a 128 MiB reserve for small hand-outs `#4097`, a RAM floor scaled to installed memory `#3183`, 16 MiB batches of idle shadow retirement `#3987` (part) and shader containers let go once stored `#3896` (part))
 - **GPU hot-path optimizations:** `krighz` (`Larper_krighz`)
 - **Community forks & v1 lineage:** [`Marvisak/VIctory`](https://github.com/Marvisak/VIctory), `fxceless/victory-fork`, `DexNom/VIctory`, `Belobug/VIctory-Belobug-AMD`, [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd), [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop), [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3), and upstream community contributors.

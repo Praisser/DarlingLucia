@@ -144,7 +144,9 @@ enum Command {
         /// The title's budget for streamed memory (texture levels and
         /// geometry) in MB (or `title`/`off`/`0` to keep the title's own), in
         /// place of the one it sets for the console it sees: for a card with
-        /// less memory than that console. Lower only; the title drops levels to fit.
+        /// less memory than that console. Small hand-outs (<= 256 KiB: UI, map
+        /// and gallery pieces) keep up to 128 MiB above it, never past the
+        /// title's own. Lower only; the title drops levels to fit.
         #[arg(long, value_name = "MB|title|off", value_parser = parse_cli_stream_budget_mb)]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in

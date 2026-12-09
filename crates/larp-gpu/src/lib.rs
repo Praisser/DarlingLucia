@@ -76,7 +76,7 @@ mod copystat;
 /// The diagnostics build's counting allocator, for the binary to wrap its
 /// own in.
 #[cfg(feature = "diagnostics")]
-pub use copystat::Counting;
+pub use copystat::{Counting, set_allocator_owns};
 pub mod descriptor;
 pub mod device;
 mod draw;
