@@ -569,6 +569,8 @@
                                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/></Grid.RowDefinitions>
                                 <DockPanel Margin="0,0,0,12">
                                     <Button x:Name="OpenLogs" DockPanel.Dock="Right" Content="Open log folder" Style="{StaticResource QuietButton}" Margin="8,0,0,0"/>
+                                    <Button x:Name="CopyReport" DockPanel.Dock="Right" Content="Copy benchmark report" Style="{StaticResource QuietButton}" Margin="8,0,0,0"
+                                            ToolTip="Copies hardware, settings and gameplay FPS from the latest session log, without file paths."/>
                                     <TextBlock x:Name="SessionMeta" Style="{StaticResource Muted}" VerticalAlignment="Center" TextWrapping="Wrap"/>
                                 </DockPanel>
                                 <TextBox x:Name="LogText" Grid.Row="1" IsReadOnly="True" TextWrapping="Wrap" FontSize="12"
@@ -588,6 +590,8 @@
                                         <Button x:Name="BrowseRuntime" DockPanel.Dock="Right" Content="Browse" Margin="8,0,0,0"/>
                                         <TextBox x:Name="RuntimePath" VerticalContentAlignment="Center" AutomationProperties.Name="Runtime executable"/>
                                     </DockPanel>
+                                    <TextBlock x:Name="HardwareDetail" Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                                    <TextBlock x:Name="ControllerDetail" Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,6"/>
                                     <TextBlock x:Name="SetupDetail" Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,14"/>
                                     <Button x:Name="SaveSetup" Content="Save locations" HorizontalAlignment="Left"
                                             Background="{StaticResource Accent}" BorderBrush="{StaticResource Accent}" Foreground="#161021"/>

@@ -55,6 +55,225 @@ namespace DarlingLuciaTest
         public string Result;
         public double AverageFps;
         public int FpsSamples;
+        public Profile Launched;
+    }
+
+    /// <summary>What the launcher detects about this PC: CPU, memory and the largest GPU.</summary>
+    public sealed class HardwareInfo
+    {
+        public string Cpu = "Unknown CPU";
+        public int LogicalCores;
+        public double RamGb;
+        public string Gpu = "Unknown GPU";
+        public double VramGb;
+        public uint VendorId;
+
+        public bool Nvidia { get { return VendorId == 0x10DE; } }
+
+        public string Line()
+        {
+            return Cpu + " (" + LogicalCores.ToString(CultureInfo.InvariantCulture) + "T) · " + Gpu + " ("
+                + VramGb.ToString("0.0", CultureInfo.InvariantCulture) + " GB VRAM) · "
+                + Math.Round(RamGb).ToString("0", CultureInfo.InvariantCulture) + " GB RAM";
+        }
+
+        public string Summary()
+        {
+            return "Detected: " + Cpu + " · " + Gpu + " (" + VramGb.ToString("0.0", CultureInfo.InvariantCulture)
+                + " GB VRAM) · " + Math.Round(RamGb).ToString("0", CultureInfo.InvariantCulture) + " GB RAM";
+        }
+    }
+
+    internal static class Hardware
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct AdapterDesc1
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+            public uint VendorId;
+            public uint DeviceId;
+            public uint SubSysId;
+            public uint Revision;
+            public UIntPtr DedicatedVideoMemory;
+            public UIntPtr DedicatedSystemMemory;
+            public UIntPtr SharedSystemMemory;
+            public uint LuidLow;
+            public int LuidHigh;
+            public uint Flags;
+        }
+
+        // Only the methods called are typed; the others hold their vtable slots.
+        [ComImport, Guid("29038f61-3839-4626-91fd-086879011a05"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IDXGIAdapter1
+        {
+            void SetPrivateData();
+            void SetPrivateDataInterface();
+            void GetPrivateData();
+            void GetParent();
+            void EnumOutputs();
+            void GetDesc();
+            void CheckInterfaceSupport();
+            [PreserveSig] int GetDesc1(out AdapterDesc1 desc);
+        }
+
+        [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IDXGIFactory1
+        {
+            void SetPrivateData();
+            void SetPrivateDataInterface();
+            void GetPrivateData();
+            void GetParent();
+            void EnumAdapters();
+            void MakeWindowAssociation();
+            void GetWindowAssociation();
+            void CreateSwapChain();
+            void CreateSoftwareAdapter();
+            [PreserveSig] int EnumAdapters1(uint index, out IDXGIAdapter1 adapter);
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MemoryStatusEx
+        {
+            public uint Length;
+            public uint MemoryLoad;
+            public ulong TotalPhys;
+            public ulong AvailPhys;
+            public ulong TotalPageFile;
+            public ulong AvailPageFile;
+            public ulong TotalVirtual;
+            public ulong AvailVirtual;
+            public ulong AvailExtendedVirtual;
+        }
+
+        [DllImport("dxgi.dll")]
+        private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr factory);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetPhysicallyInstalledSystemMemory(out ulong kilobytes);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GlobalMemoryStatusEx(ref MemoryStatusEx status);
+
+        private const double GiB = 1024.0 * 1024 * 1024;
+
+        public static HardwareInfo Detect()
+        {
+            HardwareInfo hw = new HardwareInfo();
+            hw.LogicalCores = Environment.ProcessorCount;
+            try
+            {
+                using (RegistryKey cpu = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
+                {
+                    string name = cpu == null ? null : cpu.GetValue("ProcessorNameString") as string;
+                    if (!String.IsNullOrWhiteSpace(name)) hw.Cpu = CleanCpuName(name);
+                }
+            }
+            catch (Exception) { }
+            try
+            {
+                ulong kilobytes;
+                if (GetPhysicallyInstalledSystemMemory(out kilobytes) && kilobytes > 0)
+                    hw.RamGb = kilobytes / 1024.0 / 1024.0;
+                else
+                {
+                    MemoryStatusEx status = new MemoryStatusEx();
+                    status.Length = (uint)Marshal.SizeOf(typeof(MemoryStatusEx));
+                    if (GlobalMemoryStatusEx(ref status)) hw.RamGb = status.TotalPhys / GiB;
+                }
+            }
+            catch (Exception) { }
+            if (!DetectDxgi(hw)) DetectRegistryGpu(hw);
+            return hw;
+        }
+
+        // The size on the box: Windows keeps a little of the card's memory, so an 8 GB card reads 7.8 GB.
+        internal static double BoardGb(double gb)
+        {
+            double whole = Math.Ceiling(gb);
+            return whole - gb <= 0.25 ? whole : gb;
+        }
+
+        internal static string CleanCpuName(string name)
+        {
+            string clean = Regex.Replace(name, @"\((R|TM|tm)\)", "");
+            clean = Regex.Replace(clean, @"\s+CPU\s*@.*$", "");
+            clean = Regex.Replace(clean, @"\s+with\s+Radeon.*$", "", RegexOptions.IgnoreCase);
+            clean = Regex.Replace(clean, @"\s+\d+-Core\s+Processor$", "", RegexOptions.IgnoreCase);
+            return Regex.Replace(clean, @"\s+", " ").Trim();
+        }
+
+        // The hardware adapter with the most dedicated memory (64-bit, so cards above 4 GB read right).
+        private static bool DetectDxgi(HardwareInfo hw)
+        {
+            IntPtr raw = IntPtr.Zero;
+            object factoryObject = null;
+            try
+            {
+                Guid iid = typeof(IDXGIFactory1).GUID;
+                if (CreateDXGIFactory1(ref iid, out raw) < 0 || raw == IntPtr.Zero) return false;
+                factoryObject = Marshal.GetObjectForIUnknown(raw);
+                IDXGIFactory1 factory = (IDXGIFactory1)factoryObject;
+                bool found = false;
+                ulong best = 0;
+                for (uint i = 0; i < 16; i++)
+                {
+                    IDXGIAdapter1 adapter;
+                    if (factory.EnumAdapters1(i, out adapter) < 0 || adapter == null) break;
+                    try
+                    {
+                        AdapterDesc1 desc;
+                        if (adapter.GetDesc1(out desc) < 0 || (desc.Flags & 2) != 0) continue;
+                        ulong memory = desc.DedicatedVideoMemory.ToUInt64();
+                        if (found && memory <= best) continue;
+                        found = true;
+                        best = memory;
+                        hw.Gpu = (desc.Description ?? "").Trim();
+                        hw.VendorId = desc.VendorId;
+                        hw.VramGb = BoardGb(memory / GiB);
+                    }
+                    finally { Marshal.ReleaseComObject(adapter); }
+                }
+                return found;
+            }
+            catch (Exception) { return false; }
+            finally
+            {
+                if (factoryObject != null) Marshal.ReleaseComObject(factoryObject);
+                if (raw != IntPtr.Zero) Marshal.Release(raw);
+            }
+        }
+
+        private static void DetectRegistryGpu(HardwareInfo hw)
+        {
+            try
+            {
+                using (RegistryKey adapters = Registry.LocalMachine.OpenSubKey(
+                    @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"))
+                {
+                    if (adapters == null) return;
+                    double best = -1;
+                    foreach (string sub in adapters.GetSubKeyNames())
+                    {
+                        if (sub.Length != 4 || !sub.All(Char.IsDigit)) continue;
+                        using (RegistryKey key = adapters.OpenSubKey(sub))
+                        {
+                            if (key == null) continue;
+                            object size = key.GetValue("HardwareInformation.qwMemorySize");
+                            double memory = size is long ? (long)size / GiB : 0;
+                            if (memory <= best) continue;
+                            best = memory;
+                            hw.VramGb = BoardGb(memory);
+                            hw.Gpu = (key.GetValue("DriverDesc") as string ?? hw.Gpu).Trim();
+                            string id = (key.GetValue("MatchingDeviceId") as string ?? "").ToLowerInvariant();
+                            hw.VendorId = id.Contains("ven_10de") ? 0x10DEu : id.Contains("ven_1002") ? 0x1002u : id.Contains("ven_8086") ? 0x8086u : 0u;
+                        }
+                    }
+                }
+            }
+            catch (Exception) { }
+        }
     }
 
     public sealed class Settings
@@ -77,12 +296,23 @@ namespace DarlingLuciaTest
         private static readonly Regex FpsLine = new Regex(
             @"host: (\d+(?:\.\d+)?) fps, .*?\b([\d,]+) draws/frame",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        // A frame report: fps, ms a frame, preparing, draws a frame (as Measure-Run.ps1 and AGENTS.md read it).
+        private static readonly Regex ReportLine = new Regex(
+            @"(\d+\.\d+) fps, (\d+\.\d+) ms/frame \((\d+\.\d+) ms preparing:.*? ([\d,]+) draws/frame",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex BeingMade = new Regex(@"\((\d+) being made\)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex CardMemory = new Regex(@"card's own: budget \d+ MB, in use (\d+) MB", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex AnyMemory = new Regex(@"in use (\d+) MB", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex VersionLine = new Regex(@"(?:version=|^\uFEFF?)(DarlingLucia v[^ |]+ \([^)]*\))", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex SessionLogName = new Regex(@"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}\.log$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private const string ColdNotice = "First run compiles shaders \u2014 check FPS on your 2nd run or use Warm up shaders in Setup.";
         private readonly Window window;
         private readonly string stateDir;
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
         private readonly List<string> recentLines = new List<string>();
         private readonly DispatcherTimer timer;
         private readonly Settings settings;
+        private HardwareInfo hardware;
         private Process process;
         private StreamWriter log;
         private Profile launchedProfile;
@@ -113,14 +343,14 @@ namespace DarlingLuciaTest
                     MessageBox.Show(e.Exception.ToString(), "DarlingLucia Launcher Error", MessageBoxButton.OK, MessageBoxImage.Error);
                     e.Handled = true;
                 };
-                Window view;
-                using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("Launcher.xaml"))
-                using (StreamReader markup = new StreamReader(resource))
+                Window view = LoadView();
+                if (args.Length > 0 && args[0] == "--benchmark-report")
                 {
-                    string assembly = Assembly.GetExecutingAssembly().GetName().Name;
-                    string xaml = markup.ReadToEnd().Replace("xmlns:fx=\"clr-namespace:DarlingLuciaTest\"",
-                        "xmlns:fx=\"clr-namespace:DarlingLuciaTest;assembly=" + assembly + "\"");
-                    view = (Window)XamlReader.Parse(xaml);
+                    // Read-only: the report Copy benchmark report makes, written to a file instead of the clipboard.
+                    Launcher reader = new Launcher(view, args.Length > 1 ? args[1] : AppDomain.CurrentDomain.BaseDirectory);
+                    string report = reader.LatestReport();
+                    File.WriteAllText(Path.Combine(Path.GetTempPath(), "DarlingLucia-benchmark-report.md"), report ?? "No session log found.");
+                    return report == null ? 2 : 0;
                 }
                 if (args.Length > 0 && args[0] == "--self-test")
                 {
@@ -151,11 +381,27 @@ namespace DarlingLuciaTest
             }
         }
 
+        private static Window LoadView()
+        {
+            using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("Launcher.xaml"))
+            using (StreamReader markup = new StreamReader(resource))
+            {
+                string assembly = Assembly.GetExecutingAssembly().GetName().Name;
+                string xaml = markup.ReadToEnd().Replace("xmlns:fx=\"clr-namespace:DarlingLuciaTest\"",
+                    "xmlns:fx=\"clr-namespace:DarlingLuciaTest;assembly=" + assembly + "\"");
+                return (Window)XamlReader.Parse(xaml);
+            }
+        }
+
         private Launcher(Window view, string storage)
         {
             window = view;
             stateDir = storage;
+            hardware = Hardware.Detect();
+            // First run only: never replace a settings.json the user already has.
+            bool firstRun = !File.Exists(SettingsFile);
             settings = Load();
+            if (firstRun) settings.Current = RecommendedInitialProfile(hardware);
             if (String.IsNullOrWhiteSpace(settings.Game))
             {
                 string marker = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "game-dir.txt");
@@ -176,7 +422,8 @@ namespace DarlingLuciaTest
             AddOptions("Upscaler", "DLSS Quality", "quality", "DLSS Balanced", "balanced",
                 "DLSS Performance", "performance", "DLSS Ultra Performance", "ultra-performance",
                 "DLSS Ultra Quality", "ultra-quality", "DLAA", "dlaa",
-                "AMD FSR 3 Quality", "fsr-quality", "Xbox upscaler (experimental)", "off");
+                "AMD FSR 3 Quality", "fsr-quality", "AMD FSR 3 Balanced", "fsr-balanced",
+                "AMD FSR 3 Performance", "fsr-performance", "Xbox upscaler (experimental)", "off");
             AddOptions("DlssPreset", "Preset K (clean edges)", "K", "Preset E (CNN, no halo)", "E",
                 "Preset M (default)", "M");
             AddOptions("DisplayMode", "Borderless", "borderless", "Windowed", "windowed", "Fullscreen", "fullscreen");
@@ -237,6 +484,7 @@ namespace DarlingLuciaTest
             Button("BrowseGame").Click += delegate { BrowseGame(); };
             Button("SaveSetup").Click += delegate { SaveLocations(); };
             Button("OpenLogs").Click += delegate { RevealFolder(LogFolder); };
+            Button("CopyReport").Click += delegate { CopyBenchmarkReport(); };
             Button("OpenDataFolder").Click += delegate { RevealFolder(Path.Combine(stateDir, "Data")); };
             Button("OpenCacheFolder").Click += delegate { RevealFolder(Path.Combine(stateDir, "Cache")); };
             Button("OpenModsFolder").Click += delegate { RevealFolder(Path.Combine(Path.GetDirectoryName(ActiveRuntime) ?? stateDir, "mods")); };
@@ -483,11 +731,48 @@ namespace DarlingLuciaTest
             Refresh();
         }
 
+        /// <summary>The first-run profile: Low spec up to 18 GB RAM or 8.5 GB VRAM, else Recommended; FSR off NVIDIA.</summary>
+        internal static Profile RecommendedInitialProfile(HardwareInfo hw)
+        {
+            Profile p = new Profile();
+            p.RayTracing = false;
+            p.FrameGeneration = "off";
+            p.DlssPreset = "K";
+            if (hw.RamGb <= 18 || hw.VramGb <= 8.5)
+            {
+                p.Resolution = "720p";
+                p.Upscaler = hw.Nvidia ? "performance" : "fsr-performance";
+                p.LodScale = "0.5";
+                p.TextureDetail = "1 level down";
+                p.RecordingWorkers = hw.LogicalCores <= 16 ? "6" : "default";
+                p.Reverb = "dry";
+                p.StreamBudget = "2048";
+            }
+            else
+            {
+                p.Resolution = "1080p";
+                p.Upscaler = hw.Nvidia ? "quality" : "fsr-quality";
+            }
+            return p;
+        }
+
+        private static bool IsFsr(string upscaler)
+        {
+            return upscaler != null && upscaler.StartsWith("fsr-", StringComparison.Ordinal);
+        }
+
+        // The render mode without the upscaler's name: fsr-performance and performance are both performance.
+        private static string UpscalerMode(string upscaler)
+        {
+            return IsFsr(upscaler) ? upscaler.Substring(4) : upscaler;
+        }
+
         private void ApplyPreset(string preset)
         {
             Profile p = settings.Current;
+            bool dlss = hardware.Nvidia;
             p.Resolution = preset == "recommended" ? "1080p" : "720p";
-            p.Upscaler = preset == "dlaa" ? "dlaa" : preset == "lowspec" ? "performance" : "quality";
+            p.Upscaler = preset == "dlaa" ? "dlaa" : preset == "lowspec" ? (dlss ? "performance" : "fsr-performance") : (dlss ? "quality" : "fsr-quality");
             p.RayTracing = false;
             p.FrameGeneration = "off";
             bool low = preset == "lowspec";
@@ -505,16 +790,17 @@ namespace DarlingLuciaTest
         private static string CurrentPreset(Profile profile)
         {
             if (profile.RayTracing || profile.FrameGeneration != "off") return "custom";
-            if (profile.Upscaler == "performance" && profile.Resolution == "720p" && profile.LodScale == "0.5"
-                && profile.TextureDetail == "1 level down" && profile.RecordingWorkers == "6" && profile.Reverb == "dry"
-                && profile.StreamBudget == "2048" && profile.DlssPreset == "K") return "lowspec";
+            string mode = UpscalerMode(profile.Upscaler);
+            if (mode == "performance" && profile.Resolution == "720p" && profile.LodScale == "0.5"
+                && profile.TextureDetail == "1 level down" && (profile.RecordingWorkers == "6" || profile.RecordingWorkers == "default")
+                && profile.Reverb == "dry" && profile.StreamBudget == "2048" && (IsFsr(profile.Upscaler) || profile.DlssPreset == "K")) return "lowspec";
             bool defaultTuning = (String.IsNullOrWhiteSpace(profile.LodScale) || profile.LodScale == "default")
                 && (String.IsNullOrWhiteSpace(profile.TextureDetail) || profile.TextureDetail == "default")
                 && (String.IsNullOrWhiteSpace(profile.RecordingWorkers) || profile.RecordingWorkers == "default")
                 && (String.IsNullOrWhiteSpace(profile.Reverb) || profile.Reverb == "default");
             if (!defaultTuning) return "custom";
-            if (profile.Upscaler == "quality" && profile.Resolution == "1080p") return "recommended";
-            if (profile.Upscaler == "quality" && profile.Resolution == "720p") return "performance";
+            if (mode == "quality" && profile.Resolution == "1080p") return "recommended";
+            if (mode == "quality" && profile.Resolution == "720p") return "performance";
             if (profile.Upscaler == "dlaa" && profile.Resolution == "720p") return "dlaa";
             return "custom";
         }
@@ -559,6 +845,8 @@ namespace DarlingLuciaTest
             {
                 case "dlaa": return "DLAA";
                 case "fsr-quality": return "AMD FSR 3 Quality";
+                case "fsr-balanced": return "AMD FSR 3 Balanced";
+                case "fsr-performance": return "AMD FSR 3 Performance";
                 case "off": return "Xbox upscaler";
                 case "ultra-quality": return "DLSS Ultra Quality";
                 case "balanced": return "DLSS Balanced";
@@ -580,8 +868,8 @@ namespace DarlingLuciaTest
             {
                 case "dlaa": return 1;
                 case "ultra-quality": return .77;
-                case "balanced": return .58;
-                case "performance": return .5;
+                case "balanced": case "fsr-balanced": return .58;
+                case "performance": case "fsr-performance": return .5;
                 case "ultra-performance": return 1.0 / 3;
                 default: return 2.0 / 3;
             }
@@ -642,9 +930,12 @@ namespace DarlingLuciaTest
             Text("PixelLoadLabel", pixelPercent.ToString("0") + "% of output pixels rendered");
             Find<ProgressBar>("PixelLoadBar").Value = pixelPercent;
             Text("SetupDetail", "Saves, cache, and logs are stored in " + stateDir + ".");
+            Text("HardwareDetail", hardware.Summary());
+            Text("ControllerDetail", ControllerLine(ActiveRuntime));
             Text("Footer", settings.UseTestMenu ? "Aile test runtime" : "DarlingLucia v2 runtime");
             Text("StatusText", problem != null ? "Setup required" : status ?? "Ready to play");
             string explanation = problem ?? detail;
+            if (explanation == null && process == null && IsShaderCacheCold(stateDir)) explanation = ColdNotice;
             Text("StatusDetail", explanation ?? "");
             Find<TextBlock>("StatusDetail").Visibility = explanation == null ? Visibility.Collapsed : Visibility.Visible;
             Brush statusColor = (Brush)window.Resources[problem != null || status == "Launch failed" ||
@@ -660,6 +951,7 @@ namespace DarlingLuciaTest
             Button("RetryButton").ToolTip = settings.Working == null ? "Mark a visible launch as working to save a recovery profile." : Summary(settings.Working);
             Button("ViewSession").IsEnabled = settings.Latest != null;
             Button("ViewSession").Visibility = Button("ViewSession").IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+            Button("CopyReport").IsEnabled = LatestGameLog() != null;
             RefreshSession();
         }
 
@@ -685,11 +977,12 @@ namespace DarlingLuciaTest
             List<string> args = new List<string> { "play" };
             if (executable) args.Add(settings.Game);
             if (p.Console == "series-s") args.Add("--series-s");
-            string upscalerArg = p.Upscaler == "fsr-quality" ? "quality" : p.Upscaler;
+            bool fsr = IsFsr(p.Upscaler);
+            string upscalerArg = UpscalerMode(p.Upscaler);
             args.AddRange(new[] { "--res", p.Resolution, "--dlss", upscalerArg, "--framegen", p.FrameGeneration });
             if (p.FrameGeneration != "off" && !String.IsNullOrWhiteSpace(p.FgType) && p.FgType != "auto")
                 args.AddRange(new[] { "--fg-type", p.FgType });
-            if (p.Upscaler == "fsr-quality") args.AddRange(new[] { "--set", "LARP_UPSCALER=fsr" });
+            if (fsr) args.AddRange(new[] { "--set", "LARP_UPSCALER=fsr" });
             else if (p.Upscaler != "off" && !String.IsNullOrWhiteSpace(p.DlssPreset))
                 args.AddRange(new[] { "--set", "LARP_DLSS_PRESET=" + p.DlssPreset });
             if (p.Cap != "0") args.AddRange(new[] { "--fps", p.Cap });
@@ -759,7 +1052,7 @@ namespace DarlingLuciaTest
                 settings.Latest = new Session
                 {
                     Date = DateTime.Now.ToString("g", CultureInfo.CurrentCulture),
-                    LogName = logName, Profile = Summary(profile), Result = "In progress"
+                    LogName = logName, Profile = Summary(profile), Result = "In progress", Launched = profile.Copy()
                 };
                 Save();
                 child = new Process { StartInfo = info };
@@ -1017,6 +1310,177 @@ namespace DarlingLuciaTest
             }
         }
 
+        /// <summary>Whether this launcher's pipeline cache is missing or nearly empty (a first run compiles shaders).</summary>
+        internal static bool IsShaderCacheCold(string state)
+        {
+            string pipelines = Path.Combine(state, "cache", "pipelines");
+            if (!Directory.Exists(pipelines)) return true;
+            try { return Directory.EnumerateFiles(pipelines, "*", SearchOption.AllDirectories).Take(10).Count() < 10; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+        }
+
+        internal static string ControllerLine(string runtime)
+        {
+            string folder = null;
+            try { if (!String.IsNullOrWhiteSpace(runtime)) folder = Path.GetDirectoryName(runtime); }
+            catch (ArgumentException) { }
+            if (folder != null && File.Exists(Path.Combine(folder, "SDL3.dll")))
+                return "Controllers: XInput + SDL3 ready (Xbox, DualSense, DualShock 4).";
+            return "Controllers: XInput ready (Xbox). Optional: place SDL3.dll in bin\\ for DualSense / DualShock 4.";
+        }
+
+        // The newest launcher session log (named by its start time); tool logs and other files are left out.
+        private string LatestGameLog()
+        {
+            try
+            {
+                if (!Directory.Exists(LogFolder)) return null;
+                return Directory.EnumerateFiles(LogFolder, "*.log")
+                    .Where(path => SessionLogName.IsMatch(Path.GetFileName(path)))
+                    .OrderByDescending(path => Path.GetFileName(path), StringComparer.Ordinal)
+                    .FirstOrDefault();
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        private string LatestReport()
+        {
+            string path = LatestGameLog();
+            if (path == null) return null;
+            string content;
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (StreamReader reader = new StreamReader(stream))
+                content = reader.ReadToEnd();
+            string name = Path.GetFileName(path);
+            Profile profile = settings.Latest != null && settings.Latest.Launched != null &&
+                String.Equals(settings.Latest.LogName, name, StringComparison.OrdinalIgnoreCase) ? settings.Latest.Launched : settings.Current;
+            return FormatBenchmarkReport(content, profile, hardware, name);
+        }
+
+        private void CopyBenchmarkReport()
+        {
+            try
+            {
+                string report = LatestReport();
+                if (report == null)
+                {
+                    Text("SessionMeta", "No session log to report yet.");
+                    return;
+                }
+                Clipboard.SetText(report);
+                Text("SessionMeta", "Benchmark report copied to clipboard.");
+            }
+            catch (Exception ex)
+            {
+                Text("SessionMeta", "The benchmark report could not be copied: " + ex.Message);
+            }
+        }
+
+        private static string PresetLabel(string preset)
+        {
+            switch (preset)
+            {
+                case "recommended": return "Recommended";
+                case "performance": return "Performance";
+                case "dlaa": return "720p DLAA";
+                case "lowspec": return "Low spec";
+                default: return "Custom";
+            }
+        }
+
+        private static string Or(string value, string fallback)
+        {
+            return String.IsNullOrWhiteSpace(value) || value == "default" ? fallback : value;
+        }
+
+        private static double Median(List<double> sorted)
+        {
+            return sorted[sorted.Count / 2];
+        }
+
+        /// <summary>
+        /// A short Markdown report for testers: hardware, settings, and gameplay windows (over 1,500 draws a
+        /// frame) of a session log. Holds no file paths.
+        /// </summary>
+        internal static string FormatBenchmarkReport(string logContent, Profile profile, HardwareInfo hw, string logName)
+        {
+            CultureInfo inv = CultureInfo.InvariantCulture;
+            List<double> fps = new List<double>();
+            List<double> draws = new List<double>();
+            int compiling = 0;
+            int peakCard = 0;
+            int peakAny = 0;
+            string version = null;
+            foreach (string line in (logContent ?? "").Split('\n'))
+            {
+                Match m = ReportLine.Match(line);
+                int value;
+                if (m.Success)
+                {
+                    double rate;
+                    if (Int32.TryParse(m.Groups[4].Value, NumberStyles.AllowThousands, inv, out value) && value > 1500 &&
+                        Double.TryParse(m.Groups[1].Value, NumberStyles.Float, inv, out rate))
+                    {
+                        fps.Add(rate);
+                        draws.Add(value);
+                        Match made = BeingMade.Match(line);
+                        int count;
+                        if (made.Success && Int32.TryParse(made.Groups[1].Value, NumberStyles.Integer, inv, out count) && count > 0)
+                            compiling++;
+                    }
+                }
+                Match card = CardMemory.Match(line);
+                if (card.Success && Int32.TryParse(card.Groups[1].Value, NumberStyles.Integer, inv, out value))
+                    peakCard = Math.Max(peakCard, value);
+                foreach (Match any in AnyMemory.Matches(line))
+                    if (Int32.TryParse(any.Groups[1].Value, NumberStyles.Integer, inv, out value))
+                        peakAny = Math.Max(peakAny, value);
+                if (version == null)
+                {
+                    Match v = VersionLine.Match(line);
+                    if (v.Success) version = v.Groups[1].Value;
+                }
+            }
+            Profile p = profile ?? new Profile();
+            string upscaler = UpscalerLabel(p.Upscaler);
+            if (!IsFsr(p.Upscaler) && p.Upscaler != "off" && !String.IsNullOrWhiteSpace(p.DlssPreset))
+                upscaler += " (Preset " + p.DlssPreset + ")";
+            string lod = Or(p.LodScale, "game default");
+            double lodValue;
+            if (Double.TryParse(lod, NumberStyles.Float, inv, out lodValue)) lod = Math.Round(lodValue * 100).ToString("0", inv) + "%";
+            string pool = Or(p.StreamBudget, "0");
+            StringBuilder text = new StringBuilder();
+            text.Append("**DarlingLucia v2 Test Report**\n");
+            text.Append("- Hardware: " + hw.Line() + "\n");
+            if (version != null) text.Append("- Build: " + version + "\n");
+            text.Append("- Preset / Settings: " + PresetLabel(CurrentPreset(p)) + " (" + (p.Resolution ?? "?") + ", " + upscaler
+                + ", LOD " + lod + ", Textures " + Or(p.TextureDetail, "game default") + ", Workers " + Or(p.RecordingWorkers, "default")
+                + ", Reverb " + (p.Reverb == "dry" ? "dry" : "on") + ", Pool " + (pool == "0" ? "auto" : pool + " MiB")
+                + ", RT " + (p.RayTracing ? "On" : "Off")
+                + (String.IsNullOrWhiteSpace(p.FrameGeneration) || p.FrameGeneration == "off" ? "" : ", FG " + p.FrameGeneration) + ")\n");
+            if (fps.Count == 0)
+            {
+                text.Append("- Gameplay: No gameplay windows recorded (>1500 draws).\n");
+            }
+            else
+            {
+                List<double> sortedFps = fps.OrderBy(x => x).ToList();
+                List<double> sortedDraws = draws.OrderBy(x => x).ToList();
+                int peak = peakCard > 0 ? peakCard : peakAny;
+                text.Append(String.Format(inv, "- Gameplay ({0} windows): **{1:0.0} FPS** median ({2:0.0} mean / {3:0.0} max) \u00B7 **{4:N0}** draws/frame{5}\n",
+                    fps.Count, Median(sortedFps), fps.Average(), sortedFps[sortedFps.Count - 1], Median(sortedDraws),
+                    peak > 0 ? String.Format(inv, " \u00B7 Peak VRAM {0:N0} MB", peak) : ""));
+                // A pipeline or two compiling at first use is normal; a cold cache shows in many windows.
+                text.Append("- Cache state: " + (compiling * 10 > fps.Count ?
+                    "Cold (pipelines compiling during play \u2014 re-test on 2nd run)" : "Warm") + "\n");
+            }
+            if (!String.IsNullOrWhiteSpace(logName)) text.Append("- Log: " + Path.GetFileName(logName) + "\n");
+            // No file paths, whatever the names above held.
+            return Regex.Replace(text.ToString(), @"[A-Za-z]:\\[^\s)]*", "<path>");
+        }
+
         private void RevealFolder(string path)
         {
             try
@@ -1030,8 +1494,137 @@ namespace DarlingLuciaTest
             }
         }
 
+        private static HardwareInfo TestHardware(double ram, double vram, uint vendor, int cores)
+        {
+            return new HardwareInfo { Cpu = "Test CPU 8-core", LogicalCores = cores, RamGb = ram, Gpu = "Test GPU", VramGb = vram, VendorId = vendor };
+        }
+
+        private void SelfTestTester()
+        {
+            // First run in an empty folder: the profile recommended for this PC.
+            Profile first = RecommendedInitialProfile(hardware);
+            if (settings.Current.Resolution != first.Resolution || settings.Current.Upscaler != first.Upscaler ||
+                settings.Current.LodScale != first.LodScale)
+                throw new InvalidOperationException("The first run did not take the recommended profile.");
+            if (String.IsNullOrWhiteSpace(Find<TextBlock>("HardwareDetail").Text) || !Find<TextBlock>("HardwareDetail").Text.StartsWith("Detected: ") ||
+                !Find<TextBlock>("ControllerDetail").Text.StartsWith("Controllers: XInput"))
+                throw new InvalidOperationException("Setup does not show the detected hardware and controllers.");
+
+            Profile nvidiaLow = RecommendedInitialProfile(TestHardware(16, 8, 0x10DE, 16));
+            Profile amdLow = RecommendedInitialProfile(TestHardware(16, 8, 0x1002, 16));
+            Profile nvidiaHigh = RecommendedInitialProfile(TestHardware(32, 16, 0x10DE, 24));
+            if (nvidiaLow.Resolution != "720p" || nvidiaLow.Upscaler != "performance" || nvidiaLow.DlssPreset != "K" ||
+                nvidiaLow.LodScale != "0.5" || nvidiaLow.TextureDetail != "1 level down" || nvidiaLow.RecordingWorkers != "6" ||
+                nvidiaLow.Reverb != "dry" || nvidiaLow.StreamBudget != "2048" || nvidiaLow.RayTracing || nvidiaLow.FrameGeneration != "off" ||
+                CurrentPreset(nvidiaLow) != "lowspec")
+                throw new InvalidOperationException("16 GB RAM / 8 GB NVIDIA did not get Low spec with DLSS Performance.");
+            if (amdLow.Upscaler != "fsr-performance" || amdLow.Resolution != "720p" || CurrentPreset(amdLow) != "lowspec")
+                throw new InvalidOperationException("16 GB RAM / 8 GB AMD did not get Low spec with FSR Performance.");
+            if (nvidiaHigh.Resolution != "1080p" || nvidiaHigh.Upscaler != "quality" || nvidiaHigh.LodScale != "default" ||
+                nvidiaHigh.RayTracing || CurrentPreset(nvidiaHigh) != "recommended")
+                throw new InvalidOperationException("32 GB RAM / 16 GB NVIDIA did not get Recommended.");
+            if (RecommendedInitialProfile(TestHardware(32, 16, 0x1002, 24)).Upscaler != "fsr-quality")
+                throw new InvalidOperationException("32 GB RAM / 16 GB AMD did not get FSR Quality.");
+
+            settings.UseTestMenu = false;
+            foreach (string mode in new[] { "performance", "balanced" })
+            {
+                string fsrArgs = StartInfo(new Profile { Resolution = "1080p", Upscaler = "fsr-" + mode }).Arguments;
+                if (!fsrArgs.Contains("--dlss " + mode + " ") || !fsrArgs.Contains("LARP_UPSCALER=fsr") || fsrArgs.Contains("LARP_DLSS_PRESET"))
+                    throw new InvalidOperationException("FSR " + mode + " did not launch with the FSR upscaler: " + fsrArgs);
+            }
+            if (!RenderEstimate(new Profile { Resolution = "1080p", Upscaler = "fsr-balanced" }).Contains("1114 × 626"))
+                throw new InvalidOperationException("FSR Balanced render size is wrong.");
+
+            // Cold cache in an empty folder, warm with a filled one.
+            string pipelines = Path.Combine(stateDir, "cache", "pipelines");
+            if (!IsShaderCacheCold(stateDir) || (SetupIssue() == null && Find<TextBlock>("StatusDetail").Text != ColdNotice))
+                throw new InvalidOperationException("An empty cache is not reported cold on the Play screen.");
+            Directory.CreateDirectory(Path.Combine(pipelines, "blobs"));
+            for (int i = 0; i < 10; i++) File.WriteAllText(Path.Combine(pipelines, "blobs", i + ".bin"), "x");
+            Refresh();
+            if (IsShaderCacheCold(stateDir) || Find<TextBlock>("StatusDetail").Text == ColdNotice)
+                throw new InvalidOperationException("A filled cache is still reported cold.");
+
+            // The benchmark report.
+            HardwareInfo hw = TestHardware(16, 8, 0x10DE, 16);
+            hw.Cpu = "AMD Ryzen 7 6800H";
+            hw.Gpu = "NVIDIA GeForce RTX 3070 Laptop GPU";
+            const string frame = "2026-12-09T13:20:00Z  INFO larp_gpu::host: {0} fps, 33.0 ms/frame (9.0 ms preparing: copies 0.1 ms 0.2 MB; 0.0 ms on the GPU; 0.0 ms copying back 0.0 MB), {1} draws/frame; dropped per frame: 0 without a host pipeline ({2} being made), 0 indirect executions; RAM 9000 MB (8.79 GiB), commit 15000 MB (14.65 GiB)";
+            const string memory = "2026-12-09T13:20:00Z  INFO larp_gpu::host: video memory as the system counts it, periodic: the card's own: budget 7250 MB, in use {0} MB, 10 MB could still be reserved, 0 MB reserved; the PC's shared with the card: budget 7155 MB, in use 6900 MB, 3705 MB could still be reserved";
+            string log = String.Join("\n", new[] {
+                "2026-12-09T13:19:00Z  INFO larp: version=DarlingLucia v2.0.2 (abc1234) console=series-s game=C:\\Users\\someone\\Games\\title",
+                String.Format(CultureInfo.InvariantCulture, frame, "30.0", "6", "800"),
+                String.Format(CultureInfo.InvariantCulture, memory, "4100"),
+                String.Format(CultureInfo.InvariantCulture, frame, "22.0", "5000", "0"),
+                String.Format(CultureInfo.InvariantCulture, frame, "18.0", "1600", "0"),
+                String.Format(CultureInfo.InvariantCulture, memory, "5200"),
+                String.Format(CultureInfo.InvariantCulture, frame, "30.0", "3000", "0"),
+                String.Format(CultureInfo.InvariantCulture, frame, "20.0", "4000", "0"),
+                String.Format(CultureInfo.InvariantCulture, frame, "40.0", "1400", "0") });
+            Profile low = RecommendedInitialProfile(hw);
+            string report = FormatBenchmarkReport(log, low, hw, @"C:\Users\someone\Logs\2026-12-09_18-49-53-088.log");
+            string expected = "**DarlingLucia v2 Test Report**\n" +
+                "- Hardware: AMD Ryzen 7 6800H (16T) \u00B7 NVIDIA GeForce RTX 3070 Laptop GPU (8.0 GB VRAM) \u00B7 16 GB RAM\n" +
+                "- Build: DarlingLucia v2.0.2 (abc1234)\n" +
+                "- Preset / Settings: Low spec (720p, DLSS Performance (Preset K), LOD 50%, Textures 1 level down, Workers 6, Reverb dry, Pool 2048 MiB, RT Off)\n" +
+                "- Gameplay (4 windows): **22.0 FPS** median (22.5 mean / 30.0 max) \u00B7 **4,000** draws/frame \u00B7 Peak VRAM 5,200 MB\n" +
+                "- Cache state: Warm\n" +
+                "- Log: 2026-12-09_18-49-53-088.log\n";
+            if (report != expected)
+                throw new InvalidOperationException("The benchmark report is not as expected:\n" + report);
+            if (!FormatBenchmarkReport("\uFEFFDarlingLucia v2.0.2 (9806897) | Log: C:\\Users\\someone\\play.log\n", low, hw, null)
+                    .Contains("- Build: DarlingLucia v2.0.2 (9806897)\n") || Hardware.BoardGb(7.83) != 8 || Hardware.BoardGb(5.5) != 5.5)
+                throw new InvalidOperationException("The runtime's first log line or the card's size did not read right.");
+            string coldLog = log + "\n" + String.Format(CultureInfo.InvariantCulture, frame, "19.0", "4200", "3");
+            if (!FormatBenchmarkReport(coldLog, low, hw, null).Contains("Cache state: Cold (pipelines compiling during play"))
+                throw new InvalidOperationException("Pipelines compiling during play were not reported as a cold cache.");
+            string empty = FormatBenchmarkReport("", low, hw, "x.log");
+            if (!empty.Contains("No gameplay windows recorded (>1500 draws).") || !empty.Contains("- Hardware: AMD Ryzen 7 6800H") ||
+                !empty.Contains("Low spec") || empty.Contains("FPS"))
+                throw new InvalidOperationException("A log without gameplay did not give a hardware-and-settings report:\n" + empty);
+            foreach (string text in new[] { report, empty, FormatBenchmarkReport(log, null, hw, null) })
+                if (text.IndexOf(":\\", StringComparison.Ordinal) >= 0 || text.IndexOf("Users", StringComparison.OrdinalIgnoreCase) >= 0)
+                    throw new InvalidOperationException("The benchmark report holds a file path:\n" + text);
+
+            // The Sessions page button: off without a session log, on with one, and it reports that log.
+            Refresh();
+            if (Button("CopyReport").IsEnabled || LatestReport() != null)
+                throw new InvalidOperationException("Copy benchmark report is enabled without a session log.");
+            Directory.CreateDirectory(LogFolder);
+            File.WriteAllText(Path.Combine(LogFolder, "play.log"), "not a session");
+            File.WriteAllText(Path.Combine(LogFolder, "2026-12-09_18-49-53-088.log"), log);
+            Refresh();
+            HardwareInfo detected = hardware;
+            hardware = hw;
+            string fromButton = LatestReport();
+            hardware = detected;
+            if (!Button("CopyReport").IsEnabled || fromButton == null || !fromButton.Contains("**22.0 FPS** median"))
+                throw new InvalidOperationException("Copy benchmark report did not use the latest session log.");
+            File.Delete(Path.Combine(LogFolder, "2026-12-09_18-49-53-088.log"));
+            File.Delete(Path.Combine(LogFolder, "play.log"));
+
+            // An existing settings.json is never replaced by the first-run recommendation.
+            string kept = Path.Combine(Path.GetTempPath(), "DarlingLucia Test " + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(kept);
+            Settings saved = new Settings();
+            saved.Current = new Profile { Resolution = "1440p", Upscaler = "balanced", RayTracing = true };
+            string savedFile = Path.Combine(kept, "settings.json");
+            File.WriteAllText(savedFile, json.Serialize(saved));
+            byte[] before = File.ReadAllBytes(savedFile);
+            Launcher existing = new Launcher(LoadView(), kept);
+            if (existing.settings.Current.Resolution != "1440p" || existing.settings.Current.Upscaler != "balanced" ||
+                !existing.settings.Current.RayTracing || !File.ReadAllBytes(savedFile).SequenceEqual(before))
+                throw new InvalidOperationException("An existing settings.json was replaced by the first-run profile.");
+            Directory.Delete(kept, true);
+
+            // The rest of the self-test expects an NVIDIA PC.
+            hardware = TestHardware(16, 8, 0x10DE, 16);
+        }
+
         private void SelfTest(string fixture)
         {
+            SelfTestTester();
             GlyphTypeface face;
             if (!new Typeface(window.FontFamily, FontStyles.Normal, FontWeights.Normal, FontStretches.Normal).TryGetGlyphTypeface(out face) ||
                 !face.FamilyNames.Values.Any(name => name == "Poppins"))
@@ -1150,7 +1743,8 @@ namespace DarlingLuciaTest
                 System.Windows.Shell.WindowChrome.GetWindowChrome(window) == null)
                 throw new InvalidOperationException("The window controls are not attached to the window chrome.");
             File.WriteAllText(Path.Combine(Path.GetTempPath(), "DarlingLucia-Test-self-test.txt"),
-                "Embedded Poppins, moving dots, saved dot color, view switching, quick presets (low spec included), tuning settings, and mod menu routing passed." +
+                "Embedded Poppins, moving dots, saved dot color, view switching, quick presets (low spec included), tuning settings, mod menu routing, " +
+                "first-run hardware profiles (settings.json kept), FSR modes, the cold-cache notice, and the benchmark report passed." +
                 (fixture == null ? "" : " Simulated startup, FPS and log capture, and recovery profile persistence passed."));
         }
 

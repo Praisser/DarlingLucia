@@ -67,3 +67,13 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked
+
+      # Compile check only: the launcher's --self-test renders WPF windows, which wants a desktop
+      # session; run it locally before a release.
+      - name: Build WPF desktop launcher
+        shell: pwsh
+        run: |
+          .\launcher-wpf\Build.ps1 -OutputName "$env:RUNNER_TEMP\DarlingLucia Launcher.exe"
+          if (-not (Test-Path "$env:RUNNER_TEMP\DarlingLucia Launcher.exe")) {
+            throw "WPF launcher build did not produce executable"
+          }
