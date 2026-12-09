@@ -17,7 +17,7 @@
   - **SSR 4×4 reflection fix (`9b3d8db`)**: correctly rounds reciprocals feeding `ceil`/`floor`/`trunc` so NVIDIA GPUs stop resolving screen-space reflections in 4×4 squares on water, boats, and glass.
   - **Descriptor, RT, audio, loader, and cache hardening (`fd0e1aa`, `e94d3ce`, `c5afd02`, `4d6b1c2`, `1cfbb4d`, `3e6c00c`)**: spatial audio fallback, packed RT index-buffer sizing, null-view sampler safety, stack-timer clamp, concurrent pipeline-cache hit recovery, and zero-alloc copyback deduplication.
 - **Original DarlingLucia Desktop Launchers & Aile In-Game Mod Menu:**
-  - **WPF Desktop Launcher (`launcher-wpf/`)**: Pitch-black Windows WPF launcher with moving particle backdrop, saved color picker, embedded Poppins typography, mouse-following spotlight cards, render-scale estimator, DLSS Preset K/E/M & FSR 3 selectors, VRAM streaming budget, session FPS logs, working-profile recovery, and `--self-test`. Build with `.\launcher-wpf\Build.ps1`.
+  - **WPF Desktop Launcher (`launcher-wpf/`)**: Pitch-black Windows WPF launcher with moving particle backdrop, saved color picker, embedded Poppins typography, mouse-following spotlight cards, render-scale estimator, **Low spec** quick preset, DLSS Preset K/E/M & FSR 3 selectors, LOD scale, texture detail, recording worker count, dry reverb bypass, VRAM streaming budget, session FPS logs, working-profile recovery, and `--self-test`. Build with `.\launcher-wpf\Build.ps1`.
   - **Rust `eframe`/`egui` Launcher (`apps/darlinglucia-launcher/`)**: Library, Shader Warm-up, Mods manager, and Past Runs FPS chart.
   - **Aile Native D3D12 In-Game Mod Menu (`F4` / `Insert`)**: Zero-idle-overhead swapchain overlay with live search, favorites, activity log, Left/Center/Right placement, live runtime controls, and verified gameplay hooks (world clock, freeze clock, sector-encoded teleport, vehicle flip).
 - **Fixed `Play-DarlingLucia.cmd`:** Clean CLI launcher with automatic runtime discovery and built-in `get-d3d12`, `get-dlss`, `get-fsr`, `preload`, `nv-profile`, and `zip-logs` commands.
@@ -98,6 +98,46 @@ Or run `DarlingLucia.exe play` directly for full CLI control:
 ```
 
 See [Setup & Quickstart](docs/setup-and-quickstart.md), [Environment Variables](docs/environment-variables.md), [Controls & Input](docs/controls-and-input.md), and [Troubleshooting & Crashes](docs/troubleshooting-and-crashes.md) for full documentation.
+
+---
+
+## 4. Tested Settings & Performance Reference (16 GB RAM / 8 GB Laptop GPU)
+
+> **Important — 1st Run May Not Give Optimal Results:**  
+> On your **first launch** (or after moving `DarlingLucia.exe` to a new directory or updating your GPU driver), the NVIDIA/Direct3D 12 driver cache, pipeline cache, and DirectStorage store compile cold. Pipeline creation is roughly **3× slower** on a cold folder, causing lower FPS and extra stutters. Always judge performance on your **2nd+ run from the same folder** (or run **Warm up shaders / `--preload`** first).
+
+All values below were measured in matched live gameplay runs on an **8-core laptop CPU (Ryzen 7 6800H), NVIDIA RTX 3070 Laptop GPU (8 GB VRAM, locked to 1500 MHz), 16 GB RAM, Windows 11 x64**. Note that FPS depends heavily on scene complexity (~30 FPS on open water vs. 17–18 FPS in dense 5,000+ draw city driving), so compare settings within similar draw-count bands.
+
+### Recommended `Low spec` Quick Preset (Built Into the WPF Launcher)
+
+| Setting | Launcher Value | CLI / Env Equivalent | Why It Helps |
+| :--- | :--- | :--- | :--- |
+| **Resolution** | `720p · 1280 × 720` | `--res 720p` | Lowers render & target memory load |
+| **Upscaler / Preset** | `DLSS Performance` · `Preset K` | `--dlss performance --set LARP_DLSS_PRESET=K` | Clean edges with ~1 FPS cost over Ultra Performance |
+| **Object Detail Distance (LOD)** | `50%` | `--set LARP_LOD_SCALE=0.5` | Cuts median draws from ~4,920 → ~3,418 (**+3.7 FPS**) |
+| **Texture Detail** | `One level down` | `--set "LARP_TEXTURE_DETAIL=1 level down"` | Cuts ~75% of nearest-mip VRAM, eases 16 GB RAM pressure |
+| **Recording Workers** | `6` | `--set LARP_SUBRENDER_WORKERS=6` | Best p99 frame-time stability on 8-core CPUs |
+| **Audio Reverb** | `Off, dry sound (saves CPU)` | `--set LARP_DSP_CONVOLVE=dry` | Skips CPU FFT convolution while matching impulse-response loudness (**+2.8 FPS**) |
+| **Streaming Budget** | `2048 MiB` | `--stream-budget 2048` | Prevents 16 GB commit crashes without starving world streaming |
+| **Hardware Ray Tracing** | `Off` | `--set LARP_HW_RT=0` | Saves CPU BVH & GPU RT overhead |
+| **Frame Generation** | `Off` | `--framegen off` | Avoids artifacts and skipped animations at 20–25 base FPS |
+
+### Measured Playtest Reference Table
+
+| Configuration / Change Tested | Median FPS | Present p99 | Median Draws | Verdict / Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **Baseline (8 workers, default LOD/textures/reverb)** | 17.0 | 135.2 ms | 6,414 | Early heavy-scene baseline |
+| **5 recording workers** (`LARP_SUBRENDER_WORKERS=5`) | 17.1 | 140.0 ms | 6,214 | Worse p99 than 6 workers |
+| **6 recording workers** (`LARP_SUBRENDER_WORKERS=6`) | 16.45 | **105.6 ms** | 6,090 | **Adopted** — lowest p99 stutter on 8 cores |
+| **World LOD hold at 50%** (`LARP_LOD_SCALE=0.5`) | **24.3** *(vs 20.55)* | ~91 ms | **3,418** *(vs 4,920)* | **Adopted** — largest single draw-call & FPS win |
+| **Texture detail 1 level down** | **24.8** | 107.9 ms | 4,934 | **Adopted** — cheapest VRAM/RAM & FPS win |
+| **Dry reverb** (`LARP_DSP_CONVOLVE=dry`) | **23.3** *(vs 20.5)* | 106.9 ms | 5,079 | **Adopted** — impulse-response loudness fix keeps vehicles normal |
+| **Combined `Low spec` preset (DLSS Performance)** | **22.6** *(vs 20.5)* | 100.4 ms | 3,742 | **Adopted** — balanced default Low spec preset |
+| **Combined `Low spec` preset (DLSS Ultra Perf)** | **23.9** | 62.7 ms | ~3,500 | ~1 FPS faster than DLSS Performance at lower internal res |
+| **1080p DLSS Quality + Hardware RT ON (`2048 MiB`)** | **20.5** *(21.1 mean / 28.5 max)* | ~106 ms | 4,513 | Viable visual preset (~5.06 GB VRAM, 0 dropped PSOs) |
+| **All 5 experimental `perf_flags` ON** | 21.4 *(vs 21.0)* | 101.5 ms | — | **Not promoted** — within noise; remain opt-in (`OFF` by default) |
+| **Streaming pool `1536 MiB` / `1024 MiB`** | 28.6–29.9 *(starved)* | 84–98 ms | 780–4,048 | **Not recommended** — missing roads/buildings on drives & `TileHeap` crashes |
+| **Frame Generation 2× (FSR 3.1.6 / MVFG)** | 25.1–25.9 *(~43–47 disp.)* | 96.7–98.7 ms | — | **Not recommended** — halos & skipped animations at ~25 base FPS |
 
 ---
 
