@@ -1,6 +1,6 @@
-# DarlingLucia v2
+# DarlingLucia v2.1
 
-**DarlingLucia v2** is an open-source, clean-room Windows Direct3D 12 Xbox Series compatibility runtime and desktop launcher built on [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS) (`v2.0.2` / `larp` 2.0 architecture) with targeted GPU/CPU optimizations, 8 GB VRAM / 16 GB RAM stability, and a native D3D12 in-game overlay.
+**DarlingLucia v2.1** is an open-source, clean-room Windows Direct3D 12 Xbox Series compatibility runtime and desktop launcher built on [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS) (`v2.1.1-rc.6` / `larp` 2.0 architecture) with targeted GPU/CPU optimizations, 8 GB VRAM / 16 GB RAM stability, and a native D3D12 in-game overlay.
 
 > **Clean-room project:** Contains zero proprietary files, binaries, assets, or decryption keys. Point it at a local Xbox Series / GDK title directory (`<title_dir>\<title_exe>`). Licensed under **GPL-3.0-or-later** ([`LICENSE`](LICENSE)).  
 > **Using an AI coding agent or contributing?** See [`AGENTS.md`](AGENTS.md) for build commands, verification gates, benchmarking rules, and known dead ends.
@@ -130,7 +130,7 @@ cargo test --locked -p larp-game -p darlinglucia-launcher
 Licensed under **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)). Third-party MIT notices (`D3D12MA`, `mimalloc`) are in [`NOTICE`](NOTICE).
 
 Built on the open-source work of:
-- **Core v2 foundation:** [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS) (`v2.0.2`) and [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp)
-- **Upstream fixes & features:** [`larpcity/larp`](https://github.com/larpcity/larp) (SSR 4×4 fix, RT/descriptor/cache/loader fixes, world LOD hold `#1937` with addresses from `ToLIManl/VIctory-Hydra`, and audio reverb bypass `#2023`)
+- **Core v2.1 foundation:** [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS) (`v2.1.1-rc.6`, `63258cf`; v2.0 was built on `v2.0.2`) and [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp)
+- **Upstream fixes & features:** [`larpcity/larp`](https://github.com/larpcity/larp) (SSR 4×4 fix, RT/descriptor/cache/loader fixes, world LOD hold `#1937` with addresses from `ToLIManl/VIctory-Hydra`, audio reverb bypass `#2023`; in v2.1 the WaitOnAddress fence wait `#4477`, per-copy heap refresh stamp `#4178`, DirectStorage real-time priority `#4014` and NVIDIA profile lookup by executable path `#4313`)
 - **GPU hot-path optimizations:** `krighz` (`Larper_krighz`)
 - **Community forks & v1 lineage:** [`Marvisak/VIctory`](https://github.com/Marvisak/VIctory), `fxceless/victory-fork`, `DexNom/VIctory`, `Belobug/VIctory-Belobug-AMD`, [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd), [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop), [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3), and upstream community contributors.

@@ -23,17 +23,24 @@ use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
+static SHADERS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    let _ = SHADERS_DIR.set(dir.clone());
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
+}
+
+/// The folder translated shaders are kept in, if configured.
+pub(crate) fn dir() -> Option<&'static PathBuf> {
+    SHADERS_DIR.get()
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -63,10 +70,12 @@ struct BuildInputs<'a> {
     view_heap_limit: u32,
     view_title_limit: u32,
     host_uses_wave32: bool,
+    host_nvidia: bool,
     host_amd: bool,
     mesh_ls32: u8,
     host_wave64: bool,
     bvh_fences: bool,
+    coherent_views: bool,
     heap_first_lane: &'a str,
     quad_live: bool,
     loop_exit: bool,
@@ -98,10 +107,12 @@ fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
     // (NVIDIA leaves every AMD workaround off).
     hash.update(&[
         u8::from(inputs.host_uses_wave32),
+        u8::from(inputs.host_nvidia),
         u8::from(inputs.host_amd),
         inputs.mesh_ls32,
         u8::from(inputs.host_wave64),
         u8::from(inputs.bvh_fences),
+        u8::from(inputs.coherent_views),
         u8::from(inputs.quad_live),
         u8::from(inputs.loop_exit),
         u8::from(inputs.join_edges),
@@ -160,10 +171,12 @@ fn build_with(sources: &[&str], encode_version: u32, epoch: u32) -> [u8; 32] {
         view_heap_limit: larp_shader::emit::view_heap_limit(),
         view_title_limit: larp_shader::emit::view_title_limit(),
         host_uses_wave32: larp_shader::emit::host_uses_wave32(),
+        host_nvidia: larp_shader::emit::host_nvidia(),
         host_amd: larp_shader::emit::host_amd(),
         mesh_ls32: larp_shader::emit::mesh_ls32() as u8,
         host_wave64: larp_shader::emit::host_wave64(),
         bvh_fences: larp_shader::emit::bvh_fences_enabled(),
+        coherent_views: larp_shader::emit::coherent_views_enabled(),
         heap_first_lane: larp_shader::emit::heap_first_lane().describe(),
         quad_live: larp_shader::emit::quad_live_on(),
         loop_exit: larp_shader::emit::loop_exit(),
@@ -288,6 +301,7 @@ fn cached(
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
                 (&MISSES, "translated and cached")
             } else {
+                crate::cacheprune::touch_if_stale(&path);
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
@@ -531,10 +545,12 @@ mod tests {
             view_heap_limit: 1_500_000,
             view_title_limit: 1_400_000,
             host_uses_wave32: true,
+            host_nvidia: false,
             host_amd: false,
             mesh_ls32: 1,
             host_wave64: false,
             bvh_fences: false,
+            coherent_views: false,
             heap_first_lane: "0",
             quad_live: true,
             loop_exit: false,
@@ -610,6 +626,10 @@ mod tests {
         let mut changed_nonuniform = sample_inputs(&["translator_a", "translator_b"], &switches);
         changed_nonuniform.heap_nonuniform = "compute";
         assert_ne!(base, build_key(&changed_nonuniform));
+
+        let mut changed_coherent = sample_inputs(&["translator_a", "translator_b"], &switches);
+        changed_coherent.coherent_views = true;
+        assert_ne!(base, build_key(&changed_coherent));
     }
 
     #[test]

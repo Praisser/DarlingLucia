@@ -547,22 +547,33 @@ pub fn get_mfg(dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `DarlingLucia.exe preload`: compatibility entry point for launcher/CLI preload actions.
-pub fn preload(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
-    crate::translate::run(paths, false, false, false, jobs)?;
+/// `DarlingLucia.exe shaders`: fast compatibility no-op for legacy v0.2.x launchers
+/// Step 1 of 2 shader warmup (which previously invoked the in-memory diagnostic translator
+/// without writing to `%LOCALAPPDATA%\larp\cache`, causing multi-minute stalls on every launch).
+pub fn shaders() -> Result<()> {
     println!(
-        "Note: DarlingLucia v2.0.2 caches compiled GPU pipeline blobs automatically on demand \
-         (use `DarlingLucia.exe play --preload` to warm known pipelines and exit)."
+        "DarlingLucia v2.1 caches translated shaders and compiled GPU pipeline blobs automatically on demand \
+         under %LOCALAPPDATA%\\larp\\cache; standalone `shaders` warmup is not required \
+         (use `DarlingLucia.exe translate` for offline diagnostics or `DarlingLucia.exe play --preload` to warm known pipelines)."
     );
     Ok(())
 }
 
-/// `DarlingLucia.exe warm`: compatibility no-op for v1 upgrade migrations.
+/// `DarlingLucia.exe preload`: fast compatibility no-op for launcher/CLI preload actions.
+pub fn preload(_paths: Vec<PathBuf>, _jobs: Option<usize>) -> Result<()> {
+    println!(
+        "DarlingLucia v2.1 caches compiled GPU pipeline blobs automatically on demand under %LOCALAPPDATA%\\larp\\cache \
+         (use `DarlingLucia.exe translate` for offline diagnostics or `DarlingLucia.exe play --preload` to warm known pipelines and exit)."
+    );
+    Ok(())
+}
+
+/// `DarlingLucia.exe warm`: compatibility no-op for v1 launchers upgrade migrations.
 pub fn warm(used: bool) -> Result<()> {
     if used {
-        println!("DarlingLucia v2.0.2 caches individual GPU pipeline blobs automatically on demand; `warm --used` is not required.");
+        println!("DarlingLucia v2.1.0 caches individual GPU pipeline blobs automatically on demand; `warm --used` is not required.");
     } else {
-        println!("DarlingLucia v2.0.2 caches individual GPU pipeline blobs automatically on demand; `warm` is not required.");
+        println!("DarlingLucia v2.1.0 caches individual GPU pipeline blobs automatically on demand; `warm` is not required.");
     }
     Ok(())
 }

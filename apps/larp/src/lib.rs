@@ -37,8 +37,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "DarlingLucia",
-    version = concat!("2.0.2 (", env!("DARLINGLUCIA_GIT_SHA"), ")"),
-    about = "DarlingLucia v2.0.2 - Windows Direct3D 12 console compatibility runtime"
+    version = concat!("2.1.0 (", env!("DARLINGLUCIA_GIT_SHA"), ")"),
+    about = "DarlingLucia v2.1.0 - Windows Direct3D 12 console compatibility runtime"
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
@@ -92,11 +92,27 @@ enum Command {
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
-    #[command(visible_alias = "shaders")]
     Translate {
         paths: Vec<PathBuf>,
         /// Check emitted DXIL with dxil.dll's validator (`LARP_DXIL`,
         /// else the newest Windows SDK's).
+        #[arg(long)]
+        validate: bool,
+        /// Also create a host D3D12 pipeline for each emitted shader.
+        #[arg(long)]
+        pipelines: bool,
+        /// Print one line per program and outcome.
+        #[arg(long)]
+        list: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Compatibility entry point for v1 launchers shader warmup (`shaders <dir>`).
+    /// Runs offline diagnostics only when `--validate`, `--pipelines`, or `--list` is passed.
+    Shaders {
+        paths: Vec<PathBuf>,
+        /// Check emitted DXIL with dxil.dll's validator.
         #[arg(long)]
         validate: bool,
         /// Also create a host D3D12 pipeline for each emitted shader.
@@ -126,10 +142,10 @@ enum Command {
         #[arg(long, value_enum)]
         console: Option<Console>,
         /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB")]
+        /// geometry) in MB (or `title`/`off`/`0` to keep the title's own), in
+        /// place of the one it sets for the console it sees: for a card with
+        /// less memory than that console. Lower only; the title drops levels to fit.
+        #[arg(long, value_name = "MB|title|off", value_parser = parse_cli_stream_budget_mb)]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
@@ -141,7 +157,7 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Launch a title with DarlingLucia CLI flags and `VICTORY_*` compatibility.
+    /// Launch a title with launcher / benchmark CLI flags and `VICTORY_*` compatibility.
     Play(play::PlayArgs),
     /// Download and install Microsoft Direct3D 12 Agility SDK 1.620.2 (`D3D12Core.dll` and
     /// `d3d12SDKLayers.dll`) into `D3D12\` beside `DarlingLucia.exe`.
@@ -150,32 +166,32 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Download NVIDIA Streamline + DLSS / DLSS-G DLLs.
+    /// Download NVIDIA Streamline + DLSS / DLSS-G DLLs for launcher setup compatibility.
     GetDlss {
         /// Optional destination folder override.
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Download AMD FidelityFX SDK DX12 DLLs.
+    /// Download AMD FidelityFX SDK DX12 DLLs for launcher setup compatibility.
     GetFsr {
         /// Optional destination folder override.
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Download MFG Unlocker v1.7.2.
+    /// Download MFG Unlocker v1.7.2 for launcher setup compatibility.
     GetMfg {
         /// Optional destination folder override.
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Translate shaders across title files.
+    /// Translate shaders across title files (launcher preload compatibility).
     Preload {
         paths: Vec<PathBuf>,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
     },
-    /// Compatibility entry point for pipeline warming (`warm --used`).
+    /// Compatibility entry point for v1 launchers pipeline warming (`warm --used`).
     Warm {
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
@@ -204,7 +220,7 @@ enum Command {
         /// Remove the "Larp (shader heap)" profile (requires Administrator).
         #[arg(long)]
         remove: bool,
-        /// Extra executable names to include alongside `DarlingLucia.exe` and `larp.exe`.
+        /// Extra executables to check by name or full path; --mb installs by basename.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
@@ -214,6 +230,25 @@ enum Command {
 enum Unimplemented {
     Trap,
     Zero,
+}
+
+pub(crate) const MAX_BUDGET_MB: u64 = 1_048_576;
+
+pub(crate) fn parse_cli_stream_budget_mb(value: &str) -> Result<u64, String> {
+    let trimmed = value.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "0" | "off" | "none" | "unlimited" | "uncapped" | "title"
+    ) {
+        return Ok(0);
+    }
+    let mb = trimmed.parse::<u64>().map_err(|_| {
+        format!("stream budget must be 0..={MAX_BUDGET_MB}, 'title', or 'off'")
+    })?;
+    if mb > MAX_BUDGET_MB {
+        return Err(format!("stream budget must be 0..={MAX_BUDGET_MB}"));
+    }
+    Ok(mb)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -231,12 +266,15 @@ struct RunOptions<'a> {
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
     auto_vram_stream_budget: bool,
+    play_auto_stream_budget: bool,
     title_args: &'a [String],
 }
 
-fn resolve_run_auto_stream_budget<F>(
+fn resolve_run_auto_stream_budget_res<F>(
     auto_vram: bool,
     execute: bool,
+    hw_rt_enabled: bool,
+    pixels: Option<u64>,
     stream_budget: Option<u64>,
     adapter_spec: Option<&str>,
     query_vram: F,
@@ -250,48 +288,147 @@ where
     let Some((adapter_name, vram_bytes)) = query_vram(adapter_spec) else {
         return (None, None);
     };
-    if vram_bytes > play::VRAM_TIER_8GB_MAX_BYTES {
-        return (None, None);
-    }
-    let budget = play::auto_stream_budget_for_vram(vram_bytes);
+    let budget = play::auto_stream_budget_for_vram_rt_res(vram_bytes, hw_rt_enabled, pixels);
     let note = budget.map(|mb| {
         let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
+        let rt_label = if hw_rt_enabled { "RT on" } else { "RT off" };
         format!(
-            "stream budget  auto-selected --stream-budget {mb} for '{adapter_name}' ({vram_gib:.2} GiB VRAM)"
+            "stream budget  auto-estimated {mb} MB for '{adapter_name}' ({vram_gib:.2} GiB VRAM, {rt_label}; live DXGI refines at init)"
         )
     });
     (budget, note)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_run_auto_stream_budget<F>(
+    auto_vram: bool,
+    execute: bool,
+    hw_rt_enabled: bool,
+    stream_budget: Option<u64>,
+    adapter_spec: Option<&str>,
+    query_vram: F,
+) -> (Option<u64>, Option<String>)
+where
+    F: FnOnce(Option<&str>) -> Option<(String, u64)>,
+{
+    resolve_run_auto_stream_budget_res(
+        auto_vram,
+        execute,
+        hw_rt_enabled,
+        None,
+        stream_budget,
+        adapter_spec,
+        query_vram,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShaderHeapLog {
+    WarnUnset(String),
+    InfoSet(String),
+}
+
+fn classify_shader_heap_startup(own: &str, heap: Option<Option<u32>>) -> Option<ShaderHeapLog> {
+    match heap? {
+        None => Some(ShaderHeapLog::WarnUnset(format!(
+            "NVIDIA shader heap is not set for {own} (using driver default 512 MiB, which can cause 0x887A0005 device-removed crashes); run {own} nv-profile --mb 2048 in an Administrator terminal to raise it"
+        ))),
+        Some(mb) => Some(ShaderHeapLog::InfoSet(format!(
+            "NVIDIA shader heap for {own}: {mb} MiB"
+        ))),
+    }
+}
+
+fn log_shader_heap_startup(own: &str, heap: Option<Option<u32>>) {
+    match classify_shader_heap_startup(own, heap) {
+        Some(ShaderHeapLog::WarnUnset(msg)) => tracing::warn!("{msg}"),
+        Some(ShaderHeapLog::InfoSet(msg)) => tracing::info!("{msg}"),
+        None => {}
+    }
+}
+
 fn execute_run(opts: RunOptions<'_>) -> Result<()> {
-    // First thing on the execute path, before anything that can load a DLL:
-    // `run::menu_choices` below queries NVIDIA's API, and `nvapi64.dll` pulls
-    // in a `winmm.dll` proxy beside the executable as its own dependency. A
-    // proxy or mod reads the process' name once, in its `DllMain`, so
-    // `LARP_HOST_NAME` (see `host_name::apply`) has to be in place by then, or
-    // a patch gated on that name stays off.
+    // Capture the real profile name, then apply the mod alias before querying
+    // the driver. Loading `nvapi64.dll` can pull in a `winmm.dll` proxy beside
+    // the executable as its own dependency. A proxy or mod reads the process'
+    // name once, in its `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`)
+    // has to be in place by then, or a patch gated on that name stays off.
+    #[cfg(windows)]
+    let own = nvprofile::own_name();
+    #[cfg(not(windows))]
+    let own = "DarlingLucia.exe".to_owned();
+    // The real executable path, also before the alias: the driver answers
+    // for the profile it will use with the full path.
+    #[cfg(windows)]
+    let own_path = nvprofile::own_path();
     let host = opts.execute.then(host_name::apply);
+    #[cfg(windows)]
+    let read = nvprofile::startup_heap(own_path);
+    #[cfg(not(windows))]
+    let read: Option<(Option<u32>, bool)> = None;
+    let heap = read.map(|(mb, _)| mb);
+    // The advice to raise the heap only where `nv-profile --mb` writes the
+    // profile the driver uses.
+    let advised = read.and_then(|(mb, same_profile)| same_profile.then_some(mb));
+    larp_hle::settings::shader_heap_is(heap);
+    log_shader_heap_startup(&own, heap);
     // The start options chosen in the settings menu, where the
     // environment and the command line leave them.
-    let (stream_budget, card_budget) =
-        run::menu_choices(opts.exe, opts.stream_budget, opts.card_budget);
+    let cli_or_explicit_stream = if opts.play_auto_stream_budget {
+        None
+    } else {
+        opts.stream_budget
+    };
+    let (menu_stream_budget, card_budget) =
+        run::menu_choices(opts.exe, cli_or_explicit_stream, opts.card_budget);
+    let (stream_budget, menu_overrode_play_auto) = if opts.play_auto_stream_budget {
+        match menu_stream_budget {
+            Some(explicit) => (Some(explicit), true),
+            None => (opts.stream_budget, false),
+        }
+    } else {
+        (menu_stream_budget, false)
+    };
+    if menu_overrode_play_auto {
+        larp_hle::pager::mark_budget_auto(false);
+        if let Some(mb) = stream_budget {
+            let label = if mb == 0 {
+                "uncapped (title)".to_owned()
+            } else {
+                format!("{mb} MB")
+            };
+            larp_core::logging::out_line(&format!(
+                "stream budget  settings override auto-selected budget: {label}"
+            ));
+        }
+    }
     let adapter_env = std::env::var("LARP_ADAPTER").ok();
     let adapter_spec = adapter_env
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let (stream_budget, auto_budget_note) = resolve_run_auto_stream_budget(
+    let hw_rt_enabled = std::env::var("LARP_HW_RT")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        != Some("0");
+    let (stream_budget, auto_budget_note) = resolve_run_auto_stream_budget_res(
         opts.auto_vram_stream_budget,
         opts.execute,
+        hw_rt_enabled,
+        play::env_resolution_pixels(),
         stream_budget,
         adapter_spec,
         play::query_adapter_dedicated_vram,
     );
+    if opts.auto_vram_stream_budget {
+        larp_hle::pager::mark_budget_auto(auto_budget_note.is_some());
+    }
     if let Some(note) = auto_budget_note {
         larp_core::logging::out_line(&note);
     }
     if let Some(host) = host {
-        advisor::check();
+        advisor::check(&own, advised);
         mods::load_all(host);
     }
     run::run(
@@ -355,6 +492,22 @@ pub fn run_cli() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        Command::Shaders {
+            paths,
+            validate,
+            pipelines,
+            list,
+            jobs,
+        } => {
+            if validate || pipelines || list {
+                if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+                    larp_hle::translate_as_host(n);
+                }
+                translate::run(paths, validate, pipelines, list, jobs)
+            } else {
+                deps::shaders()
+            }
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -373,6 +526,7 @@ pub fn run_cli() -> Result<()> {
             stream_budget,
             card_budget,
             auto_vram_stream_budget: true,
+            play_auto_stream_budget: false,
             title_args: &title_args,
         }),
         Command::Play(args) => {
@@ -387,6 +541,7 @@ pub fn run_cli() -> Result<()> {
                 stream_budget: plan.stream_budget,
                 card_budget: plan.card_budget,
                 auto_vram_stream_budget: false,
+                play_auto_stream_budget: plan.auto_stream_budget,
                 title_args: &args.title_args,
             })
         }
@@ -400,16 +555,13 @@ pub fn run_cli() -> Result<()> {
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
-            let own = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-            let names = nvprofile::exe_names(own.as_deref(), &exes);
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
+                let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
                 nvprofile::install(mb, &names)
             } else {
-                nvprofile::status(&names)
+                nvprofile::status(&exes)
             }
         }
     }
@@ -458,7 +610,11 @@ mod tests {
         ));
         assert!(matches!(
             Cli::try_parse_from(["DarlingLucia", "shaders", "shaders_dir"]).map(|c| c.command),
-            Ok(Command::Translate { .. })
+            Ok(Command::Shaders { validate: false, pipelines: false, list: false, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["DarlingLucia", "shaders", "--validate", "shaders_dir"]).map(|c| c.command),
+            Ok(Command::Shaders { validate: true, .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["DarlingLucia", "translate", "shaders_dir"]).map(|c| c.command),
@@ -509,49 +665,113 @@ mod tests {
     }
 
     #[test]
-    fn run_auto_stream_budget_caps_8gb_only_without_double_probing_play() {
+    fn run_auto_stream_budget_uses_continuous_formula_without_double_probing_play() {
         // Non-execute and Play paths never probe DXGI here.
         assert_eq!(
-            resolve_run_auto_stream_budget(true, false, None, None, |_| {
+            resolve_run_auto_stream_budget(true, false, true, None, None, |_| {
                 panic!("must not probe when execute=false")
             }),
             (None, None)
         );
         assert_eq!(
-            resolve_run_auto_stream_budget(false, true, None, None, |_| {
+            resolve_run_auto_stream_budget(false, true, true, None, None, |_| {
                 panic!("must not double-probe Command::Play")
             }),
             (None, None)
         );
         // Explicit `Some(0)` (uncapped) and `Some(mb)` bypass probing and stay intact.
         assert_eq!(
-            resolve_run_auto_stream_budget(true, true, Some(0), None, |_| {
+            resolve_run_auto_stream_budget(true, true, true, Some(0), None, |_| {
                 panic!("must preserve explicit Some(0)")
             }),
             (Some(0), None)
         );
         assert_eq!(
-            resolve_run_auto_stream_budget(true, true, Some(3000), None, |_| {
+            resolve_run_auto_stream_budget(true, true, true, Some(3000), None, |_| {
                 panic!("must preserve explicit Some(3000)")
             }),
             (Some(3000), None)
         );
-        // `<= 8.5 GiB` selects the tier budget and formats a startup note.
-        let (budget, note) = resolve_run_auto_stream_budget(true, true, None, Some("RX 6600"), |spec| {
-            assert_eq!(spec, Some("RX 6600"));
-            Some(("AMD Radeon RX 6600".to_owned(), 8u64 << 30))
-        });
-        assert_eq!(budget, Some(2500));
-        assert!(
-            note.as_deref()
-                .is_some_and(|s| s.contains("--stream-budget 2500") && s.contains("AMD Radeon RX 6600"))
-        );
-        // `> 8.5 GiB` leaves `stream_budget` uncapped (`None`).
+        for (name, vram, spec) in [
+            ("RTX 4050 6GB", 6u64 << 30, None),
+            ("AMD Radeon RX 6600", 8u64 << 30, Some("RX 6600")),
+            ("RTX 3080 10GB", 10u64 << 30, None),
+            ("RTX 3080 Ti 12GB", 12u64 << 30, None),
+            ("RX 7900 XTX", 24u64 << 30, None),
+        ] {
+            let (b_on, note_on) = resolve_run_auto_stream_budget(true, true, true, None, spec, |s| {
+                assert_eq!(s, spec);
+                Some((name.to_owned(), vram))
+            });
+            let (b_off, note_off) = resolve_run_auto_stream_budget(true, true, false, None, spec, |s| {
+                assert_eq!(s, spec);
+                Some((name.to_owned(), vram))
+            });
+            assert_eq!(b_on, play::auto_stream_budget_for_vram_rt_res(vram, true, None));
+            assert_eq!(b_off, play::auto_stream_budget_for_vram_rt_res(vram, false, None));
+            assert!(b_off.unwrap() >= b_on.unwrap());
+            assert!(
+                note_on
+                    .as_deref()
+                    .is_some_and(|s| s.contains("RT on") && s.contains(name) && s.contains("live DXGI"))
+            );
+            assert!(
+                note_off
+                    .as_deref()
+                    .is_some_and(|s| s.contains("RT off") && s.contains(name) && s.contains("live DXGI"))
+            );
+        }
+        // `run --stream-budget title` parses as `Some(0)` (explicit uncapped).
+        let parsed = Cli::try_parse_from(["DarlingLucia", "run", "title.exe", "--stream-budget", "title"])
+            .expect("parse --stream-budget title");
+        assert!(matches!(parsed.command, Command::Run { stream_budget: Some(0), .. }));
+    }
+
+    #[test]
+    fn shader_heap_startup_classification_distinguishes_non_nvidia_unset_and_set() {
+        assert_eq!(classify_shader_heap_startup("DarlingLucia.exe", None), None);
         assert_eq!(
-            resolve_run_auto_stream_budget(true, true, None, None, |_| {
-                Some(("RX 7900 XTX".to_owned(), 24u64 << 30))
-            }),
-            (None, None)
+            classify_shader_heap_startup("DarlingLucia.exe", Some(None)),
+            Some(ShaderHeapLog::WarnUnset(
+                "NVIDIA shader heap is not set for DarlingLucia.exe (using driver default 512 MiB, which can cause 0x887A0005 device-removed crashes); run DarlingLucia.exe nv-profile --mb 2048 in an Administrator terminal to raise it".to_owned()
+            ))
+        );
+        assert_eq!(
+            classify_shader_heap_startup("DarlingLucia.exe", Some(Some(2048))),
+            Some(ShaderHeapLog::InfoSet(
+                "NVIDIA shader heap for DarlingLucia.exe: 2048 MiB".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn run_auto_stream_budget_res_scales_4k_and_1440p() {
+        let vram_8gb = |_: Option<&str>| Some(("RTX 4060 Ti 8GB".to_owned(), 8u64 << 30));
+        let vram_12gb = |_: Option<&str>| Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30));
+        let b_8_4k = resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_8gb).0.unwrap();
+        let b_8_1440 = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_8gb).0.unwrap();
+        let b_8_1080 = resolve_run_auto_stream_budget_res(true, true, true, Some(1920 * 1080), None, None, vram_8gb).0.unwrap();
+        assert!(b_8_1080 > b_8_1440 && b_8_1440 > b_8_4k);
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_12gb)
+                .0,
+            Some(3761)
+        );
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, false, Some(3840 * 2160), None, None, vram_12gb)
+                .0,
+            Some(4251)
+        );
+        let b_12_1440_on = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_12gb).0.unwrap();
+        let b_12_1440_off = resolve_run_auto_stream_budget_res(true, true, false, Some(2560 * 1440), None, None, vram_12gb).0.unwrap();
+        assert!(b_12_1440_off > b_12_1440_on && b_12_1440_on > 3761);
+        // Explicit overrides remain untouched even at 4K.
+        assert_eq!(
+            resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), Some(0), None, |_| {
+                panic!("must preserve explicit uncapped")
+            })
+            .0,
+            Some(0)
         );
     }
 }

@@ -781,7 +781,7 @@ namespace DarlingLuciaTest
             p.TextureDetail = low ? "1 level down" : "default";
             p.RecordingWorkers = low ? "6" : "default";
             p.Reverb = low ? "dry" : "default";
-            if (low) p.StreamBudget = "2048";
+            p.StreamBudget = low ? "2048" : "0";
             SyncProfile();
             SaveFromUi();
             Refresh();
