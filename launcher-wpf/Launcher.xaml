@@ -527,12 +527,20 @@
                                                     <ComboBox x:Name="ConsoleProfile" Style="{StaticResource DrawerCombo}" AutomationProperties.Name="Console profile"/>
                                                     <TextBlock Text="Frame generation" Style="{StaticResource Label}"/>
                                                     <ComboBox x:Name="FrameGeneration" Style="{StaticResource DrawerCombo}" AutomationProperties.Name="Frame generation"/>
+                                                    <TextBlock Text="Object detail distance (LOD scale)" Style="{StaticResource Label}"/>
+                                                    <ComboBox x:Name="LodScale" Style="{StaticResource DrawerCombo}" AutomationProperties.Name="Object detail distance"/>
+                                                    <TextBlock Text="Texture detail" Style="{StaticResource Label}"/>
+                                                    <ComboBox x:Name="TextureDetail" Style="{StaticResource DrawerCombo}" AutomationProperties.Name="Texture detail"/>
                                                 </StackPanel>
                                                 <StackPanel Grid.Column="2">
                                                     <TextBlock Text="VRAM / Streaming budget" Style="{StaticResource Label}"/>
                                                     <ComboBox x:Name="StreamBudget" Style="{StaticResource DrawerCombo}" AutomationProperties.Name="VRAM streaming budget"/>
                                                     <TextBlock Text="Frame gen backend" Style="{StaticResource Label}"/>
                                                     <ComboBox x:Name="FgType" Style="{StaticResource DrawerCombo}" AutomationProperties.Name="Frame generation backend"/>
+                                                    <TextBlock Text="Recording workers" Style="{StaticResource Label}"/>
+                                                    <ComboBox x:Name="RecordingWorkers" Style="{StaticResource DrawerCombo}" AutomationProperties.Name="Recording workers"/>
+                                                    <TextBlock Text="Audio reverb" Style="{StaticResource Label}"/>
+                                                    <ComboBox x:Name="Reverb" Style="{StaticResource DrawerCombo}" AutomationProperties.Name="Audio reverb"/>
                                                 </StackPanel>
                                             </Grid>
                                             <CheckBox x:Name="SkipIntro" Content="Skip intro videos"/>

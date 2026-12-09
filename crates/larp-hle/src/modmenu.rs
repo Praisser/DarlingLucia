@@ -74,6 +74,7 @@ enum ActionId {
     Gameplay(Tab, Entry),
     TogglePerfHud,
     FrameCap,
+    LodScale,
     ToggleFirstPerson,
     ToggleMnk,
     ToggleMouseCamera,
@@ -626,6 +627,14 @@ impl MenuState {
                 is_submenu: false,
                 active_on: None,
             },
+            ActionId::LodScale => RowItem {
+                id,
+                label: "Object Detail Distance".into(),
+                right: crate::settings::lod_scale_status().unwrap_or_else(|| "Unavailable".into()),
+                description: "Cycle world LOD scales. Lower values reduce the distance for detailed objects.".into(),
+                is_submenu: false,
+                active_on: None,
+            },
             ActionId::ToggleFirstPerson => {
                 let on = crate::firstperson::on();
                 RowItem {
@@ -771,7 +780,7 @@ impl MenuState {
                 .chain([Page::Favorites, Page::ActivityLog, Page::Settings])
                 .map(|page| self.build_item(ActionId::OpenPage(page))).collect(),
             Page::Aile(tab) => tab.actions().iter().map(|&entry| self.build_item(ActionId::Gameplay(tab, entry))).collect(),
-            Page::Visuals => vec![self.build_item(ActionId::TogglePerfHud), self.build_item(ActionId::FrameCap)],
+            Page::Visuals => vec![self.build_item(ActionId::TogglePerfHud), self.build_item(ActionId::FrameCap), self.build_item(ActionId::LodScale)],
             Page::Camera => vec![
                 self.build_item(ActionId::ToggleFirstPerson),
                 self.build_item(ActionId::ToggleMnk),
@@ -996,6 +1005,10 @@ impl MenuState {
                     Err(error) => self.log_activity(error),
                 }
             }
+            ActionId::LodScale => match crate::settings::cycle_lod_scale(delta) {
+                Ok(scale) => self.log_activity(format!("Object detail distance set to {scale}")),
+                Err(error) => self.log_activity(error),
+            },
             ActionId::ToggleFirstPerson => {
                 let next = !crate::firstperson::on();
                 crate::firstperson::set(next);

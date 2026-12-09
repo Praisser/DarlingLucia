@@ -25,7 +25,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -153,10 +153,15 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+static LIVE: AtomicBool = AtomicBool::new(false);
+// Zero means the title controls its own LOD scale, or the global is unavailable.
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F1 / F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
-fn test_frame_cap(opt: &Opt) -> String {
+fn live_option_text(opt: &Opt) -> String {
     opt.queued
         .map(|pick| opt.text(pick))
         .or_else(|| opt.env.as_ref().map(|(text, _)| text.clone()))
@@ -167,7 +172,7 @@ pub(crate) fn test_frame_cap_status() -> Option<String> {
     let state = state();
     let s = state.as_ref().filter(|s| s.live && s.applied)?;
     let opt = s.opts.iter().find(|opt| opt.def.key == "frame_rate")?;
-    Some(test_frame_cap(opt))
+    Some(live_option_text(opt))
 }
 
 /// Route the test overlay through the same live settings queue as F10.
@@ -197,6 +202,29 @@ pub(crate) fn test_set_frame_cap(step: i32, fixed: Option<u32>) -> Result<String
         menu::change(s, index, Some(pick));
     }
     Ok(choices[pick].text.to_owned())
+}
+
+pub(crate) fn lod_scale_status() -> Option<String> {
+    let state = state();
+    let s = state.as_ref().filter(|s| s.live && s.applied)?;
+    let opt = s.opts.iter().find(|opt| opt.def.key == "lod_scale")?;
+    Some(live_option_text(opt))
+}
+
+pub(crate) fn cycle_lod_scale(step: i32) -> Result<String, &'static str> {
+    let mut state = state();
+    let s = state.as_mut().filter(|s| s.live && s.applied).ok_or("Live settings are unavailable")?;
+    let index = s.opts.iter().position(|opt| opt.def.key == "lod_scale").ok_or("LOD scale is unavailable")?;
+    let opt = &s.opts[index];
+    if opt.env.is_some() {
+        return Err("LOD scale is set by the launcher or environment");
+    }
+    let choices = opt.def.choices;
+    let current = opt.queued.unwrap_or(opt.wanted).map(|i| i as i32).unwrap_or(-1);
+    let next = (current + if step < 0 { -1 } else { 1 } + 1).rem_euclid(choices.len() as i32 + 1) - 1;
+    let pick = usize::try_from(next).ok();
+    menu::change(s, index, pick);
+    Ok(pick.map_or("Default", |i| choices[i].text).to_owned())
 }
 
 pub(super) fn menu_open() -> bool {
@@ -279,15 +307,19 @@ fn env_override(s: &Setting, get: impl FnOnce(&str) -> Option<String>) -> Option
 
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
+    env_with(s, |name| std::env::var(name).ok())
+}
+
+fn env_with(s: &Setting, mut get: impl FnMut(&str) -> Option<String>) -> Option<(String, f64)> {
     let Some(var) = s.env else {
-        return env_override(s, |name| std::env::var(name).ok());
+        return env_override(s, get);
     };
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
             .into_iter()
-            .find_map(|name| std::env::var(name).ok())?
+            .find_map(get)?
     } else {
-        std::env::var(var).ok()?
+        get(var)?
     };
     let value = match s.target {
         Target::UpscalerScale => text
@@ -295,6 +327,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             .parse::<f64>()
             .ok()
             .filter(|v| (0.33..=1.0).contains(v)),
+        Target::Field { kind: Kind::F32, .. } => {
+            parse(s, text.trim()).flatten().map(|i| s.choices[i].value)
+        }
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -650,6 +685,7 @@ pub fn load(path: PathBuf) {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -658,6 +694,78 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+/// Whether the title's update's condition is hooked: a change made while
+/// the title runs takes effect at once, and [`asking`] (with the LOD
+/// scale's hold in it) runs every frame.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`larp_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the `lod_scale` option asks this run for, `None` for the
+/// title's own: as much of it as the hold needs (`0` = nothing asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller
+    // stored the table's RVA plus the base, before the title ran): a f32,
+    // read and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it
+    // with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// asked for is put back whenever the title has replaced it (its LOD
+/// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
+/// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
+///
+/// Called at the entry of the settings manager update's condition, which
+/// the title asks every frame in the world, so the correction lands before
+/// the next frame; from a thread's loop when that condition is not watched
+/// (no hook of it in this build).
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
     }
 }
 
@@ -861,6 +969,9 @@ pub unsafe fn applying(block: *mut u8) {
     let keep_taa = keep_game_taa();
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "lod_scale" {
+            lod_want(o.written());
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -928,10 +1039,16 @@ pub unsafe fn updating(manager: usize) {
 /// the update commits the change in the same frame. A change of the
 /// restart list needs no update (`larp_game::settings::When::Reset`).
 ///
+/// The frame's ask is also where the world LOD scale is held
+/// ([`lod_scale_once`]): before any return, so a frame that hands nothing
+/// over still corrects the scale the title's LOD start-up or its
+/// subsystem init has replaced.
+///
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1020,7 +1137,36 @@ fn thread() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SETTINGS, Target, effective_block_value, env_override};
+    use super::{SETTINGS, Target, effective_block_value, env_override, env_with};
+
+    #[test]
+    fn lod_hold_restores_the_requested_scale_after_title_resets() {
+        let requested = 0.75_f32.to_bits();
+        let mut scale = 1.0_f32.to_bits();
+        let address = std::ptr::addr_of_mut!(scale) as usize;
+        assert_eq!(super::lod_hold(requested, address), Some(1.0_f32.to_bits()));
+        assert_eq!(scale, requested);
+        assert_eq!(super::lod_hold(requested, address), None);
+        scale = 0;
+        assert_eq!(super::lod_hold(requested, address), Some(0));
+        assert_eq!(scale, requested);
+        assert_eq!(super::lod_hold(0, address), None);
+    }
+
+    #[test]
+    fn launcher_lod_override_uses_the_supported_fractions() {
+        let lod = SETTINGS.iter().find(|s| s.key == "lod_scale").unwrap();
+        for (text, value) in [("0.75", 0.75), ("0.5", 0.5)] {
+            assert_eq!(env_with(lod, |name| {
+                assert_eq!(name, "LARP_LOD_SCALE");
+                Some(text.to_owned())
+            }), Some((text.to_owned(), value)));
+        }
+        assert_eq!(env_with(lod, |_| Some("0.65".to_owned())), None);
+        let frame_rate = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        assert_eq!(env_with(frame_rate, |_| Some("123".to_owned())), Some(("123".to_owned(), 123.0)));
+        assert_eq!(env_with(frame_rate, |_| Some("123.5".to_owned())), None);
+    }
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {

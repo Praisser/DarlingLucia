@@ -11,7 +11,9 @@
 //! and complete there (`LARP_DSP_ASYNC`, on unless `0`; `LARP_DSP_THREADS`,
 //! default 2, range 1..=8; `LARP_AUDIO_OFFLOAD=0` disables both APU and DSP
 //! offload), while unsupported/disabled streams complete synchronously as
-//! silence. Async offload architecture for bounded DSP worker threads /
+//! silence (`LARP_DSP_CONVOLVE=0`), or pass their input through with the
+//! command's gain ramp and no reverb (`LARP_DSP_CONVOLVE=dry`, or
+//! `LARP_DSP_REVERB=0`). Async offload architecture for bounded DSP worker threads /
 //! `ReTerryDavis/ReVIctory` PR `#37` (`073fc17`, `GPL-3.0-or-later`); `audio_gain = 1`
 //! clipping fix (`IFFT_SCALE = 1.0 / FFT_SIZE`, `LARP_DSP_GAIN`,
 //! `LARP_DSP_CONVOLVE`) eliminates 2x (+6 dB) convolution overdrive clipping.
@@ -42,6 +44,8 @@ const STEREO_OPTIONS: u32 = 2 | 8;
 const NOT_FOR_CONVOLUTION: u32 = 4;
 
 const BLOCK_SIZE: usize = 1024;
+/// Upper bound of a dry stream's loudness gain ([`ConvolutionState::loudness`]).
+const MAX_DRY_GAIN: f32 = 8.0;
 const FFT_SIZE: usize = 2048;
 const HALF_BINS: usize = 1024;
 const FFT_LOG2: u32 = 11;
@@ -66,14 +70,44 @@ fn async_enabled_from(global: Option<&str>, module: Option<&str>) -> bool {
     global.is_none_or(|v| v.trim() != "0") && module.is_none_or(|v| v.trim() != "0")
 }
 
-/// Pure parser for `LARP_DSP_CONVOLVE` (`0`/`off`/`false`/`no` disables convolution).
-fn convolve_enabled_from(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+/// What a convolution stream's command does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Convolve {
+    /// Convolve with the stream's impulse response (the default).
+    On,
+    /// Write silence: the stream's reverb, and anything else the title
+    /// sends through it, is muted.
+    Silent,
+    /// Pass the input through with the command's gain ramp: no reverb, and
+    /// nothing the title sends through the stream is muted.
+    Dry,
+}
+
+fn is_off(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+/// Pure parser for `LARP_DSP_CONVOLVE` (`0`/`off`/`false`/`no`: silence;
+/// `dry`: passthrough) and `LARP_DSP_REVERB` (an off value: passthrough,
+/// when `LARP_DSP_CONVOLVE` is unset or blank).
+fn convolve_from(convolve: Option<&str>, reverb: Option<&str>) -> Convolve {
+    match convolve.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if v.eq_ignore_ascii_case("dry") => Convolve::Dry,
+        Some(v) if is_off(v) => Convolve::Silent,
+        Some(_) => Convolve::On,
+        None if reverb.is_some_and(is_off) => Convolve::Dry,
+        None => Convolve::On,
+    }
+}
+
+/// Dry bypass for a convolution stream, keeping the command's gain ramp
+/// across the block.
+fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+    let n = input.len().min(output.len());
+    let step = (gains[1] - gains[0]) / n.max(1) as f32;
+    for (i, (out, &inp)) in output[..n].iter_mut().zip(&input[..n]).enumerate() {
+        *out = inp * (gains[0] + step * i as f32);
+    }
 }
 
 /// Pure parser for `LARP_DSP_GAIN` (0.0..=4.0, default 1.0).
@@ -84,9 +118,14 @@ fn gain_from(value: Option<&str>) -> f32 {
         .map_or(1.0, |g| g.clamp(0.0, 4.0))
 }
 
-fn convolve_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| convolve_enabled_from(std::env::var("LARP_DSP_CONVOLVE").ok().as_deref()))
+fn convolve_mode() -> Convolve {
+    static MODE: OnceLock<Convolve> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        convolve_from(
+            std::env::var("LARP_DSP_CONVOLVE").ok().as_deref(),
+            std::env::var("LARP_DSP_REVERB").ok().as_deref(),
+        )
+    })
 }
 
 fn dsp_gain() -> f32 {
@@ -105,7 +144,7 @@ fn asynchronous() -> bool {
         tracing::info!(
             on,
             threads = threads(),
-            convolve = convolve_on(),
+            convolve = ?convolve_mode(),
             gain = dsp_gain(),
             "audio DSP: convolution workers configured (LARP_DSP_ASYNC / LARP_DSP_CONVOLVE / LARP_DSP_GAIN)"
         );
@@ -317,6 +356,38 @@ impl ConvolutionState {
         })
     }
 
+    /// The impulse response's loudness gain: how much convolving noise
+    /// scales its RMS, so a dry passthrough scaled by it is as loud on
+    /// average. Each partition's response is taken back to time (as
+    /// [`Self::process`] does, with `IFFT_SCALE`); [`Self::process`] keeps
+    /// the second half of each block's circular convolution, so tap `m`
+    /// reaches a share `min(m, FFT_SIZE - m) / BLOCK_SIZE` of the outputs and
+    /// its energy counts that much.
+    fn loudness(&self) -> f32 {
+        let mut energy = 0.0f64;
+        let mut re = Box::new([0.0f32; FFT_SIZE]);
+        let mut im = Box::new([0.0f32; FFT_SIZE]);
+        for p in 0..self.num_partitions {
+            let at = p * HALF_BINS;
+            re.fill(0.0);
+            im.fill(0.0);
+            re[..HALF_BINS].copy_from_slice(&self.ir_re[at..at + HALF_BINS]);
+            im[..HALF_BINS].copy_from_slice(&self.ir_im[at..at + HALF_BINS]);
+            for b in 1..HALF_BINS {
+                re[FFT_SIZE - b] = re[b];
+                im[FFT_SIZE - b] = -im[b];
+            }
+            fft(&mut re, &mut im, true);
+            for (m, &h) in re.iter().enumerate() {
+                let h = f64::from(h * IFFT_SCALE);
+                let share = m.min(FFT_SIZE - m) as f64 / BLOCK_SIZE as f64;
+                energy += h * h * share;
+            }
+        }
+        let gain = energy.sqrt() as f32;
+        if gain.is_finite() { gain.clamp(0.0, MAX_DRY_GAIN) } else { 1.0 }
+    }
+
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
         self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
         self.fft_re[BLOCK_SIZE..].fill(0.0);
@@ -426,6 +497,8 @@ pub struct Stream {
     status: Box<Status>,
     /// Whether this stream has an active mono convolver.
     has_convolution: bool,
+    /// Gain for the dry passthrough: the impulse response's loudness.
+    dry_gain: f32,
     /// Commands run on worker threads ([`asynchronous`]: convolved streams).
     asynchronous: bool,
     /// Commands submitted to worker threads and not yet completed.
@@ -452,6 +525,8 @@ struct Job {
     stream: *const Stream,
     /// Copied input block (`None` when disabled or non-convolved silence).
     input: Option<Vec<f32>>,
+    /// The input goes through dry ([`Convolve::Dry`]) instead of convolved.
+    dry: bool,
     gains: [f32; 2],
     output: *mut f32,
     ticket: u32,
@@ -638,6 +713,13 @@ pub extern "system" fn XDspActivate(
         *active += 1;
     }
     let convolution = ConvolutionState::from_desc(desc);
+    let dry_gain = convolution.as_ref().map_or(1.0, ConvolutionState::loudness);
+    if convolution.is_some() && convolve_mode() == Convolve::Dry {
+        static SHOWN: AtomicU32 = AtomicU32::new(0);
+        if SHOWN.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::info!(dry_gain, "audio DSP: dry stream activated at the impulse response's loudness (first 16 shown)");
+        }
+    }
     let has_convolution = convolution.is_some();
     let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
     let samples = (desc.frames * desc.channels) as usize;
@@ -658,6 +740,7 @@ pub extern "system" fn XDspActivate(
             result: AtomicI32::new(S_OK),
         }),
         has_convolution,
+        dry_gain,
         asynchronous: has_convolution && asynchronous(),
         in_flight: AtomicU32::new(0),
         active_outputs: Mutex::new(Vec::new()),
@@ -726,7 +809,8 @@ pub extern "system" fn XDspSubmitCommand(
     let next = s.status.submitted.load(Ordering::Relaxed).wrapping_add(1);
     let samples = (s.frames * s.channels) as usize;
     let byte_len = samples * std::mem::size_of::<f32>();
-    let input = if s.has_convolution && convolve_on() && !command.output.is_null() && !command.input.is_null() {
+    let mode = convolve_mode();
+    let input = if s.has_convolution && mode != Convolve::Silent && !command.output.is_null() && !command.input.is_null() {
         // Fast path: skip wait when no async job is in flight. On an overrun,
         // wait if `command.input` overlaps an active worker output buffer.
         if s.asynchronous && s.in_flight.load(Ordering::Acquire) != 0 {
@@ -770,6 +854,7 @@ pub extern "system" fn XDspSubmitCommand(
     let job = Job {
         stream: s,
         input,
+        dry: mode == Convolve::Dry,
         gains: command.gains.map(|g| g * gain_scale),
         output: command.output,
         ticket: next,
@@ -812,6 +897,7 @@ fn run_job(job: Job) {
     let Job {
         stream,
         input,
+        dry,
         gains,
         output,
         ticket,
@@ -822,7 +908,13 @@ fn run_job(job: Job) {
     let mut job_result = S_OK;
     let exec = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !output.is_null() {
-            if let Some(inp) = input.as_deref() {
+            if let Some(inp) = input.as_deref()
+                && dry
+            {
+                // SAFETY: the title's output buffer holds one block of the stream.
+                let out = unsafe { std::slice::from_raw_parts_mut(output, samples) };
+                dry_passthrough(inp, out, gains.map(|g| g * s.dry_gain));
+            } else if let Some(inp) = input.as_deref() {
                 let mut guard = s.convolution.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(conv) = guard.as_mut() {
                     // SAFETY: the title's output buffer holds one block of the stream.
@@ -1040,10 +1132,18 @@ mod tests {
         assert!(async_enabled_from(None, None));
         assert!(!async_enabled_from(Some("0"), None));
         assert!(!async_enabled_from(None, Some(" 0 ")));
-        assert!(convolve_enabled_from(None));
-        assert!(!convolve_enabled_from(Some("0")));
-        assert!(!convolve_enabled_from(Some("off")));
-        assert!(!convolve_enabled_from(Some(" FALSE ")));
+        assert_eq!(convolve_from(None, None), Convolve::On);
+        assert_eq!(convolve_from(Some("1"), None), Convolve::On);
+        assert_eq!(convolve_from(Some("0"), None), Convolve::Silent);
+        assert_eq!(convolve_from(Some("off"), None), Convolve::Silent);
+        assert_eq!(convolve_from(Some(" FALSE "), None), Convolve::Silent);
+        assert_eq!(convolve_from(Some(" Dry "), None), Convolve::Dry);
+        assert_eq!(convolve_from(None, Some("0")), Convolve::Dry);
+        assert_eq!(convolve_from(Some(""), Some("off")), Convolve::Dry);
+        assert_eq!(convolve_from(None, Some("1")), Convolve::On);
+        // The explicit convolution switch wins over the reverb switch.
+        assert_eq!(convolve_from(Some("1"), Some("0")), Convolve::On);
+        assert_eq!(convolve_from(Some("0"), Some("0")), Convolve::Silent);
         assert_eq!(gain_from(None), 1.0);
         assert_eq!(gain_from(Some("0.5")), 0.5);
         assert_eq!(gain_from(Some("9.0")), 4.0);
@@ -1115,6 +1215,97 @@ mod tests {
     }
 
     #[test]
+    fn dry_bypass_keeps_the_input_and_the_gain_ramp() {
+        let input = vec![1.0f32; BLOCK_SIZE];
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        dry_passthrough(&input, &mut output, [0.25, 0.75]);
+        assert!((output[0] - 0.25).abs() < 1e-6);
+        assert!((output[BLOCK_SIZE - 1] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
+    }
+
+    /// The half spectra of `a` at sample `delay` (one partition).
+    fn impulse_spectrum(a: f32, delay: usize) -> Vec<f32> {
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        for b in 0..HALF_BINS {
+            let w = -2.0 * std::f32::consts::PI * (b * delay) as f32 / FFT_SIZE as f32;
+            ir[2 * b] = a * w.cos();
+            ir[2 * b + 1] = a * w.sin();
+        }
+        ir
+    }
+
+    #[test]
+    fn loudness_of_an_impulse_one_block_late_is_its_amplitude() {
+        // At a lag of one block every output sees the tap: full amplitude.
+        for a in [0.5f32, 2.0, 1.0] {
+            // The description points into `ir`: keep it alive past `from_desc`.
+            let ir = impulse_spectrum(a, BLOCK_SIZE);
+            let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let conv = ConvolutionState::from_desc(&desc).expect("convolution");
+            assert!((conv.loudness() - a).abs() < 0.01 * a, "{a}: {}", conv.loudness());
+        }
+    }
+
+    #[test]
+    fn dry_at_the_loudness_matches_the_convolutions_level() {
+        // Noise through a delayed, amplified impulse and through a busy
+        // three-partition response: the convolved RMS and the dry RMS at
+        // the measured loudness agree.
+        let busy: Vec<f32> = (0..3 * FFT_SIZE).map(|i| ((i % 97) as f32 - 48.0) * 0.002).collect();
+        for ir in [impulse_spectrum(1.8, 100), busy] {
+            let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let mut conv = ConvolutionState::from_desc(&desc).expect("convolution");
+            let gain = conv.loudness();
+            let mut seed = 12345u32;
+            let (mut wet, mut dry) = (0.0f64, 0.0f64);
+            for block in 0..24 {
+                let input: Vec<f32> = (0..BLOCK_SIZE)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                    })
+                    .collect();
+                let mut out = vec![0.0f32; BLOCK_SIZE];
+                conv.process(&input, &mut out, [1.0, 1.0]);
+                let mut d = vec![0.0f32; BLOCK_SIZE];
+                dry_passthrough(&input, &mut d, [gain, gain]);
+                if block > 3 {
+                    wet += out.iter().map(|&x| f64::from(x * x)).sum::<f64>();
+                    dry += d.iter().map(|&x| f64::from(x * x)).sum::<f64>();
+                }
+            }
+            let ratio = (wet / dry).sqrt();
+            assert!((ratio - 1.0).abs() < 0.05, "convolved / dry RMS {ratio}");
+        }
+    }
+
+    #[test]
+    fn a_dry_job_on_a_convolution_stream_passes_its_input_through() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 8, 1, &mut dsp), S_OK);
+        // An impulse response that would delay and halve the input.
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        ir[2 * 4] = 0.5;
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        // SAFETY: freshly activated stream.
+        let s = unsafe { &*stream };
+        assert!(s.has_convolution);
+        let input: Vec<f32> = (0..BLOCK_SIZE).map(|i| (i % 7) as f32 - 3.0).collect();
+        let mut out = vec![9.0f32; BLOCK_SIZE];
+        run_job(Job { stream: s, input: Some(input.clone()), dry: true, gains: [0.5, 0.5], output: out.as_mut_ptr(), ticket: 1 });
+        // At the command's gain times the impulse response's loudness.
+        let g = 0.5 * s.dry_gain;
+        assert!(out.iter().zip(&input).all(|(&o, &i)| (o - g * i).abs() < 1e-5));
+        // SAFETY: live status block until deactivation.
+        assert_eq!(unsafe { (*status).completed.load(Ordering::Acquire) }, 1);
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
     fn worker_pool_clean_shutdown_drains_and_rejects_after_close() {
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
@@ -1144,6 +1335,7 @@ mod tests {
         let job = Job {
             stream: s,
             input: Some(vec![1.0f32; BLOCK_SIZE]),
+            dry: false,
             gains: [1.0, 1.0],
             output: out.as_mut_ptr(),
             ticket: 1,
@@ -1159,6 +1351,7 @@ mod tests {
         let fallback_job = Job {
             stream: s,
             input: Some(vec![1.0f32; BLOCK_SIZE]),
+            dry: false,
             gains: [1.0, 1.0],
             output: out.as_mut_ptr(),
             ticket: 2,

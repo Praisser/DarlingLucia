@@ -32,6 +32,10 @@ namespace DarlingLuciaTest
         public string FrameGeneration = "off";
         public string FgType = "auto";
         public string StreamBudget = "0";
+        public string LodScale = "default";
+        public string TextureDetail = "default";
+        public string RecordingWorkers = "default";
+        public string Reverb = "default";
         public string Controls = "auto";
         public string Cap = "30";
         public bool RayTracing;
@@ -166,7 +170,9 @@ namespace DarlingLuciaTest
             SetDotColor(ReadDotColor(settings.DotColor));
             SetWindowIcon();
             window.SourceInitialized += delegate { StyleTitleBar(new WindowInteropHelper(window).Handle); };
-            AddOptions("Resolution", "720p", "720p", "1080p", "1080p", "1440p", "1440p", "4K", "4k");
+            AddOptions("Resolution", "720p · 1280 × 720", "720p", "936p · 1664 × 936", "936p",
+                "1080p · 1920 × 1080", "1080p", "1440p · 2560 × 1440", "1440p",
+                "Ultrawide · 3440 × 1440", "3440x1440", "4K · 3840 × 2160", "4k");
             AddOptions("Upscaler", "DLSS Quality", "quality", "DLSS Balanced", "balanced",
                 "DLSS Performance", "performance", "DLSS Ultra Performance", "ultra-performance",
                 "DLSS Ultra Quality", "ultra-quality", "DLAA", "dlaa",
@@ -177,12 +183,16 @@ namespace DarlingLuciaTest
             AddOptions("FrameCap", "Game default", "0", "30 FPS", "30", "40 FPS", "40", "60 FPS", "60");
             AddOptions("ControlsMode", "Auto (default)", "auto", "Mouse & Keyboard", "mnk", "Controller only", "gamepad");
             AddOptions("ConsoleProfile", "Xbox Series S", "series-s", "Xbox Series X", "series-x");
-            AddOptions("StreamBudget", "Auto (default)", "0", "2048 MB", "2048", "3072 MB", "3072",
+            AddOptions("StreamBudget", "Auto (default)", "0", "2048 MiB", "2048", "2500 MiB", "2500", "3072 MiB", "3072",
                 "4096 MB", "4096", "6144 MB", "6144", "8192 MB", "8192");
+            AddOptions("LodScale", "Game default", "default", "75%", "0.75", "50%", "0.5", "25%", "0.25");
+            AddOptions("TextureDetail", "Game default", "default", "Full", "full", "One level down", "1 level down", "Two levels down", "2 levels down");
+            AddOptions("RecordingWorkers", "Runtime default", "default", "5", "5", "6", "6", "7", "7", "8", "8");
+            AddOptions("Reverb", "On (default)", "default", "Off, dry sound (saves CPU)", "dry");
             AddOptions("FrameGeneration", "Off", "off", "Auto 2×", "2x", "Auto 3×", "3x", "Auto 4×", "4x");
-            AddOptions("FgType", "Auto", "auto", "NVIDIA DLSS", "dlss", "AMD FSR", "fsr", "Intel XeSS", "xess");
+            AddOptions("FgType", "Auto", "auto", "NVIDIA DLSS", "dlss", "AMD FSR", "fsr", "Motion-vector FG", "mvfg");
             AddOptions("QuickProfile", "Recommended", "recommended", "Performance", "performance",
-                "720p DLAA", "dlaa", "Custom settings", "custom");
+                "720p DLAA", "dlaa", "Low spec", "lowspec", "Custom settings", "custom");
 
             Button("MinimizeWindow").Click += delegate { SystemCommands.MinimizeWindow(window); };
             Button("MaximizeWindow").Click += delegate
@@ -201,7 +211,7 @@ namespace DarlingLuciaTest
             window.PreviewKeyDown += delegate(object sender, System.Windows.Input.KeyEventArgs e)
             {
                 if (e.Key != System.Windows.Input.Key.Escape || visiblePage == "Play") return;
-                if (new[] { "Resolution", "Upscaler", "DlssPreset", "DisplayMode", "FrameCap", "ControlsMode", "ConsoleProfile", "StreamBudget", "FrameGeneration", "FgType" }
+                if (new[] { "Resolution", "Upscaler", "DlssPreset", "DisplayMode", "FrameCap", "ControlsMode", "ConsoleProfile", "StreamBudget", "LodScale", "TextureDetail", "RecordingWorkers", "Reverb", "FrameGeneration", "FgType" }
                     .Any(name => Find<ComboBox>(name).IsDropDownOpen)) return;
                 e.Handled = true;
                 DismissDrawer();
@@ -236,7 +246,7 @@ namespace DarlingLuciaTest
             Button("SetupFsr").Click += delegate { RunTool("Setup FSR", "get-fsr"); };
             Button("ApplyNvProfile").Click += delegate { RunTool("Apply NVIDIA profile", "nv-profile", "--mb", "1024"); };
             Button("ZipLogs").Click += delegate { RunTool("Zip logs", "zip-logs"); };
-            foreach (string name in new[] { "Resolution", "Upscaler", "DlssPreset", "DisplayMode", "FrameCap", "ControlsMode", "ConsoleProfile", "StreamBudget", "FrameGeneration", "FgType" })
+            foreach (string name in new[] { "Resolution", "Upscaler", "DlssPreset", "DisplayMode", "FrameCap", "ControlsMode", "ConsoleProfile", "StreamBudget", "LodScale", "TextureDetail", "RecordingWorkers", "Reverb", "FrameGeneration", "FgType" })
                 Find<ComboBox>(name).SelectionChanged += delegate { UpdateProfile(); };
             foreach (string name in new[] { "RayTracing", "SkipIntro", "DynRes", "HdrOutput", "ModMenu" })
             {
@@ -440,6 +450,10 @@ namespace DarlingLuciaTest
             SetValue("ControlsMode", String.IsNullOrWhiteSpace(profile.Controls) ? "auto" : profile.Controls);
             SetValue("ConsoleProfile", profile.Console);
             SetValue("StreamBudget", String.IsNullOrWhiteSpace(profile.StreamBudget) ? "0" : profile.StreamBudget);
+            SetValue("LodScale", String.IsNullOrWhiteSpace(profile.LodScale) ? "default" : profile.LodScale);
+            SetValue("TextureDetail", String.IsNullOrWhiteSpace(profile.TextureDetail) ? "default" : profile.TextureDetail);
+            SetValue("RecordingWorkers", String.IsNullOrWhiteSpace(profile.RecordingWorkers) ? "default" : profile.RecordingWorkers);
+            SetValue("Reverb", String.IsNullOrWhiteSpace(profile.Reverb) ? "default" : profile.Reverb);
             SetValue("FrameGeneration", profile.FrameGeneration);
             SetValue("FgType", String.IsNullOrWhiteSpace(profile.FgType) ? "auto" : profile.FgType);
             Find<CheckBox>("RayTracing").IsChecked = profile.RayTracing;
@@ -457,7 +471,8 @@ namespace DarlingLuciaTest
             {
                 Resolution = Value("Resolution"), Upscaler = Value("Upscaler"), DlssPreset = Value("DlssPreset"), Display = Value("DisplayMode"),
                 Console = Value("ConsoleProfile"), FrameGeneration = Value("FrameGeneration"), FgType = Value("FgType"),
-                StreamBudget = Value("StreamBudget"), Controls = Value("ControlsMode"), Cap = Value("FrameCap"),
+                StreamBudget = Value("StreamBudget"), LodScale = Value("LodScale"), Controls = Value("ControlsMode"), Cap = Value("FrameCap"),
+                TextureDetail = Value("TextureDetail"), RecordingWorkers = Value("RecordingWorkers"), Reverb = Value("Reverb"),
                 RayTracing = Find<CheckBox>("RayTracing").IsChecked == true,
                 SkipIntro = Find<CheckBox>("SkipIntro").IsChecked == true,
                 DynRes = Find<CheckBox>("DynRes").IsChecked == true,
@@ -470,10 +485,18 @@ namespace DarlingLuciaTest
 
         private void ApplyPreset(string preset)
         {
-            settings.Current.Resolution = preset == "recommended" ? "1080p" : "720p";
-            settings.Current.Upscaler = preset == "dlaa" ? "dlaa" : "quality";
-            settings.Current.RayTracing = false;
-            settings.Current.FrameGeneration = "off";
+            Profile p = settings.Current;
+            p.Resolution = preset == "recommended" ? "1080p" : "720p";
+            p.Upscaler = preset == "dlaa" ? "dlaa" : preset == "lowspec" ? "performance" : "quality";
+            p.RayTracing = false;
+            p.FrameGeneration = "off";
+            bool low = preset == "lowspec";
+            p.DlssPreset = "K";
+            p.LodScale = low ? "0.5" : "default";
+            p.TextureDetail = low ? "1 level down" : "default";
+            p.RecordingWorkers = low ? "6" : "default";
+            p.Reverb = low ? "dry" : "default";
+            if (low) p.StreamBudget = "2048";
             SyncProfile();
             SaveFromUi();
             Refresh();
@@ -482,6 +505,14 @@ namespace DarlingLuciaTest
         private static string CurrentPreset(Profile profile)
         {
             if (profile.RayTracing || profile.FrameGeneration != "off") return "custom";
+            if (profile.Upscaler == "performance" && profile.Resolution == "720p" && profile.LodScale == "0.5"
+                && profile.TextureDetail == "1 level down" && profile.RecordingWorkers == "6" && profile.Reverb == "dry"
+                && profile.StreamBudget == "2048" && profile.DlssPreset == "K") return "lowspec";
+            bool defaultTuning = (String.IsNullOrWhiteSpace(profile.LodScale) || profile.LodScale == "default")
+                && (String.IsNullOrWhiteSpace(profile.TextureDetail) || profile.TextureDetail == "default")
+                && (String.IsNullOrWhiteSpace(profile.RecordingWorkers) || profile.RecordingWorkers == "default")
+                && (String.IsNullOrWhiteSpace(profile.Reverb) || profile.Reverb == "default");
+            if (!defaultTuning) return "custom";
             if (profile.Upscaler == "quality" && profile.Resolution == "1080p") return "recommended";
             if (profile.Upscaler == "quality" && profile.Resolution == "720p") return "performance";
             if (profile.Upscaler == "dlaa" && profile.Resolution == "720p") return "dlaa";
@@ -560,8 +591,16 @@ namespace DarlingLuciaTest
         {
             if (p.Upscaler == "off")
                 return "Uses the title’s Xbox upscaler. This path has produced a black screen on this installation.";
-            int width = p.Resolution == "720p" ? 1280 : p.Resolution == "1440p" ? 2560 : p.Resolution == "4k" ? 3840 : 1920;
-            int height = width * 9 / 16;
+            int width, height;
+            switch (p.Resolution)
+            {
+                case "720p": width = 1280; height = 720; break;
+                case "936p": width = 1664; height = 936; break;
+                case "1440p": width = 2560; height = 1440; break;
+                case "3440x1440": width = 3440; height = 1440; break;
+                case "4k": width = 3840; height = 2160; break;
+                default: width = 1920; height = 1080; break;
+            }
             double scale = RenderScale(p.Upscaler);
             return String.Format(CultureInfo.InvariantCulture,
                 "Render {0} × {1}\nOutput {2} × {3}", (int)Math.Round(width * scale), (int)Math.Round(height * scale), width, height);
@@ -656,7 +695,14 @@ namespace DarlingLuciaTest
             if (p.Cap != "0") args.AddRange(new[] { "--fps", p.Cap });
             if (!String.IsNullOrWhiteSpace(p.StreamBudget) && p.StreamBudget != "0")
                 args.AddRange(new[] { "--stream-budget", p.StreamBudget });
-            if (p.Display != "windowed") args.AddRange(new[] { "--set", "LARP_DISPLAY_MODE=" + p.Display });
+            if (!String.IsNullOrWhiteSpace(p.LodScale) && p.LodScale != "default")
+                args.AddRange(new[] { "--set", "LARP_LOD_SCALE=" + p.LodScale });
+            if (!String.IsNullOrWhiteSpace(p.TextureDetail) && p.TextureDetail != "default")
+                args.AddRange(new[] { "--set", "LARP_TEXTURE_DETAIL=" + p.TextureDetail });
+            if (!String.IsNullOrWhiteSpace(p.RecordingWorkers) && p.RecordingWorkers != "default")
+                args.AddRange(new[] { "--set", "LARP_SUBRENDER_WORKERS=" + p.RecordingWorkers });
+            if (p.Reverb == "dry") args.AddRange(new[] { "--set", "LARP_DSP_CONVOLVE=dry" });
+            if (!String.IsNullOrWhiteSpace(p.Display)) args.AddRange(new[] { "--set", "LARP_DISPLAY_MODE=" + p.Display });
             if (!String.IsNullOrWhiteSpace(p.Controls) && p.Controls != "auto")
                 args.AddRange(new[] { "--set", "LARP_CONTROLS=" + p.Controls });
             if (!p.RayTracing) args.AddRange(new[] { "--set", "LARP_HW_RT=0" });
@@ -1009,6 +1055,21 @@ namespace DarlingLuciaTest
                 throw new InvalidOperationException("Test profile arguments or isolation do not match the launcher settings.");
             if (Quote(@"G:\test path\game.exe") != "\"G:\\test path\\game.exe\"")
                 throw new InvalidOperationException("Executable paths with spaces must be quoted.");
+            Profile tuning = new Profile { Resolution = "3440x1440", StreamBudget = "2048", LodScale = "0.5",
+                TextureDetail = "1 level down", RecordingWorkers = "6", Reverb = "dry", FrameGeneration = "2x", FgType = "mvfg" };
+            ProcessStartInfo tuned = StartInfo(tuning);
+            if (!tuned.Arguments.Contains("--res 3440x1440") || !tuned.Arguments.Contains("--stream-budget 2048") ||
+                !tuned.Arguments.Contains("LARP_LOD_SCALE=0.5") || !tuned.Arguments.Contains("\"LARP_TEXTURE_DETAIL=1 level down\"") ||
+                !tuned.Arguments.Contains("LARP_SUBRENDER_WORKERS=6") || !tuned.Arguments.Contains("LARP_DSP_CONVOLVE=dry") ||
+                !tuned.Arguments.Contains("--fg-type mvfg") || !RenderEstimate(tuning).Contains("3440 × 1440"))
+                throw new InvalidOperationException("The tuning controls did not produce the expected runtime settings.");
+            settings.Current = tuning;
+            SyncProfile();
+            UpdateProfile();
+            Profile savedTuning = Load().Current;
+            if (savedTuning.TextureDetail != "1 level down" || savedTuning.RecordingWorkers != "6" ||
+                savedTuning.Reverb != "dry" || savedTuning.Resolution != "3440x1440")
+                throw new InvalidOperationException("Tuning choices did not persist.");
             foreach (string page in new[] { "Graphics", "Setup", "Sessions", "Play" }) ShowPage(page);
             if (fixture != null)
             {
@@ -1069,9 +1130,18 @@ namespace DarlingLuciaTest
             RenderPreview("DarlingLucia-Test-maximized.png", 1920, 1008);
             if (Find<Grid>("PlayLayout").ActualHeight < 780 || Find<Grid>("PlayLayout").ActualWidth < 1200)
                 throw new InvalidOperationException("The Play layout did not expand at desktop size.");
+            SetValue("QuickProfile", "lowspec");
+            string lowArgs = StartInfo(settings.Current).Arguments;
+            if (Value("QuickProfile") != "lowspec" || Value("Reverb") != "dry" || Value("LodScale") != "0.5"
+                || !lowArgs.Contains("LARP_DSP_CONVOLVE=dry") || !lowArgs.Contains("LARP_LOD_SCALE=0.5")
+                || !lowArgs.Contains("\"LARP_TEXTURE_DETAIL=1 level down\"") || !lowArgs.Contains("LARP_SUBRENDER_WORKERS=6")
+                || !lowArgs.Contains("--dlss performance ") || !lowArgs.Contains("--stream-budget 2048"))
+                throw new InvalidOperationException("The low spec preset did not set its launch settings: " + lowArgs);
             SetValue("QuickProfile", "performance");
             if (settings.Current.Resolution != "720p" || settings.Current.Upscaler != "quality")
                 throw new InvalidOperationException("The Play screen preset did not update the launch profile.");
+            if (settings.Current.Reverb != "default" || settings.Current.LodScale != "default" || StartInfo(settings.Current).Arguments.Contains("LARP_DSP_CONVOLVE"))
+                throw new InvalidOperationException("Leaving the low spec preset kept its settings.");
             ShowPage("Graphics");
             SetValue("Resolution", "1440p");
             if (settings.Current.Resolution != "1440p" || Value("QuickProfile") != "custom")
@@ -1080,7 +1150,7 @@ namespace DarlingLuciaTest
                 System.Windows.Shell.WindowChrome.GetWindowChrome(window) == null)
                 throw new InvalidOperationException("The window controls are not attached to the window chrome.");
             File.WriteAllText(Path.Combine(Path.GetTempPath(), "DarlingLucia-Test-self-test.txt"),
-                "Embedded Poppins, moving dots, saved dot color, view switching, quick presets, and mod menu routing passed." +
+                "Embedded Poppins, moving dots, saved dot color, view switching, quick presets (low spec included), tuning settings, and mod menu routing passed." +
                 (fixture == null ? "" : " Simulated startup, FPS and log capture, and recovery profile persistence passed."));
         }
 

@@ -151,7 +151,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_APU_THREADS` | `1..16` | `4` | Worker thread count for asynchronous APU decoding (`VICTORY_APU_THREADS` maps here). |
 | `LARP_DSP_ASYNC` | `0`, `1` | `1` | Offloads mono 1024-sample DSP convolutions to bounded worker threads (`VICTORY_DSP_ASYNC` maps here). |
 | `LARP_DSP_THREADS` | `1..8` | `2` | Worker thread count for asynchronous DSP convolution (`VICTORY_DSP_THREADS` maps here). |
-| `LARP_DSP_CONVOLVE` | `0`/`off`/`false`/`no` to silence, `1` | `1` | Enables or mutes mono audio DSP convolutions (`VICTORY_DSP_CONVOLVE` maps here). |
+| `LARP_DSP_CONVOLVE` | `1`, `dry`, `0`/`off`/`false`/`no` | `1` | Mono audio DSP convolution streams: `1` convolves (reverb), `dry` passes the input through at the impulse response's loudness with the command's gain ramp and no reverb (saves CPU without muting the stream), `0` writes silence (`VICTORY_DSP_CONVOLVE` maps here). |
+| `LARP_DSP_REVERB` | `0`/`off`/`false`/`no`, `1` | `1` | An off value selects `LARP_DSP_CONVOLVE=dry` when `LARP_DSP_CONVOLVE` is unset. |
 | `LARP_DSP_GAIN` | `0.0..4.0` | `1.0` | Linear gain multiplier applied to computed mono DSP convolutions on top of the `1 / FFT_SIZE` IFFT scale (`VICTORY_DSP_GAIN` maps here). |
 | `LARP_AUDIO_PRIORITY` | `0`, `1` | `1` | Raises the XMA decoder thread into Windows' `"Pro Audio"` MMCSS class (`0` keeps normal priority). |
 | `LARP_AUDIO_BUFFER_MS` | `0..500` | `60` | Lead PCM buffer (ms) kept decoded ahead of each XMA ring; `advance_read` refills freed blocks via non-blocking `try_lock`. |
