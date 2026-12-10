@@ -1731,6 +1731,12 @@ struct Picks {
     spans_cache: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     spans_bytes: u64,
     spans_dirty: bool,
+    /// Untouched slots from before a reset passed over because the memory
+    /// they watched now overlaps a buffer the card owns (`taken`) with no
+    /// registered buffer covering it. Kept apart from `slots` so the pass
+    /// over them lasts through whole (`all`) passes, until the title writes
+    /// the slot again.
+    stale_taken_skipped: std::collections::HashSet<u32>,
     scratch_slots: Vec<u32>,
     /// The slots whose view reads a copy.
     views: u32,
@@ -1753,6 +1759,7 @@ impl Default for Picks {
             spans_cache: Vec::new(),
             spans_bytes: 0,
             spans_dirty: true,
+            stale_taken_skipped: Default::default(),
             scratch_slots: Vec::new(),
             views: 0,
         }
@@ -1778,6 +1785,92 @@ impl Span {
     }
 }
 
+/// Whether a heap-pass slot the title did not write since the last pass is
+/// passed over: the memory it watched (`[watch.0, watch.1)`) now overlaps a
+/// buffer the card owns (`taken`; a buffer sized anew after the renderer
+/// resets, say) and no registered buffer covers it. Mirroring such a slot
+/// made and refreshed stale 4 MiB loose windows over the card's memory; a
+/// slot the title writes again (`was_written`) is mirrored as before.
+fn should_skip_stale_taken_slot(
+    was_written: bool,
+    watch: (u64, u64),
+    touches_taken: impl FnOnce() -> bool,
+    has_registered: impl FnOnce() -> bool,
+) -> bool {
+    if was_written || watch.1 <= watch.0 {
+        return false;
+    }
+    touches_taken() && !has_registered()
+}
+
+/// [`should_skip_stale_taken_slot`], kept in `skipped`: a slot passed over
+/// stays passed over through later whole passes (when `Picks::update` has
+/// dropped it from `slots` and there is no watch to look at) until the title
+/// writes `index` again.
+fn resolve_stale_taken_skip(
+    skipped: &mut std::collections::HashSet<u32>,
+    index: u32,
+    was_written: bool,
+    prev_watch: Option<(u64, u64)>,
+    touches_taken: impl FnOnce(u64, u64) -> bool,
+    has_registered: impl FnOnce(u64, u64) -> bool,
+) -> bool {
+    if was_written {
+        skipped.remove(&index);
+        return false;
+    }
+    if skipped.contains(&index) {
+        return true;
+    }
+    let Some(watch) = prev_watch else {
+        return false;
+    };
+    if should_skip_stale_taken_slot(false, watch, || touches_taken(watch.0, watch.1), || has_registered(watch.0, watch.1)) {
+        skipped.insert(index);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod stale_taken_slot_tests {
+    use super::{resolve_stale_taken_skip, should_skip_stale_taken_slot};
+    use std::collections::HashSet;
+
+    #[test]
+    fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
+        assert!(should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || false));
+    }
+
+    #[test]
+    fn keeps_written_slot_without_looking() {
+        let skip = should_skip_stale_taken_slot(true, (0x1000, 0x2000), || unreachable!(), || unreachable!());
+        assert!(!skip);
+    }
+
+    #[test]
+    fn keeps_slot_a_registered_buffer_covers() {
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || true));
+    }
+
+    #[test]
+    fn keeps_slot_away_from_taken_without_asking_buffers() {
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || false, || unreachable!()));
+    }
+
+    #[test]
+    fn skip_lasts_through_whole_passes_until_written() {
+        let mut skipped = HashSet::new();
+        let slot = 42u32;
+        assert!(resolve_stale_taken_skip(&mut skipped, slot, false, Some((0x1000, 0x2000)), |_, _| true, |_, _| false));
+        assert!(skipped.contains(&slot));
+        assert!(resolve_stale_taken_skip(&mut skipped, slot, false, None, |_, _| unreachable!(), |_, _| unreachable!()));
+        assert!(!resolve_stale_taken_skip(&mut skipped, slot, true, None, |_, _| unreachable!(), |_, _| unreachable!()));
+        assert!(!skipped.contains(&slot));
+    }
+}
+
 impl Picks {
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
@@ -1800,6 +1893,7 @@ impl Picks {
                 }
                 self.views -= 1;
                 self.spans_dirty = true;
+                self.spans_cache.clear();
             }
         }
         if let Some(at) = self.by_watch.get_mut(&was.watch) {
@@ -1825,6 +1919,7 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
             self.spans_dirty = true;
+            self.spans_cache.clear();
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
         self.slots.insert(slot, picked);
@@ -2622,10 +2717,35 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        // The same views as the last set, every one of them live then: the
+        // list already has them bound, so no new views and no rebind.
+        let next_depth = crate::descriptor::dsv_record(depth);
+        let mut same = self.targets_set
+            && next_depth == self.depth_view
+            && self.targets.len() == self.target_views.len()
+            && (self.depth_view.is_none() || self.depth != 0);
+        if same {
+            let mut idx = 0usize;
+            for &h in handles {
+                match crate::descriptor::rtv_record(h) {
+                    Some(record) if self.target_views.get(idx) == Some(&record) => idx += 1,
+                    _ => {
+                        same = false;
+                        break;
+                    }
+                }
+            }
+            if idx != self.target_views.len() {
+                same = false;
+            }
+        }
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        if same {
+            return;
+        }
         self.target_views.clear();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
@@ -2636,7 +2756,7 @@ impl State {
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
+        self.depth_view = next_depth;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -3762,6 +3882,9 @@ impl State {
         let mut slots = std::mem::take(&mut picks.scratch_slots);
         slots.clear();
         slots.extend(host.buffer_changes());
+        let mut written_slots = slots.clone();
+        written_slots.sort_unstable();
+        written_slots.dedup();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -3838,7 +3961,21 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            let was_written = written_slots.binary_search(&index).is_ok();
+            let prev_watch = picks.slots.get(&index).map(|p| p.watch);
+            let skip_stale_taken = resolve_stale_taken_skip(
+                &mut picks.stale_taken_skipped,
+                index,
+                was_written,
+                prev_watch,
+                |from, to| crate::regions::touches_taken(from as usize, to.saturating_sub(from) as usize),
+                |from, to| crate::shadow::has_registered(from, to.saturating_sub(from)),
+            );
+            let view = if skip_stale_taken {
+                None
+            } else {
+                handle.and_then(|handle| host.mirror(index, handle, true))
+            };
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -3872,7 +4009,7 @@ impl State {
                 _ => None,
             };
             #[cfg(feature = "diagnostics")]
-            if let Some((written, seq_then, ended_then)) = swept {
+            if !skip_stale_taken && let Some((written, seq_then, ended_then)) = swept {
                 let before = picks.slots.get(&index);
                 if let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
                     && !written

@@ -225,12 +225,16 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
 /// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
 /// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
-/// remain unused in this pool (Issues #7 & #14).
+/// remain unused in this pool (Issues #7 & #14). At a 3840x2160 output the
+/// legacy UI plane is off, so only the output's two targets are carved: the
+/// stock Series S size (a 1080p set and the UI plane's 4K set) or two extra
+/// 4K surfaces left 64 MiB unused there and Series S at 4K asserted.
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
     let surface_64k = |sw: u32, sh: u32| -> u64 {
         u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
     };
-    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    let ui_plane = if (w, h) == (3840, 2160) { 0 } else { surface_64k(3840, 2160) * 2 };
+    let total = ui_plane + surface_64k(w, h) * 2;
     total.next_multiple_of(2 << 20) as u32
 }
 
@@ -378,7 +382,7 @@ mod ui_pool_tests {
     fn ui_pool_matches_known_console_and_1440p_sizes() {
         assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
         assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (4K S)
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0400_0000); // 64 MiB (4K: no UI plane, as stock Series X)
         assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
         assert_eq!(ui_pool_bytes_for(1920, 1200), 0x0540_0000); // 84 MiB (16:10)

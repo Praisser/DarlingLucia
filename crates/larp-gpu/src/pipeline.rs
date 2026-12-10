@@ -109,20 +109,26 @@ impl ContainerSlot {
 /// shaders have no cache folder to read them back from).
 static RELEASE_CONTAINERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(!cfg!(test));
 
-/// Whether translated DXIL blobs are shed once warmup finishes (default on;
-/// `LARP_SHED_DXIL=0` disables).
+/// Whether translated DXIL blobs are shed once warmup finishes: only when
+/// `LARP_SHED_DXIL` asks for it (`1`/`on`/`true`/`yes`). Off by default: with
+/// the shed on, water flickers in play (seen on a 16 GB laptop; the same scene
+/// is clean with it off), so the ~365-800 MB it frees are not worth it.
 fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
-    !val.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+    matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
 }
 
 fn shed_dxil_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref()))
+    *ON.get_or_init(|| {
+        let on = shed_dxil_enabled_from(std::env::var("LARP_SHED_DXIL").ok().as_deref());
+        if on {
+            tracing::info!("translated DXIL shed after warmup (LARP_SHED_DXIL)");
+        }
+        on
+    })
 }
 
 static WARMUP_SHED_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1531,13 +1537,17 @@ fn a_translation_panic_is_cached_as_a_failed_shader_once() {
 
 #[cfg(test)]
 #[test]
-fn shed_dxil_flag_parser_defaults_on_and_accepts_off_values() {
-    assert!(shed_dxil_enabled_from(None));
-    assert!(shed_dxil_enabled_from(Some("1")));
-    assert!(shed_dxil_enabled_from(Some("true")));
+fn shed_dxil_flag_parser_is_opt_in() {
+    // Default: off, whatever is not an explicit yes.
+    assert!(!shed_dxil_enabled_from(None));
+    assert!(!shed_dxil_enabled_from(Some("")));
     assert!(!shed_dxil_enabled_from(Some("0")));
     assert!(!shed_dxil_enabled_from(Some("off")));
     assert!(!shed_dxil_enabled_from(Some(" FALSE ")));
+    // Explicit yes turns it on.
+    assert!(shed_dxil_enabled_from(Some("1")));
+    assert!(shed_dxil_enabled_from(Some("true")));
+    assert!(shed_dxil_enabled_from(Some(" On ")));
 }
 
 #[cfg(test)]

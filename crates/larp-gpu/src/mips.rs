@@ -947,6 +947,17 @@ fn issued_in(m: &mut Mips, handle: u64) {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    // A change with nothing to read (a drop that only copies kept levels on
+    // the card) has its host texture made by the ahead maker now, so the
+    // submit thread's copy does not wait on the texture's making.
+    let ahead = with_mips(|m| {
+        let r = record_in(&mut m.slots, handle).ok()?;
+        let c = r.changes.iter().rev().find(|c| !c.issued)?;
+        (c.open == 0 && !c.found).then(|| c.hosted.clone()).flatten()
+    });
+    if let Some(hosted) = ahead {
+        made_ahead(&hosted);
+    }
     with_mips(|m| issued_in(m, handle));
 }
 
