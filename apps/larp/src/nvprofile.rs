@@ -96,7 +96,7 @@ pub fn own_name() -> String {
 
 pub fn exe_names(own: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let candidates = ["DarlingLucia.exe", "larp.exe"]
+    let candidates = ["DarlingLucia.exe", "victory.exe", "larp.exe"]
         .into_iter()
         .chain(own)
         .chain(extra.iter().map(String::as_str));
@@ -511,7 +511,7 @@ mod tests {
     #[test]
     fn exe_names_cover_defaults_without_duplicates() {
         let names = super::exe_names(Some("C:\\bin\\DarlingLucia.exe"), &["larp.exe".to_owned(), "custom".to_owned()]);
-        assert_eq!(names, vec!["DarlingLucia.exe", "larp.exe", "custom.exe"]);
+        assert_eq!(names, vec!["DarlingLucia.exe", "victory.exe", "larp.exe", "custom.exe"]);
     }
 
     #[test]
@@ -519,7 +519,7 @@ mod tests {
         let own = r"C:\Games\larp.exe";
         let extra = [r"D:\Games\larp.exe".to_owned(), "larp.exe".to_owned()];
         assert_eq!(status_names(own, &extra).unwrap(), [own, r"D:\Games\larp.exe", "larp.exe"]);
-        assert_eq!(exe_names(Some(own), &extra), ["DarlingLucia.exe", "larp.exe"]); // --mb still registers basenames
+        assert_eq!(exe_names(Some(own), &extra), ["DarlingLucia.exe", "victory.exe", "larp.exe"]); // --mb still registers basenames
     }
 
     #[test]

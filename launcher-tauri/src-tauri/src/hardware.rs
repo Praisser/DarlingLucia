@@ -145,7 +145,7 @@ pub fn probe_nv_shader_heap(runtime_exe: &Path) -> (Option<u32>, bool) {
         return (None, false);
     }
     let mut cmd = Command::new(runtime_exe);
-    cmd.arg("nv-profile");
+    cmd.args(["nv-profile", "victory.exe"]);
     if let Some(dir) = runtime_exe.parent() {
         cmd.current_dir(dir);
     }

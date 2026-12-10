@@ -314,6 +314,29 @@ fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
     });
 }
 
+/// Creates/refreshes a zero-cost hardlink `victory.exe` beside `DarlingLucia.exe`
+/// (falling back to copy if needed) so PresentMon, CapFrameX, OCAT, and PortWatch
+/// all see the live game process as `victory.exe`.
+fn resolve_launch_exe(rt: &Path) -> std::path::PathBuf {
+    let Some(dir) = rt.parent() else {
+        return rt.to_path_buf();
+    };
+    let alias = dir.join("victory.exe");
+    if rt
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("victory.exe"))
+    {
+        return rt.to_path_buf();
+    }
+    let _ = fs::remove_file(&alias);
+    if fs::hard_link(rt, &alias).is_ok() || fs::copy(rt, &alias).is_ok() {
+        alias
+    } else {
+        rt.to_path_buf()
+    }
+}
+
 #[tauri::command]
 pub fn launch_game(
     app: AppHandle,
@@ -350,7 +373,8 @@ pub fn launch_game(
         .map_err(|e| e.to_string())?;
     let log_file = Arc::new(Mutex::new(file));
 
-    let mut cmd = Command::new(rt);
+    let launch_exe = resolve_launch_exe(rt);
+    let mut cmd = Command::new(&launch_exe);
     cmd.arg("play").arg(&game_exe);
     if let Some(dir) = rt.parent() {
         cmd.current_dir(dir);

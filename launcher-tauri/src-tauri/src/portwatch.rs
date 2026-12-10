@@ -224,7 +224,7 @@ fn start_presentmon_capture_sync(duration_secs: u32) -> Result<String, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let out_csv = captures_dir_path().join(format!("portwatch-DarlingLucia-{dur}s-{stamp}.csv"));
+    let out_csv = captures_dir_path().join(format!("portwatch-victory-{dur}s-{stamp}.csv"));
 
     #[cfg(windows)]
     {
@@ -237,7 +237,7 @@ fn start_presentmon_capture_sync(duration_secs: u32) -> Result<String, String> {
 
         // PresentMon uses Windows ETW which requires elevation on standard accounts.
         let params_str = format!(
-            "--process_name DarlingLucia.exe --output_file \"{}\" --timed {} --terminate_after_timed --stop_existing_session --no_console_stats",
+            "--process_name victory.exe --output_file \"{}\" --timed {} --terminate_after_timed --stop_existing_session --no_console_stats",
             out_csv.display(),
             dur
         );
