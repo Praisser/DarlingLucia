@@ -181,7 +181,7 @@ interface AppPaths {
   backupsDir: string;
 }
 
-const LAUNCHER_VERSION = '2.2.4';
+const LAUNCHER_VERSION = '2.2.5';
 
 function isNewerSemver(tag: string, current: string): boolean {
   const parse = (s: string) =>
@@ -1655,6 +1655,29 @@ export default function App() {
                     Open
                   </button>
                 </div>
+                <p className="text-[11px] text-zinc-500">
+                  Isolated to DarlingLucia and shared across all launcher builds. To bring over saves from another build, copy them from <span className="font-mono text-zinc-400">%LOCALAPPDATA%\larp\data</span> here.
+                </p>
+              </div>
+
+              <div className="space-y-1">
+                <span className="text-zinc-400">Shader Cache Folder</span>
+                <div className="flex gap-2">
+                  <input
+                    readOnly
+                    value={paths?.cacheDir ?? ''}
+                    className="flex-1 rounded-md bg-[#0a0a0c] border border-white/[0.06] px-3 py-1.5 font-mono text-zinc-400"
+                  />
+                  <button
+                    onClick={() => paths?.cacheDir && invoke('open_folder', { path: paths.cacheDir })}
+                    className="px-3 py-1.5 rounded-md bg-white/[0.07] hover:bg-white/[0.12]"
+                  >
+                    Open
+                  </button>
+                </div>
+                <p className="text-[11px] text-zinc-500">
+                  Isolated to DarlingLucia and preserved across build switches and setting changes. To reuse an existing warm cache, copy or link its contents into this folder.
+                </p>
               </div>
 
               <div className="space-y-1">

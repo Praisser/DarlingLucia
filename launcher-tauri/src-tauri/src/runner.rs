@@ -203,8 +203,10 @@ fn upscaler_env(mode: &str) -> (&'static str, Option<&'static str>) {
 fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
     let g = &settings.graphics;
     let cache_dir = data_root().join("Cache");
+    let data_dir = data_root().join("data");
     let mods_dir = data_root().join("Mods");
     let _ = fs::create_dir_all(&cache_dir);
+    let _ = fs::create_dir_all(&data_dir);
     let _ = fs::create_dir_all(&mods_dir);
 
     if g.console_profile != "series-x" {
@@ -215,6 +217,7 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     }
 
     cmd.env("LARP_CACHE_DIR", &cache_dir);
+    cmd.env("LARP_DATA_DIR", &data_dir);
     cmd.env("LARP_RESOLUTION", resolution_to_dims(&g.resolution));
     cmd.env("LARP_DISPLAY_MODE", &g.window_mode);
 

@@ -254,12 +254,8 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
     let cache_dir = root.join("Cache");
     let (pipeline_cache_mb, dstorage_cache_mb) = cached_cache_sizes_mb(&cache_dir);
 
-    // Saves live in <runtime_parent>\data (portable) or %LOCALAPPDATA%\DarlingLucia\data
-    let portable_data = bin_dir
-        .parent()
-        .map(|p| p.join("data"))
-        .filter(|d| d.exists());
-    let saves_dir = portable_data.unwrap_or_else(|| root.join("data"));
+    // Saves are isolated under %LOCALAPPDATA%\DarlingLucia\data (passed via LARP_DATA_DIR).
+    let saves_dir = root.join("data");
     let _ = fs::create_dir_all(&saves_dir);
     let logs_dir = root.join("Logs");
     let _ = fs::create_dir_all(&logs_dir);
