@@ -282,6 +282,7 @@ namespace DarlingLuciaTest
         public string Game = "";
         public bool UseTestMenu = false;
         public bool AllowNativeMods = true;
+        public bool SkipNvHeapPrompt;
         public string DotColor = "#A496FF";
         public Profile Current = new Profile();
         public Profile Working;
@@ -318,6 +319,8 @@ namespace DarlingLuciaTest
         private Profile launchedProfile;
         private bool hasGameplay;
         private bool confirmed;
+        private bool nvHeapWarned;
+        private bool deviceRemoved;
         private bool syncing;
         private bool syncingQuickPreset;
         private string status;
@@ -492,7 +495,7 @@ namespace DarlingLuciaTest
             Button("SetupD3d12").Click += delegate { RunTool("Setup D3D12", "get-d3d12"); };
             Button("SetupDlss").Click += delegate { RunTool("Setup DLSS", "get-dlss"); };
             Button("SetupFsr").Click += delegate { RunTool("Setup FSR", "get-fsr"); };
-            Button("ApplyNvProfile").Click += delegate { RunTool("Apply NVIDIA profile", "nv-profile", "--mb", "1024"); };
+            Button("ApplyNvProfile").Click += delegate { ApplyNvProfileElevated(); };
             Button("ZipLogs").Click += delegate { RunTool("Zip logs", "zip-logs"); };
             foreach (string name in new[] { "Resolution", "Upscaler", "DlssPreset", "DisplayMode", "FrameCap", "ControlsMode", "ConsoleProfile", "StreamBudget", "LodScale", "TextureDetail", "RecordingWorkers", "Reverb", "FrameGeneration", "FgType" })
                 Find<ComboBox>(name).SelectionChanged += delegate { UpdateProfile(); };
@@ -1024,6 +1027,25 @@ namespace DarlingLuciaTest
         private void Start(Profile profile, bool preloadOnly = false)
         {
             if (process != null || profile == null || SetupIssue() != null) return;
+            if (!preloadOnly && hardware != null && hardware.Nvidia && !settings.SkipNvHeapPrompt && IsNvShaderHeapUnset())
+            {
+                int mb = RecommendedNvHeapMb();
+                MessageBoxResult choice = MessageBox.Show(window,
+                    "NVIDIA's default 512 MiB shader heap causes frequent 0x887A0005 GPU crashes after 5-20 minutes.\n\n" +
+                    "Apply the one-time NVIDIA Shader Heap fix (" + mb.ToString(CultureInfo.InvariantCulture) + " MiB, requires Administrator permission) before launching?\n\n" +
+                    "Yes: Apply fix now, then launch\nNo: Launch anyway and don't ask again",
+                    window.Title, MessageBoxButton.YesNoCancel, MessageBoxImage.Warning);
+                if (choice == MessageBoxResult.Cancel) return;
+                if (choice == MessageBoxResult.Yes)
+                {
+                    if (!ApplyNvProfileElevatedSync()) return;
+                }
+                else
+                {
+                    settings.SkipNvHeapPrompt = true;
+                    Save();
+                }
+            }
             if (!preloadOnly && profile.Upscaler == "off" && MessageBox.Show(window,
                 "The Xbox upscaler has produced a black screen on this installation. Launch with it anyway?",
                 window.Title, MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
@@ -1048,6 +1070,8 @@ namespace DarlingLuciaTest
                 fpsSamples = 0;
                 hasGameplay = false;
                 confirmed = false;
+                nvHeapWarned = false;
+                deviceRemoved = false;
                 launchedProfile = profile.Copy();
                 settings.Latest = new Session
                 {
@@ -1105,6 +1129,11 @@ namespace DarlingLuciaTest
             catch (IOException) { detail = "The launcher could not write to the session log."; }
             recentLines.Add(line);
             if (recentLines.Count > 300) recentLines.RemoveAt(0);
+            if (line.IndexOf("NVIDIA shader heap is not set", StringComparison.OrdinalIgnoreCase) >= 0)
+                nvHeapWarned = true;
+            if (line.IndexOf("0x887A0005", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("host GPU device removed", StringComparison.OrdinalIgnoreCase) >= 0)
+                deviceRemoved = true;
 
             Match match = FpsLine.Match(line);
             int draws;
@@ -1152,13 +1181,43 @@ namespace DarlingLuciaTest
             timer.Stop();
             settings.Latest.FpsSamples = fpsSamples;
             settings.Latest.AverageFps = fpsSamples == 0 ? 0 : fpsSum / fpsSamples;
-            settings.Latest.Result = code != 0 ? "Exited with code " + code :
+            settings.Latest.Result = deviceRemoved ? "GPU reset (0x887A0005)" :
+                code != 0 ? "Exited with code " + code :
                 confirmed ? "Working launch confirmed" : "Exited without a confirmed picture";
             status = settings.Latest.Result;
-            detail = code == 0 ? "See the session log for startup details." : "View the log or retry your last working profile.";
+            detail = deviceRemoved ?
+                (nvHeapWarned ? "NVIDIA shader heap is at default 512 MiB — apply the NVIDIA profile fix." : "GPU device removed (TDR). Check drivers, overlays, or test with RT off.") :
+                code == 0 ? "See the session log for startup details." : "View the log or retry your last working profile.";
+            bool hadDeviceRemoved = deviceRemoved;
+            bool hadNvHeapWarn = nvHeapWarned;
             SaveFromUi();
             Refresh();
             UpdateSessionView();
+            if (hadDeviceRemoved)
+            {
+                if (hadNvHeapWarn)
+                {
+                    int mb = RecommendedNvHeapMb();
+                    if (MessageBox.Show(window,
+                        "The game crashed with GPU Device Removed (0x887A0005).\n\n" +
+                        "Your NVIDIA shader heap is still at the 512 MiB driver default, which is the most common cause of 0x887A0005 crashes after 15-30 minutes.\n\n" +
+                        "Apply the NVIDIA Shader Heap fix (" + mb.ToString(CultureInfo.InvariantCulture) + " MiB, requires Administrator permission) now?",
+                        window.Title, MessageBoxButton.YesNo, MessageBoxImage.Warning) == MessageBoxResult.Yes)
+                    {
+                        ApplyNvProfileElevated();
+                    }
+                }
+                else
+                {
+                    MessageBox.Show(window,
+                        "The game stopped with GPU Device Removed (0x887A0005 / TDR).\n\n" +
+                        "Try:\n" +
+                        "- Updating to DarlingLucia v2.1.2+ (includes RT-ON & descriptor crash fixes)\n" +
+                        "- Updating NVIDIA/AMD GPU drivers and disabling GPU overclocks or overlays\n" +
+                        "- Testing with Ray Tracing off if you have an 8 GB card",
+                        window.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
         }
 
         private void RefreshSession()
@@ -1240,6 +1299,156 @@ namespace DarlingLuciaTest
             detail = null;
             SaveFromUi();
             ShowPage("Play");
+        }
+
+        private int RecommendedNvHeapMb()
+        {
+            return (hardware != null && hardware.RamGb >= 24.0) ? 2048 : 1024;
+        }
+
+        private bool IsNvShaderHeapUnset()
+        {
+            if (!File.Exists(ActiveRuntime)) return false;
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo
+                {
+                    FileName = ActiveRuntime,
+                    WorkingDirectory = Path.GetDirectoryName(ActiveRuntime),
+                    Arguments = "nv-profile",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (Process probe = Process.Start(info))
+                {
+                    if (probe == null) return false;
+                    string stdout = probe.StandardOutput.ReadToEnd();
+                    string stderr = probe.StandardError.ReadToEnd();
+                    probe.WaitForExit(3000);
+                    string combined = (stdout ?? "") + "\n" + (stderr ?? "");
+                    return combined.IndexOf("shader heap not set", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch (Exception) { return false; }
+        }
+
+        private bool ApplyNvProfileElevatedSync()
+        {
+            if (!File.Exists(ActiveRuntime)) return false;
+            int mb = RecommendedNvHeapMb();
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo
+                {
+                    FileName = ActiveRuntime,
+                    WorkingDirectory = Path.GetDirectoryName(ActiveRuntime),
+                    Arguments = "nv-profile --mb " + mb.ToString(CultureInfo.InvariantCulture),
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+                using (Process elevated = Process.Start(info))
+                {
+                    if (elevated == null) return false;
+                    elevated.WaitForExit();
+                    if (elevated.ExitCode == 0)
+                    {
+                        status = "NVIDIA shader heap set to " + mb.ToString(CultureInfo.InvariantCulture) + " MiB";
+                        detail = "Starting game with raised NVIDIA shader heap.";
+                        Refresh();
+                        return true;
+                    }
+                    MessageBox.Show(window,
+                        "Applying the NVIDIA shader heap exited with code " + elevated.ExitCode.ToString(CultureInfo.InvariantCulture) + ". You can retry from Setup -> Apply NVIDIA profile.",
+                        window.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return false;
+                }
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                if (ex.NativeErrorCode != 1223)
+                    MessageBox.Show(window, "Could not apply NVIDIA profile: " + ex.Message, window.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(window, "Could not apply NVIDIA profile: " + ex.Message, window.Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+        }
+
+        private void ApplyNvProfileElevated()
+        {
+            if (process != null) return;
+            if (!File.Exists(ActiveRuntime))
+            {
+                MessageBox.Show(window, "Select a valid DarlingLucia runtime first.", window.Title, MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            int mb = RecommendedNvHeapMb();
+            try
+            {
+                ProcessStartInfo info = new ProcessStartInfo
+                {
+                    FileName = ActiveRuntime,
+                    WorkingDirectory = Path.GetDirectoryName(ActiveRuntime),
+                    Arguments = "nv-profile --mb " + mb.ToString(CultureInfo.InvariantCulture),
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+                status = "Applying NVIDIA profile (" + mb.ToString(CultureInfo.InvariantCulture) + " MiB)...";
+                detail = "Approve the Administrator prompt to raise the NVIDIA shader heap.";
+                Refresh();
+                Process elevated = Process.Start(info);
+                if (elevated == null)
+                {
+                    status = "Apply NVIDIA profile failed";
+                    detail = "Could not start the elevated helper.";
+                    Refresh();
+                    return;
+                }
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    int exitCode = -1;
+                    try
+                    {
+                        elevated.WaitForExit();
+                        exitCode = elevated.ExitCode;
+                    }
+                    catch (Exception) { }
+                    finally { elevated.Dispose(); }
+                    window.Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (exitCode == 0)
+                        {
+                            status = "NVIDIA shader heap set to " + mb.ToString(CultureInfo.InvariantCulture) + " MiB";
+                            detail = "Restart the game for the raised shader heap to take effect.";
+                            MessageBox.Show(window,
+                                "NVIDIA shader heap set to " + mb.ToString(CultureInfo.InvariantCulture) + " MiB.\n\nStart the game again for it to apply.",
+                                window.Title, MessageBoxButton.OK, MessageBoxImage.Information);
+                        }
+                        else
+                        {
+                            status = "Apply NVIDIA profile failed";
+                            detail = "Exited with code " + exitCode.ToString(CultureInfo.InvariantCulture) + ".";
+                        }
+                        Refresh();
+                    }));
+                });
+            }
+            catch (System.ComponentModel.Win32Exception ex)
+            {
+                status = ex.NativeErrorCode == 1223 ? "NVIDIA profile cancelled" : "Apply NVIDIA profile failed";
+                detail = ex.NativeErrorCode == 1223 ? "Administrator permission is required to raise the NVIDIA shader heap." : ex.Message;
+                Refresh();
+            }
+            catch (Exception ex)
+            {
+                status = "Apply NVIDIA profile failed";
+                detail = ex.Message;
+                Refresh();
+            }
         }
 
         private void RunTool(string label, params string[] toolArgs)

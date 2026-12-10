@@ -150,36 +150,46 @@ jobs:
           python $py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build WPF desktop launcher
-        shell: pwsh
-        run: |
-          .\launcher-wpf\Build.ps1 -OutputName "$env:RUNNER_TEMP\DarlingLucia Launcher.exe"
-          if (-not (Test-Path "$env:RUNNER_TEMP\DarlingLucia Launcher.exe")) {
-            throw "WPF launcher build did not produce executable"
-          }
+      - name: Setup Node.js for Tauri v2 launcher
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
-      - name: Stage portable zip and SHA256SUMS.txt
+      - name: Build Tauri v2 Launcher & Per-User NSIS Installer
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
-          $name = "DarlingLucia-$tag-win64"
-          $stage = Join-Path $env:RUNNER_TEMP $name
-          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'bin') | Out-Null
-          Copy-Item "$env:RUNNER_TEMP\DarlingLucia Launcher.exe" $stage
-          foreach ($file in 'Play-DarlingLucia.cmd', 'README.md', 'LICENSE', 'NOTICE') {
-            if (Test-Path $file) { Copy-Item $file $stage }
-          }
-          Copy-Item 'target/release/DarlingLucia.exe' (Join-Path $stage 'bin')
-          $zip = "$name.zip"
-          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force
-          Copy-Item "$env:RUNNER_TEMP\DarlingLucia Launcher.exe" 'DarlingLucia Launcher.exe'
-          $assets = @($zip, 'target/release/DarlingLucia.exe', 'DarlingLucia Launcher.exe')
-          $lines = foreach ($asset in $assets) {
-            "$((Get-FileHash -Algorithm SHA256 $asset).Hash.ToLowerInvariant())  $(Split-Path $asset -Leaf)"
-          }
-          Set-Content -Path 'SHA256SUMS.txt' -Value $lines -Encoding ascii
+          $ver = $tag.TrimStart('v')
+          .\launcher-tauri\scripts\gen-icons.ps1
+          New-Item -ItemType Directory -Force -Path 'launcher-tauri\src-tauri\resources\bin' | Out-Null
+          Copy-Item 'target\release\DarlingLucia.exe' 'launcher-tauri\src-tauri\resources\bin\DarlingLucia.exe' -Force
+          Push-Location 'launcher-tauri'
+          npm ci
+          if ($LASTEXITCODE -ne 0) { npm install }
+          if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+          if (Test-Path 'node_modules\esbuild\install.js') { node node_modules\esbuild\install.js }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+          Pop-Location
+          cargo build --release --manifest-path launcher-tauri\src-tauri\Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) { $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe' }
+          if (-not (Test-Path $makensis)) { throw "makensis.exe not found" }
+          $installer = Join-Path (Get-Location) "DarlingLucia-$tag-Setup.exe"
+          & $makensis "/DAPP_VERSION=$ver" "/DOUT_FILE=$installer" 'launcher-tauri\installer\installer.nsi'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Installer-Only Release and SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
+          $installer = "DarlingLucia-$tag-Setup.exe"
+          if (-not (Test-Path $installer)) { throw "NSIS Setup.exe not found: $installer" }
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          Set-Content -Path 'SHA256SUMS.txt' -Value "$hash  $installer" -Encoding ascii
           Get-Content 'SHA256SUMS.txt'
-          "RELEASE_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -200,7 +210,7 @@ jobs:
           $draft = $releases | Where-Object { $_.tag_name -eq $tag -and $_.draft -eq $true } | Select-Object -First 1
           if ($draft) {
             Write-Host "Found draft release $($draft.id) for $tag (prerelease=$isPrerelease); uploading assets and publishing atomically."
-            gh release upload $tag $env:RELEASE_ZIP target/release/DarlingLucia.exe 'DarlingLucia Launcher.exe' SHA256SUMS.txt DarlingLucia.exe.sha256 --clobber
+            gh release upload $tag $env:RELEASE_INSTALLER SHA256SUMS.txt --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $editArgs = @('release', 'edit', $tag, '--draft=false')
             if ($isPrerelease) {
@@ -219,20 +229,13 @@ jobs:
           $notes = @'
           ### DarlingLucia __TAG__
 
-          #### Quick start (testers)
-          1. Extract `DarlingLucia-__TAG__-win64.zip` into its own folder (for example `G:\DarlingLucia\`).
-          2. Open `DarlingLucia Launcher.exe`, select your local `<title_exe>` in **Setup**, click **Setup D3D12** (plus **Setup DLSS** on NVIDIA or **Setup FSR** on AMD / Intel), and click **Play**. The first launch picks a preset for your hardware.
-          3. The **1st run compiles shaders cold**: measure FPS on the **2nd+ run from the same folder**, then use **Copy benchmark report** in **Sessions** to share your result.
+          #### Quick start (Installer)
+          1. Download and run **`DarlingLucia-__TAG__-Setup.exe`** (per-user Windows installer — **no Administrator prompt required**, installs to `%LOCALAPPDATA%\DarlingLucia Launcher` with Desktop & Start Menu shortcuts and clean uninstallation).
+          2. Open **DarlingLucia Launcher**, select your local title folder in **Preflight & Tools**, click **Setup D3D12** (plus **Setup DLSS** on NVIDIA or **Setup FSR** on AMD / Intel).
+          3. **NVIDIA users:** Approve the one-time **NVIDIA Shader Heap** prompt (raises the 512 MiB driver default to 1024/2048 MiB to prevent `0x887A0005` Device Removed crashes).
+          4. Click **Play DarlingLucia** (1st run compiles shaders cold — measure FPS on your 2nd+ run).
 
-          The zip holds `DarlingLucia Launcher.exe` (desktop launcher), `bin\DarlingLucia.exe` (runtime with 86 embedded replacement shaders), and the license files. The loose executables are attached too.
-
-          #### CLI Usage (`DarlingLucia.exe`)
-          ```powershell
-          # Single-file binary with embedded replacement shaders (place Agility SDK D3D12\D3D12Core.dll beside DarlingLucia.exe)
-          .\DarlingLucia.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
-          ```
-
-          Licensed under **GPL-3.0-or-later**. Contains no game executables or assets. See `SHA256SUMS.txt` (and `DarlingLucia.exe.sha256`) for checksum verification.
+          Licensed under **GPL-3.0-or-later**. Contains no game executables or assets. See `SHA256SUMS.txt` for checksum verification.
           '@.Replace('__TAG__', $tag)
           if ($isPrerelease) {
             $notes = $warningBanner + $notes
@@ -240,8 +243,7 @@ jobs:
           Set-Content -Path $notesFile -Value $notes -Encoding utf8 -NoNewline
           $createArgs = @(
             'release', 'create', $tag,
-            $env:RELEASE_ZIP, 'target/release/DarlingLucia.exe', 'DarlingLucia Launcher.exe',
-            'SHA256SUMS.txt', 'DarlingLucia.exe.sha256',
+            $env:RELEASE_INSTALLER, 'SHA256SUMS.txt',
             '--title', "DarlingLucia $tag",
             '--notes-file', $notesFile,
             '--generate-notes'

@@ -1,0 +1,44 @@
+mod config;
+mod hardware;
+mod portwatch;
+mod preflight;
+mod runner;
+mod uac;
+mod updater;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(runner::RunnerState::default())
+        .setup(|app| {
+            portwatch::spawn_global_hotkey(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            hardware::scan_hardware,
+            config::load_settings,
+            config::save_settings,
+            config::get_app_paths,
+            uac::apply_nv_shader_heap,
+            preflight::run_preflight,
+            preflight::toggle_mod,
+            preflight::clean_pipeline_cache,
+            preflight::uninstall_sdk,
+            preflight::open_folder,
+            runner::launch_game,
+            runner::stop_game,
+            runner::run_runtime_tool,
+            updater::list_installed_builds,
+            updater::fetch_github_releases,
+            updater::download_release,
+            portwatch::get_portwatch_status,
+            portwatch::set_windows_resolution,
+            portwatch::download_presentmon,
+            portwatch::start_presentmon_capture,
+            portwatch::stop_presentmon_capture,
+            portwatch::validate_frametime_log,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running DarlingLucia Launcher");
+}

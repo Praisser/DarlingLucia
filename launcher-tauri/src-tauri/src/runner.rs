@@ -1,0 +1,568 @@
+use crate::config::{data_root, load_settings, save_settings, LastRunStats, LauncherSettings};
+use crate::preflight::resolve_game_exe;
+use serde::Serialize;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, State};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[derive(Default)]
+pub struct RunnerState {
+    pub active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogPayload {
+    pub lvl: String,
+    pub msg: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEndedPayload {
+    pub exit_code: i32,
+    pub elapsed_secs: u64,
+    pub device_removed: bool,
+    pub nv_heap_warned: bool,
+    pub log_path: String,
+    pub last_run: Option<LastRunStats>,
+}
+
+#[derive(Default)]
+struct LiveStats {
+    pending_p99: Option<f64>,
+    fps_samples: Vec<f64>,
+    p99_samples: Vec<f64>,
+    draws_sum: u64,
+    peak_commit_gib: f64,
+    peak_vram_mb: u32,
+    cold_cache: bool,
+    build_version: String,
+}
+
+fn extract_f64_after(line: &str, marker: &str) -> Option<f64> {
+    let idx = line.find(marker)?;
+    let rest = line[idx + marker.len()..].trim_start();
+    let num: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num.parse::<f64>().ok()
+}
+
+fn extract_u32_before(line: &str, marker: &str) -> Option<u32> {
+    let idx = line.find(marker)?;
+    let before = line[..idx].trim_end();
+    let token = before.split_whitespace().last()?;
+    token.replace(',', "").parse::<u32>().ok()
+}
+
+impl LiveStats {
+    fn ingest(&mut self, line: &str) {
+        if self.build_version.is_empty() && line.starts_with("DarlingLucia ") {
+            if let Some(head) = line.split('|').next() {
+                self.build_version = head.trim().to_string();
+            }
+        }
+        if line.contains("shader_cache_misses=") && !line.contains("shader_cache_misses=0") {
+            self.cold_cache = true;
+        }
+        if line.contains("times between presents over ") {
+            if let Some(p99) = extract_f64_after(line, "99th ") {
+                self.pending_p99 = Some(p99);
+            }
+        } else if line.contains("draws/frame") && line.contains(" fps, ") {
+            if let Some(draws) = extract_u32_before(line, "draws/frame") {
+                if draws >= 500 {
+                    if let Some(fps) = extract_f64_after(line, "host: ")
+                        .or_else(|| line.split(" fps,").next().and_then(|s| s.split_whitespace().last()?.parse().ok()))
+                    {
+                        self.fps_samples.push(fps);
+                        self.draws_sum += draws as u64;
+                        if let Some(p99) = self.pending_p99.take() {
+                            if p99 > 0.0 {
+                                self.p99_samples.push(p99);
+                            }
+                        }
+                    }
+                    if let Some(c) = extract_f64_after(line, "commit ") {
+                        // commit line has "commit 13440 MB (13.12 GiB)"
+                        if let Some(gib) = extract_f64_after(line, "(") {
+                            if line.contains("GiB)") && gib > self.peak_commit_gib {
+                                self.peak_commit_gib = gib;
+                            }
+                        } else if c > 100.0 && (c / 1024.0) > self.peak_commit_gib {
+                            self.peak_commit_gib = c / 1024.0;
+                        }
+                    }
+                } else {
+                    self.pending_p99 = None;
+                }
+            }
+        } else if line.contains("the card's own: budget ") {
+            if let Some(used) = extract_f64_after(line, "in use ") {
+                let mb = used as u32;
+                if mb > self.peak_vram_mb {
+                    self.peak_vram_mb = mb;
+                }
+            }
+        }
+    }
+
+    fn finalize(mut self, elapsed_secs: u64, preset_summary: String, exit_code: i32) -> Option<LastRunStats> {
+        let n = self.fps_samples.len();
+        if n == 0 {
+            return None;
+        }
+        let avg_fps = (self.fps_samples.iter().sum::<f64>() / n as f64 * 10.0).round() / 10.0;
+        let median_p99_ms = if !self.p99_samples.is_empty() {
+            self.p99_samples
+                .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            (self.p99_samples[self.p99_samples.len() / 2] * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let one_percent_low_fps = if median_p99_ms > 0.0 {
+            ((1000.0 / median_p99_ms) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        Some(LastRunStats {
+            date: format!(
+                "{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            ),
+            duration_secs: elapsed_secs,
+            build_version: if self.build_version.is_empty() {
+                "DarlingLucia".into()
+            } else {
+                self.build_version
+            },
+            preset_summary,
+            avg_fps,
+            one_percent_low_fps,
+            median_p99_ms,
+            peak_commit_gib: (self.peak_commit_gib * 100.0).round() / 100.0,
+            peak_vram_mb: self.peak_vram_mb,
+            avg_draws: (self.draws_sum / n as u64) as u32,
+            samples: n,
+            cold_cache: self.cold_cache,
+            exit_code,
+        })
+    }
+}
+
+fn classify_level(line: &str) -> &'static str {
+    if line.contains(" ERROR ") || line.contains("0x887A0005") || line.contains("host GPU failure") {
+        "ERROR"
+    } else if line.contains(" WARN ") || line.contains("[advisor]") {
+        "WARN"
+    } else {
+        "INFO"
+    }
+}
+
+fn resolution_to_dims(res: &str) -> &str {
+    match res {
+        "720p" => "1280x720",
+        "936p" => "1664x936",
+        "1080p" => "1920x1080",
+        "1440p" => "2560x1440",
+        "3440x1440" => "3440x1440",
+        "4k" | "4K" => "3840x2160",
+        other => other,
+    }
+}
+
+fn upscaler_env(mode: &str) -> (&'static str, Option<&'static str>) {
+    match mode {
+        "quality" => ("dlss", Some("0.6667")),
+        "balanced" => ("dlss", Some("0.58")),
+        "performance" => ("dlss", Some("0.5")),
+        "ultra-performance" => ("dlss", Some("0.3333")),
+        "ultra-quality" => ("dlss", Some("0.77")),
+        "dlaa" => ("dlss", Some("1.0")),
+        "fsr-quality" => ("fsr", Some("0.6667")),
+        "fsr-balanced" => ("fsr", Some("0.58")),
+        "fsr-performance" => ("fsr", Some("0.5")),
+        "off" => ("off", None),
+        _ => ("dlss", Some("0.6667")),
+    }
+}
+
+fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
+    let g = &settings.graphics;
+    let cache_dir = data_root().join("Cache");
+    let mods_dir = data_root().join("Mods");
+    let _ = fs::create_dir_all(&cache_dir);
+    let _ = fs::create_dir_all(&mods_dir);
+
+    if g.console_profile == "series-x" {
+        cmd.arg("--console").arg("series-x");
+    } else {
+        cmd.arg("--console").arg("series-s");
+    }
+    if preload_only {
+        cmd.arg("--preload-only");
+    }
+
+    cmd.env("LARP_CACHE_DIR", &cache_dir);
+    cmd.env("LARP_RESOLUTION", resolution_to_dims(&g.resolution));
+    cmd.env("LARP_DISPLAY_MODE", &g.window_mode);
+
+    let (upscaler, scale) = upscaler_env(&g.upscaler);
+    cmd.env("LARP_UPSCALER", upscaler);
+    if let Some(s) = scale {
+        cmd.env("LARP_UPSCALER_SCALE", s);
+    }
+    if !g.dlss_preset.is_empty() {
+        cmd.env("LARP_DLSS_PRESET", &g.dlss_preset);
+    }
+    if g.frame_cap != "0" && !g.frame_cap.is_empty() {
+        cmd.env("LARP_FRAME_RATE", &g.frame_cap);
+    }
+    if !g.control_mode.is_empty() {
+        cmd.env("LARP_PROMPTS", &g.control_mode);
+    }
+    if g.stream_budget_mb > 0 {
+        cmd.env("LARP_STREAM_BUDGET_MB", g.stream_budget_mb.to_string());
+    }
+    if g.lod_scale != "default" && !g.lod_scale.is_empty() {
+        cmd.env("LARP_LOD_SCALE", &g.lod_scale);
+    }
+    if g.texture_detail != "default" && !g.texture_detail.is_empty() {
+        cmd.env("LARP_TEXTURE_DETAIL", &g.texture_detail);
+    }
+    if g.recording_workers != "default" && !g.recording_workers.is_empty() {
+        cmd.env("LARP_RECORDING_WORKERS", &g.recording_workers);
+    }
+    if g.reverb == "dry" {
+        cmd.env("LARP_DSP_CONVOLVE", "dry");
+    }
+    cmd.env("LARP_HW_RT", if g.ray_tracing { "1" } else { "0" });
+    if g.fg_enabled {
+        cmd.env("LARP_FRAME_GENERATION", &g.fg_mode);
+        if g.fg_backend != "auto" && !g.fg_backend.is_empty() {
+            cmd.env("LARP_FG_BACKEND", &g.fg_backend);
+        }
+    } else {
+        cmd.env("LARP_FRAME_GENERATION", "off");
+    }
+    if g.skip_intro {
+        cmd.env("LARP_SKIP_INTRO", "1");
+    }
+    if g.dynamic_res {
+        cmd.env("LARP_DYNAMIC_RESOLUTION", "1");
+    }
+    if g.hdr_output {
+        cmd.env("LARP_HDR", "1");
+    }
+    if settings.allow_native_mods {
+        cmd.env("LARP_MODS_DIR", &mods_dir);
+    } else {
+        cmd.env("LARP_NO_MODS", "1");
+    }
+}
+
+fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    app: AppHandle,
+    log_file: Arc<Mutex<std::fs::File>>,
+    device_removed: Arc<Mutex<bool>>,
+    nv_heap_warned: Arc<Mutex<bool>>,
+    stats: Arc<Mutex<LiveStats>>,
+) {
+    std::thread::spawn(move || {
+        let buf = BufReader::new(reader);
+        for line in buf.lines().map_while(Result::ok) {
+            if let Ok(mut f) = log_file.lock() {
+                let _ = writeln!(f, "{line}");
+            }
+            if let Ok(mut st) = stats.lock() {
+                st.ingest(&line);
+            }
+            let lower = line.to_ascii_lowercase();
+            if lower.contains("nvidia shader heap is not set") {
+                if let Ok(mut w) = nv_heap_warned.lock() {
+                    *w = true;
+                }
+            }
+            if lower.contains("0x887a0005") || lower.contains("host gpu device removed") {
+                if let Ok(mut d) = device_removed.lock() {
+                    *d = true;
+                }
+            }
+            let _ = app.emit(
+                "session-log",
+                LogPayload {
+                    lvl: classify_level(&line).to_string(),
+                    msg: line,
+                },
+            );
+        }
+    });
+}
+
+#[tauri::command]
+pub fn launch_game(
+    app: AppHandle,
+    state: State<'_, RunnerState>,
+    settings: LauncherSettings,
+    preload_only: bool,
+) -> Result<String, String> {
+    {
+        let pid_guard = state.active_pid.lock().map_err(|e| e.to_string())?;
+        if pid_guard.is_some() {
+            return Err("A DarlingLucia session is already running.".into());
+        }
+    }
+
+    let rt = Path::new(&settings.runtime_exe);
+    if !rt.is_file() {
+        return Err("DarlingLucia.exe runtime not found. Check Preflight & Tools.".into());
+    }
+    let game_exe = resolve_game_exe(&settings.game_dir)
+        .ok_or_else(|| "Select a valid title folder or executable first.".to_string())?;
+
+    let logs_dir = data_root().join("Logs");
+    fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let log_path = logs_dir.join(format!("session-{stamp}.log"));
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+        .map_err(|e| e.to_string())?;
+    let log_file = Arc::new(Mutex::new(file));
+
+    let mut cmd = Command::new(rt);
+    cmd.arg("play").arg(&game_exe);
+    if let Some(dir) = rt.parent() {
+        cmd.current_dir(dir);
+    }
+    apply_settings_to_command(&mut cmd, &settings, preload_only);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+
+    let mut child: Child = cmd.spawn().map_err(|e| format!("Failed to start DarlingLucia.exe: {e}"))?;
+    let pid = child.id();
+    {
+        let mut pid_guard = state.active_pid.lock().map_err(|e| e.to_string())?;
+        *pid_guard = Some(pid);
+    }
+
+    // Trim the launcher's own working set while the game runs so the title gets maximum RAM.
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let _ = unsafe { EmptyWorkingSet(GetCurrentProcess()) };
+    }
+
+    let device_removed = Arc::new(Mutex::new(false));
+    let nv_heap_warned = Arc::new(Mutex::new(false));
+    let stats = Arc::new(Mutex::new(LiveStats::default()));
+    let preset_summary = format!(
+        "{} · {} · {} · RT {}",
+        settings.graphics.resolution,
+        settings.graphics.upscaler,
+        settings.graphics.console_profile,
+        if settings.graphics.ray_tracing { "ON" } else { "OFF" }
+    );
+
+    if let Some(stdout) = child.stdout.take() {
+        spawn_stream_reader(
+            stdout,
+            app.clone(),
+            Arc::clone(&log_file),
+            Arc::clone(&device_removed),
+            Arc::clone(&nv_heap_warned),
+            Arc::clone(&stats),
+        );
+    }
+    if let Some(stderr) = child.stderr.take() {
+        spawn_stream_reader(
+            stderr,
+            app.clone(),
+            Arc::clone(&log_file),
+            Arc::clone(&device_removed),
+            Arc::clone(&nv_heap_warned),
+            Arc::clone(&stats),
+        );
+    }
+
+    let active_pid = Arc::clone(&state.active_pid);
+    let log_path_str = log_path.to_string_lossy().to_string();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let code = child
+            .wait()
+            .ok()
+            .and_then(|s| s.code())
+            .unwrap_or(-1);
+        if let Ok(mut guard) = active_pid.lock() {
+            *guard = None;
+        }
+        let elapsed = started.elapsed().as_secs();
+        let dr = device_removed.lock().map(|g| *g).unwrap_or(false);
+        let nv = nv_heap_warned.lock().map(|g| *g).unwrap_or(false);
+        let last_run = stats
+            .lock()
+            .ok()
+            .and_then(|mut s| std::mem::take(&mut *s).finalize(elapsed, preset_summary, code));
+        if let Some(ref lr) = last_run {
+            let mut persisted = load_settings();
+            persisted.last_run = Some(lr.clone());
+            let _ = save_settings(persisted);
+        }
+        let _ = app.emit(
+            "session-ended",
+            SessionEndedPayload {
+                exit_code: code,
+                elapsed_secs: elapsed,
+                device_removed: dr,
+                nv_heap_warned: nv,
+                log_path: log_path_str,
+                last_run,
+            },
+        );
+    });
+
+    Ok(format!("Started DarlingLucia (PID {pid})"))
+}
+
+#[tauri::command]
+pub fn stop_game(state: State<'_, RunnerState>) -> Result<(), String> {
+    let pid_opt = {
+        let guard = state.active_pid.lock().map_err(|e| e.to_string())?;
+        *guard
+    };
+    if let Some(pid) = pid_opt {
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("taskkill");
+            cmd.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            cmd.creation_flags(0x0800_0000);
+            let _ = cmd.status();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn run_runtime_tool(
+    app: AppHandle,
+    runtime_exe: String,
+    args: Vec<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || run_runtime_tool_sync(app, runtime_exe, args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn run_runtime_tool_sync(
+    app: AppHandle,
+    runtime_exe: String,
+    args: Vec<String>,
+) -> Result<String, String> {
+    const ALLOWED_TOOLS: &[&str] = &["get-d3d12", "get-dlss", "get-fsr", "get-mfg", "zip-logs"];
+    if args.len() != 1 || !ALLOWED_TOOLS.contains(&args[0].as_str()) {
+        return Err("Security check: unsupported runtime tool command.".into());
+    }
+    let rt = Path::new(&runtime_exe);
+    if !rt.is_file()
+        || !rt
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("DarlingLucia.exe"))
+    {
+        return Err("DarlingLucia.exe runtime not found.".into());
+    }
+    let mut cmd = Command::new(rt);
+    cmd.args(&args);
+    if let Some(dir) = rt.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.env("LARP_CACHE_DIR", data_root().join("Cache"));
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let collected = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let mut handles = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let app_c = app.clone();
+        let col_c = Arc::clone(&collected);
+        handles.push(std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    if let Ok(mut v) = col_c.lock() {
+                        v.push(line.clone());
+                    }
+                    let _ = app_c.emit(
+                        "session-log",
+                        LogPayload {
+                            lvl: classify_level(&line).to_string(),
+                            msg: line,
+                        },
+                    );
+                }
+            }
+        }));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let app_c = app.clone();
+        let col_c = Arc::clone(&collected);
+        handles.push(std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    if let Ok(mut v) = col_c.lock() {
+                        v.push(line.clone());
+                    }
+                    let _ = app_c.emit(
+                        "session-log",
+                        LogPayload {
+                            lvl: classify_level(&line).to_string(),
+                            msg: line,
+                        },
+                    );
+                }
+            }
+        }));
+    }
+
+    let status = child.wait().map_err(|e| e.to_string())?;
+    for h in handles {
+        let _ = h.join();
+    }
+    let combined = collected
+        .lock()
+        .map(|v| v.join("\n"))
+        .unwrap_or_default();
+    if status.success() {
+        Ok(combined)
+    } else {
+        Err(format!(
+            "Tool exited with code {:?}: {}",
+            status.code(),
+            combined.lines().last().unwrap_or("unknown error")
+        ))
+    }
+}

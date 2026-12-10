@@ -1,0 +1,390 @@
+use crate::config::data_root;
+use serde::Serialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModEntry {
+    pub file: String,
+    pub size_kb: u64,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightReport {
+    pub runtime_exists: bool,
+    pub runtime_version: Option<String>,
+    pub game_valid: bool,
+    pub game_exe_found: Option<String>,
+    pub defender_locked: bool,
+    pub d3d12_installed: bool,
+    pub dlss_installed: bool,
+    pub fsr_installed: bool,
+    pub mfg_installed: bool,
+    pub sdl3_installed: bool,
+    pub pipeline_cache_mb: u64,
+    pub dstorage_cache_mb: u64,
+    pub saves_dir: String,
+    pub logs_dir: String,
+    pub mods: Vec<ModEntry>,
+    pub issues: Vec<String>,
+}
+
+use std::sync::Mutex;
+
+static CACHED_SIZES: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+
+fn cached_cache_sizes_mb(cache_dir: &Path) -> (u64, u64) {
+    if let Ok(guard) = CACHED_SIZES.lock() {
+        if let Some(pair) = *guard {
+            return pair;
+        }
+    }
+    let pipe = dir_size_bytes(&cache_dir.join("pipelines")) / (1024 * 1024);
+    let dstorage = dir_size_bytes(&cache_dir.join("dstorage")) / (1024 * 1024);
+    if let Ok(mut guard) = CACHED_SIZES.lock() {
+        *guard = Some((pipe, dstorage));
+    }
+    (pipe, dstorage)
+}
+
+fn invalidate_cache_sizes() {
+    if let Ok(mut guard) = CACHED_SIZES.lock() {
+        *guard = None;
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    if !path.exists() {
+        return 0;
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            } else if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn dir_has_any_dll(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn probe_runtime_version(rt: &Path) -> Option<String> {
+    if !rt.is_file() {
+        return None;
+    }
+    let mut cmd = Command::new(rt);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = cmd.output().ok()?;
+    let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if txt.is_empty() { None } else { Some(txt) }
+}
+
+pub fn resolve_game_exe(game_input: &str) -> Option<PathBuf> {
+    let trimmed = game_input.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_file() {
+        return Some(p);
+    }
+    if p.is_dir() {
+        let mut best: Option<(PathBuf, u64)> = None;
+        if let Ok(rd) = fs::read_dir(&p) {
+            for e in rd.flatten() {
+                let child = e.path();
+                if child.is_file()
+                    && child
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                {
+                    let name = child
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if name.contains("darlinglucia") || name.contains("uninstall") {
+                        continue;
+                    }
+                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    if best.as_ref().map_or(true, |b| size > b.1) {
+                        best = Some((child, size));
+                    }
+                }
+            }
+        }
+        if let Some((exe, _)) = best {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn run_preflight(runtime_exe: String, game_dir: String) -> PreflightReport {
+    tauri::async_runtime::spawn_blocking(move || run_preflight_sync(runtime_exe, game_dir))
+        .await
+        .unwrap_or_else(|_| PreflightReport {
+            runtime_exists: false,
+            runtime_version: None,
+            game_valid: false,
+            game_exe_found: None,
+            defender_locked: false,
+            d3d12_installed: false,
+            dlss_installed: false,
+            fsr_installed: false,
+            mfg_installed: false,
+            sdl3_installed: false,
+            pipeline_cache_mb: 0,
+            dstorage_cache_mb: 0,
+            saves_dir: String::new(),
+            logs_dir: String::new(),
+            mods: Vec::new(),
+            issues: vec!["Preflight task interrupted.".into()],
+        })
+}
+
+fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport {
+    let rt = PathBuf::from(&runtime_exe);
+    let runtime_exists = rt.is_file();
+    let mut defender_locked = false;
+    let mut issues = Vec::new();
+
+    if runtime_exists {
+        if let Err(e) = fs::OpenOptions::new().read(true).open(&rt) {
+            if matches!(e.raw_os_error(), Some(32) | Some(225)) {
+                defender_locked = true;
+                issues.push("Windows Defender or another process is locking DarlingLucia.exe.".into());
+            }
+        }
+    } else {
+        issues.push("DarlingLucia.exe runtime not found. Check Preflight & Tools paths.".into());
+    }
+
+    let runtime_version = probe_runtime_version(&rt);
+    let game_exe = resolve_game_exe(&game_dir);
+    let game_valid = game_exe.is_some();
+    if !game_valid {
+        issues.push("Select your local title folder or executable in Preflight & Tools.".into());
+    }
+
+    let bin_dir = rt.parent().map(Path::to_path_buf).unwrap_or_default();
+    let local_app = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let victory_dir = local_app.join("victory");
+
+    let d3d12_installed = bin_dir.join("D3D12").join("D3D12Core.dll").is_file();
+
+    let dlss_candidates = [
+        bin_dir.join("dlss"),
+        victory_dir.join("nvidia-sdk").join("Streamline").join("bin").join("x64"),
+    ];
+    let dlss_installed = dlss_candidates.iter().any(|d| {
+        d.join("nvngx_dlss.dll").is_file()
+            || d.join("sl.dlss.dll").is_file()
+            || d.join("sl.interposer.dll").is_file()
+    });
+
+    let fsr_candidates = [bin_dir.join("fsr"), victory_dir.join("amd-fidelityfx")];
+    let fsr_installed = fsr_candidates
+        .iter()
+        .any(|d| d.join("amd_fidelityfx_loader_dx12.dll").is_file());
+
+    let mfg_candidates = [bin_dir.join("mfg-unlocker"), victory_dir.join("mfg-unlocker")];
+    let mfg_installed = mfg_candidates.iter().any(|d| dir_has_any_dll(d));
+
+    let sdl3_installed = bin_dir.join("SDL3.dll").is_file();
+
+    if !d3d12_installed {
+        issues.push(
+            "DirectX 12 Agility SDK (bin\\D3D12\\D3D12Core.dll) is missing — click Setup D3D12."
+                .into(),
+        );
+    }
+
+    let root = data_root();
+    let cache_dir = root.join("Cache");
+    let (pipeline_cache_mb, dstorage_cache_mb) = cached_cache_sizes_mb(&cache_dir);
+
+    // Saves live in <runtime_parent>\data (portable) or %LOCALAPPDATA%\DarlingLucia\data
+    let portable_data = bin_dir
+        .parent()
+        .map(|p| p.join("data"))
+        .filter(|d| d.exists());
+    let saves_dir = portable_data.unwrap_or_else(|| root.join("data"));
+    let _ = fs::create_dir_all(&saves_dir);
+    let logs_dir = root.join("Logs");
+    let _ = fs::create_dir_all(&logs_dir);
+
+    let mods_dir = root.join("Mods");
+    let _ = fs::create_dir_all(&mods_dir);
+    let mut mods = Vec::new();
+    if let Ok(entries) = fs::read_dir(&mods_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            let enabled = lower.ends_with(".dll") || lower.ends_with(".asi");
+            let disabled = lower.ends_with(".dll.disabled") || lower.ends_with(".asi.disabled");
+            if enabled || disabled {
+                let size_kb = entry.metadata().map(|m| m.len() / 1024).unwrap_or(0);
+                mods.push(ModEntry {
+                    file: name,
+                    size_kb,
+                    enabled,
+                });
+            }
+        }
+    }
+    mods.sort_by(|a, b| a.file.cmp(&b.file));
+
+    PreflightReport {
+        runtime_exists,
+        runtime_version,
+        game_valid,
+        game_exe_found: game_exe.map(|p| p.to_string_lossy().to_string()),
+        defender_locked,
+        d3d12_installed,
+        dlss_installed,
+        fsr_installed,
+        mfg_installed,
+        sdl3_installed,
+        pipeline_cache_mb,
+        dstorage_cache_mb,
+        saves_dir: saves_dir.to_string_lossy().to_string(),
+        logs_dir: logs_dir.to_string_lossy().to_string(),
+        mods,
+        issues,
+    }
+}
+
+#[tauri::command]
+pub fn toggle_mod(file: String) -> Result<bool, String> {
+    if file.is_empty()
+        || file.contains('/')
+        || file.contains('\\')
+        || file.contains("..")
+        || file.contains(':')
+    {
+        return Err("Invalid mod filename.".into());
+    }
+    let mods_dir = data_root().join("Mods");
+    let current = mods_dir.join(&file);
+    if !current.is_file() {
+        return Err("Mod file not found.".into());
+    }
+    let (next_name, now_enabled) = if let Some(stripped) = file.strip_suffix(".disabled") {
+        (stripped.to_string(), true)
+    } else {
+        (format!("{file}.disabled"), false)
+    };
+    fs::rename(&current, mods_dir.join(next_name)).map_err(|e| e.to_string())?;
+    Ok(now_enabled)
+}
+
+#[tauri::command]
+pub fn clean_pipeline_cache() -> Result<u64, String> {
+    let pipe_dir = data_root().join("Cache").join("pipelines");
+    let freed_mb = dir_size_bytes(&pipe_dir) / (1024 * 1024);
+    if pipe_dir.exists() {
+        fs::remove_dir_all(&pipe_dir).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir_all(&pipe_dir).map_err(|e| e.to_string())?;
+    invalidate_cache_sizes();
+    Ok(freed_mb)
+}
+
+#[tauri::command]
+pub fn uninstall_sdk(sdk_id: String, runtime_exe: String) -> Result<String, String> {
+    let bin_dir = PathBuf::from(&runtime_exe)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let victory_dir = std::env::var("LOCALAPPDATA")
+        .map(|s| PathBuf::from(s).join("victory"))
+        .unwrap_or_default();
+
+    let targets: Vec<PathBuf> = match sdk_id.as_str() {
+        "d3d12" => vec![bin_dir.join("D3D12")],
+        "dlss" => vec![
+            bin_dir.join("dlss"),
+            victory_dir.join("nvidia-sdk"),
+        ],
+        "fsr" => vec![
+            bin_dir.join("fsr"),
+            victory_dir.join("amd-fidelityfx"),
+        ],
+        "mfg" => vec![
+            bin_dir.join("mfg-unlocker"),
+            victory_dir.join("mfg-unlocker"),
+        ],
+        _ => return Err(format!("Unknown SDK id: {sdk_id}")),
+    };
+
+    let mut removed = 0usize;
+    for dir in targets {
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|e| format!("Failed to remove {}: {e}", dir.display()))?;
+            removed += 1;
+        }
+    }
+    if removed == 0 {
+        return Err("SDK files were not found on disk.".into());
+    }
+    Ok(format!("Uninstalled {sdk_id} successfully."))
+}
+
+#[tauri::command]
+pub fn open_folder(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if target.is_file() {
+        return Err("Refused to open a file directly; only folders are allowed.".into());
+    }
+    if !target.exists() {
+        let _ = fs::create_dir_all(&target);
+    }
+    if !target.is_dir() {
+        return Err("Target path is not a folder.".into());
+    }
+    Command::new("explorer.exe")
+        .arg(&target)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
