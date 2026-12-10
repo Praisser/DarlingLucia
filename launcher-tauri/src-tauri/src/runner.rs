@@ -207,13 +207,11 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     let _ = fs::create_dir_all(&cache_dir);
     let _ = fs::create_dir_all(&mods_dir);
 
-    if g.console_profile == "series-x" {
-        cmd.arg("--console").arg("series-x");
-    } else {
-        cmd.arg("--console").arg("series-s");
+    if g.console_profile != "series-x" {
+        cmd.arg("--series-s");
     }
     if preload_only {
-        cmd.arg("--preload-only");
+        cmd.arg("--preload");
     }
 
     cmd.env("LARP_CACHE_DIR", &cache_dir);

@@ -180,7 +180,7 @@ interface AppPaths {
   backupsDir: string;
 }
 
-const LAUNCHER_VERSION = '2.2.0';
+const LAUNCHER_VERSION = '2.2.1';
 
 function isNewerSemver(tag: string, current: string): boolean {
   const parse = (s: string) =>

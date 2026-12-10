@@ -85,6 +85,9 @@ fn dir_has_any_dll(path: &Path) -> bool {
     if let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             let p = entry.path();
+            if p.is_dir() && dir_has_any_dll(&p) {
+                return true;
+            }
             if p.is_file()
                 && p.extension()
                     .and_then(|s| s.to_str())
@@ -95,6 +98,20 @@ fn dir_has_any_dll(path: &Path) -> bool {
         }
     }
     false
+}
+
+fn victory_homes() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    if let Ok(vh) = std::env::var("VICTORY_HOME") {
+        let trimmed = vh.trim();
+        if !trimmed.is_empty() {
+            homes.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        homes.push(PathBuf::from(local).join("victory"));
+    }
+    homes
 }
 
 fn probe_runtime_version(rt: &Path) -> Option<String> {
@@ -201,29 +218,27 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
     }
 
     let bin_dir = rt.parent().map(Path::to_path_buf).unwrap_or_default();
-    let local_app = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let victory_dir = local_app.join("victory");
+    let homes = victory_homes();
 
     let d3d12_installed = bin_dir.join("D3D12").join("D3D12Core.dll").is_file();
 
-    let dlss_candidates = [
-        bin_dir.join("dlss"),
-        victory_dir.join("nvidia-sdk").join("Streamline").join("bin").join("x64"),
-    ];
+    let mut dlss_candidates = vec![bin_dir.join("dlss")];
+    let mut fsr_candidates = vec![bin_dir.join("fsr")];
+    let mut mfg_candidates = vec![bin_dir.join("mfg-unlocker")];
+    for h in &homes {
+        dlss_candidates.push(h.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
+        fsr_candidates.push(h.join("amd-fidelityfx"));
+        mfg_candidates.push(h.join("mfg-unlocker"));
+    }
+
     let dlss_installed = dlss_candidates.iter().any(|d| {
         d.join("nvngx_dlss.dll").is_file()
             || d.join("sl.dlss.dll").is_file()
             || d.join("sl.interposer.dll").is_file()
     });
-
-    let fsr_candidates = [bin_dir.join("fsr"), victory_dir.join("amd-fidelityfx")];
     let fsr_installed = fsr_candidates
         .iter()
         .any(|d| d.join("amd_fidelityfx_loader_dx12.dll").is_file());
-
-    let mfg_candidates = [bin_dir.join("mfg-unlocker"), victory_dir.join("mfg-unlocker")];
     let mfg_installed = mfg_candidates.iter().any(|d| dir_has_any_dll(d));
 
     let sdl3_installed = bin_dir.join("SDL3.dll").is_file();
@@ -336,24 +351,24 @@ pub fn uninstall_sdk(sdk_id: String, runtime_exe: String) -> Result<String, Stri
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let victory_dir = std::env::var("LOCALAPPDATA")
-        .map(|s| PathBuf::from(s).join("victory"))
-        .unwrap_or_default();
-
+    let homes = victory_homes();
     let targets: Vec<PathBuf> = match sdk_id.as_str() {
         "d3d12" => vec![bin_dir.join("D3D12")],
-        "dlss" => vec![
-            bin_dir.join("dlss"),
-            victory_dir.join("nvidia-sdk"),
-        ],
-        "fsr" => vec![
-            bin_dir.join("fsr"),
-            victory_dir.join("amd-fidelityfx"),
-        ],
-        "mfg" => vec![
-            bin_dir.join("mfg-unlocker"),
-            victory_dir.join("mfg-unlocker"),
-        ],
+        "dlss" => {
+            let mut v = vec![bin_dir.join("dlss")];
+            for h in &homes { v.push(h.join("nvidia-sdk")); }
+            v
+        }
+        "fsr" => {
+            let mut v = vec![bin_dir.join("fsr")];
+            for h in &homes { v.push(h.join("amd-fidelityfx")); }
+            v
+        }
+        "mfg" => {
+            let mut v = vec![bin_dir.join("mfg-unlocker")];
+            for h in &homes { v.push(h.join("mfg-unlocker")); }
+            v
+        }
         _ => return Err(format!("Unknown SDK id: {sdk_id}")),
     };
 
