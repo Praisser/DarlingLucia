@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "darlinglucia-launcher"
-version = "2.2.3"
+version = "2.2.4"
 dependencies = [
  "hex",
  "reqwest 0.12.28",

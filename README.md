@@ -27,7 +27,22 @@
   - **Hardware Auto-Tune** (`Low Spec`, `Balanced`, `High 1440p`, and `Auto` presets).
   - **Last Run Stats** on the Home screen (Avg FPS, 1% Low, p99 frame time, Peak Commit/VRAM, Warm/Cold badge, and 1-click Copy Report).
   - **Version Manager & Cloud Updates:** Download, switch, and keep older builds in a dedicated `builds\` folder with live progress bars and automatic SHA-256 verification.
+  - **PortWatch Mode:** Enforces 1440p → 4K (`3840×2160` Quality, Frame Gen OFF), 1-click Windows 4K DSR/VSR switching & restore, and a built-in **120s PresentMon** frame-time recorder (`F11` global hotkey).
   - **Low Memory Footprint:** Auto-minimizes on launch (WebView2 Efficiency Mode) and trims its working set while you play.
+
+---
+
+## In-Game Hotkeys
+
+| Key | Action |
+|---|---|
+| **`F1`** / **`F10`** | DarlingLucia Settings Overlay (also releases mouse) |
+| **`F3`** | Performance & Stats Overlay |
+| **`F5`** | Toggle Keyboard Driving Mode |
+| **`F7`** | Toggle First-Person View |
+| **`F8`** | Cycle Vehicle Camera Auto-Center |
+| **`F11`** | Start / Stop PortWatch 120s Frame-Time Recorder |
+| **`F12`** | Lossless Full-Resolution Screenshot |
 
 ---
 
