@@ -174,8 +174,18 @@ jobs:
           cargo build --release --manifest-path launcher-tauri\src-tauri\Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
-          if (-not $makensis) { $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe' }
-          if (-not (Test-Path $makensis)) { throw "makensis.exe not found" }
+          if (-not $makensis -and (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          }
+          if (-not $makensis) {
+            $nsisZip = Join-Path $env:RUNNER_TEMP 'nsis-3.13.zip'
+            $nsisDir = Join-Path $env:RUNNER_TEMP 'nsis'
+            curl.exe -sSL --retry 3 -o $nsisZip 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Expand-Archive -Path $nsisZip -DestinationPath $nsisDir -Force
+            $makensis = (Get-ChildItem -Path $nsisDir -Filter 'makensis.exe' -Recurse | Select-Object -First 1).FullName
+          }
+          if (-not $makensis -or -not (Test-Path $makensis)) { throw "makensis.exe not found" }
           $installer = Join-Path (Get-Location) "DarlingLucia-$tag-Setup.exe"
           & $makensis "/DAPP_VERSION=$ver" "/DOUT_FILE=$installer" 'launcher-tauri\installer\installer.nsi'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
