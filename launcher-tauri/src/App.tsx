@@ -174,13 +174,14 @@ interface SessionEndedPayload {
 interface AppPaths {
   dataRoot: string;
   installDir: string;
+  bundledRuntime: string;
   logsDir: string;
   cacheDir: string;
   modsDir: string;
   backupsDir: string;
 }
 
-const LAUNCHER_VERSION = '2.2.2';
+const LAUNCHER_VERSION = '2.2.3';
 
 function isNewerSemver(tag: string, current: string): boolean {
   const parse = (s: string) =>
@@ -862,8 +863,14 @@ export default function App() {
   const installedByTag = useMemo(() => {
     const m = new Map<string, InstalledBuild>();
     for (const b of installedBuilds) m.set(b.tag.toLowerCase(), b);
+    if (paths?.bundledRuntime) {
+      const bundledTag = `v${LAUNCHER_VERSION}`;
+      if (!m.has(bundledTag.toLowerCase())) {
+        m.set(bundledTag.toLowerCase(), { tag: bundledTag, exePath: paths.bundledRuntime });
+      }
+    }
     return m;
-  }, [installedBuilds]);
+  }, [installedBuilds, paths]);
 
   const filteredLogs = useMemo(
     () => (logFilter === 'ALL' ? logs : logs.filter((l) => l.lvl === logFilter)),

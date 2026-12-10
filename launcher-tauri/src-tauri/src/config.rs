@@ -193,6 +193,7 @@ pub fn get_app_paths() -> serde_json::Value {
     serde_json::json!({
         "dataRoot": root.to_string_lossy(),
         "installDir": install_dir,
+        "bundledRuntime": default_bundled_runtime(),
         "logsDir": root.join("Logs").to_string_lossy(),
         "cacheDir": root.join("Cache").to_string_lossy(),
         "modsDir": root.join("Mods").to_string_lossy(),
