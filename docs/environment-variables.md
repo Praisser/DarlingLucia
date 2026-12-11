@@ -62,6 +62,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_AMBIENT_SPECULAR` | `0`, `off`, `<share>[,<sky>]` | `0.6,0.25` when RT is inactive | Specular ray-miss fallback mixing indirect probe irradiance with bounded sky light (`0` / `off` disables; `VICTORY_AMBIENT_SPECULAR` maps here). |
 | `LARP_AMBIENT_AIR` | `0`, `off`, `<multiple>` | `1.5` when RT is inactive | Bounds volumetric fog/air radiance relative to nearby ambient estimate (`0` / `off` disables; `VICTORY_AMBIENT_AIR` maps here). |
 | `LARP_AMBIENT_ALPHA` | `0`, `off`, `on`, `<multiple>` | `1.0` when RT is inactive | Bounds translucent/alpha 32x16x64 radiance volume (`0` / `off` disables; `VICTORY_AMBIENT_ALPHA` maps here). |
+| `LARP_AMBIENT_MOST` | `<multiple>` | `1.0` | How many times the RT-off fallback's estimate the title's own (history-only) indirect light may keep; higher lets stale shadow copies trail across walls. |
+| `LARP_AMBIENT_CELL_RISE` | `0`, `<seconds>` | `0.6` | Each screen cell of the RT-off fallback brightens no faster than e-fold in this time, and darkens at once; stops newly seen areas coming up bright, then settling (`0` disables). |
 | `LARP_RAYMISS_SKIP` | `0`, `1` | `1` | Skips opaque/alpha `CS_RayMiss` dispatches when RT and specular fallback are both off (`VICTORY_RAYMISS_SKIP` maps here). |
 | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode. |
 | `LARP_HDR_PAPER_WHITE` | `80..500` | `150` | SDR HUD / UI brightness in nits when `LARP_HDR=1`. |

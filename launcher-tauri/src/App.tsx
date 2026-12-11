@@ -215,7 +215,7 @@ interface F10MenuConfig {
   mouseCamera: string;
 }
 
-const LAUNCHER_VERSION = '2.4.0';
+const LAUNCHER_VERSION = '2.4.1';
 
 function isNewerSemver(tag: string, current: string): boolean {
   const parse = (s: string) =>

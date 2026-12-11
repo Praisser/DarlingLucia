@@ -323,18 +323,42 @@ pub(crate) fn alpha_on() -> bool {
 }
 
 /// How many times the estimate the title's own ambient result may keep
-/// (`LARP_AMBIENT_MOST=<multiple>`, `4.0` when unset).
+/// (`LARP_AMBIENT_MOST=<multiple>`, `1.0` when unset). With RT off that
+/// result is the title's history only, nothing new traced into it: let
+/// through up to 4x, it dragged copies of the characters' past shadows
+/// across walls as the view moved.
 fn parse_most(raw: &str) -> f32 {
     raw.trim()
         .parse::<f32>()
         .ok()
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(4.0)
+        .unwrap_or(1.0)
 }
 
 fn most() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| parse_most(&std::env::var("LARP_AMBIENT_MOST").unwrap_or_default()))
+}
+
+/// `LARP_AMBIENT_CELL_RISE=<seconds>` (unset: 0.6; 0: off): each cell of
+/// the stand-in's light goes up no faster than e-fold in that time, and down
+/// at once (`keep`). Without it, turning to an area came up bright, then
+/// settled, with RT off.
+fn parse_cell_rise(raw: &str) -> f32 {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return 0.6;
+    }
+    raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+}
+
+fn cell_rise() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let v = parse_cell_rise(&std::env::var("LARP_AMBIENT_CELL_RISE").unwrap_or_default());
+        tracing::info!(seconds = v, "the stand-in's cells rise no faster than e-fold in this (LARP_AMBIENT_CELL_RISE; 0: off)");
+        v
+    })
 }
 
 /// Garbage probe filter level (`LARP_AMBIENT_FILTER=<level>`, `2.0` when unset):
@@ -479,15 +503,15 @@ fn chroma_scrub() -> bool {
     *ON.get_or_init(|| parse_chroma_scrub(std::env::var("LARP_AMBIENT_CHROMA_SCRUB").ok().as_deref()))
 }
 
-const WORDS: usize = 19;
+const WORDS: usize = 20;
 
 const SOURCE: &str = r#"
 // The depth range is volatile: keep and mean do not read depth and pass the
 // image UAV handle in that table slot instead.
-#define RS "RootConstants(num32BitConstants=19, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 // Stencil-aware place/gather root signature (`t1`: scene stencil SRV).
 // Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
-#define RS_STENCIL "RootConstants(num32BitConstants=19, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS_STENCIL "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -498,7 +522,7 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
     float jump; float fresh; float dt; float fill;
-    float filter; uint chroma_scrub; float least;
+    float filter; uint chroma_scrub; float least; float cell_rise;
 };
 #ifndef BOUND
 Texture2D<float> depth : register(t0);
@@ -512,6 +536,8 @@ Texture2D<float> depth : register(t0);
 #define SHARES (2 * CELLS + 1)
 #define INT_MEAN_IDX (SHARES + 25 * CELLS)
 #define INT_META_IDX (SHARES + 25 * CELLS + 1)
+// Each cell's light as last sent (`.w` > 0: kept), for `cell_rise`.
+#define RISE_IDX (SHARES + 25 * CELLS + 2)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -628,7 +654,25 @@ void keep(uint3 at : SV_DispatchThreadID) {
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    float3 sent = sum / 25.0;
+    // (`cell_rise` > 0: a cell's light goes up no faster than e-fold in
+    // that many seconds; down at once. The frame's light the cells are
+    // taken from has the stand-in's own light in it, a frame late: after
+    // a turn, a newly seen area's light went up, the next frame's with it,
+    // and the picture came up bright, then settled.)
+    if (cell_rise > 0.0) {
+        uint ri = RISE_IDX + at.y * CX + at.x;
+        float4 was = cells[ri];
+        float b = ok3(was.rgb) ? dot(max(was.rgb, 0.0), LUMA) : 0.0;
+        float a = dot(sent, LUMA);
+        if (was.w > 0.0 && a > 0.0) {
+            float step_dt = clamp(dt > 0.0 ? dt : 0.016, 0.001, 0.1);
+            float most_now = max(b, 2e-4) * exp(step_dt / cell_rise);
+            sent *= min(1.0, most_now / a);
+        }
+        cells[ri] = float4(sent, 1.0);
+    }
+    cells[at.y * CX + at.x] = float4(sent, 1.0);
 }
 groupshared float4 mean_sum[64];
 groupshared float4 mean_isum[64];
@@ -1196,7 +1240,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef BOUND
-#define RS_BOUND "RootConstants(num32BitConstants=19, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS_BOUND "RootConstants(num32BitConstants=20, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 RWTexture2D<float3> reflected : register(u0);
 // Fallback when the miss program has no scene depth among its tables:
 // use the gathered screen points around the surface texel regardless of direction,
@@ -1386,7 +1430,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2 + CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -1903,6 +1947,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[16] = filter().to_bits();
     words[17] = u32::from(chroma_scrub());
     words[18] = 1.0f32.to_bits();
+    words[19] = cell_rise().to_bits();
     let l = &list.list;
     crate::barriers::compute_uav_sync(list);
     // SAFETY: an open list with the heap of the views set; the title's
@@ -2026,11 +2071,11 @@ mod tests {
 
     #[test]
     fn most_parses_positive_finite_or_defaults_to_four() {
-        assert_eq!(parse_most(""), 4.0);
-        assert_eq!(parse_most("0"), 4.0);
-        assert_eq!(parse_most("-2"), 4.0);
-        assert_eq!(parse_most("nan"), 4.0);
-        assert_eq!(parse_most("inf"), 4.0);
+        assert_eq!(parse_most(""), 1.0);
+        assert_eq!(parse_most("0"), 1.0);
+        assert_eq!(parse_most("-2"), 1.0);
+        assert_eq!(parse_most("nan"), 1.0);
+        assert_eq!(parse_most("inf"), 1.0);
         assert_eq!(parse_most(" 2.5 "), 2.5);
     }
 
@@ -2329,6 +2374,15 @@ mod tests {
                 fresh: 1.5,
             })
         );
+    }
+
+    #[test]
+    fn cell_rise_settings() {
+        assert_eq!(parse_cell_rise(""), 0.6);
+        assert_eq!(parse_cell_rise("0"), 0.0);
+        assert_eq!(parse_cell_rise("0.6"), 0.6);
+        assert_eq!(parse_cell_rise("-1"), 0.0);
+        assert_eq!(parse_cell_rise("x"), 0.0);
     }
 
     #[test]
