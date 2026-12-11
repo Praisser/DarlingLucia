@@ -156,7 +156,7 @@ pub fn resolve_game_exe(game_input: &str) -> Option<PathBuf> {
                         continue;
                     }
                     let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                    if best.as_ref().map_or(true, |b| size > b.1) {
+                    if best.as_ref().is_none_or(|b| size > b.1) {
                         best = Some((child, size));
                     }
                 }

@@ -17,6 +17,67 @@ pub struct RunnerState {
     pub active_pid: Arc<Mutex<Option<u32>>>,
 }
 
+#[tauri::command]
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SET_QUOTA,
+        };
+
+        unsafe {
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+            let my_pid = GetCurrentProcessId();
+            let mut tree = vec![my_pid];
+            let mut all_procs: Vec<(u32, u32)> = Vec::new();
+            if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+                let mut pe = PROCESSENTRY32W {
+                    dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                    ..Default::default()
+                };
+                if Process32FirstW(snap, &mut pe).is_ok() {
+                    loop {
+                        all_procs.push((pe.th32ProcessID, pe.th32ParentProcessID));
+                        if Process32NextW(snap, &mut pe).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseHandle(snap);
+            }
+            // BFS to collect all child + grandchild msedgewebview2 processes under our launcher.
+            let mut idx = 0;
+            while idx < tree.len() {
+                let parent = tree[idx];
+                for &(pid, ppid) in &all_procs {
+                    if ppid == parent && !tree.contains(&pid) {
+                        tree.push(pid);
+                    }
+                }
+                idx += 1;
+            }
+            for pid in tree.into_iter().skip(1) {
+                if let Ok(child) = OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                ) {
+                    let _ = K32EmptyWorkingSet(child);
+                    let _ = CloseHandle(child);
+                }
+            }
+            let _: HANDLE = GetCurrentProcess();
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogPayload {
@@ -166,6 +227,8 @@ impl LiveStats {
             samples: n,
             cold_cache: self.cold_cache,
             exit_code,
+            avg_cpu_pct: 0.0,
+            avg_gpu_pct: 0.0,
         })
     }
 }
@@ -257,10 +320,13 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
         cmd.env("LARP_TEXTURE_DETAIL", &g.texture_detail);
     }
     if g.recording_workers != "default" && !g.recording_workers.is_empty() {
-        cmd.env("LARP_RECORDING_WORKERS", &g.recording_workers);
+        cmd.env("LARP_SUBRENDER_WORKERS", &g.recording_workers);
     }
     if g.reverb == "dry" {
         cmd.env("LARP_DSP_CONVOLVE", "dry");
+    }
+    if g.nvapi_cvv {
+        cmd.env("LARP_CVV", "1");
     }
     cmd.env("LARP_HW_RT", if g.ray_tracing { "1" } else { "0" });
     if g.fg_enabled {
@@ -391,6 +457,7 @@ pub fn launch_game(
     if let Some(dir) = rt.parent() {
         cmd.current_dir(dir);
     }
+    let _ = crate::f10sync::flush_f10_to_ini(&settings.f10_overrides);
     apply_settings_to_command(&mut cmd, &settings, preload_only);
     crate::f10sync::clear();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
