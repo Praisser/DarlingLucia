@@ -921,9 +921,11 @@ pub(crate) fn sky_gather_slot(hash: &str) -> Option<(u8, u32)> {
     RT_OFF_SKY_GATHER.iter().find(|(h, _)| *h == hash).map(|&(_, at)| at)
 }
 
-/// The share of a sky gather's rays to zero now (0: none).
-pub(crate) fn sky_gather_share_now() -> f32 {
-    sky_gather_share(crate::rt::active(), gather(), crate::ambient::indoor_weight)
+/// The share of a sky gather's rays to mark unlit now (0: none, and those marked
+/// before given back); `None` when nothing is to be done (RT on, or kept).
+pub(crate) fn sky_gather_share_now() -> Option<f32> {
+    (!crate::rt::active() && gather() != Gather::Kept)
+        .then(|| sky_gather_share(false, gather(), crate::ambient::indoor_weight))
 }
 
 fn sky_gather_share(rt_active: bool, gather: Gather, indoors: impl FnOnce(f32, f32) -> f32) -> f32 {
@@ -933,23 +935,25 @@ fn sky_gather_share(rt_active: bool, gather: Gather, indoors: impl FnOnce(f32, f
     match gather {
         Gather::Kept => 0.0,
         Gather::LeftOut => 1.0,
-        Gather::Indoors { full, none } => indoors(full, none),
+        Gather::Indoors { full, none, most } => indoors(full, none) * most,
     }
 }
 
 /// `LARP_RT_OFF_SKY_GATHER`: `1` keeps the gathers' distances, `skip` always zeroes
-/// them, `indoors[:<full>,<none>]` (unset: `indoors:0.5,0.15`) zeroes all of them at
-/// that interior share of the picture or more, none at the second or less, and a
-/// share of them between.
+/// them, `indoors[:<full>,<none>[,<most>]]` (unset: `indoors:0.9,0.6,0.85`; a doorway or a
+/// covered porch reads 0.35-0.6, a room 0.93-1) zeroes
+/// `most` of them from that interior share of the picture up, none from the second
+/// down, as it was between (the rest keep the sky that comes in through doors and
+/// windows).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Gather {
     Kept,
     LeftOut,
-    Indoors { full: f32, none: f32 },
+    Indoors { full: f32, none: f32, most: f32 },
 }
 
 fn parse_gather(set: Option<&str>) -> Gather {
-    let usual = Gather::Indoors { full: 0.5, none: 0.15 };
+    let usual = Gather::Indoors { full: 0.9, none: 0.6, most: 0.85 };
     let Some(set) = set.map(str::trim).filter(|v| !v.is_empty()) else {
         return usual;
     };
@@ -962,13 +966,18 @@ fn parse_gather(set: Option<&str>) -> Gather {
     let Some(rest) = set.strip_prefix("indoors") else {
         return usual;
     };
-    let mut parts = rest.trim_start_matches(':').split(',').map(|v| v.trim().parse::<f32>().ok());
-    match (parts.next().flatten(), parts.next().flatten()) {
-        (Some(full), Some(none)) if (0.0..=1.0).contains(&full) && (0.0..=full).contains(&none) => {
-            Gather::Indoors { full, none }
-        }
-        (Some(full), None) if (0.0..=1.0).contains(&full) => Gather::Indoors { full, none: full * 0.3 },
-        _ => usual,
+    let parts: Vec<Option<f32>> = rest.trim_start_matches(':').split(',').map(|v| v.trim().parse::<f32>().ok()).collect();
+    let unit = |v: f32| (0.0..=1.0).contains(&v);
+    let (full, none, most) = match parts.as_slice() {
+        [Some(full)] => (*full, full * 0.3, 0.85),
+        [Some(full), Some(none)] => (*full, *none, 0.85),
+        [Some(full), Some(none), Some(most)] => (*full, *none, *most),
+        _ => return usual,
+    };
+    if unit(full) && unit(most) && (0.0..=full).contains(&none) {
+        Gather::Indoors { full, none, most }
+    } else {
+        usual
     }
 }
 
@@ -1721,7 +1730,7 @@ fn rt_off_leaves_out_the_fog_composite_and_zeroes_the_sky_gathers_by_indoor_shar
     assert_eq!(sky_gather_slot("cfd83392ec9ae408"), Some((1, 96)));
     assert_eq!(sky_gather_slot(RT_OFF_FOG), None);
     let usual = parse_gather(None);
-    assert_eq!(sky_gather_share(false, usual, |_, _| 0.7), 0.7);
+    assert!((sky_gather_share(false, usual, |_, _| 1.0) - 0.85).abs() < 1e-6);
     assert_eq!(sky_gather_share(true, usual, |_, _| 0.7), 0.0);
     assert_eq!(sky_gather_share(false, Gather::Kept, |_, _| 1.0), 0.0);
     assert_eq!(sky_gather_share(false, Gather::LeftOut, |_, _| 0.0), 1.0);
@@ -1730,10 +1739,11 @@ fn rt_off_leaves_out_the_fog_composite_and_zeroes_the_sky_gathers_by_indoor_shar
 #[cfg(test)]
 #[test]
 fn sky_gather_settings() {
-    assert_eq!(parse_gather(None), Gather::Indoors { full: 0.5, none: 0.15 });
+    assert_eq!(parse_gather(None), Gather::Indoors { full: 0.9, none: 0.6, most: 0.85 });
     assert_eq!(parse_gather(Some("1")), Gather::Kept);
     assert_eq!(parse_gather(Some("skip")), Gather::LeftOut);
-    assert_eq!(parse_gather(Some("indoors:0.6,0.3")), Gather::Indoors { full: 0.6, none: 0.3 });
-    assert_eq!(parse_gather(Some("indoors:0.3,0.6")), Gather::Indoors { full: 0.5, none: 0.15 });
-    assert_eq!(parse_gather(Some("nonsense")), Gather::Indoors { full: 0.5, none: 0.15 });
+    assert_eq!(parse_gather(Some("indoors:0.6,0.3")), Gather::Indoors { full: 0.6, none: 0.3, most: 0.85 });
+    assert_eq!(parse_gather(Some("indoors:0.6,0.3,1")), Gather::Indoors { full: 0.6, none: 0.3, most: 1.0 });
+    assert_eq!(parse_gather(Some("indoors:0.3,0.6")), Gather::Indoors { full: 0.9, none: 0.6, most: 0.85 });
+    assert_eq!(parse_gather(Some("nonsense")), Gather::Indoors { full: 0.9, none: 0.6, most: 0.85 });
 }

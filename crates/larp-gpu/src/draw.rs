@@ -4426,10 +4426,10 @@ impl State {
         else {
             return false;
         };
-        let share = crate::pipeline::sky_gather_share_now();
-        if share <= 0.0 {
+        // Also at 0: rays marked before are given back to the sky.
+        let Some(share) = crate::pipeline::sky_gather_share_now() else {
             return false;
-        }
+        };
         let Some(title_heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This)) else {
             return false;
         };
@@ -4757,8 +4757,11 @@ impl State {
                 // The miss program's own depth place holds, for the opaque and
                 // see-through layers, an image that is still clear when it runs
                 // (all far: every texel read as sky, the title's sky light kept
-                // on indoor floors); water's is the depth under it.
-                if layer == crate::ambient::MISS_OPAQUE || layer == crate::ambient::MISS_ALPHA {
+                // on indoor floors, sky-white glass); water's is the depth under
+                // it. `LARP_MISS_GLASS_DEPTH=0` leaves see-through surfaces as they were.
+                static GLASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let glass = *GLASS.get_or_init(|| std::env::var("LARP_MISS_GLASS_DEPTH").map_or(true, |v| v.trim() != "0"));
+                if layer == crate::ambient::MISS_OPAQUE || (glass && layer == crate::ambient::MISS_ALPHA) {
                     table_depth().or_else(usual).or_else(scanned)
                 } else {
                     usual().or_else(scanned).or_else(table_depth)

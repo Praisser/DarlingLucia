@@ -538,6 +538,9 @@ Texture2D<float> depth : register(t0);
 #define INT_META_IDX (SHARES + 25 * CELLS + 1)
 // Each cell's light as last sent (`.w` > 0: kept), for `cell_rise`.
 #define RISE_IDX (SHARES + 25 * CELLS + 2)
+// `float4(sky share, open share, interior share, 0)` of the picture's cells
+// (`mean`): what the RT-off sky gathers' indoor weight is told.
+#define OPEN_IDX (SHARES + 25 * CELLS + 2 + CELLS)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -677,6 +680,7 @@ void keep(uint3 at : SV_DispatchThreadID) {
 groupshared float4 mean_sum[64];
 groupshared float4 mean_isum[64];
 groupshared uint mean_icnt[64];
+groupshared uint2 mean_open[64];
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void mean(uint3 gtid : SV_GroupThreadID) {
@@ -686,6 +690,7 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     float3 isum = 0.0;
     float iwsum = 0.0;
     uint icnt = 0u;
+    uint2 open = 0u;
     for (uint i = tid; i < CELLS; i += 64) {
         float3 c = cells[i].rgb;
         float4 prev_p = cells[CELLS + 1 + i];
@@ -700,16 +705,19 @@ void mean(uint3 gtid : SV_GroupThreadID) {
             iwsum += 1.0;
             icnt += 1u;
         }
+        open += uint2(is_sky ? 1u : 0u, !is_sky && !is_int ? 1u : 0u);
     }
     mean_sum[tid] = float4(s, wsum);
     mean_isum[tid] = float4(isum, iwsum);
     mean_icnt[tid] = icnt;
+    mean_open[tid] = open;
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = 32; stride > 0; stride >>= 1) {
         if (tid < stride) {
             mean_sum[tid] += mean_sum[tid + stride];
             mean_isum[tid] += mean_isum[tid + stride];
             mean_icnt[tid] += mean_icnt[tid + stride];
+            mean_open[tid] += mean_open[tid + stride];
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -756,6 +764,7 @@ void mean(uint3 gtid : SV_GroupThreadID) {
             int_scale = 1.0;
         }
         cells[INT_MEAN_IDX] = float4(slow_int, int_scale);
+        cells[OPEN_IDX] = float4(float2(mean_open[0]) / float(CELLS), float(int_cnt) / float(CELLS), 0.0);
         float stencil_ready = cells[INT_META_IDX].w;
         cells[INT_META_IDX] = float4(
             int_cnt >= 64u ? 1.0 : 0.0,
@@ -1430,7 +1439,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2 + CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2 + CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -1570,6 +1579,8 @@ fn pass() -> Option<&'static Pass> {
 /// Where `mean` leaves `float4(has_int, int_frac, gscale, stencil_ready)`
 /// (`INT_META_IDX` of the shaders), in bytes.
 const INT_META_AT: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
+/// Where `mean` leaves `float4(sky, open, interior, 0)` shares (`OPEN_IDX`).
+const OPEN_AT: u64 = (2 * CELLS + 1 + 25 * CELLS + 2 + CELLS) * 16;
 
 /// The interior share of the picture as `mean` last found it (the cells the
 /// title's stencil names interior), copied after each `mean` into memory the
@@ -1626,11 +1637,10 @@ fn meter() -> Option<&'static Meter> {
 /// The frame of the last copy into the [`Meter`].
 static METERED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// When RT is off, how much of the picture counts as indoors, 0 to 1: the
-/// interior share by the title's stencil (as `mean` counted it a frame or two
-/// ago), followed smoothly (about 0.2 s) and ramped from `none` (0) to `full`
-/// (1), so walking through a door blends instead of switching. 0 when no share
-/// is known (no stand-in, no stencil, or none lately).
+/// When RT is off, whether the picture counts as indoors, 0 or 1: the interior
+/// share by the title's stencil (as `mean` counted it a frame or two ago),
+/// followed smoothly (about 0.2 s): 1 from `full` up, 0 from `none` down, held
+/// between. 0 when no share is known (no stand-in, no stencil, or none lately).
 pub(crate) fn indoor_weight(full: f32, none: f32) -> f32 {
     struct State {
         frame: u64,
@@ -1661,7 +1671,15 @@ pub(crate) fn indoor_weight(full: f32, none: f32) -> f32 {
     let dt = s.last.map_or(1.0, |t| now.duration_since(t).as_secs_f32()).clamp(0.0, 1.0);
     s.last = Some(now);
     s.smooth += (share - s.smooth) * (1.0 - (-dt / 0.2).exp());
-    s.weight = indoor_ramp(s.smooth, full, none);
+    // A switch held between its two ends: a weight between made the marked rays
+    // change from frame to frame as the share wandered (flicker in doorways).
+    s.weight = if s.smooth >= full {
+        1.0
+    } else if s.smooth <= none {
+        0.0
+    } else {
+        s.weight
+    };
     let end = if s.weight >= 1.0 { 1 } else if s.weight <= 0.0 { -1 } else { 0 };
     if end != 0 && end != s.said_end {
         s.said_end = end;
@@ -1669,23 +1687,19 @@ pub(crate) fn indoor_weight(full: f32, none: f32) -> f32 {
     }
     if s.said.is_none_or(|t| now.duration_since(t).as_secs_f32() >= 10.0) {
         s.said = Some(now);
-        tracing::debug!(share, weight = s.weight, "RT off: interior share of the picture");
+        let (sky, open) = match meter() {
+            // SAFETY: as above; floats 4 and 5 of the mapped buffer.
+            Some(m) => unsafe { (std::ptr::read_volatile(m.at.add(4)), std::ptr::read_volatile(m.at.add(5))) },
+            None => (0.0, 0.0),
+        };
+        tracing::debug!("RT off shares: interior {share:.2} sky {sky:.2} open {open:.2} weight {:.2}", s.weight);
     }
     s.weight
 }
 
-/// 0 at or below `none`, 1 at or above `full`, smooth between.
-fn indoor_ramp(share: f32, full: f32, none: f32) -> f32 {
-    if full <= none {
-        return if share >= full { 1.0 } else { 0.0 };
-    }
-    let t = ((share - none) / (full - none)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 const ZERO_SOURCE: &str = r#"
 #define RS_ZERO "RootConstants(num32BitConstants=4, b0), DescriptorTable(UAV(u0))"
-cbuffer Size : register(b0) { uint zw; uint zh; float zshare; uint zseed; };
+cbuffer Size : register(b0) { uint zw; uint zh; float zshare; uint zpad; };
 RWTexture2D<float> distances : register(u0);
 uint zhash(uint v) {
     v = v * 747796405u + 2891336453u;
@@ -1696,13 +1710,24 @@ uint zhash(uint v) {
 [numthreads(8, 8, 1)]
 void zero_distances(uint3 at : SV_DispatchThreadID) {
     if (at.x >= zw || at.y >= zh) return;
-    // That share of the rays, a new pick each frame, say they hit something unlit.
-    float pick = float(zhash(at.y * zw + at.x + zseed * 2654435761u) >> 8) / 16777216.0;
-    if (pick < zshare) distances[at.xy] = 0.0;
+    // That share of the rays say they hit something unlit (a distance of -0,
+    // which reads as 0: a tiny distance instead did not), the same rays every
+    // frame (a new pick each frame flickered on glass). The title does not write
+    // every ray each frame, so a marked ray (-0, by its sign) no longer picked
+    // goes back to open sky (10000, what each ray says with RT off).
+    float pick = float(zhash(at.y * zw + at.x) >> 8) / 16777216.0;
+    float d = distances[at.xy];
+    bool marked = asuint(d) == 0x80000000u;
+    if (pick < zshare) {
+        if (d > 9000.0) distances[at.xy] = asfloat(0x80000000u);
+    } else if (marked) {
+        distances[at.xy] = 10000.0;
+    }
 }
 "#;
 
-/// Zeroes `share` of the rays' distances a sky gather just wrote (`image`, a UAV
+/// Marks `share` of the rays' distances a sky gather just wrote as unlit hits,
+/// and gives the rest it marked before back to the sky (`image`, a UAV
 /// view in the heap the list has set, of `size`): those rays hit something,
 /// nothing lit (`crate::pipeline::sky_gather_share_now`). Whether it recorded anything.
 pub(crate) fn zero_distances(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2], share: f32) -> bool {
@@ -1737,7 +1762,7 @@ pub(crate) fn zero_distances(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE
     // written the image through this view, so it is in the UAV state.
     unsafe {
         l.SetComputeRootSignature(root);
-        let words = [size[0], size[1], share.clamp(0.0, 1.0).to_bits(), crate::queue::presented() as u32];
+        let words = [size[0], size[1], share.clamp(0.0, 1.0).to_bits(), 0];
         l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, image);
         l.SetPipelineState(pso);
@@ -2156,6 +2181,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
                     l.CopyBufferRegion(&m.buffer, 0, &pass.cells, INT_META_AT, 16);
+                    l.CopyBufferRegion(&m.buffer, 16, &pass.cells, OPEN_AT, 16);
                     l.ResourceBarrier(&[crate::host::transition(
                         &pass.cells,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -2248,16 +2274,6 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn indoor_ramp_blends_between_its_ends() {
-        assert_eq!(indoor_ramp(0.0, 0.5, 0.15), 0.0);
-        assert_eq!(indoor_ramp(0.15, 0.5, 0.15), 0.0);
-        assert_eq!(indoor_ramp(0.5, 0.5, 0.15), 1.0);
-        assert_eq!(indoor_ramp(0.9, 0.5, 0.15), 1.0);
-        let mid = indoor_ramp(0.325, 0.5, 0.15);
-        assert!((mid - 0.5).abs() < 1e-4);
-        assert_eq!(indoor_ramp(0.4, 0.3, 0.3), 1.0);
-    }
 
     fn warp_turn() -> std::sync::MutexGuard<'static, ()> {
         static TURN: Mutex<()> = Mutex::new(());
