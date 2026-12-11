@@ -131,21 +131,14 @@ fn shed_dxil_enabled() -> bool {
     })
 }
 
-static WARMUP_SHED_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn warmup_shed_active() -> bool {
-    WARMUP_SHED_ACTIVE.load(std::sync::atomic::Ordering::Acquire)
-}
-
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, reclaiming ~800 MB of host memory while keeping binding metadata
 /// (`host`, `used`, `plan`) resident. Late pipelines reload DXIL on demand
-/// from the on-disk shader cache without re-pinning it.
+/// from the on-disk shader cache and hold it again ([`repin_dxil`]).
 pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() || crate::shader_cache::dir().is_none() {
         return;
     }
-    WARMUP_SHED_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
@@ -483,7 +476,12 @@ impl Shader {
     }
 
     /// Host DXIL bytecode for pipeline creation: returns the held buffer, or
-    /// reloads it from the on-disk shader cache once shed (without re-pinning).
+    /// reloads it from the on-disk shader cache once shed and keeps it held
+    /// again ([`repin_dxil`]): a shader asked for after the shed is a hot one
+    /// (water and wet surfaces make many late permutations of the same few
+    /// programs), so the next permutation does not read and decode the cache
+    /// again on the in-world compile workers. Only shaders no pipeline asks
+    /// for after warmup stay shed.
     pub(crate) fn dxil_bytes(&self, quad: bool) -> Option<Arc<[u8]>> {
         let t = if quad { self.quad_translated()? } else { self.translated()? };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -496,7 +494,7 @@ impl Shader {
             crate::shader_cache::host_shader(&container)
         };
         match reloaded {
-            Ok(host) => Some(Arc::from(host.dxil)),
+            Ok(host) => Some(repin_dxil(&t.dxil, Arc::from(host.dxil))),
             Err(e) => {
                 tracing::warn!(
                     stage = self.stage,
@@ -527,6 +525,20 @@ impl Shader {
         KEPT[3].fetch_sub(len, std::sync::atomic::Ordering::Relaxed);
         Some(len)
     }
+}
+
+/// Holds `reloaded` in `slot` again after a reload ([`Shader::dxil_bytes`]),
+/// counted back in `KEPT`; where another thread re-pinned it first, its
+/// bytes are kept and returned (the two are the same translation).
+fn repin_dxil(slot: &Mutex<Option<Arc<[u8]>>>, reloaded: Arc<[u8]>) -> Arc<[u8]> {
+    let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bytes) = held.as_ref() {
+        return Arc::clone(bytes);
+    }
+    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    KEPT[3].fetch_add(reloaded.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    *held = Some(Arc::clone(&reloaded));
+    reloaded
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -1537,6 +1549,17 @@ fn a_translation_panic_is_cached_as_a_failed_shader_once() {
 }
 
 #[cfg(test)]
+#[test]
+fn a_reloaded_dxil_is_held_again_once() {
+    let slot: Mutex<Option<Arc<[u8]>>> = Mutex::new(None);
+    let first = repin_dxil(&slot, Arc::from(&[1u8, 2, 3][..]));
+    assert_eq!(&*first, &[1, 2, 3]);
+    assert!(slot.lock().unwrap().as_ref().is_some_and(|b| Arc::ptr_eq(b, &first)), "held again");
+    // A second reload racing the first keeps the bytes already held.
+    let second = repin_dxil(&slot, Arc::from(&[9u8][..]));
+    assert!(Arc::ptr_eq(&first, &second));
+}
+
 #[test]
 fn shed_dxil_flag_parser_is_opt_in() {
     // Default: off, whatever is not an explicit yes.

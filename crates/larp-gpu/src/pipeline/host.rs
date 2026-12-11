@@ -953,17 +953,8 @@ impl HostPipeline {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
         }
-        struct ShedAfter<'a>(&'a [(&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)]);
-        impl Drop for ShedAfter<'_> {
-            fn drop(&mut self) {
-                if super::warmup_shed_active() {
-                    for &(s, _, quad) in self.0 {
-                        let _ = s.shed_dxil_if_safe(quad);
-                    }
-                }
-            }
-        }
-        let _shed_after = ShedAfter(&stages);
+        // (No shed after the making: a shader a pipeline asks for after
+        // warmup is a hot one, held again by `dxil_bytes`.)
         let code = |i: usize| {
             dxils.get(i).and_then(|o| o.as_deref()).map_or(
                 D3D12_SHADER_BYTECODE::default(),

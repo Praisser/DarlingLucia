@@ -917,6 +917,9 @@ Upstream Foundations & Attributions
     - Not taken: mirror/makeup shader fix (#3260/#3261), shader compiler
       rewrites, graphics-state stripping for COMPUTE-type lists (#206; our
       second queue is DIRECT-type).
+    - larpcity/larp #936 (`60cf468`, GPL-3.0-or-later): small fed-heap write
+      coalescing before upload staging (`crates/larp-gpu/src/heapfeed.rs`),
+      hand-ported onto our feed; `LARP_HEAP_COALESCE_GAP` added here.
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
