@@ -3978,7 +3978,39 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        let mut post_uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(9);
+        let mut seen_uav: Vec<*mut std::ffi::c_void> = Vec::with_capacity(9);
+        let mut fallback_global = false;
+        let mut push_uav = |res: &ID3D12Resource| {
+            if fallback_global {
+                return;
+            }
+            let raw = res.as_raw();
+            if !seen_uav.contains(&raw) {
+                if seen_uav.len() >= 8 {
+                    fallback_global = true;
+                } else {
+                    seen_uav.push(raw);
+                    post_uavs.push(uav_barrier_for(res));
+                }
+            }
+        };
+        for (_, k, _) in &descs {
+            if let Some(block) = jobs[*k].block.as_ref() {
+                push_uav(block);
+            }
+        }
+        if let Some(p) = &post {
+            push_uav(&p.resource);
+        }
+        if !writes.is_empty() {
+            push_uav(&ready.copies.pool);
+        }
+        if fallback_global || post_uavs.is_empty() {
+            l4.ResourceBarrier(&[uav_barrier()]);
+        } else {
+            l4.ResourceBarrier(&post_uavs);
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
