@@ -83,7 +83,7 @@ impl<'a> Lower<'a> {
     }
 }
 
-fn operand_has_reg(op: Operand, r: Reg) -> bool {
+pub(super) fn operand_has_reg(op: Operand, r: Reg) -> bool {
     match (op, r) {
         (Operand::Vector { reg, dwords }, Reg::V(v)) => {
             v >= reg && v < reg.saturating_add(dwords)
