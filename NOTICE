@@ -857,6 +857,37 @@ Upstream Foundations & Attributions
     - Checked for v2.1; already in the base or not applicable, so not
       re-applied: `7a24699`, `c7d9aa1`, `be97eb5`, `126c170`, `42f2cf5`.
 
+39. Androtim/MiniXS (`v2.1.2-rc.5` `77c4373`, `rc.6` `c42eb7f`, `rc.7` `c3edca5`;
+    prerequisites from `rc.2` `e711900` and `rc.4` `f3e870a`), with the
+    larpcity/larp, iceboerg00/larp-amd and CaullenOmdahl/Boxon work they carry
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/Androtim/MiniXS
+      * https://github.com/larpcity/larp
+      * https://github.com/iceboerg00/larp-amd
+      * https://github.com/CaullenOmdahl/Boxon
+    - Contributions (rc.5-rc.7 port):
+      * larpcity/larp #5594, #5635 (rc.5) and #5664, #5663, #5681, #5676,
+        #5712, #5710 (rc.7): package-walk symlink skip, null-pointer and
+        reserved-pointer checks, copyback footprint validation, checked PE
+        relocation/header offsets, FlushInstructionCache check; #5664 adapted
+        here as a monotonic per-frame heap-pass claim (`claim_heap_pass`).
+      * larpcity/larp #5690 (rc.7, Szekely Daniel): 2400 MiB auto stream-pool
+        floor, 1/32 card target margin (min 160 MiB) and distance-based
+        streaming pressure (`crates/larp-gpu/src/{cardmem,pager,frame}.rs`).
+      * MiniXS rc.5: two-way Launcher <-> F1/F10 settings sync
+        (`LARP_LAUNCHER_SYNC`, `f10-sync.json`) and 90/120/144/1000 frame caps.
+      * MiniXS rc.6 with larpcity/larp #3715 (weather fix, from sov87/larp-weather-fix)
+        and rc.4 `LARP_REFLEX_SLEEP`: five F10 toggles and live Reflex sleep.
+      * larpcity/larp PR #3929 and PR #3931 (DrinkYourKoolAid / PsyX84): live
+        gameplay FOV rows and scroll-wheel scope zoom.
+      * iceboerg00/larp-amd `42f2cf5` (inspiration): physical-scancode
+        AZERTY/QWERTZ layout selector and keycap labels; interactive F10 key
+        rebind saving to controls.ini.
+      * CaullenOmdahl/Boxon #222 (inspiration): Xbox impulse triggers through
+        `SDL_RumbleGamepadTriggers`.
+    - Not taken: rc.5 single-queue FG midframe pacer (#5629, `LARP_FG_MIDFRAME`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

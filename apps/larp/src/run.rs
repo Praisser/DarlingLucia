@@ -257,7 +257,11 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // The gameplay camera's field of view (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::weather::install(&hash, image.base());
     // The mouse on the world map (supported build only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -697,7 +701,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 13] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -746,6 +750,23 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
+        ("weather_fix", "LARP_WEATHER_FIX", |v| (v == "1").then_some("1")),
+        ("fg_backend", "LARP_FG_BACKEND", |v| match v {
+            "ngx" => Some("ngx"),
+            "streamline" => Some("streamline"),
+            _ => None,
+        }),
+        ("fsr_version", "LARP_FSR_VERSION", |v| match v {
+            "3.1" => Some("3.1"),
+            "4.0" => Some("4.0"),
+            _ => None,
+        }),
+        ("fsr_fg_version", "LARP_FSR_FG_VERSION", |v| match v {
+            "3.1" => Some("3.1"),
+            "4.0" => Some("4.0"),
+            _ => None,
+        }),
+        ("reflex_sleep", "LARP_REFLEX_SLEEP", |v| (v == "0").then_some("0")),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),

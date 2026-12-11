@@ -35,6 +35,14 @@ pub struct SessionEndedPayload {
     pub last_run: Option<LastRunStats>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsSyncedPayload {
+    pub settings: LauncherSettings,
+    pub applied: Vec<String>,
+    pub skipped: Vec<String>,
+}
+
 #[derive(Default)]
 struct LiveStats {
     pending_p99: Option<f64>,
@@ -218,6 +226,10 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
 
     cmd.env("LARP_CACHE_DIR", &cache_dir);
     cmd.env("LARP_DATA_DIR", &data_dir);
+    // Two-way Launcher <-> F10 sync: launcher values seed F10 without locking
+    // its rows, and F10 edits come back through `f10-sync.json` on exit.
+    cmd.env("LARP_LAUNCHER_SYNC", "1");
+    cmd.env("LARP_F10_SYNC_PATH", crate::f10sync::sync_path());
     cmd.env("LARP_RESOLUTION", resolution_to_dims(&g.resolution));
     cmd.env("LARP_DISPLAY_MODE", &g.window_mode);
 
@@ -380,6 +392,7 @@ pub fn launch_game(
         cmd.current_dir(dir);
     }
     apply_settings_to_command(&mut cmd, &settings, preload_only);
+    crate::f10sync::clear();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -450,10 +463,26 @@ pub fn launch_game(
             .lock()
             .ok()
             .and_then(|mut s| std::mem::take(&mut *s).finalize(elapsed, preset_summary, code));
-        if let Some(ref lr) = last_run {
+        let synced = crate::f10sync::read_changes();
+        if last_run.is_some() || synced.is_some() {
             let mut persisted = load_settings();
-            persisted.last_run = Some(lr.clone());
-            let _ = save_settings(persisted);
+            if let Some(ref lr) = last_run {
+                persisted.last_run = Some(lr.clone());
+            }
+            let outcome = synced
+                .as_ref()
+                .map(|changes| crate::f10sync::apply_changes(&mut persisted.graphics, changes));
+            let saved = save_settings(persisted.clone()).is_ok();
+            if let Some(outcome) = outcome.filter(|o| saved && !(o.applied.is_empty() && o.skipped.is_empty())) {
+                let _ = app.emit(
+                    "settings-synced",
+                    SettingsSyncedPayload {
+                        settings: persisted,
+                        applied: outcome.applied,
+                        skipped: outcome.skipped,
+                    },
+                );
+            }
         }
         let _ = app.emit(
             "session-ended",

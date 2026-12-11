@@ -701,6 +701,15 @@ where
         updates.insert(k, v);
     }
 
+    // Enable Launcher <-> F10 two-way settings sync by default for `DarlingLucia play`
+    // unless the caller explicitly sets `LARP_LAUNCHER_SYNC` (e.g. `=0` for
+    // locked CLI/benchmark runs).
+    if !has_non_empty(base_env, "LARP_LAUNCHER_SYNC")
+        && !has_non_empty(&updates, "LARP_LAUNCHER_SYNC")
+    {
+        updates.insert("LARP_LAUNCHER_SYNC".to_owned(), "1".to_owned());
+    }
+
     // Resolve stream-budget: explicit `--stream-budget` or `LARP_STREAM_BUDGET`
     // (`VICTORY_STREAM_BUDGET` normalized above) / `LARP_STREAM_BUDGET_MB` ALWAYS
     // wins over VRAM auto-presets (`settings.ini` overrides auto-preset in `execute_run`).
@@ -2220,7 +2229,10 @@ mod tests {
             auto_stream_budget_for_vram_rt_res(8u64 << 30, true, Some(2560 * 1440))
         );
         assert!(plan_1440.auto_stream_budget);
-        assert!(plan_1440.stream_budget > plan_4k.stream_budget);
+        // Both 1440p and 4K RT-On on an 8 GB startup estimate stay floored at 2400 MiB
+        // to avoid title stream-pool starvation (+0x2279daa).
+        assert!(plan_1440.stream_budget >= plan_4k.stream_budget);
+        assert_eq!(plan_4k.stream_budget, Some(2400));
 
         let TestCmd::Play(args_uw) = TestCli::parse_from([
             "DarlingLucia",
@@ -2368,5 +2380,27 @@ mod tests {
         assert!(open_unique_play_log(&file_as_dir, ts).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn play_plan_enables_launcher_sync_by_default_and_respects_explicit_opt_out() {
+        let plan = build_play_plan_with_vram(&base_args(), &BTreeMap::new(), |_| None).expect("plan");
+        assert_eq!(
+            plan.updates.get("LARP_LAUNCHER_SYNC").map(String::as_str),
+            Some("1")
+        );
+
+        let mut env_off = BTreeMap::new();
+        env_off.insert("LARP_LAUNCHER_SYNC".to_owned(), "0".to_owned());
+        let plan_env_off = build_play_plan_with_vram(&base_args(), &env_off, |_| None).expect("plan");
+        assert!(!plan_env_off.updates.contains_key("LARP_LAUNCHER_SYNC"));
+
+        let mut args_off = base_args();
+        args_off.sets = vec!["LARP_LAUNCHER_SYNC=0".to_owned()];
+        let plan_set_off = build_play_plan_with_vram(&args_off, &BTreeMap::new(), |_| None).expect("plan");
+        assert_eq!(
+            plan_set_off.updates.get("LARP_LAUNCHER_SYNC").map(String::as_str),
+            Some("0")
+        );
     }
 }

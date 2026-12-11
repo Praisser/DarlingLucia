@@ -22,6 +22,8 @@ pub(super) enum Store {
     Sensitivity,
     InvertY,
     WheelInvert,
+    ScopeZoom,
+    KeyboardLayout,
     VehicleAutoCenter,
     MouseCamera,
 }
@@ -62,6 +64,18 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "invert_y", store: Store::InvertY, values: OFF_ON, first: None },
     Start { key: "wheel_invert", store: Store::WheelInvert, values: OFF_ON, first: None },
+    Start { key: "scroll_scope_zoom", store: Store::ScopeZoom, values: ON_OFF, first: None },
+    Start {
+        key: "keyboard_layout",
+        store: Store::KeyboardLayout,
+        values: &[
+            ("auto", "look.keyboard_layout.auto"),
+            ("qwerty", "QWERTY"),
+            ("azerty", "AZERTY"),
+            ("qwertz", "QWERTZ"),
+        ],
+        first: Some("LARP_KEYBOARD_LAYOUT"),
+    },
     Start {
         key: "controls",
         store: Store::Menu,
@@ -126,6 +140,26 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_HAPTICS_GAIN_DB"),
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    Start { key: "weather_fix", store: Store::Menu, values: OFF_ON, first: Some("LARP_WEATHER_FIX") },
+    Start {
+        key: "fg_backend",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("ngx", "NGX"), ("streamline", "Streamline")],
+        first: Some("LARP_FG_BACKEND"),
+    },
+    Start {
+        key: "fsr_version",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("3.1", "FSR 3.1"), ("4.0", "FSR 4.0")],
+        first: Some("LARP_FSR_VERSION"),
+    },
+    Start {
+        key: "fsr_fg_version",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("3.1", "FSR 3.1"), ("4.0", "FSR 4.0")],
+        first: Some("LARP_FSR_FG_VERSION"),
+    },
+    Start { key: "reflex_sleep", store: Store::Menu, values: ON_OFF, first: Some("LARP_REFLEX_SLEEP") },
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
@@ -163,11 +197,11 @@ pub(super) fn name(text: &'static str) -> &'static str {
 pub(super) fn live_now(o: &Start) -> bool {
     match o.store {
         Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
-        Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
+        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::ScopeZoom | Store::KeyboardLayout => true,
         Store::MouseCamera => false,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "reflex_sleep"
         ) || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
 }
@@ -184,6 +218,99 @@ impl Selection {
     }
 }
 
+/// Reads the startup env/CLI value for a `Store::Menu` start row so F10 reflects
+/// what the launcher configured before the user edits the row in-game.
+fn startup_menu_index(o: &Start) -> Option<usize> {
+    let raw = match o.key {
+        "display_mode" => std::env::var("LARP_DISPLAY_MODE")
+            .ok()
+            .map(|v| {
+                if v.trim().eq_ignore_ascii_case("fullscreen") {
+                    "borderless".to_owned()
+                } else {
+                    v
+                }
+            })
+            .or_else(|| {
+                std::env::var("VICTORY_FULLSCREEN")
+                    .ok()
+                    .filter(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+                    .map(|_| "borderless".to_owned())
+            }),
+        "stream_budget" => {
+            let mut args = std::env::args();
+            let mut from_arg = None;
+            while let Some(a) = args.next() {
+                if a == "--stream-budget" {
+                    from_arg = args.next();
+                    break;
+                }
+                if let Some(rest) = a.strip_prefix("--stream-budget=") {
+                    from_arg = Some(rest.to_owned());
+                    break;
+                }
+            }
+            from_arg.or_else(|| std::env::var("LARP_STREAM_BUDGET").ok())
+        }
+        "card_budget" => {
+            let mut args = std::env::args();
+            let mut from_arg = None;
+            while let Some(a) = args.next() {
+                if a == "--card-budget" {
+                    from_arg = args.next();
+                    break;
+                }
+                if let Some(rest) = a.strip_prefix("--card-budget=") {
+                    from_arg = Some(rest.to_owned());
+                    break;
+                }
+            }
+            from_arg
+        }
+        "advisor" => std::env::var("LARP_NO_ADVISOR").ok().map(|v| {
+            let off = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+            if off { "0".to_owned() } else { "1".to_owned() }
+        }),
+        "fsr_version" | "fsr_fg_version" => o
+            .first
+            .and_then(|var| std::env::var(var).ok())
+            .map(|v| {
+                let lower = v.trim().to_ascii_lowercase();
+                if lower.starts_with('4') {
+                    "4.0".to_owned()
+                } else if lower.starts_with('3') {
+                    "3.1".to_owned()
+                } else if lower == "default" || lower == "auto" {
+                    "auto".to_owned()
+                } else {
+                    v
+                }
+            }),
+        "fg_backend" => std::env::var("LARP_FG_BACKEND").ok().map(|v| {
+            let lower = v.trim().to_ascii_lowercase();
+            if lower == "default" || lower == "auto" {
+                "auto".to_owned()
+            } else {
+                lower
+            }
+        }),
+        _ => o.first.filter(|f| !f.starts_with("--")).and_then(|var| std::env::var(var).ok()),
+    }?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(idx) = o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(trimmed)) {
+        return Some(idx);
+    }
+    let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" => Some("1"),
+        "false" | "off" | "no" => Some("0"),
+        _ => None,
+    };
+    normalized.and_then(|n| o.values.iter().position(|(v, _)| *v == n))
+}
+
 /// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
@@ -198,14 +325,48 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         }
         Store::InvertY => usize::from(mouse::look_invert_y()),
         Store::WheelInvert => usize::from(mouse::wheel_invert()),
+        Store::ScopeZoom => usize::from(!mouse::scope_wheel_zoom()),
+        Store::KeyboardLayout => {
+            let value = mouse::keyboard_layout().as_str();
+            o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
+        }
         Store::VehicleAutoCenter => {
             let value = mouse::vehicle_auto_center_mode().ini_value();
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
         }
         Store::MouseCamera => usize::from(!mouse::mouse_camera_direct()),
-        Store::Menu => menu::value(s, o.key)
-            .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
-            .unwrap_or(0),
+        Store::Menu => match o.key {
+            "reflex_sleep" => usize::from(!larp_gpu::reflex::sleep_enabled()),
+            _ => {
+                if s.sync.active() && !s.menu.edited_starts.contains(o.key) {
+                    if let Some(idx) = startup_menu_index(o) {
+                        idx
+                    } else if matches!(
+                        o.key,
+                        "display_mode"
+                            | "hdr"
+                            | "mfg_unlocker"
+                            | "weather_fix"
+                            | "fg_backend"
+                            | "fsr_version"
+                            | "fsr_fg_version"
+                            | "controls"
+                            | "prompts"
+                            | "stream_budget"
+                    ) {
+                        0
+                    } else {
+                        menu::value(s, o.key)
+                            .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+                            .unwrap_or(0)
+                    }
+                } else {
+                    menu::value(s, o.key)
+                        .and_then(|k| o.values.iter().position(|(v, _)| *v == k))
+                        .unwrap_or(0)
+                }
+            }
+        },
     };
     Selection { index, custom: None }
 }
@@ -216,7 +377,10 @@ pub(super) fn current(s: &State, i: usize) -> usize {
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
-pub(super) fn fixed(i: usize) -> bool {
+pub(super) fn fixed(s: &State, i: usize) -> bool {
+    if s.sync.active() {
+        return false;
+    }
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
@@ -240,6 +404,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::Sensitivity => Some(mouse::set_sensitivity(value.parse().expect("numeric sensitivity choice"))),
         Store::InvertY => Some(mouse::set_invert_y(value == "1")),
         Store::WheelInvert => Some(mouse::set_wheel_invert(value == "1")),
+        Store::ScopeZoom => Some(mouse::set_scope_wheel_zoom(value == "1")),
+        Store::KeyboardLayout => Some(mouse::set_keyboard_layout(
+            mouse::KeyboardLayout::parse(value).unwrap_or(mouse::KeyboardLayout::Auto),
+        )),
         Store::VehicleAutoCenter => Some(mouse::set_vehicle_auto_center_mode(
             mouse::AutoCenterMode::parse(value).expect("vehicle auto-center choice"),
         )),
@@ -247,6 +415,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::Menu => None,
     };
     if let Some(result) = saved {
+        s.sync.record(o.key, value);
         match result {
             Ok(_) => println!(
                 "settings       menu: {} -> {}{}",
@@ -262,7 +431,9 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         }
         return;
     }
+    s.menu.edited_starts.insert(o.key);
     menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value));
+    s.sync.record(o.key, value);
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
@@ -293,6 +464,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
         println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "reflex_sleep" {
+        larp_gpu::reflex::set_sleep_enabled(value != "0");
+        println!("settings       menu: reflex_sleep -> {}", name(o.values[to].1));
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
@@ -440,5 +616,30 @@ mod tests {
             ["8", "0", "4", "6", "10", "12", "14"]
         );
         assert_eq!(gain.first, Some("LARP_HAPTICS_GAIN_DB"));
+    }
+
+    #[test]
+    fn user_facing_feature_toggles_are_exposed_in_starts() {
+        let weather = &STARTS[start("weather_fix").expect("weather_fix")];
+        assert_eq!(weather.values, OFF_ON);
+        assert_eq!(weather.first, Some("LARP_WEATHER_FIX"));
+        assert!(!live_now(weather));
+
+        let fg_backend = &STARTS[start("fg_backend").expect("fg_backend")];
+        assert_eq!(fg_backend.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "ngx", "streamline"]);
+        assert_eq!(fg_backend.first, Some("LARP_FG_BACKEND"));
+
+        let fsr_ver = &STARTS[start("fsr_version").expect("fsr_version")];
+        assert_eq!(fsr_ver.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "3.1", "4.0"]);
+        assert_eq!(fsr_ver.first, Some("LARP_FSR_VERSION"));
+
+        let fsr_fg_ver = &STARTS[start("fsr_fg_version").expect("fsr_fg_version")];
+        assert_eq!(fsr_fg_ver.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "3.1", "4.0"]);
+        assert_eq!(fsr_fg_ver.first, Some("LARP_FSR_FG_VERSION"));
+
+        let reflex_sleep = &STARTS[start("reflex_sleep").expect("reflex_sleep")];
+        assert_eq!(reflex_sleep.values, ON_OFF);
+        assert_eq!(reflex_sleep.first, Some("LARP_REFLEX_SLEEP"));
+        assert!(live_now(reflex_sleep));
     }
 }

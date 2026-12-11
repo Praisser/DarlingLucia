@@ -1,4 +1,5 @@
 mod config;
+mod f10sync;
 mod hardware;
 mod portwatch;
 mod preflight;
@@ -20,6 +21,8 @@ pub fn run() {
             config::load_settings,
             config::save_settings,
             config::get_app_paths,
+            f10sync::load_f10_menu,
+            f10sync::save_f10_menu,
             uac::apply_nv_shader_heap,
             preflight::run_preflight,
             preflight::toggle_mod,

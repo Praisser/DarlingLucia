@@ -181,7 +181,38 @@ interface AppPaths {
   backupsDir: string;
 }
 
-const LAUNCHER_VERSION = '2.2.6';
+interface F10MenuConfig {
+  language: string;
+  upscalerSharpening: string;
+  exposure: string;
+  fovThirdOnFoot: string;
+  fovThirdVehicle: string;
+  fovFirstOnFoot: string;
+  fovFirstVehicle: string;
+  weatherFix: boolean;
+  reflexSleep: boolean;
+  fgBackend: string;
+  fsrVersion: string;
+  fsrFgVersion: string;
+  perfOverlay: boolean;
+  advisor: boolean;
+  stretch: boolean;
+  prompts: string;
+  dsTriggers: string;
+  dsTriggerStrength: string;
+  dsLightbar: string;
+  dsHaptics: string;
+  hapticsGain: string;
+  sensitivity: string;
+  invertY: boolean;
+  wheelInvert: boolean;
+  scrollScopeZoom: boolean;
+  keyboardLayout: string;
+  vehicleAutoCenter: string;
+  mouseCamera: string;
+}
+
+const LAUNCHER_VERSION = '2.3.0';
 
 function isNewerSemver(tag: string, current: string): boolean {
   const parse = (s: string) =>
@@ -268,12 +299,13 @@ function buildAutoTuneProfile(hw: HostHardware): GraphicsConfig {
   };
 }
 
-type TabId = 'LAUNCH' | 'GRAPHICS' | 'SETUP' | 'TELEMETRY' | 'PORTWATCH';
+type TabId = 'LAUNCH' | 'GRAPHICS' | 'F10' | 'SETUP' | 'TELEMETRY' | 'PORTWATCH';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('LAUNCH');
   const [hw, setHw] = useState<HostHardware | null>(null);
   const [settings, setSettings] = useState<LauncherSettings | null>(null);
+  const [f10Menu, setF10Menu] = useState<F10MenuConfig | null>(null);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [paths, setPaths] = useState<AppPaths | null>(null);
   const [releases, setReleases] = useState<ReleaseInfo[]>([]);
@@ -321,14 +353,16 @@ export default function App() {
       const s = currentSettings ?? (await invoke<LauncherSettings>('load_settings'));
       setSettings(s);
       // Fast local state (<5ms) so Launch UI renders immediately on open
-      const [p, builds, pw] = await Promise.all([
+      const [p, builds, pw, f10] = await Promise.all([
         invoke<AppPaths>('get_app_paths'),
         invoke<InstalledBuild[]>('list_installed_builds'),
         invoke<DisplayStatus>('get_portwatch_status'),
+        invoke<F10MenuConfig>('load_f10_menu'),
       ]);
       setPaths(p);
       setInstalledBuilds(builds);
       setPwStatus(pw);
+      setF10Menu(f10);
 
       // Background probes update independently without blocking initial paint
       const hwTask = invoke<HostHardware>('scan_hardware', {
@@ -366,6 +400,20 @@ export default function App() {
     let unEnd: (() => void) | null = null;
     let unProg: (() => void) | null = null;
     let unHotkey: (() => void) | null = null;
+    let unSync: (() => void) | null = null;
+
+    listen<{ settings: LauncherSettings; applied: string[]; skipped: string[] }>('settings-synced', (ev) => {
+      const p = ev.payload;
+      setSettings(p.settings);
+      invoke<F10MenuConfig>('load_f10_menu')
+        .then((f10) => setF10Menu(f10))
+        .catch(() => {});
+      for (const line of p.applied) pushLog('INFO', `F10 sync: ${line}`);
+      for (const line of p.skipped) pushLog('INFO', `F10 sync: ${line} (synced in F10 Menu tab)`);
+      if (p.applied.length > 0 || p.skipped.length > 0) showToast('Synced in-game F10 changes');
+    }).then((fn) => {
+      unSync = fn;
+    });
 
     listen('portwatch-hotkey', () => {
       captureHandlerRef.current();
@@ -409,6 +457,7 @@ export default function App() {
       if (unEnd) unEnd();
       if (unProg) unProg();
       if (unHotkey) unHotkey();
+      if (unSync) unSync();
     };
   }, []);
 
@@ -806,14 +855,15 @@ export default function App() {
         actionLabel: preflight.dlssInstalled ? undefined : 'Install',
         onAction: () => handleRunTool('NVIDIA DLSS (Streamline)', ['get-dlss']),
       });
+      const nvHeapReady = !hw.nvHeapUnset && (hw.nvHeapMb ?? 0) >= 1024;
       items.push({
         id: 'nvheap',
         label: 'NVIDIA Shader Heap',
-        detail: hw.nvHeapUnset
-          ? `Default 512 MiB — raise to ${pendingHeapMb} MiB to prevent 0x887A0005`
+        detail: !nvHeapReady
+          ? `Default 512 MiB — elevate once to ${pendingHeapMb} MiB to prevent 0x887A0005`
           : `${hw.nvHeapMb ?? pendingHeapMb} MiB configured`,
-        ok: !hw.nvHeapUnset,
-        actionLabel: hw.nvHeapUnset ? `Fix (${pendingHeapMb} MiB)` : undefined,
+        ok: nvHeapReady,
+        actionLabel: !nvHeapReady ? `Fix (${pendingHeapMb} MiB)` : undefined,
         onAction: () => {
           setPendingPlayAfterUac(false);
           setUacModalOpen(true);
@@ -877,9 +927,21 @@ export default function App() {
     [logs, logFilter],
   );
 
+  const updateF10 = async (patch: Partial<F10MenuConfig>) => {
+    if (!f10Menu) return;
+    const next = { ...f10Menu, ...patch };
+    setF10Menu(next);
+    try {
+      await invoke('save_f10_menu', { cfg: next });
+    } catch (e) {
+      showToast(`Failed to save F10 setting: ${String(e)}`);
+    }
+  };
+
   const navItems: { id: TabId; label: string }[] = [
     { id: 'LAUNCH', label: 'Launch' },
     { id: 'GRAPHICS', label: 'Graphics' },
+    { id: 'F10', label: 'F10 Menu' },
     { id: 'SETUP', label: 'Setup' },
     { id: 'TELEMETRY', label: 'Telemetry' },
     { id: 'PORTWATCH', label: 'PortWatch' },
@@ -1085,9 +1147,16 @@ export default function App() {
               <div className="rounded-xl border border-white/[0.07] bg-[#111115] p-5 space-y-3 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-zinc-200">System</span>
-                  <span className={preflight?.issues.length === 0 ? 'text-emerald-400' : 'text-amber-400'}>
-                    {preflight?.issues.length === 0 ? 'Ready' : 'Setup required'}
-                  </span>
+                  {(() => {
+                    const nvNeedsHeap =
+                      hw?.vendor === 'NVIDIA' && (hw.nvHeapUnset || (hw.nvHeapMb ?? 0) < 1024);
+                    const systemReady = (preflight?.issues.length ?? 0) === 0 && !nvNeedsHeap;
+                    return (
+                      <span className={systemReady ? 'text-emerald-400' : 'text-amber-400'}>
+                        {systemReady ? 'Ready' : 'Setup required'}
+                      </span>
+                    );
+                  })()}
                 </div>
                 {hw && (
                   <div className="space-y-2 text-zinc-400">
@@ -1437,6 +1506,10 @@ export default function App() {
                   <option value="30">30 FPS</option>
                   <option value="40">40 FPS</option>
                   <option value="60">60 FPS</option>
+                  <option value="90">90 FPS</option>
+                  <option value="120">120 FPS</option>
+                  <option value="144">144 FPS</option>
+                  <option value="1000">Uncapped</option>
                 </select>
               </label>
 
@@ -1579,6 +1652,351 @@ export default function App() {
                 </label>
               </div>
             )}
+          </div>
+        )}
+
+        {/* TAB: F10 MENU (Two-Way Synced with In-Game F1/F10 Overlay) */}
+        {activeTab === 'F10' && f10Menu && (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-white/[0.07] bg-[#111115] p-5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-medium">In-Game F1 / F10 Menu</h2>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  Two-way synced with <span className="font-mono text-zinc-400">settings.ini</span>,{' '}
+                  <span className="font-mono text-zinc-400">menu_style.ini</span>, and{' '}
+                  <span className="font-mono text-zinc-400">controls.ini</span> — changes here appear in-game, and in-game F10 edits sync back automatically.
+                </p>
+              </div>
+              <button
+                onClick={() =>
+                  invoke<F10MenuConfig>('load_f10_menu')
+                    .then((f) => {
+                      setF10Menu(f);
+                      showToast('Reloaded F10 settings from disk');
+                    })
+                    .catch(() => {})
+                }
+                className="px-3 py-1.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-xs flex items-center gap-1.5 text-zinc-200"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Reload
+              </button>
+            </div>
+
+            {/* Display, FOV & Visual Fixes */}
+            <div className="rounded-xl border border-white/[0.07] bg-[#111115] p-5 space-y-4">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                Display, Field of View & Fixes
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">Menu Language</span>
+                  <select
+                    value={f10Menu.language}
+                    onChange={(e) => updateF10({ language: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="default">Auto</option>
+                    <option value="en">English</option>
+                    <option value="de">Deutsch</option>
+                    <option value="es">Español</option>
+                    <option value="fr">Français</option>
+                    <option value="pl">Polski</option>
+                    <option value="pt-BR">Português (BR)</option>
+                    <option value="tr">Türkçe</option>
+                    <option value="zh-CN">简体中文</option>
+                    <option value="zh-TW">繁體中文</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">Upscaler Sharpening</span>
+                  <select
+                    value={f10Menu.upscalerSharpening}
+                    onChange={(e) => updateF10({ upscalerSharpening: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="default">Default</option>
+                    <option value="off">Off</option>
+                    {['0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1'].map((v) => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">Exposure (EV)</span>
+                  <select
+                    value={f10Menu.exposure}
+                    onChange={(e) => updateF10({ exposure: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="default">Default</option>
+                    {['-2.0', '-1.5', '-1.0', '-0.75', '-0.5', '-0.25', '0.0', '+0.25', '+0.5', '+0.75', '+1.0', '+1.5', '+2.0'].map((v) => (
+                      <option key={v} value={v}>
+                        {v} EV
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {(
+                  [
+                    ['fovThirdOnFoot', 'FOV: 3rd Person (On Foot)'],
+                    ['fovThirdVehicle', 'FOV: 3rd Person (Vehicle)'],
+                    ['fovFirstOnFoot', 'FOV: 1st Person (On Foot)'],
+                    ['fovFirstVehicle', 'FOV: 1st Person (Vehicle)'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label key={key} className="space-y-1.5">
+                    <span className="text-zinc-400">{label}</span>
+                    <select
+                      value={f10Menu[key]}
+                      onChange={(e) => updateF10({ [key]: e.target.value } as Partial<F10MenuConfig>)}
+                      className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                    >
+                      <option value="default">Default</option>
+                      {['80', '85', '90', '95', '100', '105', '110', '115', '120'].map((deg) => (
+                        <option key={deg} value={deg}>
+                          {deg}°
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
+              </div>
+
+              <div className="pt-3 border-t border-white/[0.06] flex flex-wrap gap-3 text-xs">
+                {(
+                  [
+                    ['weatherFix', 'Dynamic Weather Fix'],
+                    ['reflexSleep', 'NVIDIA Reflex Sleep'],
+                    ['perfOverlay', 'Performance Overlay (F3)'],
+                    ['advisor', 'Startup Advisor'],
+                    ['stretch', 'Stretch to Fill'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label
+                    key={key}
+                    className="flex items-center gap-2 px-3 py-2 rounded-md border border-white/[0.07] bg-[#0a0a0c] cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={f10Menu[key]}
+                      onChange={(e) => updateF10({ [key]: e.target.checked } as Partial<F10MenuConfig>)}
+                      className="accent-rose-500"
+                    />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            {/* Upscaler & Frame Gen Backends */}
+            <div className="rounded-xl border border-white/[0.07] bg-[#111115] p-5 space-y-4">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                Upscaler & Frame Gen Backends
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">DLSS FG Backend</span>
+                  <select
+                    value={f10Menu.fgBackend}
+                    onChange={(e) => updateF10({ fgBackend: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="ngx">NGX</option>
+                    <option value="streamline">Streamline</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">FSR Upscaler Version</span>
+                  <select
+                    value={f10Menu.fsrVersion}
+                    onChange={(e) => updateF10({ fsrVersion: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="3.1">FSR 3.1</option>
+                    <option value="4.0">FSR 4.0</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">FSR Frame Gen Version</span>
+                  <select
+                    value={f10Menu.fsrFgVersion}
+                    onChange={(e) => updateF10({ fsrFgVersion: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="3.1">FSR 3.1</option>
+                    <option value="4.0">FSR 4.0</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            {/* Controls, Mouse & Controller */}
+            <div className="rounded-xl border border-white/[0.07] bg-[#111115] p-5 space-y-4">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                Controls, Mouse & DualSense
+              </h3>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">Mouse Sensitivity</span>
+                  <select
+                    value={f10Menu.sensitivity}
+                    onChange={(e) => updateF10({ sensitivity: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    {['0.25', '0.5', '0.75', '1', '1.25', '1.5', '2', '3'].map((v) => (
+                      <option key={v} value={v}>
+                        {v}×
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">Keyboard Layout</span>
+                  <select
+                    value={f10Menu.keyboardLayout}
+                    onChange={(e) => updateF10({ keyboardLayout: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="auto">Auto (Physical Scancodes)</option>
+                    <option value="qwerty">QWERTY</option>
+                    <option value="azerty">AZERTY</option>
+                    <option value="qwertz">QWERTZ</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">Mouse Camera Mode</span>
+                  <select
+                    value={f10Menu.mouseCamera}
+                    onChange={(e) => updateF10({ mouseCamera: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="direct">Direct (1:1)</option>
+                    <option value="stick">Right-Stick Emulation</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">Vehicle Camera Auto-Center</span>
+                  <select
+                    value={f10Menu.vehicleAutoCenter}
+                    onChange={(e) => updateF10({ vehicleAutoCenter: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="auto">Auto (1.5s hold)</option>
+                    <option value="1">On (Stock)</option>
+                    <option value="0">Off</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">Button Prompts</span>
+                  <select
+                    value={f10Menu.prompts}
+                    onChange={(e) => updateF10({ prompts: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="keys">Keyboard & Mouse</option>
+                    <option value="xbox">Xbox</option>
+                    <option value="playstation">PlayStation</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">DualSense Adaptive Triggers</span>
+                  <select
+                    value={f10Menu.dsTriggers}
+                    onChange={(e) => updateF10({ dsTriggers: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="1">On</option>
+                    <option value="0">Off</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">Trigger Strength</span>
+                  <select
+                    value={f10Menu.dsTriggerStrength}
+                    onChange={(e) => updateF10({ dsTriggerStrength: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="strong">Strong</option>
+                    <option value="medium">Medium</option>
+                    <option value="weak">Weak</option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">DualSense Lightbar</span>
+                  <select
+                    value={f10Menu.dsLightbar}
+                    onChange={(e) => updateF10({ dsLightbar: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    <option value="dynamic">Dynamic</option>
+                    <option value="off">Off</option>
+                    <option value="blue">Blue</option>
+                    <option value="red">Red</option>
+                    <option value="amber">Amber</option>
+                    <option value="magenta">Magenta</option>
+                    <option value="white">White</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5">
+                  <span className="text-zinc-400">DualSense Haptics Gain</span>
+                  <select
+                    value={f10Menu.hapticsGain}
+                    onChange={(e) => updateF10({ hapticsGain: e.target.value })}
+                    className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                  >
+                    {['0', '4', '6', '8', '10', '12', '14'].map((db) => (
+                      <option key={db} value={db}>
+                        +{db} dB
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="pt-3 border-t border-white/[0.06] flex flex-wrap gap-3 text-xs">
+                {(
+                  [
+                    ['scrollScopeZoom', 'Scroll-Wheel Scope Zoom'],
+                    ['invertY', 'Invert Mouse Y'],
+                    ['wheelInvert', 'Invert Mouse Wheel'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <label
+                    key={key}
+                    className="flex items-center gap-2 px-3 py-2 rounded-md border border-white/[0.07] bg-[#0a0a0c] cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={f10Menu[key]}
+                      onChange={(e) => updateF10({ [key]: e.target.checked } as Partial<F10MenuConfig>)}
+                      className="accent-rose-500"
+                    />
+                    <span>{label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
           </div>
         )}
 

@@ -39,7 +39,7 @@ fn apply_nv_shader_heap_sync(runtime_exe: String, heap_mb: u32) -> Result<String
 
         let verb: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
         let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-        let params_str = format!("nv-profile --mb {heap_mb} victory.exe");
+        let params_str = format!("nv-profile --mb {heap_mb} --exe victory.exe");
         let params: Vec<u16> = OsStr::new(&params_str)
             .encode_wide()
             .chain(Some(0))

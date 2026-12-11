@@ -1766,6 +1766,20 @@ impl Default for Picks {
     }
 }
 
+/// Monotonic per-frame claim for [`State::heap_buffers`] (larpcity/larp
+/// #5664): `0` means no pass has been claimed and `frame + 1` stamps `frame`.
+/// The first recorder of a frame claims it atomically, so same-frame sibling
+/// recording threads return at once, and out-of-order arrivals (`11, 10, 11`)
+/// cannot regress the gate and re-admit a frame. `saturating_add(1)` gives
+/// both `u64::MAX - 1` and `u64::MAX` the stamp `u64::MAX`, admitted once.
+fn claim_heap_pass(claimed: &AtomicU64, frame: u64) -> bool {
+    let stamp = frame.saturating_add(1);
+    if claimed.load(Ordering::Acquire) >= stamp {
+        return false;
+    }
+    claimed.fetch_max(stamp, Ordering::AcqRel) < stamp
+}
+
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
@@ -3851,9 +3865,9 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static CLAIMED: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        if !claim_heap_pass(&CLAIMED, frame) {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -8471,7 +8485,44 @@ mod fixed_state_tests {
 
 #[cfg(test)]
 mod heap_pick_cleanup_tests {
-    use super::{KEPT_HEAP_PICKS, Picks, forget_heap};
+    use super::{KEPT_HEAP_PICKS, Picks, claim_heap_pass, forget_heap};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    #[test]
+    fn heap_pass_eight_thread_burst_admits_exactly_one() {
+        const THREADS: usize = 8;
+        let claimed = Arc::new(AtomicU64::new(0));
+        let start = Arc::new(std::sync::Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (claimed, start, winners) = (Arc::clone(&claimed), Arc::clone(&start), Arc::clone(&winners));
+                std::thread::spawn(move || {
+                    start.wait();
+                    if claim_heap_pass(&claimed, 42) {
+                        winners.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
+        assert_eq!(claimed.load(Ordering::Acquire), 43);
+    }
+
+    #[test]
+    fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
+        let claimed = AtomicU64::new(0);
+        let frames = [0u64, 0, 11, 10, 11, 12];
+        let admitted: Vec<bool> = frames.iter().map(|&f| claim_heap_pass(&claimed, f)).collect();
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
+        assert_eq!(claimed.load(Ordering::Relaxed), 13);
+        assert!(claim_heap_pass(&claimed, u64::MAX - 1));
+        assert!(!claim_heap_pass(&claimed, u64::MAX));
+    }
 
     #[test]
     fn forget_heap_evicts_destroyed_heap_picks_and_clears_whole_on_new_frame() {
