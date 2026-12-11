@@ -2581,6 +2581,77 @@ fn is_windows_amd_rdna4() -> bool {
     })
 }
 
+/// The most pipeline workers a PC's physical memory lets compile at once
+/// (~400-600 MB of driver working set each): 4 at 16 GiB, 6 at 24, 8 at 32
+/// (so background apps do not run physical RAM out and thrash the pagefile,
+/// skuza-oss/vodka #239), 16 above; 8 when the size is unknown. A machine's
+/// reported total sits a little under its nominal size, so each tier takes
+/// up to half a GiB over its nominal bound.
+fn memory_cap(total_phys_bytes: Option<u64>) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const SLACK: u64 = GIB / 2;
+    match total_phys_bytes {
+        Some(b) if b <= 16 * GIB + SLACK => 4,
+        Some(b) if b <= 24 * GIB + SLACK => 6,
+        Some(b) if b <= 32 * GIB + SLACK => 8,
+        Some(_) => 16,
+        None => 8,
+    }
+}
+
+/// Below this much Windows commit headroom or free physical RAM, bulk
+/// compilation keeps only [`THROTTLED_WORKERS`] compiling
+/// ([`wait_for_memory_headroom`]).
+const COMPILE_LOW_BYTES: u64 = 2 << 30;
+/// Throttled workers resume once both are above this.
+const COMPILE_RESUME_BYTES: u64 = 3 << 30;
+/// The workers that keep compiling while memory headroom is low.
+const THROTTLED_WORKERS: usize = 2;
+
+/// Whether `commit` or `phys` (either unknown counts as fine) is under `floor`.
+fn memory_below(commit: Option<u64>, phys: Option<u64>, floor: u64) -> bool {
+    commit.is_some_and(|c| c < floor) || phys.is_some_and(|p| p < floor)
+}
+
+/// Issue #129 / #239 / PR #209 as in skuza-oss/vodka v0.5.3-v0.5.4: during
+/// bulk compilation (before the world), extra workers (`worker >= 2`) wait
+/// while Windows commit headroom OR free physical RAM is under 2 GiB, until
+/// both are back above 3 GiB, the world starts, or the layer shuts down.
+/// Called before a worker takes its next pipeline, so a waiting worker never
+/// holds one a title thread may be waiting for.
+fn wait_for_memory_headroom(worker_index: usize) {
+    const SAMPLE_STRIDE: u64 = 8;
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    static THROTTLED: AtomicBool = AtomicBool::new(false);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if worker_index < THROTTLED_WORKERS || in_world() {
+        THROTTLED.store(false, Ordering::Relaxed);
+        return;
+    }
+    let already = THROTTLED.load(Ordering::Relaxed);
+    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+        return;
+    }
+    let sample = || (crate::host::commit_headroom(), crate::host::available_physical_ram());
+    let (mut commit, mut phys) = sample();
+    if !already && !memory_below(commit, phys, COMPILE_LOW_BYTES) {
+        return;
+    }
+    THROTTLED.store(true, Ordering::Relaxed);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            avail_commit_mb = commit.map(|c| c >> 20),
+            avail_phys_mb = phys.map(|p| p >> 20),
+            "host pipeline workers: low Windows memory headroom; throttling bulk compile to {THROTTLED_WORKERS} workers until memory drains"
+        );
+    }
+    while memory_below(commit, phys, COMPILE_RESUME_BYTES) && !in_world() && !SHUTDOWN.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(100));
+        (commit, phys) = sample();
+    }
+    THROTTLED.store(false, Ordering::Relaxed);
+}
+
 /// Computes `(in_play_workers, extra_menu_workers)` with explicit Windows AMD RDNA 4 awareness.
 fn worker_counts_for(
     logical: usize,
@@ -2602,11 +2673,7 @@ fn worker_counts_for(
         };
         return (count, 0);
     }
-    const GIB: u64 = 1024 * 1024 * 1024;
-    let ram_cap = match total_phys_bytes {
-        Some(bytes) if bytes > 16 * GIB => 16,
-        _ => 8,
-    };
+    let ram_cap = memory_cap(total_phys_bytes);
     let ram_cap = if windows_amd_rdna4 { ram_cap.min(WIN_AMD_BUSY_CAP) } else { ram_cap };
     let in_play = (logical * 3 / 4).clamp(2, ram_cap);
     let menu_total = logical.saturating_sub(2).min(ram_cap).max(in_play);
@@ -2614,8 +2681,8 @@ fn worker_counts_for(
 }
 
 /// Computes `(in_play_workers, extra_menu_workers)`: reserves up to 2 logical CPUs
-/// for DWM/title threads and caps total concurrency by physical RAM (`<= 16` above 16 GiB,
-/// `<= 8` at or below 16 GiB) when `explicit` is unset, then leaves the permanent baseline pool.
+/// for DWM/title threads and caps total concurrency by physical RAM ([`memory_cap`])
+/// when `explicit` is unset, then leaves the permanent baseline pool.
 #[cfg(test)]
 fn worker_counts(logical: usize, total_phys_bytes: Option<u64>, explicit: Option<&str>) -> (usize, usize) {
     worker_counts_for(logical, total_phys_bytes, explicit, false)
@@ -2694,6 +2761,7 @@ fn worker_loop(worker_index: usize, in_world_cap: usize) {
     let mut low_prio: Option<bool> = None;
     low_prio = set_own_priority(lock, mark, low_prio, false, set_worker_priority);
     loop {
+        wait_for_memory_headroom(worker_index);
         let asked = Instant::now();
         let Some(p) = next_for(worker_index, in_world_cap) else {
             break;
@@ -3277,25 +3345,46 @@ mod tests {
         let ram_32g = Some(32 * GIB);
         let ram_16g = Some(16 * GIB);
 
-        // > 16 GiB RAM: reserves at least 2 logical CPUs and caps at 16.
-        assert_eq!(worker_counts(16, ram_32g, None), (12, 2));
-        assert_eq!(worker_counts(20, ram_32g, None), (15, 1));
-        assert_eq!(worker_counts(32, ram_32g, None), (16, 0));
-        assert_eq!(worker_counts(64, ram_32g, None), (16, 0));
+        let ram_64g = Some(64 * GIB);
+        let ram_24g = Some(24 * GIB);
+
+        // 32 GiB RAM: capped at 8 (#239); reserves at least 2 logical CPUs.
+        assert_eq!(worker_counts(16, ram_32g, None), (8, 0));
+        assert_eq!(worker_counts(12, ram_32g, None), (8, 0));
         assert_eq!(worker_counts(4, ram_32g, None), (3, 0));
         assert_eq!(worker_counts(2, ram_32g, None), (2, 0));
+        // 24 GiB: 6. Above 32 GiB: 16, with menu extras on wide CPUs.
+        assert_eq!(worker_counts(16, ram_24g, None), (6, 0));
+        assert_eq!(worker_counts(16, ram_64g, None), (12, 2));
+        assert_eq!(worker_counts(20, ram_64g, None), (15, 1));
+        assert_eq!(worker_counts(64, ram_64g, None), (16, 0));
 
-        // <= 16 GiB RAM (and unknown RAM): caps at 8 to avoid DXIL compiler OOM.
-        assert_eq!(worker_counts(16, ram_16g, None), (8, 0));
-        assert_eq!(worker_counts(32, ram_16g, None), (8, 0));
-        assert_eq!(worker_counts(8, ram_16g, None), (6, 0));
+        // 16 GiB RAM (as reported, a little under): caps at 4; unknown RAM at 8.
+        assert_eq!(worker_counts(16, ram_16g, None), (4, 0));
+        assert_eq!(worker_counts(8, Some(16 * GIB - (300 << 20)), None), (4, 0));
         assert_eq!(worker_counts(16, None, None), (8, 0));
 
         // Explicit overrides bypass automatic RAM capping and empty strings fall back.
         assert_eq!(worker_counts(16, ram_16g, Some("8")), (8, 0));
         assert_eq!(worker_counts(16, ram_16g, Some("low")), (4, 0));
         assert_eq!(worker_counts(16, ram_16g, Some("max")), (16, 0));
-        assert_eq!(worker_counts(16, ram_32g, Some("")), (12, 2));
+        assert_eq!(worker_counts(16, ram_64g, Some("")), (12, 2));
+    }
+
+    #[test]
+    fn compile_memory_guard_watches_commit_and_physical_ram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(!memory_below(Some(8 * GIB), Some(8 * GIB), COMPILE_LOW_BYTES));
+        // Either side alone under the floor throttles (#239: physical RAM ran out
+        // while commit still looked healthy).
+        assert!(memory_below(Some(8 * GIB), Some(GIB), COMPILE_LOW_BYTES));
+        assert!(memory_below(Some(GIB), Some(8 * GIB), COMPILE_LOW_BYTES));
+        // Unknown figures never throttle.
+        assert!(!memory_below(None, None, COMPILE_LOW_BYTES));
+        // Hysteresis: 2.5 GiB is not low, but not yet enough to resume.
+        let mid = Some(5 * GIB / 2);
+        assert!(!memory_below(mid, mid, COMPILE_LOW_BYTES));
+        assert!(memory_below(mid, mid, COMPILE_RESUME_BYTES));
     }
 
     #[test]
@@ -3314,8 +3403,9 @@ mod tests {
         // Explicit env overrides and RDNA 2/3 / NVIDIA / Intel / Wine use full core/RAM counts.
         assert_eq!(worker_counts_for(16, ram_32g, Some("8"), true), (8, 0));
         assert_eq!(worker_counts_for(16, ram_32g, Some("high"), true), (12, 0));
-        assert_eq!(worker_counts_for(16, ram_32g, None, false), (12, 2));
-        assert_eq!(worker_counts_for(32, ram_32g, None, false), (16, 0));
+        // 32 GiB caps at 8 (#239); above 32 GiB the full 16.
+        assert_eq!(worker_counts_for(16, ram_32g, None, false), (8, 0));
+        assert_eq!(worker_counts_for(32, Some(64 << 30), None, false), (16, 0));
     }
 
     #[test]

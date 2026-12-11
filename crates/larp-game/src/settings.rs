@@ -65,6 +65,15 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// Draw distance scale (`larp_hle::settings`): applied live to the
+    /// title's `lod_scale` and `grass_lod`, and inversely to
+    /// `small_cull_threshold` below 100%, where those are left at the title's.
+    DrawScale,
+    /// Ambient and scenario pedestrian density multiplier
+    /// (`larp_hle::population`), live.
+    CrowdDensity,
+    /// Road and parked vehicle density multiplier (`larp_hle::population`), live.
+    TrafficDensity,
 }
 
 impl Target {
@@ -86,6 +95,7 @@ impl Target {
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::Fov(_) => Some("the title's own"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
         }
     }
 
@@ -93,7 +103,7 @@ impl Target {
     /// of the layer's own options).
     pub const fn in_block(self) -> bool {
         match self {
-            Target::Field { .. } | Target::OutputSize { .. } => true,
+            Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
@@ -105,7 +115,9 @@ impl Target {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Fov(_)
-            | Target::Language => false,
+            | Target::Language
+            | Target::CrowdDensity
+            | Target::TrafficDensity => false,
         }
     }
 }
@@ -200,6 +212,34 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// [`Target::DrawScale`]'s choices.
+const DRAW_SCALE: &[Choice] = &[
+    c("20%", 0.20),
+    c("30%", 0.30),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("60%", 0.60),
+    c("70%", 0.70),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+/// [`Target::CrowdDensity`] and [`Target::TrafficDensity`]'s choices.
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
 
 /// Horizontal degrees at 16:9; `default` (the title's own, about 79) is the
 /// narrowest.
@@ -473,6 +513,36 @@ pub const SETTINGS: &[Setting] = &[
         "Width of the first-person view in a vehicle, in horizontal degrees at 16:9. Default is the title's own. Supported console build only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.",
         FovView::FirstVehicle,
     ),
+    Setting {
+        key: "draw_scale",
+        page: Page::Picture,
+        label: "Draw distance",
+        about: "Scales object and grass detail distances, and below 100% raises the small-object cull size, live: fewer draws for the CPU. Fields set on their own rows are left alone.",
+        target: Target::DrawScale,
+        choices: DRAW_SCALE,
+        when: When::Now,
+        env: Some("LARP_DRAW_SCALE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "Crowd density",
+        about: "Scales ambient and scenario pedestrian density live (0% to 150%): fewer people to simulate and draw. Supported console build only.",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Scales road and parked vehicle density live (0% to 150%): fewer vehicles to simulate and draw. Supported console build only.",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LARP_TRAFFIC_DENSITY"),
+    },
     Setting {
         key: "scaling_mode",
         page: Page::Picture,

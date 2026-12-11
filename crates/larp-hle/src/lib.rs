@@ -35,6 +35,7 @@ mod host;
 pub mod mousehook;
 pub mod modules;
 mod registry;
+pub mod population;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;

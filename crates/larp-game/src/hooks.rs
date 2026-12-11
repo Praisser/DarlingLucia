@@ -1343,6 +1343,16 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    /// The jump to where the title turns the last frame's camera towards
+    /// this one when the turn between them is above a rate (~330 deg/s)
+    /// times the frame's time (larpcity/larp #3362, via skuza-oss/vodka
+    /// v0.5.3). Motion vectors come from that clamped camera, so fast turns
+    /// gave far too short ones (upscaler/FG ghosting and character breakup);
+    /// made nops so fast turns keep accurate motion vectors.
+    pub turn_limit: Option<Load>,
+    /// The population density getters the crowd and traffic sliders scale
+    /// (`apps/larp` `hooks.rs` `population`).
+    pub population: Option<Population>,
     pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -2084,6 +2094,37 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    // ja +326h becomes nops (fast mouse turns keep full motion vectors).
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function {
+            rva: 0x4_0580,
+            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
+            rip_relative: &[],
+        },
+        // vmovss xmm0, [rip+disp32]: a leaf returning the multiplier in xmm0.
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2343,6 +2384,22 @@ pub struct WeatherGlobals {
     pub active_season_idx: usize,
 }
 
+/// Population density getters (`larp_hle::population`), scaled on return so
+/// the crowd and traffic sliders change ambient spawns live (larpcity #2563).
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// The desired active pedestrian fraction (`0..=1.0` in `xmm0`).
+    pub ped_desired_scale: Function,
+    /// The ambient pedestrian density multiplier (`f32` in `xmm0`).
+    pub ped_density: Function,
+    /// The scenario pedestrian density multiplier (`f32` in `xmm0`).
+    pub ped_scenario_density: Function,
+    /// The road vehicle density multiplier (`f32` in `xmm0`).
+    pub vehicle_density: Function,
+    /// The parked vehicle density multiplier (`f32` in `xmm0`).
+    pub vehicle_parked_density: Function,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2423,5 +2480,22 @@ mod tests {
         rvas.dedup();
         assert_eq!(rvas.len(), named, "two hook sites share one offset");
         assert_eq!(named, 11, "the table names eleven sites");
+    }
+
+    /// The turn limit is one `ja rel32` made nops of the same length: the way
+    /// of a slow turn, with nothing else in the function moved.
+    #[test]
+    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
+        for h in HOOKS {
+            let Some(l) = h.turn_limit else { continue };
+            assert_eq!(l.old.len(), l.new.len());
+            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
+            assert!(l.new.iter().all(|&b| b == 0x90));
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("turn_limit entry");
+        assert_eq!(l.rva, 0x87_52D4);
+        assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
     }
 }

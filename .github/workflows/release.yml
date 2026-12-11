@@ -217,23 +217,28 @@ jobs:
           $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
           $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $draft = $releases | Where-Object { $_.tag_name -eq $tag -and $_.draft -eq $true } | Select-Object -First 1
-          if ($draft) {
-            Write-Host "Found draft release $($draft.id) for $tag (prerelease=$isPrerelease); uploading assets and publishing atomically."
+          $existing = $releases | Where-Object { $_.tag_name -eq $tag } | Select-Object -First 1
+          if ($existing) {
+            Write-Host "Found existing release $($existing.id) for $tag (draft=$($existing.draft), prerelease=$isPrerelease); uploading assets with --clobber."
             gh release upload $tag $env:RELEASE_INSTALLER SHA256SUMS.txt --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $editArgs = @('release', 'edit', $tag, '--draft=false')
+            $editArgs = @('release', 'edit', $tag)
+            if ($existing.draft -eq $true) {
+              $editArgs += '--draft=false'
+            }
             if ($isPrerelease) {
               $editArgs += '--prerelease'
-              $existingBody = [string]$draft.body
+              $existingBody = [string]$existing.body
               if ($existingBody -notmatch 'Experimental Pre-Release / Test Build') {
                 $updatedBody = $warningBanner + $existingBody
                 Set-Content -Path $notesFile -Value $updatedBody -Encoding utf8 -NoNewline
                 $editArgs += @('--notes-file', $notesFile)
               }
             }
-            & gh @editArgs
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($editArgs.Count -gt 3) {
+              & gh @editArgs
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
             exit 0
           }
           $notes = @'

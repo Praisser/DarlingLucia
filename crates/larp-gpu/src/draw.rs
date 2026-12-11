@@ -1772,12 +1772,39 @@ impl Default for Picks {
 /// recording threads return at once, and out-of-order arrivals (`11, 10, 11`)
 /// cannot regress the gate and re-admit a frame. `saturating_add(1)` gives
 /// both `u64::MAX - 1` and `u64::MAX` the stamp `u64::MAX`, admitted once.
-fn claim_heap_pass(claimed: &AtomicU64, frame: u64) -> bool {
-    let stamp = frame.saturating_add(1);
-    if claimed.load(Ordering::Acquire) >= stamp {
-        return false;
+///
+/// The stamp is published only once the pass has recorded its refreshes
+/// ([`HeapPass::finish`], larp #5504): a sibling recorder of the same frame
+/// waits on the pass's lock instead of skipping ahead of refreshes not queued
+/// yet, then sees the stamp and returns. A pass that ends without finishing
+/// leaves the frame to the next recorder.
+struct HeapPass<'a> {
+    claimed: &'a AtomicU64,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> HeapPass<'a> {
+    fn begin(claimed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
+        let stamp = frame.saturating_add(1);
+        if claimed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (claimed.load(Ordering::Acquire) < stamp).then_some(Self { claimed, stamp, _lock: guard })
     }
-    claimed.fetch_max(stamp, Ordering::AcqRel) < stamp
+
+    /// Publishes the stamp (never lowering it: out-of-order frames stay refused).
+    fn finish(self) {
+        self.claimed.fetch_max(self.stamp, Ordering::AcqRel);
+    }
+}
+
+/// [`HeapPass::begin`] and, when admitted, [`HeapPass::finish`] at once.
+#[cfg(test)]
+fn claim_heap_pass(claimed: &AtomicU64, frame: u64) -> bool {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HeapPass::begin(claimed, &LOCK, frame).map(HeapPass::finish).is_some()
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -3866,10 +3893,11 @@ impl State {
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
         static CLAIMED: AtomicU64 = AtomicU64::new(0);
+        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        if !claim_heap_pass(&CLAIMED, frame) {
+        let Some(pass) = HeapPass::begin(&CLAIMED, &WHOLE_PASS, frame) else {
             return Some(gpu);
-        }
+        };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4124,6 +4152,7 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
+        pass.finish();
         Some(gpu)
     }
 
@@ -8522,6 +8551,22 @@ mod heap_pick_cleanup_tests {
         assert_eq!(claimed.load(Ordering::Relaxed), 13);
         assert!(claim_heap_pass(&claimed, u64::MAX - 1));
         assert!(!claim_heap_pass(&claimed, u64::MAX));
+    }
+
+    #[test]
+    fn heap_pass_stamp_is_published_only_when_the_pass_finishes() {
+        let claimed = AtomicU64::new(0);
+        let lock = std::sync::Mutex::new(());
+        {
+            let pass = super::HeapPass::begin(&claimed, &lock, 5).expect("first recorder of frame 5");
+            assert_eq!(claimed.load(Ordering::Acquire), 0, "not stamped while refreshes are recorded");
+            drop(pass);
+        }
+        // A pass that never finished leaves the frame to the next recorder.
+        let pass = super::HeapPass::begin(&claimed, &lock, 5).expect("frame 5 not done yet");
+        pass.finish();
+        assert_eq!(claimed.load(Ordering::Acquire), 6);
+        assert!(super::HeapPass::begin(&claimed, &lock, 5).is_none());
     }
 
     #[test]

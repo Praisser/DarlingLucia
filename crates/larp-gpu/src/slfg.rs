@@ -736,6 +736,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
 }
 
+/// Whether a DLSS-G call succeeded: `slDLSSGSetOptions` and `slDLSSGGetState`
+/// still succeed and fill their state when they return `eWarnOutOfVRAM` (39)
+/// on tight-VRAM cards (8 GB past ~7 GB used); treating 39 as a failure
+/// dropped working frame generation (skuza-oss/vodka v0.5.4).
+const fn dlssg_result_ok(code: i32) -> bool {
+    code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -748,7 +756,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
-        state.most = if code == 0 { s.num_frames_to_generate_max.max(1) } else { 1 };
+        state.most = if dlssg_result_ok(code) { s.num_frames_to_generate_max.max(1) } else { 1 };
         tracing::info!(most = state.most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
@@ -765,7 +773,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     // SAFETY: filled options for viewport 0, on the presenting thread.
     let code = unsafe { set_options(&viewport, &options) };
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
-    if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+    if dlssg_result_ok(code) {
         state.on = on;
         state.generated = generated;
         if !on {
@@ -794,8 +802,16 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if !dlssg_result_ok(code) {
         return;
+    }
+    if code == abi::RESULT_WARN_OUT_OF_VRAM {
+        once!(
+            info,
+            estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+            status = format_args!("{:#x}", state.status),
+            "Streamline: slDLSSGGetState returned eWarnOutOfVRAM (39); keeping DLSS-G active with its reported state"
+        );
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -870,4 +886,17 @@ pub(crate) fn line(frames: f64) {
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{abi, dlssg_result_ok};
+
+    #[test]
+    fn dlssg_result_accepts_ok_and_out_of_vram_warning() {
+        assert!(dlssg_result_ok(abi::RESULT_OK));
+        assert!(dlssg_result_ok(abi::RESULT_WARN_OUT_OF_VRAM));
+        assert!(!dlssg_result_ok(24)); // eErrorExceptionHandler
+        assert!(!dlssg_result_ok(1));
+    }
 }

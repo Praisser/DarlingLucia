@@ -60,6 +60,13 @@ pub fn mnk_enabled() -> bool {
 
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// True once the dedicated `HWND_MESSAGE` raw-input thread ([`start_raw_input_thread`])
+/// owns the process's mouse raw-input registration (`RIDEV_INPUTSINK`): mouse
+/// `WM_INPUT` then arrives on that thread in real time instead of behind the
+/// title's once-per-frame message pump.
+static RAW_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// When the raw-input thread last woke the captured window (µs, [`super::now`]).
+static RAW_THREAD_WAKE_US: AtomicU64 = AtomicU64::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static MOUSE_CLICKED: AtomicBool = AtomicBool::new(false);
@@ -2394,6 +2401,11 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     }) {
         return hook.map_or(default_ok, |f| f(hwnd as usize));
     }
+    // The dedicated thread owns the OS registration: a second registration
+    // for the game window would take the mouse's reports away from it.
+    if start_raw_input_thread() {
+        return true;
+    }
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
     let rid = RAWINPUTDEVICE {
         usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
@@ -2480,6 +2492,190 @@ fn os_post_cursor_sync(hwnd: usize) {
     unsafe {
         let _ = PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, WM_NULL, 0, 0);
     }
+}
+
+/// Relative motion from one mouse `WM_INPUT`, on the game window's thread or
+/// the dedicated raw-input thread.
+fn add_raw_motion(dx: i32, dy: i32) {
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    if dx != 0 || dy != 0 {
+        note_mouse_delta(dx, dy);
+        crate::vehicle::note_mouse_motion();
+    }
+    // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
+    }
+}
+
+/// `LARP_MOUSE_RAW_THREAD=0` (`off`/`false`/`no`) keeps raw input on the game
+/// window's own message pump.
+fn raw_thread_enabled() -> bool {
+    raw_thread_wanted(std::env::var("LARP_MOUSE_RAW_THREAD").ok().as_deref())
+}
+
+fn raw_thread_wanted(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether the raw-input thread's `WM_INPUT` counts for the look: the mouse is
+/// captured by a window that is in the foreground (`RIDEV_INPUTSINK` delivers
+/// reports in the background too).
+#[cfg(any(windows, test))]
+fn raw_thread_counts(captured: bool, capture_hwnd: usize, foreground: usize) -> bool {
+    captured && capture_hwnd != 0 && capture_hwnd == foreground
+}
+
+/// The dedicated raw-input thread's `WM_INPUT`: the same motion as the game
+/// window's, while the capture is ours and in front. When the map or F10 opens
+/// while captured, the captured window is woken (`WM_NULL`, at most every
+/// 50 ms) so [`handle_window_message`] lets the mouse go as it did when
+/// `WM_INPUT` reached the window itself.
+#[cfg(windows)]
+fn raw_thread_input(lparam: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let cap = capture_hwnd();
+    // SAFETY: a plain query.
+    let foreground = unsafe { GetForegroundWindow() } as usize;
+    if !raw_thread_counts(is_captured(), cap, foreground) {
+        return;
+    }
+    if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
+        add_raw_motion(dx, dy);
+    }
+    if MAP_OPEN_HINT.load(Ordering::Relaxed) || crate::settings::is_open() {
+        let now = super::now();
+        let last = RAW_THREAD_WAKE_US.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 50_000 {
+            RAW_THREAD_WAKE_US.store(now, Ordering::Relaxed);
+            os_post_cursor_sync(cap);
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn raw_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_INPUT};
+    if msg == WM_INPUT {
+        let _ = std::panic::catch_unwind(|| raw_thread_input(lparam));
+    }
+    // SAFETY: DefWindowProcW on WM_INPUT lets the system free the input buffer.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Starts (once) a dedicated `HWND_MESSAGE` thread receiving mouse `WM_INPUT`
+/// via `RIDEV_INPUTSINK`, so raw reports gather in real time (1000 Hz+)
+/// instead of batched behind the title's once-per-frame message pump, which
+/// gave zero-motion frames followed by double steps at locked frame rates
+/// (skuza-oss/vodka v0.5.3). Returns whether it holds the registration; on
+/// any failure the game window's own registration is used as before.
+#[cfg(windows)]
+fn start_raw_input_thread() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    *STARTED.get_or_init(|| {
+        if !raw_thread_enabled() {
+            tracing::info!("mouse: dedicated raw-input thread off (LARP_MOUSE_RAW_THREAD=0); using the game window's pump");
+            return false;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let spawned = std::thread::Builder::new().name("larp-raw-mouse".into()).spawn(move || {
+            use windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS;
+            use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, RegisterClassExW, WNDCLASSEXW,
+            };
+            // SAFETY: plain calls; this light I/O thread above normal keeps
+            // reports flowing under heavy CPU load.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            let class_name: Vec<u16> = "LarpRawMouseInput\0".encode_utf16().collect();
+            // SAFETY: null asks for the executable's own module.
+            let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                style: 0,
+                lpfnWndProc: Some(raw_wndproc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: std::ptr::null_mut(),
+                hCursor: std::ptr::null_mut(),
+                hbrBackground: std::ptr::null_mut(),
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+                hIconSm: std::ptr::null_mut(),
+            };
+            // SAFETY: a filled class with a static window procedure and a NUL-terminated name.
+            if unsafe { RegisterClassExW(&wc) } == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
+                    let _ = tx.send(Err(format!("RegisterClassExW failed: {err}")));
+                    return;
+                }
+            }
+            // SAFETY: a hidden message-only window owned by this thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    hinstance,
+                    std::ptr::null(),
+                )
+            };
+            if hwnd.is_null() {
+                let err = std::io::Error::last_os_error();
+                let _ = tx.send(Err(format!("CreateWindowExW(HWND_MESSAGE) failed: {err}")));
+                return;
+            }
+            let rid = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_INPUTSINK, hwndTarget: hwnd };
+            // SAFETY: the mouse's raw input for this thread's message-only window.
+            if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = tx.send(Err(format!("RegisterRawInputDevices failed: {err}")));
+                return;
+            }
+            RAW_THREAD_ACTIVE.store(true, Ordering::Release);
+            let _ = tx.send(Ok(()));
+            // SAFETY: a zeroed MSG for GetMessageW to fill.
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: the message loop of this thread's own window.
+            while unsafe { GetMessageW(&mut msg, hwnd, 0, 0) } > 0 {
+                // SAFETY: a message GetMessageW returned.
+                unsafe { DispatchMessageW(&msg) };
+            }
+            RAW_THREAD_ACTIVE.store(false, Ordering::Release);
+        });
+        let why = match spawned {
+            Ok(_) => match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                Ok(Ok(())) => {
+                    tracing::info!("mouse: dedicated raw-input thread active (decoupled from the game window's pump)");
+                    return true;
+                }
+                Ok(Err(why)) => why,
+                Err(_) => "timed out starting".to_owned(),
+            },
+            Err(e) => format!("could not spawn: {e}"),
+        };
+        tracing::warn!(why, "mouse: dedicated raw-input thread unavailable; using the game window's pump");
+        false
+    }) && RAW_THREAD_ACTIVE.load(Ordering::Acquire)
 }
 
 #[cfg(windows)]
@@ -3076,17 +3272,7 @@ pub fn handle_window_message(
                 return false;
             }
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
-                // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    note_mouse_delta(dx, dy);
-                    crate::vehicle::note_mouse_motion();
-                }
-                // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
-                }
+                add_raw_motion(dx, dy);
             }
             false
         }
@@ -5433,6 +5619,20 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[test]
+    fn raw_thread_is_on_by_default_and_counts_only_for_the_captured_foreground_window() {
+        assert!(raw_thread_wanted(None));
+        assert!(raw_thread_wanted(Some("1")));
+        assert!(raw_thread_wanted(Some("")));
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert!(!raw_thread_wanted(Some(off)), "{off}");
+        }
+        assert!(raw_thread_counts(true, 0x10, 0x10));
+        assert!(!raw_thread_counts(false, 0x10, 0x10));
+        assert!(!raw_thread_counts(true, 0, 0));
+        assert!(!raw_thread_counts(true, 0x10, 0x20), "RIDEV_INPUTSINK reports in the background");
     }
 
     #[test]

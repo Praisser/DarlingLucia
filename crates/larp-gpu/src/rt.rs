@@ -1182,6 +1182,12 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// Host build flags (without `PERFORM_UPDATE`) it was built with, checked before an
+    /// in-place `PERFORM_UPDATE` is let through (larp #5464).
+    build_flags: u32,
+    /// Signature of the geometry / instance layout it was built with ([`geom_signature`]),
+    /// checked before an in-place `PERFORM_UPDATE` is let through (larp #5464).
+    geom_sig: u64,
 }
 
 impl Structure {
@@ -1548,6 +1554,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
+    list.note_rt_read();
     if let Some(ready) = made() {
         let pool = ready.copies.gpu;
         if let Some(title) = title
@@ -2259,6 +2266,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         return false;
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+    list.note_rt_read();
     if let Some(fb) = fallback {
         list.keep(&fb.empty);
     }
@@ -2705,6 +2713,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
+        let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
         // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
         // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -2789,6 +2798,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        l.note_rt_write();
         put(
             m,
             dest,
@@ -2806,6 +2816,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                build_flags,
+                geom_sig,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -3686,13 +3698,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // The structure mapped there now (its level, whether it takes updates, its size,
             // buffer and address, its range of a slab): the map is not locked over the host's
             // calls below.
-            let mapped = map_read()
-                .as_ref()
-                .and_then(|m| m.get(&job.dest))
-                .map(|s| (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone()));
+            let mapped = map_read().as_ref().and_then(|m| m.get(&job.dest)).map(|s| {
+                (s.top, s.updatable, s.size, s.resource.clone(), s.gpu, s.lease.clone(), s.build_flags, s.geom_sig)
+            });
+            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
-            if update && !mapped.as_ref().is_some_and(|s| s.0 == job.top && s.1) {
+            // An update in place only over a structure built with ALLOW_UPDATE, the same
+            // flags and the same geometry / instance layout (larp #5464); else a full build.
+            if update
+                && !mapped
+                    .as_ref()
+                    .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
+            {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
@@ -3836,6 +3854,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable,
                     compacted,
                     updated,
+                    build_flags: flags & !0x20,
+                    geom_sig,
                 },
             );
             descs.push((
@@ -3967,8 +3987,92 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
+    l.note_rt_write();
     drop(jobs);
     passes
+}
+
+/// Whether a structure mapped as `(top, updatable, build_flags, geom_sig)` can be updated in
+/// place with `PERFORM_UPDATE` by a build of `flags` over `geom_sig` (larp #5464): D3D12 asks an
+/// update's inputs to match the build's but for the update flag.
+#[inline]
+fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
+    // (ALLOW_COMPACTION may be stripped in place, so it does not count)
+    let mask = !(0x20 | ALLOW_COMPACTION);
+    existing.0 == top && existing.1 && (existing.2 & mask) == (flags & mask) && existing.3 == geom_sig
+}
+
+/// A stable signature of a structure's geometry / instance layout, for [`update_compatible`].
+fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    top.hash(&mut h);
+    count.hash(&mut h);
+    if !top {
+        geometries.len().hash(&mut h);
+        for d in geometries {
+            d.Type.0.hash(&mut h);
+            d.Flags.0.hash(&mut h);
+            if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES`.
+                let t = unsafe { d.Anonymous.Triangles };
+                t.VertexFormat.0.hash(&mut h);
+                t.VertexCount.hash(&mut h);
+                t.IndexFormat.0.hash(&mut h);
+                t.IndexCount.hash(&mut h);
+                (t.Transform3x4 != 0).hash(&mut h);
+            } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+                // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS`.
+                let a = unsafe { d.Anonymous.AABBs };
+                a.AABBCount.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
+#[cfg(test)]
+mod update_compatible_tests {
+    use super::*;
+
+    #[test]
+    fn update_compatible_rejects_flag_and_geometry_mismatches() {
+        let tri = |vcount, icount, ifmt, transform, flags| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: flags,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform,
+                    IndexFormat: ifmt,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: icount,
+                    VertexCount: vcount,
+                    IndexBuffer: 0,
+                    VertexBuffer: Default::default(),
+                },
+            },
+        };
+        let opaque = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+        let base = geom_signature(false, 1, &[tri(100, 300, DXGI_FORMAT_R16_UINT, 0, opaque)]);
+        let existing = (false, true, 0x05, base);
+        assert!(update_compatible(existing, false, 0x25, base));
+        assert!(update_compatible((false, true, 0x07, base), false, 0x25, base), "compaction ignored");
+        assert!(!update_compatible(existing, false, 0x29, base));
+        assert!(!update_compatible(existing, true, 0x25, base));
+        assert!(!update_compatible((false, false, 0x05, base), false, 0x25, base));
+        for alt in [
+            tri(101, 300, DXGI_FORMAT_R16_UINT, 0, opaque),
+            tri(100, 303, DXGI_FORMAT_R16_UINT, 0, opaque),
+            tri(100, 300, DXGI_FORMAT_R32_UINT, 0, opaque),
+            tri(100, 300, DXGI_FORMAT_R16_UINT, 0x1000, opaque),
+            tri(100, 300, DXGI_FORMAT_R16_UINT, 0, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE),
+        ] {
+            assert!(!update_compatible(existing, false, 0x25, geom_signature(false, 1, &[alt])));
+        }
+        let (t10, t11) = (geom_signature(true, 10, &[]), geom_signature(true, 11, &[]));
+        assert!(update_compatible((true, true, 0x01, t10), true, 0x21, t10));
+        assert!(!update_compatible((true, true, 0x01, t10), true, 0x21, t11));
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.

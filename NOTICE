@@ -888,6 +888,36 @@ Upstream Foundations & Attributions
         `SDL_RumbleGamepadTriggers`.
     - Not taken: rc.5 single-queue FG midframe pacer (#5629, `LARP_FG_MIDFRAME`).
 
+40. skuza-oss/vodka (`v0.5.0` `6185e40`, `v0.5.3` `79a6612`, `v0.5.4` `901ec6c`)
+    & larpcity/larp
+    - License: GPL-3.0-or-later
+    - Repositories: https://github.com/skuza-oss/vodka,
+      https://github.com/larpcity/larp
+    - Ported by hand (no shared history), `Cache: NONE` (no shader or
+      shader-compiler change):
+      * vodka v0.5.4: DLSS-G `eWarnOutOfVRAM` (39) treated as success on 8 GB
+        cards (`crates/larp-gpu/src/slfg.rs`).
+      * vodka #209 / #239: pipeline compile workers wait for commit and
+        physical-RAM headroom before taking work, and are capped by RAM
+        (16 GB: 4, 24 GB: 6, 32 GB: 8) (`crates/larp-gpu/src/pipeline/make.rs`).
+      * vodka v0.5.3 smooth mouse: dedicated `HWND_MESSAGE` raw-input thread
+        (`RIDEV_INPUTSINK`, `LARP_MOUSE_RAW_THREAD=0` to opt out), tear-free
+        `(dx, dy)` camera motion; larpcity/larp #3362 (SASKOMANDO) turn-rate
+        clamp removed (`LARP_TURN_LIMIT=1` keeps it).
+      * vodka v0.5.3 stability, from larpcity/larp #5464, #5466, #5470,
+        #5473, #5461, #5488, #5490, #5504, #5507, #5122, #5522: RT update
+        validation and cross-queue RT ordering, read-lock unlock guard,
+        off-lock shadow retirement, unaligned bytecode reads, DirectStorage
+        file pins, owned shift tables, xasync completion retention, heap-pass
+        stamp after its refreshes, relay merges that keep unstored runs,
+        4 KiB typed-view slack.
+      * vodka v0.5.0 / larpcity #2563: live Draw Distance, Crowd Density and
+        Traffic Density options (`crates/larp-hle/src/population.rs`), also in
+        the launcher's F10 Menu tab.
+    - Not taken: mirror/makeup shader fix (#3260/#3261), shader compiler
+      rewrites, graphics-state stripping for COMPUTE-type lists (#206; our
+      second queue is DIRECT-type).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

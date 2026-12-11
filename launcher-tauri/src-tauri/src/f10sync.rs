@@ -269,6 +269,11 @@ pub struct F10MenuConfig {
     pub fov_third_vehicle: String,
     pub fov_first_on_foot: String,
     pub fov_first_vehicle: String,
+    /// World CPU sliders (skuza-oss/vodka v0.5.0): the runtime's choice text
+    /// (`"20%"`..`"150%"`) or `"default"`.
+    pub draw_scale: String,
+    pub crowd_density: String,
+    pub traffic_density: String,
     // menu_style.ini
     pub weather_fix: bool,
     pub reflex_sleep: bool,
@@ -324,6 +329,9 @@ pub fn load_f10_menu() -> F10MenuConfig {
         fov_third_vehicle: get_or(&s, "fov_third_vehicle", "default"),
         fov_first_on_foot: get_or(&s, "fov_first_on_foot", "default"),
         fov_first_vehicle: get_or(&s, "fov_first_vehicle", "default"),
+        draw_scale: get_or(&s, "draw_scale", "default"),
+        crowd_density: get_or(&s, "crowd_density", "default"),
+        traffic_density: get_or(&s, "traffic_density", "default"),
         weather_fix: get_bool(&m, "weather_fix", false),
         reflex_sleep: get_bool(&m, "reflex_sleep", true),
         fg_backend: get_or(&m, "fg_backend", "auto"),
@@ -365,6 +373,9 @@ pub fn save_f10_menu(cfg: F10MenuConfig) -> Result<(), String> {
             ("fov_third_vehicle", &cfg.fov_third_vehicle),
             ("fov_first_on_foot", &cfg.fov_first_on_foot),
             ("fov_first_vehicle", &cfg.fov_first_vehicle),
+            ("draw_scale", &cfg.draw_scale),
+            ("crowd_density", &cfg.crowd_density),
+            ("traffic_density", &cfg.traffic_density),
         ],
         Some("[picture]"),
     )?;
@@ -413,6 +424,25 @@ mod tests {
 
     fn changes(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    #[test]
+    fn world_sliders_round_trip_through_settings_ini() {
+        let dir = std::env::temp_dir().join(format!("f10sync-world-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        fs::write(&path, "[picture]\nexposure = +0.5\ndraw_scale = 100%\n").unwrap();
+        write_ini_updates(&path, &[("draw_scale", "70%"), ("crowd_density", "50%"), ("traffic_density", "default")], Some("[picture]"))
+            .unwrap();
+        let map = parse_ini_map(&path);
+        assert_eq!(get_or(&map, "draw_scale", "default"), "70%");
+        assert_eq!(get_or(&map, "crowd_density", "default"), "50%");
+        assert_eq!(get_or(&map, "traffic_density", "default"), "default");
+        assert_eq!(get_or(&map, "exposure", "default"), "+0.5", "other rows kept");
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.matches("draw_scale").count(), 1, "updated in place, not appended twice");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

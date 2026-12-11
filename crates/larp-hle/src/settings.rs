@@ -292,6 +292,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     env_with(s, |name| std::env::var(name).ok())
 }
 
+/// A scale written as a percentage (`"75%"`) or a fraction (`"0.75"`), within
+/// `min..=max`.
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
+}
+
 fn env_with(s: &Setting, mut get: impl FnMut(&str) -> Option<String>) -> Option<(String, f64)> {
     let Some(var) = s.env else {
         return env_override(s, get);
@@ -374,6 +386,8 @@ fn env_with(s: &Setting, mut get: impl FnMut(&str) -> Option<String>) -> Option<
                     .map(|c| c.value)
             }
         }
+        Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -415,7 +429,9 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
@@ -458,7 +474,14 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Fov(_) | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
+        Target::Language
+        | Target::FirstPerson
+        | Target::Fov(_)
+        | Target::DrawScale
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -919,7 +942,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Fov(_)
-            | Target::Language => None,
+            | Target::Language
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity => None,
         }
     }
 }
@@ -958,8 +984,62 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Fov(_)
-            | Target::Language => {}
+            | Target::Language
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity => {}
         }
+    }
+}
+
+/// The title's fields the draw distance scale moves ([`Target::DrawScale`]).
+fn is_draw_scale_controlled(key: &str) -> bool {
+    matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
+}
+
+/// The draw distance scale this run writes, if any.
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::written)
+}
+
+/// The value draw scale `scale` makes of field `key` whose title value is `base`.
+fn draw_scaled(key: &str, base: f64, scale: f64) -> f64 {
+    match key {
+        "lod_scale" if base > 0.0 => (base * scale).clamp(0.15, 4.0),
+        "grass_lod" if base > 0.0 => (base * scale).clamp(0.10, 4.0),
+        "small_cull_threshold" if scale < 1.0 => {
+            if base > 0.0 {
+                (base / scale).min(4.0)
+            } else {
+                ((1.0 - scale) * 2.5).clamp(0.0, 4.0)
+            }
+        }
+        _ => base,
+    }
+}
+
+/// Scales the draw-distance fields not set on their own rows (`lod_scale`,
+/// `grass_lod`, and inversely `small_cull_threshold` below 1.0) from the
+/// title's values, or puts the title's back when `scale` is `None`. The
+/// world LOD scale is held at the scaled value ([`lod_scale_once`]) as an
+/// explicit `lod_scale` is (from skuza-oss/vodka v0.5.0).
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else {
+            continue;
+        };
+        let val = scale.map_or(base, |s| draw_scaled(o.def.key, base, s));
+        if o.def.key == "lod_scale" {
+            lod_want(scale.map(|_| val));
+        }
+        // SAFETY: `o.def.target` is a field of the table, inside `block` (the caller's).
+        unsafe { put(block, o.def.target, val) };
     }
 }
 
@@ -975,6 +1055,7 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
         if o.def.key == "lod_scale" {
@@ -985,7 +1066,13 @@ pub unsafe fn applying(block: *mut u8) {
             continue;
         };
         match o.written() {
-            None => o.title = Some(was),
+            // (a field the draw scale moves keeps the title's value it was
+            // scaled from, not the scaled one the block holds since)
+            None => {
+                if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                    o.title = Some(was);
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -1006,6 +1093,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    if let Some(scale) = draw_scale {
+        // SAFETY: the caller's block, writable.
+        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
+        if first {
+            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
     if first {
@@ -1086,18 +1180,33 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let mut redraw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
-        if o.def.target.in_block()
+        if o.def.target == Target::DrawScale {
+            redraw_scale = true;
+            given.push(format!("draw_scale={}", pick.map_or("default", |i| o.def.choices[i].text)));
+        } else if o.def.target.in_block()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
+            if is_draw_scale_controlled(o.def.key) {
+                if o.def.key == "lod_scale" {
+                    lod_want(o.written());
+                }
+                redraw_scale |= pick.is_none();
+            }
         }
+    }
+    if redraw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
@@ -1171,7 +1280,7 @@ mod tests {
 
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Target};
 
-    use super::{Opt, Pick, State, applying, env_override, file, get, menu, put, state, sync};
+    use super::{Opt, Pick, State, applying, draw_scaled, env_override, file, get, menu, parse_scale_env, put, state, sync};
 
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
@@ -1224,6 +1333,23 @@ mod tests {
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
         }
+    }
+
+    #[test]
+    fn draw_scale_moves_distances_and_culling_and_parses_percentages() {
+        assert!((draw_scaled("lod_scale", 1.0, 0.5) - 0.5).abs() < 1e-9);
+        assert_eq!(draw_scaled("lod_scale", 1.0, 0.1), 0.15, "clamped");
+        assert_eq!(draw_scaled("lod_scale", 0.0, 0.5), 0.0, "a zero base is left");
+        assert!((draw_scaled("grass_lod", 2.0, 1.5) - 3.0).abs() < 1e-9);
+        assert!((draw_scaled("small_cull_threshold", 1.0, 0.5) - 2.0).abs() < 1e-9);
+        assert!((draw_scaled("small_cull_threshold", 0.0, 0.6) - 1.0).abs() < 1e-9);
+        assert_eq!(draw_scaled("small_cull_threshold", 1.0, 1.25), 1.0, "only below 100%");
+        assert_eq!(draw_scaled("taa", 1.0, 0.5), 1.0);
+        assert_eq!(parse_scale_env("75%", 0.2, 1.5), Some(0.75));
+        assert_eq!(parse_scale_env(" 1.25 ", 0.2, 1.5), Some(1.25));
+        assert_eq!(parse_scale_env("10%", 0.2, 1.5), None);
+        assert_eq!(parse_scale_env("0%", 0.0, 1.5), Some(0.0));
+        assert_eq!(parse_scale_env("lots", 0.0, 1.5), None);
     }
 
     #[test]

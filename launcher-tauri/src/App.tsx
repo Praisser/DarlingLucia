@@ -189,6 +189,9 @@ interface F10MenuConfig {
   fovThirdVehicle: string;
   fovFirstOnFoot: string;
   fovFirstVehicle: string;
+  drawScale: string;
+  crowdDensity: string;
+  trafficDensity: string;
   weatherFix: boolean;
   reflexSleep: boolean;
   fgBackend: string;
@@ -212,7 +215,7 @@ interface F10MenuConfig {
   mouseCamera: string;
 }
 
-const LAUNCHER_VERSION = '2.3.0';
+const LAUNCHER_VERSION = '2.3.1';
 
 function isNewerSemver(tag: string, current: string): boolean {
   const parse = (s: string) =>
@@ -1760,6 +1763,30 @@ export default function App() {
                       {['80', '85', '90', '95', '100', '105', '110', '115', '120'].map((deg) => (
                         <option key={deg} value={deg}>
                           {deg}°
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
+
+                {(
+                  [
+                    ['drawScale', 'Draw Distance', ['20%', '30%', '40%', '50%', '60%', '70%', '80%', '90%', '100%', '125%', '150%']],
+                    ['crowdDensity', 'Crowd Density', ['0%', '10%', '25%', '40%', '50%', '65%', '75%', '85%', '100%', '125%', '150%']],
+                    ['trafficDensity', 'Traffic Density', ['0%', '10%', '25%', '40%', '50%', '65%', '75%', '85%', '100%', '125%', '150%']],
+                  ] as const
+                ).map(([key, label, choices]) => (
+                  <label key={key} className="space-y-1.5">
+                    <span className="text-zinc-400">{label}</span>
+                    <select
+                      value={f10Menu[key]}
+                      onChange={(e) => updateF10({ [key]: e.target.value } as Partial<F10MenuConfig>)}
+                      className="w-full rounded-md bg-[#0a0a0c] border border-white/10 px-3 py-2 text-zinc-100"
+                    >
+                      <option value="default">Default (100%)</option>
+                      {choices.map((v) => (
+                        <option key={v} value={v}>
+                          {v}
                         </option>
                       ))}
                     </select>
