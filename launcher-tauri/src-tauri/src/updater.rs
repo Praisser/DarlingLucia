@@ -189,11 +189,11 @@ fn stream_to_file(
         }
         f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         downloaded += n as u64;
-        let pct = if total > 0 {
-            ((downloaded.saturating_mul(100)) / total).min(100) as u8
-        } else {
-            0
-        };
+        let pct = downloaded
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0)
+            .min(100) as u8;
         if pct != last_pct || downloaded == total {
             last_pct = pct;
             let _ = app.emit(

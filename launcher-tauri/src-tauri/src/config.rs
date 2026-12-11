@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,8 @@ pub struct GraphicsConfig {
     pub skip_intro: bool,
     pub dynamic_res: bool,
     pub hdr_output: bool,
+    #[serde(default)]
+    pub nvapi_cvv: bool,
 }
 
 impl Default for GraphicsConfig {
@@ -48,6 +51,38 @@ impl Default for GraphicsConfig {
             skip_intro: true,
             dynamic_res: false,
             hdr_output: false,
+            nvapi_cvv: false,
+        }
+    }
+}
+
+fn default_theme() -> String {
+    "twilight".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceConfig {
+    /// "preset:twilight" | "preset:coastal" | "preset:matte" | "image" | "video"
+    pub backdrop_mode: String,
+    /// Absolute disk path to custom image/video (loaded via convertFileSrc).
+    pub custom_media_path: String,
+    pub blur_px: u8,
+    pub dim_percent: u8,
+    pub pause_on_minimize: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            backdrop_mode: "preset:twilight".into(),
+            custom_media_path: String::new(),
+            blur_px: 14,
+            dim_percent: 44,
+            pause_on_minimize: true,
+            theme: default_theme(),
         }
     }
 }
@@ -68,6 +103,10 @@ pub struct LastRunStats {
     pub samples: usize,
     pub cold_cache: bool,
     pub exit_code: i32,
+    #[serde(default)]
+    pub avg_cpu_pct: f32,
+    #[serde(default)]
+    pub avg_gpu_pct: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +121,10 @@ pub struct LauncherSettings {
     #[serde(default)]
     pub last_run: Option<LastRunStats>,
     pub graphics: GraphicsConfig,
+    #[serde(default)]
+    pub appearance: AppearanceConfig,
+    #[serde(default)]
+    pub f10_overrides: BTreeMap<String, String>,
 }
 
 pub fn data_root() -> PathBuf {
@@ -151,6 +194,8 @@ impl Default for LauncherSettings {
             last_known_good: "v2.2.0".into(),
             last_run: None,
             graphics: GraphicsConfig::default(),
+            appearance: AppearanceConfig::default(),
+            f10_overrides: BTreeMap::new(),
         }
     }
 }

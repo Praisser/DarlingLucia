@@ -1,0 +1,865 @@
+import React, { useEffect, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
+import { open } from '@tauri-apps/plugin-dialog';
+import { Film, Image, Pause, Play, Shield } from 'lucide-react';
+import type {
+  AppPaths,
+  DisplayStatus,
+  F10MenuConfig,
+  HostHardware,
+  InstalledBuild,
+  LauncherSettings,
+  LogEntry,
+  PreflightReport,
+  ReleaseInfo,
+  StorageStats,
+} from '../types';
+import { TelemetryCharts } from './TelemetryCharts';
+
+export type SettingsSubTab = 'APPEARANCE' | 'DEVICE' | 'STORAGE' | 'PATHS' | 'LOGS';
+
+function fmtBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(0)} MB`;
+  return `${Math.round(bytes / 1024)} KB`;
+}
+
+export const SettingsView: React.FC<{
+  subtab: SettingsSubTab;
+  onSelectSubtab: (t: SettingsSubTab) => void;
+  settings: LauncherSettings;
+  f10Menu: F10MenuConfig;
+  hardware: HostHardware | null;
+  preflight: PreflightReport | null;
+  paths: AppPaths | null;
+  liveLogs: LogEntry[];
+  pausedByUser: boolean;
+  onTogglePauseBg: () => void;
+  onUpdateSettings: (patch: Partial<LauncherSettings>) => void;
+  onUpdateMenu: (patch: Partial<F10MenuConfig>) => void;
+  onOpenUacModal: () => void;
+  onRefreshHardwareAndPreflight: () => void;
+  onClearLogs: () => void;
+  onToast: (m: string) => void;
+}> = ({
+  subtab,
+  onSelectSubtab,
+  settings,
+  f10Menu,
+  hardware,
+  preflight,
+  paths,
+  liveLogs,
+  pausedByUser,
+  onTogglePauseBg,
+  onUpdateSettings,
+  onUpdateMenu,
+  onOpenUacModal,
+  onRefreshHardwareAndPreflight,
+  onClearLogs,
+  onToast,
+}) => {
+  const [storage, setStorage] = useState<StorageStats | null>(null);
+  const [builds, setBuilds] = useState<InstalledBuild[]>([]);
+  const [releases, setReleases] = useState<ReleaseInfo[]>([]);
+  const [downloadingTag, setDownloadingTag] = useState<string | null>(null);
+  const [pwStatus, setPwStatus] = useState<DisplayStatus | null>(null);
+  const [logFilter, setLogFilter] = useState<'ALL' | 'INFO' | 'WARN' | 'ERROR'>('ALL');
+  const [toolBusy, setToolBusy] = useState<string | null>(null);
+
+  const loadStorage = () => {
+    invoke<StorageStats>('get_storage_stats').then(setStorage).catch(() => {});
+  };
+
+  useEffect(() => {
+    if (subtab === 'STORAGE') loadStorage();
+    if (subtab === 'PATHS') {
+      invoke<InstalledBuild[]>('list_installed_builds').then(setBuilds).catch(() => {});
+    }
+    if (subtab === 'LOGS') {
+      invoke<DisplayStatus>('get_portwatch_status').then(setPwStatus).catch(() => {});
+    }
+  }, [subtab]);
+
+  const pickMedia = async (kind: 'image' | 'video') => {
+    try {
+      const filters =
+        kind === 'video'
+          ? [{ name: 'Video', extensions: ['mp4', 'webm'] }]
+          : [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }];
+      const picked = await open({ multiple: false, filters });
+      if (typeof picked === 'string' && picked) {
+        onUpdateSettings({
+          appearance: {
+            ...settings.appearance,
+            backdropMode: kind,
+            customMediaPath: picked,
+          },
+        });
+        onToast(`${kind === 'video' ? 'Live video' : 'Image'} backdrop loaded from disk`);
+      }
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const browseFolder = async (target: 'gameDir' | 'runtimeExe') => {
+    try {
+      const picked =
+        target === 'gameDir'
+          ? await open({ directory: true, multiple: false })
+          : await open({ multiple: false, filters: [{ name: 'Executable', extensions: ['exe'] }] });
+      if (typeof picked === 'string' && picked) {
+        onUpdateSettings({ [target]: picked } as Partial<LauncherSettings>);
+        onRefreshHardwareAndPreflight();
+      }
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
+  const runTool = async (arg: string, uninstallId?: string) => {
+    setToolBusy(arg);
+    try {
+      if (uninstallId) {
+        const msg = await invoke<string>('uninstall_sdk', {
+          sdkId: uninstallId,
+          runtimeExe: settings.runtimeExe,
+        });
+        onToast(msg);
+      } else {
+        await invoke<string>('run_runtime_tool', {
+          runtimeExe: settings.runtimeExe,
+          args: [arg],
+        });
+        onToast(`Completed ${arg}`);
+      }
+      onRefreshHardwareAndPreflight();
+    } catch (e) {
+      onToast(String(e));
+    } finally {
+      setToolBusy(null);
+    }
+  };
+
+  const SUBS: [SettingsSubTab, string][] = [
+    ['APPEARANCE', 'Appearance & Media'],
+    ['DEVICE', 'Device & Shaders'],
+    ['STORAGE', 'Storage & Cache'],
+    ['PATHS', 'Paths & Builds'],
+    ['LOGS', 'Logs & PortWatch'],
+  ];
+
+  const bucketColors: Record<string, string> = {
+    cache: '#FF5E62',
+    logs: '#F59E0B',
+    builds: '#D946EF',
+    saves: '#2DD4BF',
+    mods: '#FFB35C',
+  };
+
+  const filteredLogs = logFilter === 'ALL' ? liveLogs : liveLogs.filter((l) => l.lvl === logFilter);
+
+  return (
+    <div className="h-full flex flex-col px-6 pb-5 pt-1 gap-4 overflow-hidden">
+      <div className="flex items-center justify-between gap-3 flex-wrap shrink-0">
+        <h1 className="text-lg font-semibold tracking-tight text-white">Settings</h1>
+        <div className="acrylic rounded-xl p-1 flex items-center gap-1 overflow-x-auto">
+          {SUBS.map(([id, lbl]) => (
+            <button
+              key={id}
+              onClick={() => onSelectSubtab(id)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition ${
+                subtab === id
+                  ? 'bg-gradient-to-r from-[#FF5E62]/25 to-[#FFB35C]/20 text-white border border-[#FFB35C]/35'
+                  : 'text-zinc-400 hover:text-white border border-transparent'
+              }`}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="flex-1 overflow-y-auto pr-1">
+        {subtab === 'APPEARANCE' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="acrylic-card rounded-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <div className="text-sm font-semibold text-white">Theme &amp; Animated Backdrops</div>
+                <button
+                  onClick={onTogglePauseBg}
+                  className="px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-zinc-200 flex items-center gap-1.5"
+                >
+                  {pausedByUser ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                  {pausedByUser ? 'Play' : 'Pause'}
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5 p-1 rounded-xl bg-[#0B0712]/65 border border-white/[0.07]">
+                {[
+                  ['twilight', 'Twilight Plum'],
+                  ['oled', 'Pitch Black OLED'],
+                  ['coastal', 'Coastal Teal'],
+                ].map(([tid, tlbl]) => {
+                  const active = (settings.appearance.theme ?? 'twilight') === tid;
+                  return (
+                    <button
+                      key={tid}
+                      onClick={() =>
+                        onUpdateSettings({
+                          appearance: { ...settings.appearance, theme: tid },
+                        })
+                      }
+                      className={`flex-1 py-1.5 rounded-lg text-xs font-medium transition ${
+                        active
+                          ? 'bg-gradient-to-r from-[#FF5E62]/25 to-[#FFB35C]/20 text-white border border-[#FFB35C]/35'
+                          : 'text-zinc-400 hover:text-white border border-transparent'
+                      }`}
+                    >
+                      {tlbl}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="grid grid-cols-3 gap-2.5">
+                {[
+                  {
+                    id: 'preset:twilight',
+                    name: 'Vice Twilight',
+                    desc: 'Animated sunset clouds, shimmer & palms',
+                    grad: 'from-[#2E143F] via-[#FF5E62] to-[#FFB35C]',
+                  },
+                  {
+                    id: 'preset:coastal',
+                    name: 'Coastal Night',
+                    desc: 'Dark plum & teal skyline trails',
+                    grad: 'from-[#0B0814] via-[#133544] to-[#2DD4BF]',
+                  },
+                  {
+                    id: 'preset:matte',
+                    name: 'Studio Matte',
+                    desc: 'Zero-CPU minimal twilight gradient',
+                    grad: 'from-[#100B18] via-[#1D132E] to-[#100B18]',
+                  },
+                ].map((p) => (
+                  <button
+                    key={p.id}
+                    onClick={() =>
+                      onUpdateSettings({
+                        appearance: { ...settings.appearance, backdropMode: p.id },
+                      })
+                    }
+                    className={`text-left rounded-xl p-2 border transition ${
+                      settings.appearance.backdropMode === p.id
+                        ? 'border-[#FFB35C]/60 bg-white/[0.08]'
+                        : 'border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <div className={`h-14 rounded-lg bg-gradient-to-br ${p.grad} mb-2`} />
+                    <div className="text-xs font-medium text-white truncate">{p.name}</div>
+                    <div className="text-[10px] text-zinc-400 mt-0.5 line-clamp-2">{p.desc}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="acrylic-card rounded-2xl p-5 space-y-4">
+              <div className="text-sm font-semibold text-white">Custom Image / Looping Video</div>
+              <p className="text-xs text-zinc-400">
+                Streamed directly off disk via Tauri Asset Protocol (zero base64 heap bloat) and auto-paused in-game.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={() => pickMedia('image')}
+                  className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-white flex items-center gap-1.5"
+                >
+                  <Image className="w-3.5 h-3.5 text-[#FFB35C]" /> Upload Image
+                </button>
+                <button
+                  onClick={() => pickMedia('video')}
+                  className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-white flex items-center gap-1.5"
+                >
+                  <Film className="w-3.5 h-3.5 text-[#FF5E62]" /> Upload Video
+                </button>
+                <button
+                  onClick={() =>
+                    onUpdateSettings({
+                      appearance: {
+                        ...settings.appearance,
+                        backdropMode: 'preset:twilight',
+                        customMediaPath: '',
+                      },
+                    })
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.10] text-xs text-zinc-400 hover:text-white"
+                >
+                  Reset
+                </button>
+              </div>
+              <div className="pt-2 border-t border-white/[0.08] space-y-3 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-300">
+                    Backdrop Blur (<span className="font-mono-num">{settings.appearance.blurPx}px</span>)
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={24}
+                    value={settings.appearance.blurPx}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        appearance: { ...settings.appearance, blurPx: Number(e.target.value) },
+                      })
+                    }
+                    className="w-40 accent-[#FF5E62]"
+                  />
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-300">
+                    Backdrop Dim (<span className="font-mono-num">{settings.appearance.dimPercent}%</span>)
+                  </span>
+                  <input
+                    type="range"
+                    min={20}
+                    max={80}
+                    value={settings.appearance.dimPercent}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        appearance: { ...settings.appearance, dimPercent: Number(e.target.value) },
+                      })
+                    }
+                    className="w-40 accent-[#FF5E62]"
+                  />
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-zinc-300">Pause Video / Animation In-Game</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({
+                        appearance: {
+                          ...settings.appearance,
+                          pauseOnMinimize: !settings.appearance.pauseOnMinimize,
+                        },
+                      })
+                    }
+                    className={`dl-switch ${settings.appearance.pauseOnMinimize ? 'on' : ''}`}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {subtab === 'DEVICE' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="acrylic-card rounded-2xl p-5 space-y-3">
+              <div className="text-sm font-semibold text-white">Hardware Summary</div>
+              <div className="space-y-2 text-xs">
+                {[
+                  ['GPU', hardware ? `${hardware.gpu} (${hardware.vramGb.toFixed(1)} GB)` : 'Scanning...'],
+                  ['CPU', hardware ? `${hardware.cpu} (${hardware.logicalCores} threads)` : '—'],
+                  ['System RAM', hardware ? `${hardware.ramGb.toFixed(1)} GB` : '—'],
+                  ['OS / API', hardware ? `${hardware.os} · ${hardware.dx12_2 ? 'DX12.2' : 'DX12'}` : '—'],
+                  ['Free Disk', hardware ? `${hardware.storageFreeGb.toFixed(0)} GB free` : '—'],
+                ].map(([k, v]) => (
+                  <div key={k} className="flex justify-between py-1 border-b border-white/[0.06] last:border-0">
+                    <span className="text-zinc-400">{k}</span>
+                    <span className="text-zinc-100 font-mono-num">{v}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="acrylic-card rounded-2xl p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-sm font-semibold text-white">NVIDIA Shader Heap</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] font-mono-num ${
+                      hardware && !hardware.nvHeapUnset
+                        ? 'bg-[#2DD4BF]/15 text-[#2DD4BF]'
+                        : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {hardware?.nvHeapMb ? `${hardware.nvHeapMb} MiB` : '512 MiB Default'}
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  Elevating the NVIDIA driver shader heap to 1024–2048 MiB prevents{' '}
+                  <span className="font-mono-num text-zinc-200">0x887A0005</span> device-removed faults during heavy
+                  shader compilation.
+                </p>
+              </div>
+              <button onClick={onOpenUacModal} className="w-fit px-4 py-2 rounded-xl btn-play text-xs flex items-center gap-2">
+                <Shield className="w-3.5 h-3.5" /> Configure Heap (Admin)
+              </button>
+            </div>
+
+            <div className="acrylic-card rounded-2xl p-5 space-y-2.5 lg:col-span-2">
+              <div className="text-sm font-semibold text-white mb-2">Runtime Shader &amp; Low-Latency Controls</div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                <div className="flex items-center justify-between p-3 rounded-xl bg-[#0B0712]/55 border border-white/[0.07]">
+                  <span className="text-zinc-200">Dynamic Weather Fix</span>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateMenu({ weatherFix: !f10Menu.weatherFix })}
+                    className={`dl-switch ${f10Menu.weatherFix ? 'on' : ''}`}
+                  />
+                </div>
+                <div className="flex items-center justify-between p-3 rounded-xl bg-[#0B0712]/55 border border-white/[0.07]">
+                  <span className="text-zinc-200">NVIDIA Reflex Sleep</span>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateMenu({ reflexSleep: !f10Menu.reflexSleep })}
+                    className={`dl-switch ${f10Menu.reflexSleep ? 'on' : ''}`}
+                  />
+                </div>
+                <div className="flex items-center justify-between p-3 rounded-xl bg-[#0B0712]/55 border border-white/[0.07]">
+                  <span className="text-zinc-200">NVAPI CPU-Visible VRAM</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateSettings({
+                        graphics: { ...settings.graphics, nvapiCvv: !settings.graphics.nvapiCvv },
+                      })
+                    }
+                    className={`dl-switch ${settings.graphics.nvapiCvv ? 'on' : ''}`}
+                  />
+                </div>
+                <div className="flex items-center justify-between p-3 rounded-xl bg-[#0B0712]/55 border border-white/[0.07]">
+                  <span className="text-zinc-200">DLSS Preset</span>
+                  <select
+                    value={settings.graphics.dlssPreset}
+                    onChange={(e) =>
+                      onUpdateSettings({
+                        graphics: { ...settings.graphics, dlssPreset: e.target.value },
+                      })
+                    }
+                    className="dl-select"
+                  >
+                    {['K', 'J', 'E', 'D', 'C', 'A'].map((p) => (
+                      <option key={p} value={p}>
+                        Preset {p}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex items-center justify-between p-3 rounded-xl bg-[#0B0712]/55 border border-white/[0.07]">
+                  <span className="text-zinc-200">FG Backend</span>
+                  <select
+                    value={f10Menu.fgBackend}
+                    onChange={(e) => onUpdateMenu({ fgBackend: e.target.value })}
+                    className="dl-select"
+                  >
+                    {['auto', 'dlss', 'fsr', 'mvfg'].map((v) => (
+                      <option key={v} value={v}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div className="acrylic-card rounded-2xl p-5 lg:col-span-2">
+              <div className="text-sm font-semibold text-white mb-3">Runtime SDKs</div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {[
+                  { id: 'd3d12', tool: 'get-d3d12', name: 'D3D12 Agility SDK', ok: preflight?.d3d12Installed },
+                  { id: 'dlss', tool: 'get-dlss', name: 'NVIDIA DLSS (Streamline)', ok: preflight?.dlssInstalled },
+                  { id: 'fsr', tool: 'get-fsr', name: 'AMD FidelityFX FSR 3', ok: preflight?.fsrInstalled },
+                  { id: 'mfg', tool: 'get-mfg', name: 'MVFG Unlocker', ok: preflight?.mfgInstalled },
+                ].map((sdk) => (
+                  <div
+                    key={sdk.id}
+                    className="p-3 rounded-xl bg-[#0B0712]/55 border border-white/[0.07] flex items-center justify-between"
+                  >
+                    <div>
+                      <div className="text-xs font-medium text-white">{sdk.name}</div>
+                      <div className="text-[11px] font-mono-num text-zinc-400">
+                        {sdk.ok ? 'Installed' : 'Not installed'}
+                      </div>
+                    </div>
+                    <button
+                      disabled={toolBusy !== null}
+                      onClick={() => runTool(sdk.tool, sdk.ok ? sdk.id : undefined)}
+                      className={`px-3 py-1 rounded-lg text-xs font-medium transition ${
+                        sdk.ok
+                          ? 'bg-white/[0.07] hover:bg-rose-500/25 text-zinc-300 hover:text-rose-200'
+                          : 'btn-play'
+                      }`}
+                    >
+                      {toolBusy === sdk.tool ? 'Working...' : sdk.ok ? 'Uninstall' : 'Install'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {subtab === 'STORAGE' && (
+          <div className="acrylic-card rounded-2xl p-5 space-y-5">
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-sm font-semibold text-white">DarlingLucia Storage Footprint</div>
+                <div className="text-xs text-zinc-400 mt-0.5">
+                  Total used:{' '}
+                  <span className="font-mono-num text-white font-semibold">
+                    {storage ? fmtBytes(storage.totalBytes) : 'Scanning...'}
+                  </span>
+                </div>
+              </div>
+              <button
+                onClick={loadStorage}
+                className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] text-xs text-zinc-200"
+              >
+                Rescan
+              </button>
+            </div>
+
+            {storage && (
+              <>
+                <div className="h-3 w-full rounded-full bg-[#0B0712]/80 p-0.5 flex gap-0.5 overflow-hidden border border-white/[0.08]">
+                  {storage.buckets.map(
+                    (b) =>
+                      b.bytes > 0 && (
+                        <div
+                          key={b.id}
+                          style={{
+                            width: `${(b.bytes / Math.max(1, storage.totalBytes)) * 100}%`,
+                            background: bucketColors[b.id] ?? '#94A3B8',
+                          }}
+                          className="h-full rounded-full transition-all duration-300"
+                        />
+                      ),
+                  )}
+                </div>
+                <div className="divide-y divide-white/[0.06]">
+                  {storage.buckets.map((b) => (
+                    <div key={b.id} className="py-2.5 flex items-center justify-between text-xs gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full"
+                          style={{ background: bucketColors[b.id] ?? '#94A3B8' }}
+                        />
+                        <span className="text-zinc-200 font-medium">{b.label}</span>
+                      </div>
+                      <div className="flex items-center gap-2.5">
+                        <span className="font-mono-num text-zinc-300">{fmtBytes(b.bytes)}</span>
+                        {b.id === 'cache' && (
+                          <button
+                            onClick={() =>
+                              invoke<number>('clean_pipeline_cache')
+                                .then((mb) => {
+                                  onToast(`Cleared ${mb} MB from pipeline cache`);
+                                  loadStorage();
+                                })
+                                .catch((e) => onToast(String(e)))
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-zinc-100"
+                          >
+                            Clean Pipelines
+                          </button>
+                        )}
+                        {b.id === 'logs' && (
+                          <button
+                            onClick={() =>
+                              invoke<number>('clear_old_logs', { keepLatest: 5 })
+                                .then((bytes) => {
+                                  onToast(`Cleared ${fmtBytes(bytes)} of old logs`);
+                                  loadStorage();
+                                })
+                                .catch((e) => onToast(String(e)))
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-zinc-100"
+                          >
+                            Clear Old Logs
+                          </button>
+                        )}
+                        <button
+                          onClick={() => invoke('open_folder', { path: b.path }).catch((e) => onToast(String(e)))}
+                          className="px-2 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.10] text-zinc-400 hover:text-white"
+                        >
+                          Open
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {subtab === 'PATHS' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="acrylic-card rounded-2xl p-5 space-y-3">
+              <div className="text-sm font-semibold text-white">Folders &amp; Paths</div>
+              <div>
+                <div className="text-[11px] text-zinc-400 mb-1">Title Folder</div>
+                <div className="flex gap-2">
+                  <input
+                    value={settings.gameDir}
+                    onChange={(e) => onUpdateSettings({ gameDir: e.target.value })}
+                    className="flex-1 px-3 py-1.5 rounded-lg bg-[#0B0712]/70 border border-white/[0.08] font-mono-num text-[11px] text-zinc-200 outline-none"
+                  />
+                  <button
+                    onClick={() => browseFolder('gameDir')}
+                    className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-xs text-zinc-200"
+                  >
+                    Browse
+                  </button>
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-zinc-400 mb-1">Active Runtime Exe</div>
+                <div className="flex gap-2">
+                  <input
+                    value={settings.runtimeExe}
+                    onChange={(e) => onUpdateSettings({ runtimeExe: e.target.value })}
+                    className="flex-1 px-3 py-1.5 rounded-lg bg-[#0B0712]/70 border border-white/[0.08] font-mono-num text-[11px] text-zinc-200 outline-none"
+                  />
+                  <button
+                    onClick={() => browseFolder('runtimeExe')}
+                    className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-xs text-zinc-200"
+                  >
+                    Browse
+                  </button>
+                </div>
+              </div>
+              {paths &&
+                [
+                  ['Saves Folder', preflight?.savesDir || `${paths.dataRoot}\\data`],
+                  ['Cache Folder', paths.cacheDir],
+                  ['Logs Folder', paths.logsDir],
+                ].map(([lbl, p]) => (
+                  <div key={lbl}>
+                    <div className="text-[11px] text-zinc-400 mb-1">{lbl}</div>
+                    <div className="flex gap-2">
+                      <input
+                        value={p}
+                        readOnly
+                        className="flex-1 px-3 py-1.5 rounded-lg bg-[#0B0712]/70 border border-white/[0.08] font-mono-num text-[11px] text-zinc-300 outline-none"
+                      />
+                      <button
+                        onClick={() => invoke('open_folder', { path: p }).catch((e) => onToast(String(e)))}
+                        className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-xs text-zinc-200"
+                      >
+                        Open
+                      </button>
+                    </div>
+                  </div>
+                ))}
+            </div>
+
+            <div className="acrylic-card rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="text-sm font-semibold text-white">Installed &amp; GitHub Releases</div>
+                <button
+                  onClick={() =>
+                    invoke<ReleaseInfo[]>('fetch_github_releases')
+                      .then(setReleases)
+                      .catch((e) => onToast(String(e)))
+                  }
+                  className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-white"
+                >
+                  Check Releases
+                </button>
+              </div>
+              <div className="divide-y divide-white/[0.06] text-xs">
+                {builds.map((b) => {
+                  const active = settings.runtimeExe.toLowerCase() === b.exePath.toLowerCase();
+                  return (
+                    <div key={b.tag} className="py-2.5 flex items-center justify-between">
+                      <div>
+                        <span className="font-mono-num font-semibold text-white">{b.tag}</span>
+                        {active && (
+                          <span className="ml-2 px-1.5 py-0.5 rounded bg-[#2DD4BF]/15 text-[#2DD4BF] text-[10px]">
+                            Active
+                          </span>
+                        )}
+                      </div>
+                      {!active && (
+                        <button
+                          onClick={() => onUpdateSettings({ runtimeExe: b.exePath })}
+                          className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white"
+                        >
+                          Switch
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {releases.map((rel) => (
+                  <div key={rel.tag} className="py-2.5 flex items-center justify-between">
+                    <div>
+                      <div className="font-mono-num font-semibold text-white">{rel.tag}</div>
+                      <div className="text-[11px] text-zinc-400">{rel.name}</div>
+                    </div>
+                    {rel.exeUrl && (
+                      <button
+                        disabled={downloadingTag !== null}
+                        onClick={() => {
+                          setDownloadingTag(rel.tag);
+                          invoke('download_release', {
+                            tag: rel.tag,
+                            url: rel.exeUrl,
+                            kind: 'exe',
+                            currentRuntime: settings.runtimeExe,
+                          })
+                            .then(() => {
+                              onToast(`Downloaded ${rel.tag}`);
+                              invoke<InstalledBuild[]>('list_installed_builds').then(setBuilds);
+                            })
+                            .catch((e) => onToast(String(e)))
+                            .finally(() => setDownloadingTag(null));
+                        }}
+                        className="px-3 py-1 rounded-lg btn-play text-xs"
+                      >
+                        {downloadingTag === rel.tag ? 'Downloading...' : 'Download'}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {subtab === 'LOGS' && (
+          <div className="space-y-4">
+            <TelemetryCharts onToast={onToast} />
+
+            <div className="acrylic-card rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-semibold text-white">Live Session Console</span>
+                  <div className="flex gap-1">
+                    {(['ALL', 'INFO', 'WARN', 'ERROR'] as const).map((lv) => (
+                      <button
+                        key={lv}
+                        onClick={() => setLogFilter(lv)}
+                        className={`px-2 py-1 rounded-md text-[11px] font-mono-num ${
+                          logFilter === lv ? 'bg-white/[0.14] text-white' : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {lv}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex gap-1.5 text-xs">
+                  <button
+                    onClick={() => {
+                      navigator.clipboard.writeText(filteredLogs.map((l) => `[${l.ts}] [${l.lvl}] ${l.msg}`).join('\n'));
+                      onToast('Copied console log');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-zinc-200"
+                  >
+                    Copy Console
+                  </button>
+                  <button
+                    disabled={toolBusy !== null}
+                    onClick={() => runTool('zip-logs')}
+                    className="px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-zinc-200"
+                  >
+                    Zip Logs
+                  </button>
+                  <button
+                    onClick={onClearLogs}
+                    className="px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.10] text-zinc-400"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+              <div className="h-48 overflow-y-auto rounded-xl bg-[#0B0712]/80 border border-white/[0.07] p-3 font-mono-num text-[11.5px] space-y-1 select-text">
+                {filteredLogs.length === 0 ? (
+                  <div className="text-zinc-500">No session log messages yet.</div>
+                ) : (
+                  filteredLogs.map((l, idx) => (
+                    <div key={idx}>
+                      <span className="text-zinc-500">{l.ts}</span>{' '}
+                      <span
+                        className={
+                          l.lvl === 'WARN' ? 'text-amber-400' : l.lvl === 'ERROR' ? 'text-rose-400' : 'text-[#2DD4BF]'
+                        }
+                      >
+                        [{l.lvl}]
+                      </span>{' '}
+                      <span className="text-zinc-200">{l.msg}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
+            <div className="acrylic-card rounded-2xl p-5 flex items-center justify-between gap-4 flex-wrap">
+              <div>
+                <div className="text-sm font-semibold text-white">PortWatch 4K &amp; PresentMon</div>
+                <div className="text-xs text-zinc-400 mt-0.5">
+                  Display: {pwStatus ? `${pwStatus.currentWidth}×${pwStatus.currentHeight}` : '—'} · Global F11 hotkey
+                </div>
+              </div>
+              <div className="flex items-center gap-2.5 flex-wrap text-xs">
+                {!pwStatus?.presentmonInstalled && (
+                  <button
+                    onClick={() =>
+                      invoke<string>('download_presentmon')
+                        .then(() => {
+                          onToast('Installed PresentMon');
+                          invoke<DisplayStatus>('get_portwatch_status').then(setPwStatus);
+                        })
+                        .catch((e) => onToast(String(e)))
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white"
+                  >
+                    Install PresentMon
+                  </button>
+                )}
+                <button
+                  onClick={() =>
+                    invoke<DisplayStatus>('set_windows_resolution', {
+                      width: pwStatus?.is4kActive ? 1920 : 3840,
+                      height: pwStatus?.is4kActive ? 1080 : 2160,
+                    })
+                      .then((d) => {
+                        setPwStatus(d);
+                        onToast(`Display: ${d.currentWidth}×${d.currentHeight}`);
+                      })
+                      .catch((e) => onToast(String(e)))
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-zinc-200"
+                >
+                  {pwStatus?.is4kActive ? 'Restore 1080p' : 'Switch 3840×2160'}
+                </button>
+                <button
+                  onClick={() =>
+                    invoke<string>('start_presentmon_capture', { durationSecs: 120 })
+                      .then((p) => onToast(`Capture saved: ${p}`))
+                      .catch((e) => onToast(String(e)))
+                  }
+                  className="px-3.5 py-1.5 rounded-lg btn-play"
+                >
+                  Record 120s
+                </button>
+                <button
+                  onClick={() =>
+                    invoke('stop_presentmon_capture')
+                      .then(() => onToast('Stopped PresentMon'))
+                      .catch((e) => onToast(String(e)))
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-zinc-200"
+                >
+                  Stop
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
