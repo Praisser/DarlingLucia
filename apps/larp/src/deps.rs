@@ -571,9 +571,9 @@ pub fn preload(_paths: Vec<PathBuf>, _jobs: Option<usize>) -> Result<()> {
 /// `DarlingLucia.exe warm`: compatibility no-op for v1 launchers upgrade migrations.
 pub fn warm(used: bool) -> Result<()> {
     if used {
-        println!("DarlingLucia v2.4.1 caches individual GPU pipeline blobs automatically on demand; `warm --used` is not required.");
+        println!("DarlingLucia v2.4.2 caches individual GPU pipeline blobs automatically on demand; `warm --used` is not required.");
     } else {
-        println!("DarlingLucia v2.4.1 caches individual GPU pipeline blobs automatically on demand; `warm` is not required.");
+        println!("DarlingLucia v2.4.2 caches individual GPU pipeline blobs automatically on demand; `warm` is not required.");
     }
     Ok(())
 }

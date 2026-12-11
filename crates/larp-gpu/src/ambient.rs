@@ -1567,6 +1567,186 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
+/// Where `mean` leaves `float4(has_int, int_frac, gscale, stencil_ready)`
+/// (`INT_META_IDX` of the shaders), in bytes.
+const INT_META_AT: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
+
+/// The interior share of the picture as `mean` last found it (the cells the
+/// title's stencil names interior), copied after each `mean` into memory the
+/// host reads; [`indoors`] decides from it.
+struct Meter {
+    buffer: ID3D12Resource,
+    at: *const f32,
+}
+// SAFETY: D3D12 objects are free-threaded; `at` points into a readback
+// buffer mapped for the life of the process and only read.
+unsafe impl Send for Meter {}
+// SAFETY: as above.
+unsafe impl Sync for Meter {}
+
+fn meter() -> Option<&'static Meter> {
+    static METER: OnceLock<Option<Meter>> = OnceLock::new();
+    METER
+        .get_or_init(|| {
+            let host = host()?;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a small readback buffer, then a map kept for good.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut buffer,
+                    )
+                    .ok()?;
+                let buffer = buffer?;
+                let mut at = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut at)).ok()?;
+                std::ptr::write_bytes(at.cast::<u8>(), 0, 256);
+                Some(Meter { buffer, at: at.cast::<f32>().cast_const() })
+            }
+        })
+        .as_ref()
+}
+
+/// The frame of the last copy into the [`Meter`].
+static METERED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// When RT is off, how much of the picture counts as indoors, 0 to 1: the
+/// interior share by the title's stencil (as `mean` counted it a frame or two
+/// ago), followed smoothly (about 0.2 s) and ramped from `none` (0) to `full`
+/// (1), so walking through a door blends instead of switching. 0 when no share
+/// is known (no stand-in, no stencil, or none lately).
+pub(crate) fn indoor_weight(full: f32, none: f32) -> f32 {
+    struct State {
+        frame: u64,
+        smooth: f32,
+        weight: f32,
+        last: Option<std::time::Instant>,
+        said: Option<std::time::Instant>,
+        said_end: i8,
+    }
+    static STATE: Mutex<State> =
+        Mutex::new(State { frame: u64::MAX, smooth: 0.0, weight: 0.0, last: None, said: None, said_end: 0 });
+    let frame = crate::queue::presented();
+    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if s.frame == frame {
+        return s.weight;
+    }
+    s.frame = frame;
+    let metered = METERED_FRAME.load(AtomicOrdering::Relaxed);
+    let share = match meter() {
+        Some(m) if metered != u64::MAX && frame.saturating_sub(metered) <= 30 => {
+            // SAFETY: a mapped readback buffer of 256 bytes; one aligned float.
+            let v = unsafe { std::ptr::read_volatile(m.at.add(1)) };
+            if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+        }
+        _ => 0.0,
+    };
+    let now = std::time::Instant::now();
+    let dt = s.last.map_or(1.0, |t| now.duration_since(t).as_secs_f32()).clamp(0.0, 1.0);
+    s.last = Some(now);
+    s.smooth += (share - s.smooth) * (1.0 - (-dt / 0.2).exp());
+    s.weight = indoor_ramp(s.smooth, full, none);
+    let end = if s.weight >= 1.0 { 1 } else if s.weight <= 0.0 { -1 } else { 0 };
+    if end != 0 && end != s.said_end {
+        s.said_end = end;
+        tracing::info!(share, "RT off: the picture is {} (interior share {share:.2})", if end > 0 { "indoors" } else { "outdoors" });
+    }
+    if s.said.is_none_or(|t| now.duration_since(t).as_secs_f32() >= 10.0) {
+        s.said = Some(now);
+        tracing::debug!(share, weight = s.weight, "RT off: interior share of the picture");
+    }
+    s.weight
+}
+
+/// 0 at or below `none`, 1 at or above `full`, smooth between.
+fn indoor_ramp(share: f32, full: f32, none: f32) -> f32 {
+    if full <= none {
+        return if share >= full { 1.0 } else { 0.0 };
+    }
+    let t = ((share - none) / (full - none)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+const ZERO_SOURCE: &str = r#"
+#define RS_ZERO "RootConstants(num32BitConstants=4, b0), DescriptorTable(UAV(u0))"
+cbuffer Size : register(b0) { uint zw; uint zh; float zshare; uint zseed; };
+RWTexture2D<float> distances : register(u0);
+uint zhash(uint v) {
+    v = v * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (v >> 22u) ^ v;
+}
+[RootSignature(RS_ZERO)]
+[numthreads(8, 8, 1)]
+void zero_distances(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= zw || at.y >= zh) return;
+    // That share of the rays, a new pick each frame, say they hit something unlit.
+    float pick = float(zhash(at.y * zw + at.x + zseed * 2654435761u) >> 8) / 16777216.0;
+    if (pick < zshare) distances[at.xy] = 0.0;
+}
+"#;
+
+/// Zeroes `share` of the rays' distances a sky gather just wrote (`image`, a UAV
+/// view in the heap the list has set, of `size`): those rays hit something,
+/// nothing lit (`crate::pipeline::sky_gather_share_now`). Whether it recorded anything.
+pub(crate) fn zero_distances(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE, size: [u32; 2], share: f32) -> bool {
+    static PASS: OnceLock<Option<(ID3D12RootSignature, ID3D12PipelineState)>> = OnceLock::new();
+    let Some((root, pso)) = PASS
+        .get_or_init(|| {
+            let host = host()?;
+            let code = crate::host::compile(ZERO_SOURCE, s!("zero_distances"), s!("cs_5_1"))
+                .inspect_err(|e| tracing::warn!(%e, "could not build the pass that zeroes the sky gathers' distances"))
+                .ok()?;
+            // SAFETY: the root signature is embedded in the compiled shader; plain creations.
+            unsafe {
+                let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&desc).ok()?;
+                Some((root, pso))
+            }
+        })
+        .as_ref()
+    else {
+        return false;
+    };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(?size, "RT off, indoors: the sky gathers' distances are zeroed (LARP_RT_OFF_SKY_GATHER)"));
+    let l = &list.list;
+    crate::barriers::compute_uav_sync(list);
+    // SAFETY: an open list with the view heap set; the title's program has just
+    // written the image through this view, so it is in the UAV state.
+    unsafe {
+        l.SetComputeRootSignature(root);
+        let words = [size[0], size[1], share.clamp(0.0, 1.0).to_bits(), crate::queue::presented() as u32];
+        l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, image);
+        l.SetPipelineState(pso);
+        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+    }
+    crate::barriers::compute_uav_sync(list);
+    true
+}
+
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1968,6 +2148,21 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 l.SetPipelineState(&pass.mean);
                 l.Dispatch(1, 1, 1);
                 crate::barriers::compute_uav_sync(list);
+                if let Some(m) = meter() {
+                    list.keep(&m.buffer);
+                    l.ResourceBarrier(&[crate::host::transition(
+                        &pass.cells,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    l.CopyBufferRegion(&m.buffer, 0, &pass.cells, INT_META_AT, 16);
+                    l.ResourceBarrier(&[crate::host::transition(
+                        &pass.cells,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                    METERED_FRAME.store(crate::queue::presented(), Ordering::Relaxed);
+                }
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => {
@@ -2052,6 +2247,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indoor_ramp_blends_between_its_ends() {
+        assert_eq!(indoor_ramp(0.0, 0.5, 0.15), 0.0);
+        assert_eq!(indoor_ramp(0.15, 0.5, 0.15), 0.0);
+        assert_eq!(indoor_ramp(0.5, 0.5, 0.15), 1.0);
+        assert_eq!(indoor_ramp(0.9, 0.5, 0.15), 1.0);
+        let mid = indoor_ramp(0.325, 0.5, 0.15);
+        assert!((mid - 0.5).abs() < 1e-4);
+        assert_eq!(indoor_ramp(0.4, 0.3, 0.3), 1.0);
+    }
 
     fn warp_turn() -> std::sync::MutexGuard<'static, ()> {
         static TURN: Mutex<()> = Mutex::new(());

@@ -4412,6 +4412,60 @@ impl State {
         {
             self.host_compute_lost();
         }
+        if self.sky_gather_zero(list, p) {
+            self.host_compute_lost();
+        }
+    }
+
+    /// RT off, the picture partly or wholly indoors: after
+    /// `Primary_GatherVBuffer_WithFar` or the pass after it, zeroes that share of
+    /// the rays' distances it wrote (`crate::pipeline::sky_gather_share_now`).
+    /// Whether it recorded anything.
+    fn sky_gather_zero(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        let Some((slot, offset)) = p.stages.first().and_then(|s| crate::pipeline::sky_gather_slot(&s.shader.hash))
+        else {
+            return false;
+        };
+        let share = crate::pipeline::sky_gather_share_now();
+        if share <= 0.0 {
+            return false;
+        }
+        let Some(title_heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This)) else {
+            return false;
+        };
+        let Some(host_heap) = title_heap.host() else {
+            return false;
+        };
+        let heap_key = std::ptr::from_ref(title_heap) as usize;
+        let staged_here = crate::descriptor::stage::region_in(&host_heap.heap);
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+            return false;
+        };
+        let Some(raw) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+            return false;
+        };
+        let view = crate::descriptor::host::placed_texture(&raw).unwrap_or(raw);
+        let resource = match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => r,
+            _ => return false,
+        };
+        let Some(host_res) = crate::resource::host_resource(resource as This) else {
+            return false;
+        };
+        // SAFETY: a live resource.
+        let d = unsafe { host_res.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Width != 2304 || d.Height != 576 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(width = d.Width, height = d.Height, "RT off: a sky gather's distances are not where they were looked for; left as they are");
+            });
+            return false;
+        }
+        let Some(handle) = self.ambient_table_handle(list, heap_key, host_heap, staged_here, slot, offset, table, &view)
+        else {
+            return false;
+        };
+        crate::ambient::zero_distances(list, handle, [d.Width as u32, d.Height], share)
     }
 
     /// Which surfaces a dispatch of the reflections miss program (`CS_RayMiss`)
@@ -4633,32 +4687,9 @@ impl State {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
                 scan(ResourceType::Srv, &|d| depth_like(d) && image_size == Some((d.Width, d.Height)))
             }),
-            Role::Miss => usual_depth(MISS_DEPTH)
-                .filter(|(d, ..)| {
-                    image_size.is_some_and(|(w, h)| {
-                        d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
-                    })
-                })
-                .or_else(|| {
-                    scan(ResourceType::Srv, &|d| {
-                        use windows::Win32::Graphics::Dxgi::Common::{
-                            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
-                            DXGI_FORMAT_R32G8X24_TYPELESS,
-                        };
-                        depth_like(d)
-                            && matches!(
-                                d.Format,
-                                DXGI_FORMAT_R32_TYPELESS
-                                    | DXGI_FORMAT_D32_FLOAT
-                                    | DXGI_FORMAT_R32G8X24_TYPELESS
-                                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
-                            )
-                            && image_size.is_some_and(|(w, h)| {
-                                d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
-                            })
-                    })
-                })
-                .or_else(|| {
+            Role::Miss => {
+                // The scene's depth from the frame's table (the D32S8 one first).
+                let table_depth = || {
                     // Cutscenes and some variants hold scene depth in table 0 outside the slots `t.used` names.
                     use windows::Win32::Graphics::Dxgi::Common::{
                         DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
@@ -4697,7 +4728,42 @@ impl State {
                         }
                     }
                     plain
-                }),
+                };
+                let usual = || usual_depth(MISS_DEPTH)
+                .filter(|(d, ..)| {
+                    image_size.is_some_and(|(w, h)| {
+                        d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
+                    })
+                });
+                let scanned = || {
+                    scan(ResourceType::Srv, &|d| {
+                        use windows::Win32::Graphics::Dxgi::Common::{
+                            DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
+                            DXGI_FORMAT_R32G8X24_TYPELESS,
+                        };
+                        depth_like(d)
+                            && matches!(
+                                d.Format,
+                                DXGI_FORMAT_R32_TYPELESS
+                                    | DXGI_FORMAT_D32_FLOAT
+                                    | DXGI_FORMAT_R32G8X24_TYPELESS
+                                    | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                            )
+                            && image_size.is_some_and(|(w, h)| {
+                                d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
+                            })
+                    })
+                };
+                // The miss program's own depth place holds, for the opaque and
+                // see-through layers, an image that is still clear when it runs
+                // (all far: every texel read as sky, the title's sky light kept
+                // on indoor floors); water's is the depth under it.
+                if layer == crate::ambient::MISS_OPAQUE || layer == crate::ambient::MISS_ALPHA {
+                    table_depth().or_else(usual).or_else(scanned)
+                } else {
+                    usual().or_else(scanned).or_else(table_depth)
+                }
+            }
             Role::Radiance | Role::Air | Role::Alpha => None,
         };
         let depth_res = depth_cand.as_ref().map(|(_, _, _, _, resource, _)| *resource);
@@ -7663,6 +7729,9 @@ impl State {
             )
             && self.ambient(list, p, role)
         {
+            self.host_compute_lost();
+        }
+        if kind == DISPATCH && self.sky_gather_zero(list, p) {
             self.host_compute_lost();
         }
         true
