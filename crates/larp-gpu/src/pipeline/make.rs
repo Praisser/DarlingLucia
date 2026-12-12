@@ -1857,7 +1857,7 @@ fn begin_shutdown() {
 /// more coming before a button is pressed. Held once: the pipelines the title creates
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
-pub fn holding_input() -> bool {
+pub(super) fn startup_active() -> bool {
     HOLD.load(Ordering::Acquire)
 }
 
