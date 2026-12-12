@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -57,6 +58,7 @@ const DEFAULT_F10_MENU: F10MenuConfig = {
 };
 
 export default function App() {
+  const [version, setVersion] = useState('');
   const [tab, setTab] = useState<NavTab>('PLAY');
   const [settingsSub, setSettingsSub] = useState<SettingsSubTab>('APPEARANCE');
   const [settings, setSettings] = useState<LauncherSettings | null>(null);
@@ -111,6 +113,8 @@ export default function App() {
 
   // Startup load from real Tauri backend
   useEffect(() => {
+    const appVersion = getVersion();
+    appVersion.then(setVersion).catch(() => showToast('Could not read launcher version'));
     invoke<LauncherSettings>('load_settings')
       .then((s) => {
         setSettings(s);
@@ -129,10 +133,10 @@ export default function App() {
     // Async update check after immediate first paint
     const updTimer = window.setTimeout(() => {
       invoke<ReleaseInfo[]>('fetch_github_releases')
-        .then((rels) => {
+        .then(async (rels) => {
           const latest = rels.find((r) => !r.prerelease && r.installerUrl);
           if (!latest) return;
-          const curVer = '2.4.4';
+          const curVer = await appVersion;
           const tagVer = latest.tag.replace(/^v/i, '');
           if (tagVer && tagVer !== curVer && tagVer.localeCompare(curVer, undefined, { numeric: true }) > 0) {
             setUpdateRel(latest);
@@ -148,7 +152,7 @@ export default function App() {
       window.clearTimeout(trimTimer);
       window.clearTimeout(updTimer);
     };
-  }, [refreshHardwareAndPreflight]);
+  }, [refreshHardwareAndPreflight, showToast]);
 
   // Listen to backend runner events & native file drag-drop
   useEffect(() => {
@@ -332,7 +336,7 @@ export default function App() {
       await invoke('save_settings', { settings: nextSettings }).catch(() => {});
       await invoke('save_f10_all', { values: f10Values }).catch(() => {});
 
-      const activeTag = preflight?.runtimeVersion ?? settings.lastKnownGood ?? 'v2.4.4';
+      const activeTag = preflight?.runtimeVersion ?? settings.lastKnownGood ?? `v${version || await getVersion()}`;
       try {
         await invoke<string>('verify_or_cache_sha256', {
           tag: activeTag,
@@ -406,7 +410,7 @@ export default function App() {
       else env.push(`${s.key} = ${v}`);
     }
     return [
-      '; Synced by DarlingLucia Launcher v2.4.4',
+      `; Synced by DarlingLucia Launcher v${version}`,
       '[picture]',
       ...(pic.length ? pic : ['; (defaults)']),
       '',
@@ -416,7 +420,7 @@ export default function App() {
       '[launcher_env]',
       ...(env.length ? env : ['; (defaults)']),
     ].join('\n');
-  }, [f10Schema, f10Values]);
+  }, [f10Schema, f10Values, version]);
 
   const modifiedCount = useMemo(
     () => Object.values(f10Values).filter((v) => v && v !== 'default').length,
@@ -472,7 +476,7 @@ export default function App() {
               )}
             </button>
             <span className="text-[11px] font-mono-num text-zinc-300 truncate">
-              {preflight?.runtimeVersion ?? settings.lastKnownGood ?? 'v2.4.4'}
+              {preflight?.runtimeVersion ?? settings.lastKnownGood ?? (version && `v${version}`)}
             </span>
             {shaStatus === 'verified' && (
               <span className="hidden md:inline-flex items-center gap-1 text-[10.5px] text-[#2DD4BF]">

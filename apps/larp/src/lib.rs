@@ -22,6 +22,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod version;
 mod weather;
 mod ziplogs;
 
@@ -38,8 +39,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "DarlingLucia",
-    version = concat!("2.4.4 (", env!("DARLINGLUCIA_GIT_SHA"), ")"),
-    about = "DarlingLucia v2.4.4 - Windows Direct3D 12 console compatibility runtime"
+    version = concat!(env!("DL_VERSION"), " (", env!("DARLINGLUCIA_GIT_SHA"), ")"),
+    about = concat!("DarlingLucia v", env!("DL_VERSION"), " - Windows Direct3D 12 console compatibility runtime")
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
