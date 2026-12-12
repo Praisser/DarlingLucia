@@ -5,7 +5,7 @@
 //! session ends the launcher reads that delta, maps each key it knows back into
 //! its own [`GraphicsConfig`], and leaves the rest alone.
 
-use crate::config::{data_root, GraphicsConfig};
+use crate::config::GraphicsConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;

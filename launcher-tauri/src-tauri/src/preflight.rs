@@ -1,4 +1,3 @@
-use crate::config::data_root;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
