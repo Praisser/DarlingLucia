@@ -39,12 +39,13 @@ fn dir_size(path: &Path) -> u64 {
 
 #[tauri::command]
 pub fn get_storage_stats() -> StorageStats {
-    let root = data_root();
+    let s = crate::config::load_settings();
+    let root = crate::config::effective_data_dir(&s);
     let specs: &[(&'static str, &'static str, PathBuf, bool)] = &[
-        ("cache", "Shader & Pipeline Cache", root.join("Cache"), true),
-        ("logs", "Session & Telemetry Logs", root.join("Logs"), true),
-        ("builds", "Installed Runtime Builds", root.join("builds"), false),
-        ("saves", "Title Saves & Config", root.join("data"), false),
+        ("cache", "Shader & Pipeline Cache", crate::config::effective_cache_dir(&s), true),
+        ("logs", "Session & Telemetry Logs", crate::config::effective_logs_dir(&s), true),
+        ("builds", "Installed Runtime Builds", data_root().join("builds"), false),
+        ("saves", "Title Saves & Config", crate::config::effective_saves_dir(&s), false),
         ("mods", "Mods & Overlays", root.join("Mods"), false),
     ];
 
@@ -72,7 +73,7 @@ pub fn get_storage_stats() -> StorageStats {
 
 #[tauri::command]
 pub fn clear_old_logs(keep_latest: usize) -> Result<u64, String> {
-    let logs_dir = data_root().join("Logs");
+    let logs_dir = crate::config::current_logs_dir();
     let Ok(rd) = fs::read_dir(&logs_dir) else {
         return Ok(0);
     };
@@ -462,7 +463,7 @@ fn summarize(path: &Path, samples: &[TelemetrySample]) -> TelemetryRunSummary {
 
 #[tauri::command]
 pub fn list_telemetry_runs(limit: Option<usize>) -> Vec<TelemetryRunSummary> {
-    let logs_dir = data_root().join("Logs");
+    let logs_dir = crate::config::current_logs_dir();
     let Ok(rd) = fs::read_dir(&logs_dir) else {
         return Vec::new();
     };

@@ -273,9 +273,10 @@ fn upscaler_env(mode: &str) -> (&'static str, Option<&'static str>) {
 
 fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
     let g = &settings.graphics;
-    let cache_dir = data_root().join("Cache");
-    let data_dir = data_root().join("data");
-    let mods_dir = data_root().join("Mods");
+    let base_dir = crate::config::effective_data_dir(settings);
+    let cache_dir = crate::config::effective_cache_dir(settings);
+    let data_dir = crate::config::effective_saves_dir(settings);
+    let mods_dir = base_dir.join("Mods");
     let _ = fs::create_dir_all(&cache_dir);
     let _ = fs::create_dir_all(&data_dir);
     let _ = fs::create_dir_all(&mods_dir);
@@ -460,7 +461,7 @@ pub fn launch_game(
     let game_exe = resolve_game_exe(&settings.game_dir)
         .ok_or_else(|| "Select a valid title folder or executable first.".to_string())?;
 
-    let logs_dir = data_root().join("Logs");
+    let logs_dir = crate::config::effective_logs_dir(&settings);
     fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -646,7 +647,7 @@ fn run_runtime_tool_sync(
     if let Some(dir) = rt.parent() {
         cmd.current_dir(dir);
     }
-    cmd.env("LARP_CACHE_DIR", data_root().join("Cache"));
+    cmd.env("LARP_CACHE_DIR", crate::config::current_cache_dir());
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);

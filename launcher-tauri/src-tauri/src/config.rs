@@ -114,6 +114,14 @@ pub struct LastRunStats {
 pub struct LauncherSettings {
     pub runtime_exe: String,
     pub game_dir: String,
+    #[serde(default)]
+    pub data_dir: String,
+    #[serde(default)]
+    pub saves_dir: String,
+    #[serde(default)]
+    pub cache_dir: String,
+    #[serde(default)]
+    pub logs_dir: String,
     pub allow_native_mods: bool,
     pub skip_nv_heap_prompt: bool,
     pub spec_profile: String,
@@ -188,6 +196,10 @@ impl Default for LauncherSettings {
         Self {
             runtime_exe: default_bundled_runtime(),
             game_dir: discover_game_dir(),
+            data_dir: String::new(),
+            saves_dir: String::new(),
+            cache_dir: String::new(),
+            logs_dir: String::new(),
             allow_native_mods: false,
             skip_nv_heap_prompt: false,
             spec_profile: "Auto".into(),
@@ -198,6 +210,58 @@ impl Default for LauncherSettings {
             f10_overrides: BTreeMap::new(),
         }
     }
+}
+
+pub fn effective_data_dir(settings: &LauncherSettings) -> PathBuf {
+    let t = settings.data_dir.trim();
+    if !t.is_empty() {
+        PathBuf::from(t)
+    } else {
+        data_root()
+    }
+}
+
+pub fn effective_saves_dir(settings: &LauncherSettings) -> PathBuf {
+    let t = settings.saves_dir.trim();
+    if !t.is_empty() {
+        PathBuf::from(t)
+    } else {
+        effective_data_dir(settings).join("data")
+    }
+}
+
+pub fn effective_cache_dir(settings: &LauncherSettings) -> PathBuf {
+    let t = settings.cache_dir.trim();
+    if !t.is_empty() {
+        PathBuf::from(t)
+    } else {
+        effective_data_dir(settings).join("Cache")
+    }
+}
+
+pub fn effective_logs_dir(settings: &LauncherSettings) -> PathBuf {
+    let t = settings.logs_dir.trim();
+    if !t.is_empty() {
+        PathBuf::from(t)
+    } else {
+        effective_data_dir(settings).join("Logs")
+    }
+}
+
+pub fn current_cache_dir() -> PathBuf {
+    effective_cache_dir(&load_settings())
+}
+
+pub fn current_logs_dir() -> PathBuf {
+    effective_logs_dir(&load_settings())
+}
+
+pub fn current_saves_dir() -> PathBuf {
+    effective_saves_dir(&load_settings())
+}
+
+pub fn current_data_dir() -> PathBuf {
+    effective_data_dir(&load_settings())
 }
 
 fn settings_file() -> PathBuf {
@@ -230,7 +294,11 @@ pub fn save_settings(settings: LauncherSettings) -> Result<(), String> {
 
 #[tauri::command]
 pub fn get_app_paths() -> serde_json::Value {
-    let root = data_root();
+    let s = load_settings();
+    let root = effective_data_dir(&s);
+    let saves = effective_saves_dir(&s);
+    let cache = effective_cache_dir(&s);
+    let logs = effective_logs_dir(&s);
     let install_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
@@ -239,8 +307,9 @@ pub fn get_app_paths() -> serde_json::Value {
         "dataRoot": root.to_string_lossy(),
         "installDir": install_dir,
         "bundledRuntime": default_bundled_runtime(),
-        "logsDir": root.join("Logs").to_string_lossy(),
-        "cacheDir": root.join("Cache").to_string_lossy(),
+        "savesDir": saves.to_string_lossy(),
+        "logsDir": logs.to_string_lossy(),
+        "cacheDir": cache.to_string_lossy(),
         "modsDir": root.join("Mods").to_string_lossy(),
         "backupsDir": root.join("Backups").to_string_lossy(),
     })

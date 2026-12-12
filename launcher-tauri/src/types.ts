@@ -67,6 +67,10 @@ export interface LastRunStats {
 export interface LauncherSettings {
   runtimeExe: string;
   gameDir: string;
+  dataDir?: string;
+  savesDir?: string;
+  cacheDir?: string;
+  logsDir?: string;
   allowNativeMods: boolean;
   skipNvHeapPrompt: boolean;
   specProfile: string;
@@ -223,6 +227,7 @@ export interface AppPaths {
   dataRoot: string;
   installDir: string;
   bundledRuntime: string;
+  savesDir?: string;
   logsDir: string;
   cacheDir: string;
   modsDir: string;

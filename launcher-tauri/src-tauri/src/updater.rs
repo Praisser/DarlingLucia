@@ -268,7 +268,7 @@ pub fn cancel_download() {
 
 #[tauri::command]
 pub fn check_shaders_warm() -> bool {
-    let cache = data_root().join("Cache");
+    let cache = crate::config::current_cache_dir();
     let pipes = cache.join("pipelines");
     if pipes.is_dir() {
         if let Ok(entries) = fs::read_dir(&pipes) {

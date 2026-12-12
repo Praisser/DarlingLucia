@@ -117,19 +117,43 @@ export const SettingsView: React.FC<{
     }
   };
 
-  const browseFolder = async (target: 'gameDir' | 'runtimeExe') => {
+  const browseFolder = async (target: 'gameDir' | 'runtimeExe' | 'dataDir' | 'savesDir' | 'cacheDir' | 'logsDir') => {
     try {
       const picked =
-        target === 'gameDir'
-          ? await open({ directory: true, multiple: false })
-          : await open({ multiple: false, filters: [{ name: 'Executable', extensions: ['exe'] }] });
+        target === 'runtimeExe'
+          ? await open({ multiple: false, filters: [{ name: 'Executable', extensions: ['exe'] }] })
+          : await open({ directory: true, multiple: false });
       if (typeof picked === 'string' && picked) {
         onUpdateSettings({ [target]: picked } as Partial<LauncherSettings>);
         onRefreshHardwareAndPreflight();
+        onToast(`Updated ${target}`);
       }
     } catch (e) {
       onToast(String(e));
     }
+  };
+
+  const useRuntimeFolderForData = () => {
+    const rt = settings.runtimeExe.trim();
+    if (!rt) {
+      onToast('Set Active Runtime Exe first.');
+      return;
+    }
+    const parts = rt.replace(/\//g, '\\').split('\\');
+    if (parts.length <= 1) return;
+    parts.pop(); // remove DarlingLucia.exe
+    if (parts[parts.length - 1]?.toLowerCase() === 'bin' && parts.length > 1) {
+      parts.pop(); // step up from bin\ to the install root
+    }
+    const root = parts.join('\\');
+    onUpdateSettings({
+      dataDir: root,
+      savesDir: '',
+      cacheDir: '',
+      logsDir: '',
+    });
+    onRefreshHardwareAndPreflight();
+    onToast(`Data, saves, cache & logs set inside ${root}`);
   };
 
   const runTool = async (arg: string, uninstallId?: string) => {
@@ -616,7 +640,29 @@ export const SettingsView: React.FC<{
         {subtab === 'PATHS' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className="acrylic-card rounded-2xl p-5 space-y-3">
-              <div className="text-sm font-semibold text-white">Folders &amp; Paths</div>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="text-sm font-semibold text-white">Folders &amp; Paths</div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={useRuntimeFolderForData}
+                    className="px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[10.5px] text-zinc-200"
+                    title="Keep saves, cache, and logs inside the folder where the game runtime lives"
+                  >
+                    Use Runtime Folder
+                  </button>
+                  <button
+                    onClick={() => {
+                      onUpdateSettings({ savesDir: '', cacheDir: '', logsDir: '' });
+                      onRefreshHardwareAndPreflight();
+                      onToast('Subfolders reset to follow Data Folder');
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-[10.5px] text-zinc-300"
+                    title="Clear separate overrides so saves, cache, and logs stay inside Data Folder"
+                  >
+                    Reset Subfolders
+                  </button>
+                </div>
+              </div>
               <div>
                 <div className="text-[11px] text-zinc-400 mb-1">Title Folder</div>
                 <div className="flex gap-2">
@@ -649,29 +695,43 @@ export const SettingsView: React.FC<{
                   </button>
                 </div>
               </div>
-              {paths &&
+              {(
                 [
-                  ['Saves Folder', preflight?.savesDir || `${paths.dataRoot}\\data`],
-                  ['Cache Folder', paths.cacheDir],
-                  ['Logs Folder', paths.logsDir],
-                ].map(([lbl, p]) => (
-                  <div key={lbl}>
+                  ['dataDir', 'Data Folder (holds saves, cache & logs by default)', paths?.dataRoot ?? ''],
+                  ['savesDir', 'Saves Folder (optional override)', settings.savesDir || paths?.savesDir || (paths ? `${paths.dataRoot}\\data` : '')],
+                  ['cacheDir', 'Cache Folder (optional override)', settings.cacheDir || paths?.cacheDir || (paths ? `${paths.dataRoot}\\Cache` : '')],
+                  ['logsDir', 'Logs Folder (optional override)', settings.logsDir || paths?.logsDir || (paths ? `${paths.dataRoot}\\Logs` : '')],
+                ] as const
+              ).map(([field, lbl, fallback]) => {
+                const rawVal = settings[field] ?? '';
+                const openTarget = rawVal.trim() || fallback;
+                return (
+                  <div key={field}>
                     <div className="text-[11px] text-zinc-400 mb-1">{lbl}</div>
                     <div className="flex gap-2">
                       <input
-                        value={p}
-                        readOnly
-                        className="flex-1 px-3 py-1.5 rounded-lg bg-[#0B0712]/70 border border-white/[0.08] font-mono-num text-[11px] text-zinc-300 outline-none"
+                        value={rawVal}
+                        placeholder={fallback}
+                        onChange={(e) => onUpdateSettings({ [field]: e.target.value } as Partial<LauncherSettings>)}
+                        className="flex-1 px-3 py-1.5 rounded-lg bg-[#0B0712]/70 border border-white/[0.08] font-mono-num text-[11px] text-zinc-200 placeholder:text-zinc-500 outline-none"
                       />
                       <button
-                        onClick={() => invoke('open_folder', { path: p }).catch((e) => onToast(String(e)))}
+                        onClick={() => browseFolder(field)}
                         className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-xs text-zinc-200"
+                      >
+                        Browse
+                      </button>
+                      <button
+                        disabled={!openTarget}
+                        onClick={() => invoke('open_folder', { path: openTarget }).catch((e) => onToast(String(e)))}
+                        className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-xs text-zinc-200 disabled:opacity-40"
                       >
                         Open
                       </button>
                     </div>
                   </div>
-                ))}
+                );
+              })}
             </div>
 
             <div className="acrylic-card rounded-2xl p-5 space-y-3">

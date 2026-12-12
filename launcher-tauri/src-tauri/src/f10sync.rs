@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 /// The delta file the runtime writes for this launcher.
 pub fn sync_path() -> PathBuf {
-    data_root().join("data").join("f10-sync.json")
+    crate::config::current_saves_dir().join("f10-sync.json")
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,7 +180,7 @@ pub fn apply_changes(g: &mut GraphicsConfig, changes: &BTreeMap<String, String>)
 /// Resolves the active title data folder (`%LOCALAPPDATA%\DarlingLucia\data\<title_id>`)
 /// dynamically without hardcoding any title identifier.
 fn title_data_dir() -> Option<PathBuf> {
-    let base = data_root().join("data");
+    let base = crate::config::current_saves_dir();
     let mut fallback: Option<PathBuf> = None;
     if let Ok(rd) = fs::read_dir(&base) {
         for entry in rd.flatten() {
