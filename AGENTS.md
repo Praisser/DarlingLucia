@@ -129,3 +129,16 @@ Matched playtests and fine-grained CPU/GPU profiling on an 8-core / 16 GB RAM / 
 - **Never commit build artifacts:** Keep `target/`, `bin/`, `cache/`, `data/`, `Logs/`, and compiled `.exe` files out of git.
 - **Respect user hardware guardrails:** Never modify user GPU clock locks, local title directories, or save directories.
 - **Never `git push` without explicit user confirmation.**
+
+---
+
+## 7. Installer Packaging & Single-Folder Deployment Standard (Future Releases)
+
+Apply this exact workflow for **future** installer builds (do not mix into unrelated feature commits):
+
+1. **Build the runtime first:** Compile the latest release runtime (`cargo build --release -p larp`) before building the launcher installer.
+2. **Stage the runtime and all required DLLs together:** Copy the freshly built `larp.exe` into `launcher-tauri/src-tauri/resources/bin/DarlingLucia.exe` (and keep `victory.exe` / companion DLLs and SDK subfolders in sync) **before** running the NSIS bundle step so the installer never ships a stale runtime.
+3. **Single-folder, user-chosen installation:**
+   - The installer must prompt the user for an install directory (including custom drives such as `G:\...`) and support optional silent/CLI installation flags.
+   - Install **everything into that single chosen folder** — including `DarlingLucia Launcher.exe`, `bin\DarlingLucia.exe`, `bin\victory.exe`, and bundled DLLs — rather than splitting launcher and runtime binaries across separate drives or directories.
+4. **Post-install configuration inside the app:** Do not hardcode the game directory or shader cache location at install time. Let the user configure both the **Cache directory** (e.g., on a secondary drive with more free space) and the **Game directory** after opening the launcher.
