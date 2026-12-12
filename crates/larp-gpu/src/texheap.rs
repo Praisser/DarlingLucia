@@ -61,6 +61,7 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
+        transient: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
@@ -184,8 +185,8 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             match made {
                 Ok(allocator) => {
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
+                        "placed textures: 4-pool D3D12MA ({} MB perm/RT/transient, 8 MB small 4 KiB), a \
+                         heap made while the card's budget allows",
                         block >> 20
                     );
                     Some(allocator)
@@ -208,6 +209,7 @@ pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
+    transient: bool,
 ) -> Option<ID3D12Resource> {
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
@@ -222,6 +224,7 @@ pub(crate) fn texture(
             desc,
             state.0,
             grow.into(),
+            i32::from(transient),
             &mut texture,
             &mut bytes,
             &mut how,

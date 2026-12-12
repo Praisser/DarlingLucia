@@ -24,9 +24,9 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
-/// Final spin-wait margin before a frame-wait deadline (`250 us`), limiting
-/// tail CPU spin under core saturation while keeping sub-millisecond pacing.
-const SPIN_MARGIN: Duration = Duration::from_micros(250);
+/// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
+/// Windows `sleep()` timer overshoot for smooth 30/40/60 FPS cap frame pacing.
+const SPIN_MARGIN: Duration = Duration::from_micros(1500);
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
 /// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
@@ -68,9 +68,53 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
-/// Current active frame-pacing interval in microseconds (0 before any interval
-/// is set or ticked), updated lock-free alongside [`CLOCK`].
 static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
+static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
+static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Applies a live `frame_rate` cap immediately and shields the clock against stale
+/// `SetFrameIntervalX` calls emitted during the same settings commit.
+pub fn apply_live_fps(fps: Option<u32>) {
+    let Some(fps) = fps.filter(|&f| f > 0) else {
+        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+        LIVE_OVERRIDE_UNTIL.store(0, Ordering::Relaxed);
+        return;
+    };
+    let us = (1_000_000u64 + u64::from(fps) / 2) / u64::from(fps);
+    let until = FRAME.load(Ordering::Relaxed).saturating_add(4);
+    LIVE_OVERRIDE_US.store(us, Ordering::Relaxed);
+    LIVE_OVERRIDE_UNTIL.store(until, Ordering::Release);
+    let interval = Duration::from_micros(us);
+    tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
+    set_clock_interval(interval);
+}
+
+fn set_clock_interval(interval: Duration) {
+    let first = LAST
+        .iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0);
+    *clock() = Some(Clock {
+        start: Instant::now(),
+        interval,
+        first,
+    });
+}
+
+fn effective_interval_us(asked_us: u32) -> Duration {
+    let override_us = LIVE_OVERRIDE_US.load(Ordering::Relaxed);
+    if override_us != 0 && FRAME.load(Ordering::Relaxed) <= LIVE_OVERRIDE_UNTIL.load(Ordering::Acquire) {
+        return Duration::from_micros(override_us);
+    }
+    if override_us != 0 {
+        LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
+    }
+    match asked_us {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    }
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -86,24 +130,10 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    };
-    tracing::info!(?interval, "frame interval: asked by the title");
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    let mut guard = clock();
+    let interval = effective_interval_us(length);
+    tracing::info!(?interval, asked_us = length, "frame interval: asked by the title");
     INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
-    *guard = Some(Clock {
-        start: Instant::now(),
-        interval,
-        first,
-    });
+    set_clock_interval(interval);
     S_OK
 }
 
@@ -267,23 +297,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_250us() {
+    fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
         assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(100)),
-            (Duration::ZERO, Duration::from_micros(100))
+            sleep_spin_split(Duration::from_micros(500)),
+            (Duration::ZERO, Duration::from_micros(500))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(250)),
-            (Duration::ZERO, Duration::from_micros(250))
+            sleep_spin_split(Duration::from_micros(1500)),
+            (Duration::ZERO, Duration::from_micros(1500))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(251)),
-            (Duration::from_micros(1), Duration::from_micros(250))
+            sleep_spin_split(Duration::from_micros(1501)),
+            (Duration::from_micros(1), Duration::from_micros(1500))
         );
         assert_eq!(
             sleep_spin_split(SIXTIETH),
-            (Duration::from_micros(16_667 - 250), Duration::from_micros(250))
+            (Duration::from_micros(16_667 - 1500), Duration::from_micros(1500))
         );
 
         let t0 = Instant::now();

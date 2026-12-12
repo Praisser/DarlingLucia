@@ -470,6 +470,8 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// True for streamed mip-handle textures placed in dedicated transient pool (#3830).
+    transient: bool,
     /// The first title level from which every level's bytes were there at
     /// its last read that went into a copy (`NEVER_READ`, `NONE_THERE`): its
     /// views start there (`LARP_FILLED_LEVELS`, [`find`]); used by `crate::texlevels` too.
@@ -653,14 +655,18 @@ impl Hosted {
             early: Early::new(),
             early_state: Default::default(),
             rest: SHADER_READ,
+            transient: false,
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         })
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
-    /// not made yet. `None`: the description is no texture's.
+    /// not made yet. `None`: the description is no texture's. Placed in the
+    /// transient pool (`pools[3]`) so leaving a scene lets blocks empty cleanly.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        hosted.transient = true;
+        Some(Arc::new(hosted))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -688,6 +694,7 @@ impl Hosted {
             early: Early::new(),
             early_state: Default::default(),
             rest: SHADER_READ,
+            transient: false,
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         })
     }
@@ -771,7 +778,7 @@ impl Hosted {
     fn make_texture(&self, by: Maker) -> Option<(ID3D12Resource, u64)> {
         let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
         let host = crate::host::host()?;
-        let texture = crate::resource::placed_host_texture(&self.title)?;
+        let texture = crate::resource::placed_host_texture(&self.title, self.transient)?;
         // SAFETY: plain queries on a live resource and device.
         let (made, bytes) = unsafe {
             let made = texture.GetDesc();
