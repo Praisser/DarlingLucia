@@ -4515,7 +4515,9 @@ impl State {
         };
         // SAFETY: a live resource.
         let d = unsafe { host_res.GetDesc() };
-        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Width != 2304 || d.Height != 576 {
+        // 2304 rays wide at every render size; the height follows the render
+        // height (576 at 1280x720, 432 at 960x544 with DLSS Performance).
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !sky_gather_size_ok(d.Width, d.Height) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::info!(width = d.Width, height = d.Height, "RT off: a sky gather's distances are not where they were looked for; left as they are");
@@ -8757,6 +8759,12 @@ fn ambient_indirect_eligible(
         }
 }
 
+/// The sky gathers' ray-distance image: 2304 wide, its height following the
+/// render height (576 at 720p, 432 at 960x544).
+fn sky_gather_size_ok(width: u64, height: u32) -> bool {
+    width == 2304 && (256..=1152).contains(&height) && height % 16 == 0
+}
+
 fn sky_miss_should_skip(
     skip_enabled: bool,
     rt_active: bool,
@@ -8877,6 +8885,8 @@ mod ambient_draw_tests {
         assert!(!sky_miss_should_skip(true, false, true, Some(Role::Miss), MISS_OPAQUE));
         assert!(!sky_miss_should_skip(false, false, false, Some(Role::Miss), MISS_OPAQUE));
         assert!(!sky_miss_should_skip(true, false, false, Some(Role::Resolve), MISS_OPAQUE));
+        assert!(sky_gather_size_ok(2304, 576) && sky_gather_size_ok(2304, 432));
+        assert!(!sky_gather_size_ok(1920, 576) && !sky_gather_size_ok(2304, 2160) && !sky_gather_size_ok(2304, 433));
     }
 
     #[test]
