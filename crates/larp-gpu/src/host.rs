@@ -6917,8 +6917,16 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// process ends it. Stays at default normal priority so it never causes
 /// priority-inversion stalls against title or storage threads holding
 /// shared locks.
+fn boost_relay_priority() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    // Keep larp-relay and larp-land above background workers without MMCSS priority inversion.
+    // SAFETY: GetCurrentThread returns a valid pseudo-handle.
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+}
+
 fn lander() {
     frame_thread();
+    boost_relay_priority();
     loop {
         let landed = {
             let mut line = line();
@@ -7029,6 +7037,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    boost_relay_priority();
     let Some(host) = host() else {
         return;
     };
