@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,8 @@ pub struct GraphicsConfig {
     pub skip_intro: bool,
     pub dynamic_res: bool,
     pub hdr_output: bool,
+    #[serde(default)]
+    pub nvapi_cvv: bool,
 }
 
 impl Default for GraphicsConfig {
@@ -48,6 +51,38 @@ impl Default for GraphicsConfig {
             skip_intro: true,
             dynamic_res: false,
             hdr_output: false,
+            nvapi_cvv: false,
+        }
+    }
+}
+
+fn default_theme() -> String {
+    "twilight".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppearanceConfig {
+    /// "preset:twilight" | "preset:coastal" | "preset:matte" | "image" | "video"
+    pub backdrop_mode: String,
+    /// Absolute disk path to custom image/video (loaded via convertFileSrc).
+    pub custom_media_path: String,
+    pub blur_px: u8,
+    pub dim_percent: u8,
+    pub pause_on_minimize: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            backdrop_mode: "preset:twilight".into(),
+            custom_media_path: String::new(),
+            blur_px: 14,
+            dim_percent: 44,
+            pause_on_minimize: true,
+            theme: default_theme(),
         }
     }
 }
@@ -68,6 +103,10 @@ pub struct LastRunStats {
     pub samples: usize,
     pub cold_cache: bool,
     pub exit_code: i32,
+    #[serde(default)]
+    pub avg_cpu_pct: f32,
+    #[serde(default)]
+    pub avg_gpu_pct: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +114,14 @@ pub struct LastRunStats {
 pub struct LauncherSettings {
     pub runtime_exe: String,
     pub game_dir: String,
+    #[serde(default)]
+    pub data_dir: String,
+    #[serde(default)]
+    pub saves_dir: String,
+    #[serde(default)]
+    pub cache_dir: String,
+    #[serde(default)]
+    pub logs_dir: String,
     pub allow_native_mods: bool,
     pub skip_nv_heap_prompt: bool,
     pub spec_profile: String,
@@ -82,6 +129,54 @@ pub struct LauncherSettings {
     #[serde(default)]
     pub last_run: Option<LastRunStats>,
     pub graphics: GraphicsConfig,
+    #[serde(default)]
+    pub appearance: AppearanceConfig,
+    #[serde(default)]
+    pub f10_overrides: BTreeMap<String, String>,
+}
+
+/// The only folder the launcher window may read files from (the asset
+/// protocol's scope): custom backdrops are copied here when picked.
+pub fn backdrop_dir() -> PathBuf {
+    data_root().join("Backdrops")
+}
+
+/// Copy a picked or dropped image/video into `backdrop_dir()` and return the
+/// copy's path, so the window never needs to read anywhere else on disk.
+#[tauri::command]
+pub fn import_backdrop(path: String) -> Result<String, String> {
+    let src = PathBuf::from(&path);
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "mp4" | "webm"
+    ) {
+        return Err("Pick a PNG, JPG, WebP, MP4 or WebM file.".into());
+    }
+    if !src.is_file() {
+        return Err("That file could not be found.".into());
+    }
+    let dir = backdrop_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let dst = dir.join(format!("backdrop-{stamp}.{ext}"));
+    fs::copy(&src, &dst).map_err(|e| format!("Could not copy the backdrop: {e}"))?;
+    // Keep only the new copy.
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p != dst && p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    Ok(dst.to_string_lossy().into_owned())
 }
 
 pub fn data_root() -> PathBuf {
@@ -145,14 +240,72 @@ impl Default for LauncherSettings {
         Self {
             runtime_exe: default_bundled_runtime(),
             game_dir: discover_game_dir(),
+            data_dir: String::new(),
+            saves_dir: String::new(),
+            cache_dir: String::new(),
+            logs_dir: String::new(),
             allow_native_mods: false,
             skip_nv_heap_prompt: false,
             spec_profile: "Auto".into(),
             last_known_good: "v2.2.0".into(),
             last_run: None,
             graphics: GraphicsConfig::default(),
+            appearance: AppearanceConfig::default(),
+            f10_overrides: BTreeMap::new(),
         }
     }
+}
+
+pub fn effective_data_dir(settings: &LauncherSettings) -> PathBuf {
+    let t = settings.data_dir.trim();
+    if !t.is_empty() {
+        PathBuf::from(t)
+    } else {
+        data_root()
+    }
+}
+
+pub fn effective_saves_dir(settings: &LauncherSettings) -> PathBuf {
+    let t = settings.saves_dir.trim();
+    if !t.is_empty() {
+        PathBuf::from(t)
+    } else {
+        effective_data_dir(settings).join("data")
+    }
+}
+
+pub fn effective_cache_dir(settings: &LauncherSettings) -> PathBuf {
+    let t = settings.cache_dir.trim();
+    if !t.is_empty() {
+        PathBuf::from(t)
+    } else {
+        effective_data_dir(settings).join("Cache")
+    }
+}
+
+pub fn effective_logs_dir(settings: &LauncherSettings) -> PathBuf {
+    let t = settings.logs_dir.trim();
+    if !t.is_empty() {
+        PathBuf::from(t)
+    } else {
+        effective_data_dir(settings).join("Logs")
+    }
+}
+
+pub fn current_cache_dir() -> PathBuf {
+    effective_cache_dir(&load_settings())
+}
+
+pub fn current_logs_dir() -> PathBuf {
+    effective_logs_dir(&load_settings())
+}
+
+pub fn current_saves_dir() -> PathBuf {
+    effective_saves_dir(&load_settings())
+}
+
+pub fn current_data_dir() -> PathBuf {
+    effective_data_dir(&load_settings())
 }
 
 fn settings_file() -> PathBuf {
@@ -185,7 +338,11 @@ pub fn save_settings(settings: LauncherSettings) -> Result<(), String> {
 
 #[tauri::command]
 pub fn get_app_paths() -> serde_json::Value {
-    let root = data_root();
+    let s = load_settings();
+    let root = effective_data_dir(&s);
+    let saves = effective_saves_dir(&s);
+    let cache = effective_cache_dir(&s);
+    let logs = effective_logs_dir(&s);
     let install_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_string_lossy().to_string()))
@@ -194,8 +351,9 @@ pub fn get_app_paths() -> serde_json::Value {
         "dataRoot": root.to_string_lossy(),
         "installDir": install_dir,
         "bundledRuntime": default_bundled_runtime(),
-        "logsDir": root.join("Logs").to_string_lossy(),
-        "cacheDir": root.join("Cache").to_string_lossy(),
+        "savesDir": saves.to_string_lossy(),
+        "logsDir": logs.to_string_lossy(),
+        "cacheDir": cache.to_string_lossy(),
         "modsDir": root.join("Mods").to_string_lossy(),
         "backupsDir": root.join("Backups").to_string_lossy(),
     })

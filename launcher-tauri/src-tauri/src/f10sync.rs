@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 /// The delta file the runtime writes for this launcher.
 pub fn sync_path() -> PathBuf {
-    data_root().join("data").join("f10-sync.json")
+    crate::config::current_saves_dir().join("f10-sync.json")
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,7 +180,7 @@ pub fn apply_changes(g: &mut GraphicsConfig, changes: &BTreeMap<String, String>)
 /// Resolves the active title data folder (`%LOCALAPPDATA%\DarlingLucia\data\<title_id>`)
 /// dynamically without hardcoding any title identifier.
 fn title_data_dir() -> Option<PathBuf> {
-    let base = data_root().join("data");
+    let base = crate::config::current_saves_dir();
     let mut fallback: Option<PathBuf> = None;
     if let Ok(rd) = fs::read_dir(&base) {
         for entry in rd.flatten() {
@@ -416,6 +416,276 @@ pub fn save_f10_menu(cfg: F10MenuConfig) -> Result<(), String> {
     )?;
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct F10SchemaItem {
+    pub key: &'static str,
+    pub page: &'static str,     // "picture" | "untested" | "launcher_env"
+    pub group: &'static str,    // "key" | "display" | "upscaling" | "camera" | "world" | "shadows_rt" | "lighting" | "textures" | "water_adv"
+    pub label: &'static str,
+    pub about: &'static str,
+    pub choices: &'static [&'static str],
+    pub when: &'static str,     // "now" | "reset" | "start"
+    pub when_note: Option<&'static str>,
+    pub env: Option<&'static str>,
+    pub key_lever: bool,
+    pub recommended: Option<&'static str>,
+    pub perf_hint: Option<&'static str>,
+}
+
+const SW: &[&str] = &["off", "on"];
+const Q: &[&str] = &["low", "medium", "high", "ultra"];
+const DRAW: &[&str] = &["20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%", "125%", "150%"];
+const DENS: &[&str] = &["0%", "10%", "25%", "40%", "50%", "65%", "75%", "85%", "100%", "125%", "150%"];
+const FOV_C: &[&str] = &["80", "85", "90", "95", "100", "105", "110", "115", "120"];
+const LOD_C: &[&str] = &["0.25", "0.5", "0.75", "1", "1.5", "2", "4"];
+const N03: &[&str] = &["0", "1", "2", "3"];
+const N04: &[&str] = &["0", "1", "2", "3", "4"];
+const GAMMA_C: &[&str] = &["0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16","17","18","19","20","21","22","23","24","25","26","27","28","29","30"];
+
+#[allow(clippy::too_many_arguments)]
+const fn item(
+    key: &'static str,
+    page: &'static str,
+    group: &'static str,
+    label: &'static str,
+    about: &'static str,
+    choices: &'static [&'static str],
+    when: &'static str,
+    env: Option<&'static str>,
+) -> F10SchemaItem {
+    F10SchemaItem {
+        key, page, group, label, about, choices, when,
+        when_note: None, env, key_lever: false, recommended: None, perf_hint: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn lever(
+    key: &'static str,
+    page: &'static str,
+    group: &'static str,
+    label: &'static str,
+    about: &'static str,
+    choices: &'static [&'static str],
+    when: &'static str,
+    when_note: Option<&'static str>,
+    env: Option<&'static str>,
+    recommended: Option<&'static str>,
+    perf_hint: Option<&'static str>,
+) -> F10SchemaItem {
+    F10SchemaItem {
+        key, page, group, label, about, choices, when, when_note, env,
+        key_lever: true, recommended, perf_hint,
+    }
+}
+
+pub const F10_SCHEMA: &[F10SchemaItem] = &[
+    // 4 Engine, Audio & Runtime Levers
+    lever("console", "launcher_env", "key", "Console Profile", "Target console asset and memory budget profile chosen at startup.", &["series-s", "series-x"], "start", Some("Requires restart to switch console asset pool."), Some("LARP_CONSOLE"), Some("series-s"), Some("-2.2 GB VRAM & smoother streaming on 8-12 GB GPUs.")),
+    lever("stream_budget", "launcher_env", "textures", "Stream Budget (MiB)", "Memory ceiling for world asset streaming (2048-4096 MiB recommended).", &["2048", "2500", "3072", "4096", "6144"], "start", Some("Safe floor is 2048 MiB on 16 GB RAM."), Some("LARP_STREAM_BUDGET"), Some("2048"), Some("Bounds streaming VRAM and prevents commit spikes on 16 GB RAM.")),
+    lever("LARP_SUBRENDER_WORKERS", "launcher_env", "key", "Subrender Workers", "Command-list recording worker threads (6 recommended on 6C/8C CPUs).", &["5", "6", "7", "8"], "start", Some("Applied at startup."), Some("LARP_SUBRENDER_WORKERS"), Some("6"), Some("Lowest p99 stutter without oversubscribing 6C/8C CPUs.")),
+    lever("LARP_DSP_CONVOLVE", "launcher_env", "key", "Audio Reverb DSP", "Audio convolution reverb mode (dry recommended to reduce CPU overhead).", &["dry", "on", "off"], "start", Some("Applied at startup."), Some("LARP_DSP_CONVOLVE"), Some("dry"), Some("Saves CPU FFT convolution (+1-2.8 FPS) with full stem loudness.")),
+
+    // Display & Upscaling (22)
+    item("language", "picture", "display", "Menu Language", "Display language for the menu, performance overlay and advisor.", &["en","de","fr","pl","tr","zh-CN","zh-TW","es","pt-BR"], "now", Some("LARP_LANGUAGE")),
+    item("resolution", "picture", "display", "Resolution", "Output size the title renders at: window, back buffers and output-sized targets.", &["3840x2400","3840x2160","7680x2160","5120x2160","5120x1440","3840x1600","3440x1440","2880x1800","2560x1600","2560x1080","2560x1440","1920x1200","1920x1080","1664x936","1280x720"], "start", Some("LARP_RESOLUTION")),
+    lever("frame_rate", "picture", "display", "Frame-Rate Cap", "Frames a second the title aims for and minimum game clock step.", &["30","40","60","90","120","144","1000"], "now", None, Some("LARP_FRAME_RATE"), Some("30"), Some("30-60 FPS cap stabilizes frame pacing on mid-range GPUs.")),
+    lever("upscaler", "picture", "upscaling", "Upscaler", "Upscaling backend: NVIDIA DLSS, AMD FSR, DittoSR, or title's own (off).", &["off","dlss","fsr","dittosr"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER"), Some("dlss"), Some("DLSS Preset K removes water/edge shimmer on NVIDIA GPUs.")),
+    lever("upscaler_mode", "picture", "upscaling", "Upscaler Mode", "Internal render scale while DLSS, FSR or DittoSR upscales.", &["native","ultra quality","quality","balanced","performance","ultra performance"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER_SCALE"), Some("performance"), Some("Performance (~50% render scale) saves ~30-35% GPU fragment time.")),
+    item("upscaler_sharpening", "picture", "upscaling", "Upscaler Sharpening", "Sharpening of the upscaled picture (FSR or NVIDIA Image Scaling).", &["off","0.1","0.2","0.3","0.4","0.5","0.6","0.7","0.8","0.9","1"], "now", Some("LARP_SHARPENING")),
+    item("exposure", "picture", "lighting", "Exposure (EV)", "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV).", &["-2.0","-1.5","-1.0","-0.75","-0.5","-0.25","0.0","+0.25","+0.5","+0.75","+1.0","+1.5","+2.0"], "now", Some("LARP_EXPOSURE")),
+    item("frame_generation", "picture", "upscaling", "Frame Generation", "Generated frames inserted between title frames (2x to 4x).", &["off","2x","3x","4x"], "now", Some("LARP_FRAME_GENERATION")),
+    item("frame_generator", "picture", "upscaling", "Frame Generator", "Backend generating intermediate frames: DLSS, FSR, MVFG, or DittoSR.", &["dlss","fsr","mvfg","ditto"], "now", Some("LARP_FRAME_GENERATOR")),
+    item("reflex", "picture", "upscaling", "NVIDIA Reflex", "Low-latency pacing mode for NVIDIA GPUs.", &["off","on","boost"], "now", Some("LARP_REFLEX")),
+    item("nvapi_cvv", "picture", "shadows_rt", "NVAPI CPU-Visible VRAM", "Opt-in NVAPI CPU-visible VRAM for Resizable BAR NVIDIA GPUs when D3D12 GPU_UPLOAD is unavailable.", SW, "start", Some("LARP_CVV")),
+    item("scaling_mode", "picture", "upscaling", "Render Scale (Title)", "The title's own render size ratio when DLSS/FSR is off.", &["1/1","1/2","2/3","3/4","4/5","5/6","7/8","9/10","11/12","14/15","29/30"], "reset", None),
+    item("taa", "picture", "upscaling", "Temporal Anti-Aliasing", "The title's TAA2 pass (0 off, above 0 on).", &["0","1","2"], "reset", None),
+    item("gamma", "picture", "display", "Gamma", "Output gamma curve step (15 = 2.4 gamma).", GAMMA_C, "now", None),
+    item("sync_interval", "picture", "display", "Sync Interval", "Display refreshes per frame when frame-rate cap is 0.", &["1","2","3","4"], "reset", None),
+    item("desired_fps", "untested", "display", "Desired Frame Rate", "Secondary frame rate kept beside the cap.", &["30","40","60"], "now", None),
+    item("graphics_quality_preset", "untested", "display", "Graphics Quality Preset", "Title's internal graphics preset index.", N03, "now", None),
+    item("vrs_enabled", "untested", "display", "Variable-Rate Shading", "Hardware variable-rate shading.", SW, "now", None),
+    item("map_msaa", "untested", "display", "Map Multisampling", "Multisample anti-aliasing on the world map.", SW, "now", None),
+
+    // Camera, FOV & World (15)
+    item("first_person", "picture", "camera", "First-Person View", "Camera from the character's eyes on foot and driving (also F7).", SW, "now", Some("LARP_FIRST_PERSON")),
+    item("fov_third_on_foot", "picture", "camera", "FOV: Third Person (On Foot)", "Horizontal FOV at 16:9 behind the character on foot.", FOV_C, "now", None),
+    item("fov_third_vehicle", "picture", "camera", "FOV: Third Person (Vehicle)", "Horizontal FOV at 16:9 behind a vehicle.", FOV_C, "now", None),
+    item("fov_first_on_foot", "picture", "camera", "FOV: First Person (On Foot)", "Horizontal FOV at 16:9 in first-person on foot.", FOV_C, "now", None),
+    item("fov_first_vehicle", "picture", "camera", "FOV: First Person (Vehicle)", "Horizontal FOV at 16:9 in first-person in a vehicle.", FOV_C, "now", None),
+    item("draw_scale", "picture", "world", "Draw Distance", "Scales object/grass distances and raises small-object cull below 100% live.", DRAW, "now", Some("LARP_DRAW_SCALE")),
+    item("crowd_density", "picture", "world", "Crowd Density", "Scales ambient and scenario pedestrian density live (0% to 150%).", DENS, "now", Some("LARP_CROWD_DENSITY")),
+    item("traffic_density", "picture", "world", "Traffic Density", "Scales road and parked vehicle density live (0% to 150%).", DENS, "now", Some("LARP_TRAFFIC_DENSITY")),
+    lever("lod_scale", "picture", "world", "Object Detail Distance (LOD)", "Lower values reduce the distance at which detailed world objects are drawn.", LOD_C, "now", None, Some("LARP_LOD_SCALE"), Some("0.5"), Some("Cuts draw calls ~30-35% (+3-4 FPS in heavy city driving).")),
+    lever("small_cull_threshold", "untested", "world", "Small Object Cull Size", "Size under which small objects are not drawn.", &["0","0.5","1","2","4"], "now", None, None, Some("2"), Some("Culls tiny distant props to lower CPU draw submissions.")),
+    item("imposter_quality", "untested", "world", "Imposter Quality", "Quality of flat stand-ins for distant world objects.", Q, "now", None),
+    item("vehicle_lod_bias", "untested", "world", "Vehicle Detail Bias", "Detail bias of vehicles.", &["-1","-0.5","0","0.5","1"], "now", None),
+    item("vehicle_hd_count", "untested", "world", "High-Detail Vehicles", "Vehicles rendered in high detail at once.", &["0","1","2","3","4","6","8"], "now", None),
+    item("damage_models_enabled", "untested", "world", "Damage Models", "Damage models of vehicles and objects.", SW, "now", None),
+
+    // Shadows & Ray Tracing (16)
+    lever("rt_directional_shadows", "untested", "shadows_rt", "Ray-Traced Sun Shadows", "Ray-traced shadows from the sun.", Q, "now", None, None, Some("low"), Some("High BVH/GPU cost; keep low on 8-12 GB cards.")),
+    lever("rt_local_shadows", "untested", "shadows_rt", "Ray-Traced Local Shadows", "Ray-traced shadows from local lights.", Q, "now", None, None, Some("low"), Some("Saves 2-4 ms GPU frame time in dense night scenes.")),
+    item("rt_lod_light_shadows", "untested", "shadows_rt", "Ray-Traced Distant Lights", "Ray-traced shadows of distant lights.", SW, "now", None),
+    item("rt_dynamic_shadows", "untested", "shadows_rt", "Ray-Traced Moving Shadows", "Ray-traced shadows of moving objects.", SW, "now", None),
+    item("bvh_quality", "untested", "shadows_rt", "Ray-Tracing BVH Quality", "Quality of ray-tracing acceleration structures.", Q, "now", None),
+    item("directional_shadow_quality", "untested", "shadows_rt", "Sun Shadow Quality", "Quality of directional sun shadows.", Q, "reset", None),
+    item("local_shadow_quality", "untested", "shadows_rt", "Local Shadow Quality", "Quality of rasterized shadows from local lights.", Q, "reset", None),
+    item("directional_screen_space_shadow_quality", "untested", "shadows_rt", "Sun Screen-Space Shadows", "Quality of sun screen-space shadows.", N03, "now", None),
+    item("shadow_alpha_shadow_quality", "untested", "shadows_rt", "See-Through Shadow Quality", "Quality of shadows of see-through surfaces.", Q, "now", None),
+    item("shadow_alpha_tinted_shadows", "untested", "shadows_rt", "Tinted See-Through Shadows", "Tinted shadows of see-through surfaces.", SW, "now", None),
+    item("shadow_grass_shadows", "untested", "shadows_rt", "Grass Shadows", "Quality of grass shadows.", Q, "now", None),
+    item("shadow_long_shadows", "untested", "shadows_rt", "Long Shadows", "Extended shadows at low sun angles.", SW, "now", None),
+    item("shadow_particle_shadows", "untested", "shadows_rt", "Particle Shadows", "Shadows cast by particles.", SW, "now", None),
+    item("shadow_soft_shadows", "untested", "shadows_rt", "Soft Shadows", "Soft shadow filtering quality.", Q, "reset", None),
+    item("world_height_shadow_quality", "untested", "shadows_rt", "Height-Map Shadow Quality", "Quality of world height-map shadows.", N03, "now", None),
+    item("async_compute_enabled", "untested", "shadows_rt", "Asynchronous Compute", "Lets the title schedule work on its async compute queue.", SW, "now", None),
+
+    // Lighting, Reflections & Atmosphere (11)
+    lever("global_illumination_quality", "untested", "lighting", "Global Illumination", "Quality of indirect global illumination.", Q, "reset", Some("Applies on launch / renderer reset - avoid toggling mid-world."), None, Some("low"), Some("Major GPU frame-time lever; requires renderer reset.")),
+    lever("reflection_quality", "untested", "lighting", "Reflection Quality", "Quality of world reflections.", Q, "reset", Some("Applies on launch / renderer reset."), None, Some("low"), Some("Cuts SSR/probe pass cost in wet urban scenes.")),
+    lever("volumetrics_quality", "untested", "lighting", "Volumetrics Quality", "Quality of volumetric effects (fog, light shafts).", Q, "now", None, None, Some("low"), Some("Reduces volumetric raymarch overhead ~8-12%.")),
+    item("volumetrics_lighting_quality", "untested", "lighting", "Volumetric Lighting", "Quality of lighting evaluated inside volumetrics.", Q, "reset", None),
+    item("volumetrics_raymarch_resolution_unclamped", "untested", "lighting", "Volumetric Full Resolution", "Ray marching of volumetric effects at unclamped resolution.", SW, "reset", None),
+    item("lighting_quality", "untested", "lighting", "Lighting Quality", "Quality of direct lighting.", Q, "now", None),
+    item("mirror_quality", "untested", "lighting", "Mirror Quality", "Quality of mirror reflections.", Q, "reset", None),
+    item("ssro_sample_count", "untested", "lighting", "Screen-Space Samples", "Samples for screen-space reflection and occlusion.", &["1","2","4","8"], "now", None),
+    item("subsurface_scatter_quality", "untested", "lighting", "Subsurface Scattering", "Quality of subsurface scattering on skin and foliage.", Q, "reset", None),
+    item("alpha_transmission", "untested", "lighting", "Light Through Thin Surfaces", "Quality of light through leaves and cloth.", Q, "now", None),
+    item("timecycle_quality", "untested", "lighting", "Time-of-Day Quality", "Quality of time-of-day atmospheric effects.", Q, "now", None),
+    item("transfer_queues_enabled", "untested", "lighting", "Transfer Queues", "Lets the title use dedicated transfer queues.", SW, "now", None),
+
+    // Textures & Streaming (23)
+    lever("texture_detail", "picture", "textures", "Texture Detail", "Streamed textures one or two levels coarser than requested.", &["full","1 level down","2 levels down"], "now", None, Some("LARP_TEXTURE_DETAIL"), Some("1 level down"), Some("Cuts ~75% nearest-mip VRAM & eases 16 GB RAM commit pressure.")),
+    item("texture_quality", "untested", "textures", "Texture Quality", "Base texture quality tier.", Q, "now", None),
+    item("texture_streaming_quality", "untested", "textures", "Texture Streaming Quality", "Quality of texture streaming.", Q, "now", None),
+    item("max_tex_upgrades_per_frame", "untested", "textures", "Texture Upgrades / Frame", "Maximum texture upgrades per frame.", &["1","2","5","10","20","40"], "now", None),
+    item("manual_mip_bias", "untested", "textures", "Texture Level Bias", "Manual mip bias (below 0 sharper, above 0 blurrier).", &["-2","-1","-0.5","0","0.5","1"], "now", None),
+    item("decoration_resolution_shift", "untested", "textures", "Decoration Texture Shift", "Resolution of decoration textures as a power-of-two shift down.", N03, "reset", None),
+    item("ped_max_texture_quality", "untested", "textures", "People Texture Limit", "Highest texture quality of people.", Q, "now", None),
+    item("ped_prop_max_texture_quality", "untested", "textures", "People Props Texture Limit", "Highest texture quality of people's props.", Q, "now", None),
+    item("vehicle_max_texture_quality", "untested", "textures", "Vehicle Texture Limit", "Highest texture quality of vehicles.", Q, "now", None),
+    item("weapon_max_texture_quality", "untested", "textures", "Weapon Texture Limit", "Highest texture quality of weapons.", Q, "now", None),
+    item("tex_lod_scale_global", "untested", "textures", "Texture Distance: All", "Texture detail distance scale across all textures.", LOD_C, "now", None),
+    item("tex_lod_scale_mat_high", "untested", "textures", "Texture Distance: High Mat.", "Texture detail distance scale for high-detail materials.", &["0.0625","0.125","0.1875","0.25","0.375","0.5","1"], "now", None),
+    item("tex_lod_scale_mat_med", "untested", "textures", "Texture Distance: Med Mat.", "Texture detail distance scale for medium-detail materials.", &["0.125","0.25","0.375","0.5","0.75","1","2"], "now", None),
+    item("tex_lod_scale_mat_low", "untested", "textures", "Texture Distance: Low Mat.", "Texture detail distance scale for low-detail materials.", LOD_C, "now", None),
+    item("tex_lod_scale_buildings", "untested", "textures", "Texture Distance: Buildings", "Texture detail distance scale for buildings.", LOD_C, "now", None),
+    item("tex_lod_scale_objects", "untested", "textures", "Texture Distance: Objects", "Texture detail distance scale for objects.", LOD_C, "now", None),
+    item("tex_lod_scale_hd", "untested", "textures", "Texture Distance: HD Models", "Texture detail distance scale for high-detail models.", LOD_C, "now", None),
+    item("tex_lod_scale_orphan_hd", "untested", "textures", "Texture Distance: Lone HD", "Texture detail distance scale for unparented HD models.", LOD_C, "now", None),
+    item("tex_lod_scale_lod", "untested", "textures", "Texture Distance: Distant", "Texture detail distance scale for distant models.", &["0.5","1","1.5","2","3","4","8"], "now", None),
+    item("tex_lod_scale_slod1", "untested", "textures", "Texture Distance: Far 1", "Texture detail distance scale for far models, level 1.", &["1","2","3","4","6","8","16"], "now", None),
+    item("tex_lod_scale_slod2", "untested", "textures", "Texture Distance: Far 2", "Texture detail distance scale for far models, level 2.", &["2","4","6","8","12","16","32"], "now", None),
+    item("tex_lod_scale_slod3", "untested", "textures", "Texture Distance: Far 3", "Texture detail distance scale for far models, level 3.", &["4","8","12","16","24","32","64"], "now", None),
+    item("tex_lod_scale_slod4", "untested", "textures", "Texture Distance: Far 4", "Texture detail distance scale for far models, level 4.", &["8","16","24","32","48","64","128"], "now", None),
+
+    // Water, Foliage & Detail (24)
+    lever("grass_lod", "untested", "world", "Grass Detail Distance", "Distance scale of grass detail.", LOD_C, "now", None, None, Some("0.5"), Some("0.5 halves foliage geometry outdoors.")),
+    item("water_quality", "untested", "water_adv", "Water Quality", "Overall water quality.", Q, "now", None),
+    item("water_lighting_quality", "untested", "water_adv", "Water Lighting Quality", "Quality of water lighting.", Q, "reset", None),
+    item("water_reflection_res_x", "untested", "water_adv", "Water Reflection Width", "Width of water reflections.", &["256","512","1024","2048"], "now", None),
+    item("water_reflection_res_y", "untested", "water_adv", "Water Reflection Height", "Height of water reflections.", &["128","256","512","1024"], "now", None),
+    item("water_reflection_ssr", "untested", "water_adv", "Water Screen-Space Reflection", "Screen-space reflections on water.", SW, "now", None),
+    item("water_simulation_quality", "untested", "water_adv", "Water Simulation Quality", "Fluid simulation quality of water.", Q, "reset", None),
+    item("water_surface_wave_sim_quality", "untested", "water_adv", "Water Wave Simulation", "Surface wave simulation quality.", Q, "now", None),
+    item("water_tessellation_quality", "untested", "water_adv", "Water Tessellation", "Tessellation quality of water.", Q, "now", None),
+    item("tree_quality", "untested", "water_adv", "Tree Quality", "Quality of trees.", Q, "now", None),
+    item("tree_tessellation_enabled", "untested", "water_adv", "Tree Tessellation", "Tessellation of trees.", SW, "now", None),
+    item("particle_quality", "untested", "water_adv", "Particle Quality", "Quality of particles.", Q, "now", None),
+    item("decal_quality", "untested", "water_adv", "Decal Quality", "Quality of decals.", Q, "now", None),
+    item("deepsurface_quality", "untested", "water_adv", "Deep Surface Quality", "Quality of deformable surfaces (mud, sand, snow).", Q, "reset", None),
+    item("tessellation", "untested", "water_adv", "Tessellation", "Hardware tessellation level.", Q, "now", None),
+    item("pom_quality", "untested", "water_adv", "Parallax Occlusion", "Quality of parallax occlusion mapping.", Q, "now", None),
+    item("fur_display_quality", "untested", "water_adv", "Fur Display Quality", "Quality of fur rendering.", Q, "now", None),
+    item("hair_gpu_memory_budget", "untested", "water_adv", "Hair Memory Budget", "VRAM budget allocated for hair.", Q, "now", None),
+    item("hair_simulation_quality", "untested", "water_adv", "Hair Simulation Quality", "Physics simulation quality of hair.", Q, "now", None),
+    item("motion_blur", "picture", "water_adv", "Motion Blur", "The title's motion blur.", SW, "reset", None),
+    item("motion_blur_limit", "picture", "water_adv", "Motion Blur Limit", "Longest motion blur length (default 16).", &["4","8","12","16","24","32"], "now", None),
+    item("motion_blur_scale", "picture", "water_adv", "Motion Blur Scale", "Strength multiplier on motion blur (default 1).", &["0.25","0.5","0.75","1","1.5","2"], "now", None),
+    item("lens_flares_screen_res_div_exponent", "untested", "water_adv", "Lens Flare Resolution Shift", "Lens flare buffer resolution power-of-two shift.", N04, "now", None),
+    item("sharpen_intensity", "untested", "water_adv", "Sharpening Strength (Adv.)", "Secondary sharpening strength in advanced block.", &["0","0.25","0.5","0.75","1","1.25","1.5","2"], "now", None),
+];
+
+#[tauri::command]
+pub fn get_f10_schema() -> &'static [F10SchemaItem] {
+    F10_SCHEMA
+}
+
+#[tauri::command]
+pub fn load_f10_all() -> BTreeMap<String, String> {
+    let mut merged = crate::config::load_settings().f10_overrides;
+    if let Some(dir) = title_data_dir() {
+        let on_disk = parse_ini_map(&dir.join("settings.ini"));
+        for (k, v) in on_disk {
+            if !v.is_empty() {
+                merged.insert(k, v);
+            }
+        }
+    }
+    merged
+}
+
+#[tauri::command]
+pub fn save_f10_all(values: BTreeMap<String, String>) -> Result<(), String> {
+    let valid: BTreeMap<String, String> = values
+        .into_iter()
+        .filter(|(k, _)| F10_SCHEMA.iter().any(|it| it.key == k))
+        .collect();
+
+    let mut cfg = crate::config::load_settings();
+    if let Some(v) = valid.get("console") {
+        cfg.graphics.console_profile = v.clone();
+    }
+    if let Some(v) = valid.get("stream_budget").and_then(|s| s.parse::<u32>().ok()) {
+        cfg.graphics.stream_budget_mb = v;
+    }
+    if let Some(v) = valid.get("LARP_SUBRENDER_WORKERS") {
+        cfg.graphics.recording_workers = v.clone();
+    }
+    if let Some(v) = valid.get("LARP_DSP_CONVOLVE") {
+        cfg.graphics.reverb = v.clone();
+    }
+    if let Some(v) = valid.get("nvapi_cvv") {
+        cfg.graphics.nvapi_cvv = v == "on" || v == "1";
+    }
+    cfg.f10_overrides = valid.clone();
+    crate::config::save_settings(cfg)?;
+
+    flush_f10_to_ini(&valid)
+}
+
+/// Flushes F10 settings into `settings.ini` atomically before spawning `DarlingLucia.exe`.
+pub fn flush_f10_to_ini(values: &BTreeMap<String, String>) -> Result<(), String> {
+    let Some(dir) = title_data_dir() else {
+        return Ok(());
+    };
+    let pairs: Vec<(&str, &str)> = values
+        .iter()
+        .filter(|(k, _)| !k.starts_with("LARP_") && k.as_str() != "console" && k.as_str() != "stream_budget")
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if pairs.is_empty() {
+        return Ok(());
+    }
+    write_ini_updates(&dir.join("settings.ini"), &pairs, Some("[picture]"))
+}
+
+#[cfg(test)]
+mod tests_catalog {
+    use super::*;
+
+    #[test]
+    fn f10_schema_has_unique_entries() {
+        let mut keys = std::collections::BTreeSet::new();
+        for item in F10_SCHEMA {
+            assert!(keys.insert(item.key), "duplicate F10 key: {}", item.key);
+        }
+        assert_eq!(F10_SCHEMA.len(), 112);
+    }
 }
 
 #[cfg(test)]

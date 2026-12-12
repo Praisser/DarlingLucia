@@ -156,7 +156,7 @@ pub fn resolve_game_exe(game_input: &str) -> Option<PathBuf> {
                         continue;
                     }
                     let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                    if best.as_ref().map_or(true, |b| size > b.1) {
+                    if best.as_ref().is_none_or(|b| size > b.1) {
                         best = Some((child, size));
                     }
                 }
@@ -250,14 +250,15 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         );
     }
 
-    let root = data_root();
-    let cache_dir = root.join("Cache");
+    let s = crate::config::load_settings();
+    let root = crate::config::effective_data_dir(&s);
+    let cache_dir = crate::config::effective_cache_dir(&s);
     let (pipeline_cache_mb, dstorage_cache_mb) = cached_cache_sizes_mb(&cache_dir);
 
-    // Saves are isolated under %LOCALAPPDATA%\DarlingLucia\data (passed via LARP_DATA_DIR).
-    let saves_dir = root.join("data");
+    // Saves are isolated under effective saves dir (passed via LARP_DATA_DIR).
+    let saves_dir = crate::config::effective_saves_dir(&s);
     let _ = fs::create_dir_all(&saves_dir);
-    let logs_dir = root.join("Logs");
+    let logs_dir = crate::config::effective_logs_dir(&s);
     let _ = fs::create_dir_all(&logs_dir);
 
     let mods_dir = root.join("Mods");
@@ -315,7 +316,7 @@ pub fn toggle_mod(file: String) -> Result<bool, String> {
     {
         return Err("Invalid mod filename.".into());
     }
-    let mods_dir = data_root().join("Mods");
+    let mods_dir = crate::config::current_data_dir().join("Mods");
     let current = mods_dir.join(&file);
     if !current.is_file() {
         return Err("Mod file not found.".into());
@@ -331,7 +332,7 @@ pub fn toggle_mod(file: String) -> Result<bool, String> {
 
 #[tauri::command]
 pub fn clean_pipeline_cache() -> Result<u64, String> {
-    let pipe_dir = data_root().join("Cache").join("pipelines");
+    let pipe_dir = crate::config::current_cache_dir().join("pipelines");
     let freed_mb = dir_size_bytes(&pipe_dir) / (1024 * 1024);
     if pipe_dir.exists() {
         fs::remove_dir_all(&pipe_dir).map_err(|e| e.to_string())?;

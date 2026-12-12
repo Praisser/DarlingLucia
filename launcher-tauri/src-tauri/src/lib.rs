@@ -4,25 +4,50 @@ mod hardware;
 mod portwatch;
 mod preflight;
 mod runner;
+mod sampler;
+mod telemetry;
 mod uac;
 mod updater;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-extensions --disable-background-networking --disable-sync --renderer-process-limit=1 --js-flags=--max-old-space-size=32",
+        );
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(runner::RunnerState::default())
         .setup(|app| {
+            use tauri::Manager;
+            let backdrops = config::backdrop_dir();
+            let _ = std::fs::create_dir_all(&backdrops);
+            app.asset_protocol_scope()
+                .allow_directory(&backdrops, false)
+                .map_err(|e| e.to_string())?;
             portwatch::spawn_global_hotkey(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            runner::trim_working_set,
             hardware::scan_hardware,
             config::load_settings,
             config::save_settings,
             config::get_app_paths,
+            config::import_backdrop,
             f10sync::load_f10_menu,
             f10sync::save_f10_menu,
+            f10sync::get_f10_schema,
+            f10sync::load_f10_all,
+            f10sync::save_f10_all,
+            telemetry::get_storage_stats,
+            telemetry::clear_old_logs,
+            telemetry::list_telemetry_runs,
+            telemetry::parse_run_telemetry,
+            telemetry::read_raw_log,
             uac::apply_nv_shader_heap,
             preflight::run_preflight,
             preflight::toggle_mod,
@@ -35,6 +60,12 @@ pub fn run() {
             updater::list_installed_builds,
             updater::fetch_github_releases,
             updater::download_release,
+            updater::cancel_download,
+            updater::check_shaders_warm,
+            updater::sha256_runtime,
+            updater::delete_cached_build,
+            updater::verify_or_cache_sha256,
+            updater::self_update_launcher,
             portwatch::get_portwatch_status,
             portwatch::set_windows_resolution,
             portwatch::download_presentmon,
