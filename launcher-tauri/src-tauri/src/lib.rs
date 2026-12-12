@@ -4,6 +4,7 @@ mod hardware;
 mod portwatch;
 mod preflight;
 mod runner;
+mod sampler;
 mod telemetry;
 mod uac;
 mod updater;

@@ -190,16 +190,19 @@ export interface TelemetryRunSummary {
   avgFps: number;
   onePercentLow: number;
   peakVramMb: number;
-  avgCpuPct: number;
-  avgGpuPct: number;
+  avgCpuPct: number | null;
+  avgGpuPct: number | null;
+  hasHwSamples?: boolean;
 }
 
 export interface TelemetrySample {
   tSec: number;
   fps: number;
-  cpuPct: number;
-  gpuPct: number;
+  cpuPct: number | null;
+  gpuPct: number | null;
   vramMb: number;
+  commitMb?: number | null;
+  gpuWaitMs?: number | null;
 }
 
 export interface TelemetryRunDetail {

@@ -537,6 +537,8 @@ pub fn launch_game(
 
     let active_pid = Arc::clone(&state.active_pid);
     let log_path_str = log_path.to_string_lossy().to_string();
+    let stop_sampler = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::sampler::spawn_hardware_sampler(log_path.clone(), Arc::clone(&stop_sampler));
     let started = Instant::now();
     std::thread::spawn(move || {
         let code = child
@@ -544,6 +546,7 @@ pub fn launch_game(
             .ok()
             .and_then(|s| s.code())
             .unwrap_or(-1);
+        stop_sampler.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut guard) = active_pid.lock() {
             *guard = None;
         }
