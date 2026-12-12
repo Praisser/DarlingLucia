@@ -920,6 +920,14 @@ Upstream Foundations & Attributions
     - larpcity/larp #936 (`60cf468`, GPL-3.0-or-later): small fed-heap write
       coalescing before upload staging (`crates/larp-gpu/src/heapfeed.rs`),
       hand-ported onto our feed; `LARP_HEAP_COALESCE_GAP` added here.
+    - Stage A FPS & RT pack (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      #3830 (4-pool streamed mip `texheap`), #2691 (vectorized
+      `s_buffer_load_dwordx2/x4/x8/x16`), #3825 (17-op nearest-even `f32->f16`),
+      #5514, #5498 (`PREFER_FAST_TRACE`), #5513, #5516, #5706
+      (`submitahead`), `sendprep` (`LARP_SEND_AS_PREPARED`), `7240810`/
+      `3db3d95`/`b419376` (drawn/no-depth PSO preload, non-blocking startup
+      menu, `16x16` DLSS alignment), #2004 (NaN/Inf BLAS sanitize + meshlet
+      bounds), and #5484 (deduped `rt::copied` UAV barriers).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
