@@ -13,8 +13,9 @@ This guide helps AI coding agents and contributors build, verify, and benchmark 
 | `crates/larp-hle/` | Xbox/GDK HLE layer: graphics settings & world LOD hold (`settings.rs`), Aile native D3D12 mod menu (`modmenu.rs`), audio DSP & loudness-matched dry reverb (`modules/dsp.rs`), DirectStorage, input |
 | `crates/larp-game/` | Build-keyed addresses, hooks metadata, and settings block definitions (`settings.rs`) |
 | `crates/larp-shader/` & `crates/larp-pipeline/` | Shader lowering, DXIL emission, and pipeline cache |
-| `launcher-wpf/` | Pitch-black Windows WPF desktop launcher (`Launcher.cs`, `Launcher.xaml`, `Backdrop.cs`, `Build.ps1`, OFL `Fonts/`) |
-| `apps/darlinglucia-launcher/` | Rust `eframe`/`egui` launcher |
+| `launcher-tauri/` | Shipped Windows launcher and installer (React, TypeScript and Tauri) |
+| `launcher-wpf/` | Legacy pitch-black Windows WPF desktop launcher (`Launcher.cs`, `Launcher.xaml`, `Backdrop.cs`, `Build.ps1`, OFL `Fonts/`) |
+| `apps/darlinglucia-launcher/` | Legacy Rust `eframe`/`egui` launcher |
 | `xtask/` | Repository clean-room asset & string policy checker (`cargo xtask policy`) |
 | `docs/` | Setup, environment variables, controls, and troubleshooting guides |
 
@@ -124,6 +125,9 @@ Matched playtests and fine-grained CPU/GPU profiling on an 8-core / 16 GB RAM / 
 ---
 
 ## 6. Clean-Room & Git Guardrails
+
+- Keep Rust files below the 786,432-byte policy limit. Preserve headroom in `crates/larp-gpu/src/host.rs` by putting new code in modules under `crates/larp-gpu/src/host/`. Do not grow `host.rs`.
+- Changes under `crates/larp-shader/` or `shaders/replace/` invalidate every player’s shader cache (`Cache: FULL`). Leave both trees unchanged unless that reset is explicitly planned.
 
 - **Clean-room policy:** Never commit proprietary files, retail title/executable/location names, or user machine paths. Keep upstream author/project credits strictly in `README.md` (not scattered in code comments).
 - **Never commit build artifacts:** Keep `target/`, `bin/`, `cache/`, `data/`, `Logs/`, and compiled `.exe` files out of git.
