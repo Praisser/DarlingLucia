@@ -135,6 +135,50 @@ pub struct LauncherSettings {
     pub f10_overrides: BTreeMap<String, String>,
 }
 
+/// The only folder the launcher window may read files from (the asset
+/// protocol's scope): custom backdrops are copied here when picked.
+pub fn backdrop_dir() -> PathBuf {
+    data_root().join("Backdrops")
+}
+
+/// Copy a picked or dropped image/video into `backdrop_dir()` and return the
+/// copy's path, so the window never needs to read anywhere else on disk.
+#[tauri::command]
+pub fn import_backdrop(path: String) -> Result<String, String> {
+    let src = PathBuf::from(&path);
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "mp4" | "webm"
+    ) {
+        return Err("Pick a PNG, JPG, WebP, MP4 or WebM file.".into());
+    }
+    if !src.is_file() {
+        return Err("That file could not be found.".into());
+    }
+    let dir = backdrop_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let dst = dir.join(format!("backdrop-{stamp}.{ext}"));
+    fs::copy(&src, &dst).map_err(|e| format!("Could not copy the backdrop: {e}"))?;
+    // Keep only the new copy.
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p != dst && p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    Ok(dst.to_string_lossy().into_owned())
+}
+
 pub fn data_root() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let dir = PathBuf::from(local).join("DarlingLucia");

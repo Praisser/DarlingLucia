@@ -197,12 +197,16 @@ export default function App() {
             showToast('Drop a PNG, JPG, WebP, MP4, or WebM file');
             return;
           }
-          setSettings((prev) =>
-            prev
-              ? { ...prev, appearance: { ...prev.appearance, backdropMode: mode, customMediaPath: p } }
-              : prev,
-          );
-          showToast(`Loaded ${mode} backdrop from disk`);
+          invoke<string>('import_backdrop', { path: p })
+            .then((copied) => {
+              setSettings((prev) =>
+                prev
+                  ? { ...prev, appearance: { ...prev.appearance, backdropMode: mode, customMediaPath: copied } }
+                  : prev,
+              );
+              showToast(`Loaded ${mode} backdrop from disk`);
+            })
+            .catch((e) => showToast(String(e)));
         }
       }),
     );

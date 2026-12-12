@@ -407,7 +407,7 @@ pub async fn self_update_launcher(
 }
 
 fn self_update_launcher_sync(app: &AppHandle, tag: &str, url: &str) -> Result<String, String> {
-    if !is_trusted_release_url(url) {
+    if !is_trusted_release_url(url, tag) {
         return Err("Security check: blocked untrusted updater URL.".into());
     }
     let client = reqwest::blocking::Client::builder()
@@ -427,7 +427,7 @@ fn self_update_launcher_sync(app: &AppHandle, tag: &str, url: &str) -> Result<St
     let temp_dir = std::env::temp_dir();
     let setup_path = temp_dir.join(&fname);
     stream_to_file(app, tag, resp, &setup_path)?;
-    verify_sha256_if_published(&client, tag, &fname, &setup_path)?;
+    verify_sha256_published(&client, tag, &fname, &setup_path)?;
 
     let pid = std::process::id();
     let current_exe = std::env::current_exe()
@@ -448,39 +448,74 @@ fn self_update_launcher_sync(app: &AppHandle, tag: &str, url: &str) -> Result<St
     Ok(format!("Updating to {tag}..."))
 }
 
-fn is_trusted_release_url(url: &str) -> bool {
-    url.starts_with("https://github.com/Praisser/DarlingLucia/")
-        || url.starts_with("https://objects.githubusercontent.com/")
-        || url.starts_with("https://release-assets.githubusercontent.com/")
+const RELEASE_DOWNLOADS: &str = "https://github.com/Praisser/DarlingLucia/releases/download/";
+
+/// Only files attached to this repository's own releases, for the given tag:
+/// `https://github.com/Praisser/DarlingLucia/releases/download/<tag>/<file>`.
+fn is_trusted_release_url(url: &str, tag: &str) -> bool {
+    if !is_clean_tag(tag) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix(RELEASE_DOWNLOADS) else {
+        return false;
+    };
+    let Some((url_tag, file)) = rest.split_once('/') else {
+        return false;
+    };
+    url_tag == tag
+        && !file.is_empty()
+        && !file.starts_with('.')
+        && file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
-fn verify_sha256_if_published(
+/// A tag made only of the characters release tags use (no `/`, `..` or `?`).
+fn is_clean_tag(tag: &str) -> bool {
+    !tag.is_empty() && !tag.starts_with('.') && safe_tag_name(tag) == tag
+}
+
+/// Check a downloaded file against the release's `SHA256SUMS.txt`. Fails
+/// closed: if the list cannot be read or does not name the file, the file is
+/// deleted and nothing is run.
+fn verify_sha256_published(
     client: &reqwest::blocking::Client,
     tag: &str,
     asset_name: &str,
     file_path: &Path,
 ) -> Result<(), String> {
-    let sums_url = format!(
-        "https://github.com/Praisser/DarlingLucia/releases/download/{tag}/SHA256SUMS.txt"
-    );
-    let Ok(resp) = client.get(&sums_url).send() else {
-        return Ok(());
+    let refuse = |why: String| -> Result<(), String> {
+        let _ = fs::remove_file(file_path);
+        Err(format!(
+            "Security check failed: {why}. The download was deleted."
+        ))
     };
-    if !resp.status().is_success() {
-        return Ok(());
+    if !is_clean_tag(tag) {
+        return refuse(format!("unexpected release tag {tag:?}"));
     }
-    let Ok(text) = resp.text() else {
-        return Ok(());
+    let sums_url = format!("{RELEASE_DOWNLOADS}{tag}/SHA256SUMS.txt");
+    let text = match client.get(&sums_url).send() {
+        Ok(resp) if resp.status().is_success() => match resp.text() {
+            Ok(text) => text,
+            Err(e) => return refuse(format!("could not read SHA256SUMS.txt for {tag} ({e})")),
+        },
+        Ok(resp) => {
+            return refuse(format!(
+                "SHA256SUMS.txt for {tag} returned HTTP {}",
+                resp.status()
+            ));
+        }
+        Err(e) => return refuse(format!("could not fetch SHA256SUMS.txt for {tag} ({e})")),
     };
-    let expected = parse_expected_sha(&text, asset_name);
-    let Some(expected_hash) = expected else {
-        return Ok(());
+    let Some(expected_hash) = parse_expected_sha(&text, asset_name) else {
+        return refuse(format!(
+            "{asset_name} is not listed in SHA256SUMS.txt for {tag}"
+        ));
     };
     let actual = sha256_file(file_path)?;
     if actual != expected_hash {
-        let _ = fs::remove_file(file_path);
-        return Err(format!(
-            "Security check failed: SHA-256 mismatch for {asset_name} (expected {expected_hash}, got {actual}). Deleted file."
+        return refuse(format!(
+            "SHA-256 mismatch for {asset_name} (expected {expected_hash}, got {actual})"
         ));
     }
     Ok(())
@@ -493,7 +528,7 @@ fn download_release_sync(
     kind: String,
     current_runtime: Option<String>,
 ) -> Result<DownloadResult, String> {
-    if !is_trusted_release_url(&url) {
+    if !is_trusted_release_url(&url, &tag) {
         return Err("Security check: blocked untrusted download URL.".into());
     }
     let client = reqwest::blocking::Client::builder()
@@ -518,7 +553,7 @@ fn download_release_sync(
         let fname = format!("DarlingLucia-{safe_tag}-Setup.exe");
         let out_path = dl_dir.join(&fname);
         stream_to_file(app, &tag, resp, &out_path)?;
-        verify_sha256_if_published(&client, &tag, &fname, &out_path)?;
+        verify_sha256_published(&client, &tag, &fname, &out_path)?;
         let _ = Command::new(&out_path).spawn();
         return Ok(DownloadResult {
             kind,
@@ -531,7 +566,7 @@ fn download_release_sync(
     fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     let exe_path = bin_dir.join("DarlingLucia.exe");
     stream_to_file(app, &tag, resp, &exe_path)?;
-    verify_sha256_if_published(&client, &tag, "DarlingLucia.exe", &exe_path)?;
+    verify_sha256_published(&client, &tag, "DarlingLucia.exe", &exe_path)?;
 
     if let Some(cur) = current_runtime {
         if let Some(cur_bin) = PathBuf::from(cur).parent() {
@@ -548,4 +583,32 @@ fn download_release_sync(
         path: exe_path.to_string_lossy().to_string(),
         message: format!("Downloaded {tag} into builds/{safe_tag} and switched active runtime."),
     })
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::{is_clean_tag, is_trusted_release_url};
+
+    #[test]
+    fn only_this_repos_release_files_for_the_named_tag() {
+        let ok = "https://github.com/Praisser/DarlingLucia/releases/download/v2.4.3/DarlingLucia-v2.4.3-Setup.exe";
+        assert!(is_trusted_release_url(ok, "v2.4.3"));
+        assert!(!is_trusted_release_url(ok, "v2.4.2"));
+        for bad in [
+            "https://objects.githubusercontent.com/anything/Setup.exe",
+            "https://release-assets.githubusercontent.com/x/Setup.exe",
+            "https://github.com/Praisser/DarlingLucia/../Other/releases/download/v2.4.3/a.exe",
+            "https://github.com/Other/DarlingLucia/releases/download/v2.4.3/a.exe",
+            "https://github.com/Praisser/DarlingLucia/releases/download/v2.4.3/",
+            "https://github.com/Praisser/DarlingLucia/releases/download/v2.4.3/sub/a.exe",
+            "https://github.com/Praisser/DarlingLucia/releases/download/v2.4.3/a.exe?x=1",
+            "http://github.com/Praisser/DarlingLucia/releases/download/v2.4.3/a.exe",
+        ] {
+            assert!(!is_trusted_release_url(bad, "v2.4.3"), "{bad}");
+        }
+        assert!(!is_clean_tag("../v2"));
+        assert!(!is_clean_tag("v2/x"));
+        assert!(!is_clean_tag(""));
+        assert!(is_clean_tag("v2.4.3"));
+    }
 }

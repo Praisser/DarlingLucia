@@ -103,11 +103,12 @@ export const SettingsView: React.FC<{
           : [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }];
       const picked = await open({ multiple: false, filters });
       if (typeof picked === 'string' && picked) {
+        const copied = await invoke<string>('import_backdrop', { path: picked });
         onUpdateSettings({
           appearance: {
             ...settings.appearance,
             backdropMode: kind,
-            customMediaPath: picked,
+            customMediaPath: copied,
           },
         });
         onToast(`${kind === 'video' ? 'Live video' : 'Image'} backdrop loaded from disk`);
