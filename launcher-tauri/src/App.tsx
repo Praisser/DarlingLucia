@@ -132,7 +132,7 @@ export default function App() {
         .then((rels) => {
           const latest = rels.find((r) => !r.prerelease && r.installerUrl);
           if (!latest) return;
-          const curVer = '2.4.3';
+          const curVer = '2.4.4';
           const tagVer = latest.tag.replace(/^v/i, '');
           if (tagVer && tagVer !== curVer && tagVer.localeCompare(curVer, undefined, { numeric: true }) > 0) {
             setUpdateRel(latest);
@@ -332,7 +332,7 @@ export default function App() {
       await invoke('save_settings', { settings: nextSettings }).catch(() => {});
       await invoke('save_f10_all', { values: f10Values }).catch(() => {});
 
-      const activeTag = preflight?.runtimeVersion ?? settings.lastKnownGood ?? 'v2.4.3';
+      const activeTag = preflight?.runtimeVersion ?? settings.lastKnownGood ?? 'v2.4.4';
       try {
         await invoke<string>('verify_or_cache_sha256', {
           tag: activeTag,
@@ -406,7 +406,7 @@ export default function App() {
       else env.push(`${s.key} = ${v}`);
     }
     return [
-      '; Synced by DarlingLucia Launcher v2.4.3',
+      '; Synced by DarlingLucia Launcher v2.4.4',
       '[picture]',
       ...(pic.length ? pic : ['; (defaults)']),
       '',
@@ -472,7 +472,7 @@ export default function App() {
               )}
             </button>
             <span className="text-[11px] font-mono-num text-zinc-300 truncate">
-              {preflight?.runtimeVersion ?? settings.lastKnownGood ?? 'v2.4.3'}
+              {preflight?.runtimeVersion ?? settings.lastKnownGood ?? 'v2.4.4'}
             </span>
             {shaStatus === 'verified' && (
               <span className="hidden md:inline-flex items-center gap-1 text-[10.5px] text-[#2DD4BF]">

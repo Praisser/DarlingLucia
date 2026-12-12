@@ -299,9 +299,9 @@ static LIVE_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Active play session summary written into `LARP_LIVE_FILE` heartbeats.
 static LIVE_HEADER: OnceLock<String> = OnceLock::new();
 
-/// Returns `"DarlingLucia v2.4.3 (<short-sha>)"` compiled into this binary.
+/// Returns `"DarlingLucia v2.4.4 (<short-sha>)"` compiled into this binary.
 pub fn build_stamp() -> String {
-    format!("DarlingLucia v2.4.3 ({})", env!("DARLINGLUCIA_GIT_SHA"))
+    format!("DarlingLucia v2.4.4 ({})", env!("DARLINGLUCIA_GIT_SHA"))
 }
 
 /// Applies `VICTORY_*` -> `LARP_*` translations for non-`play` invocations too.

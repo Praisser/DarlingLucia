@@ -11,7 +11,7 @@ use tauri::{AppHandle, Emitter};
 
 static CANCEL_DOWNLOAD: AtomicBool = AtomicBool::new(false);
 
-const USER_AGENT: &str = "DarlingLucia-Launcher/2.4.3";
+const USER_AGENT: &str = "DarlingLucia-Launcher/2.4.4";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
