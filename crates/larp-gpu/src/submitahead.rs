@@ -13,15 +13,15 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room.
 const MOST_QUEUED: usize = 64;
 
-fn disabled_value(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+fn opted_value(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD` is active (default ON; `0`/`off`/`false`/`no` disables).
+/// Whether `LARP_SUBMIT_AHEAD` is active (default OFF; `1`/`on`/`true`/`yes` enables).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| disabled_value(&v)) {
+        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
             return false;
         }
         if !crate::host::late() {
@@ -256,20 +256,20 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, disabled_value, push, wait_all};
+    use super::{Drain, Work, opted_value, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn disabled_values_turn_off_submit_ahead() {
-        assert!(disabled_value("0"));
-        assert!(disabled_value(" 0 "));
-        assert!(disabled_value("off"));
-        assert!(disabled_value("OFF"));
-        assert!(disabled_value("false"));
-        assert!(disabled_value("no"));
-        assert!(!disabled_value("1"));
-        assert!(!disabled_value("on"));
-        assert!(!disabled_value(""));
+    fn opted_values_turn_on_submit_ahead() {
+        assert!(opted_value("1"));
+        assert!(opted_value(" 1 "));
+        assert!(opted_value("on"));
+        assert!(opted_value("ON"));
+        assert!(opted_value("true"));
+        assert!(opted_value("yes"));
+        assert!(!opted_value("0"));
+        assert!(!opted_value("off"));
+        assert!(!opted_value(""));
     }
 
     #[test]
