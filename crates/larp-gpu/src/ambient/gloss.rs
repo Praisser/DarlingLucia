@@ -43,13 +43,21 @@ pub(crate) fn layout(hash: &str, bytes: &[u8]) -> Option<Layout> {
     }
 }
 
-fn parse(raw: Option<&str>) -> bool {
-    raw.map(str::trim) != Some("0")
+/// Bit 1: rough-specular GI (`CS_ScreenProbes_TemporalResolve*`); bit 2: smooth
+/// opaque reflections (`CS_TemporalResolve*Opaque*`). `0` turns both off,
+/// `rough` or `smooth` keeps only that one.
+fn parse(raw: Option<&str>) -> u8 {
+    match raw.map(str::trim) {
+        Some("0") => 0,
+        Some("rough") => 1,
+        Some("smooth") => 2,
+        _ => 3,
+    }
 }
-pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    !crate::rt::active()
-        && *ON.get_or_init(|| parse(std::env::var("LARP_RT_OFF_GLOSS").ok().as_deref()))
+pub(crate) fn enabled(rough: bool) -> bool {
+    static ON: OnceLock<u8> = OnceLock::new();
+    let mode = *ON.get_or_init(|| parse(std::env::var("LARP_RT_OFF_GLOSS").ok().as_deref()));
+    !crate::rt::active() && mode & if rough { 1 } else { 2 } != 0
 }
 
 const SOURCE: &str = r#"
@@ -204,8 +212,8 @@ mod tests {
     use super::*;
     #[test]
     fn settings() {
-        assert!(parse(None) && parse(Some("1")) && parse(Some("")));
-        assert!(!parse(Some(" 0 ")));
+        assert_eq!([parse(None), parse(Some("1")), parse(Some(""))], [3, 3, 3]);
+        assert_eq!([parse(Some(" 0 ")), parse(Some("rough")), parse(Some("smooth"))], [0, 1, 2]);
     }
     #[test]
     fn shaders_compile() {

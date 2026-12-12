@@ -4421,9 +4421,13 @@ impl State {
         use crate::ambient::gloss;
         let stage = p.stages.first()?;
         let layout = stage.shader.gloss?;
-        if !gloss::enabled() || self.heaps[0] == 0 {
+        if !gloss::enabled(layout.depth == 688) || self.heaps[0] == 0 {
             return None;
         }
+        static SEEN: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+        SEEN[usize::from(layout.depth == 688)].call_once(|| {
+            tracing::info!(program = %stage.shader.hash, depth = layout.depth, "RT off gloss program seen");
+        });
         let title = crate::descriptor::heap(self.heaps[0] as This);
         let heap = title.host()?;
         let key = std::ptr::from_ref(title) as usize;
@@ -4468,7 +4472,7 @@ impl State {
         let (_, target, offset) = layout.targets.into_iter().find_map(|at| resolve(1, at).filter(|v| v.0 == size))?;
         static LOG: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
         LOG[usize::from(stencil.is_some())].call_once(|| {
-            tracing::debug!(program = %stage.shader.hash, ?size, depth = layout.depth, stencil = ?stencil.map(|_| 464),
+            tracing::info!(program = %stage.shader.hash, ?size, depth = layout.depth, stencil = ?stencil.map(|_| 464),
                 uav = offset, "RT off gloss resolved views");
         });
         gloss::record(list, size, depth, stencil, target).then_some(())
