@@ -5,7 +5,13 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter};
+
+static CANCEL_DOWNLOAD: AtomicBool = AtomicBool::new(false);
+
+const USER_AGENT: &str = "DarlingLucia-Launcher/2.4.3";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +39,9 @@ pub struct DownloadProgressPayload {
     pub tag: String,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
+    pub downloaded_mb: f64,
+    pub total_mb: f64,
+    pub speed_mbps: f64,
     pub percent: u8,
 }
 
@@ -76,7 +85,7 @@ pub async fn fetch_github_releases() -> Result<Vec<ReleaseInfo>, String> {
 
 fn fetch_github_releases_sync() -> Result<Vec<ReleaseInfo>, String> {
     let client = reqwest::blocking::Client::builder()
-        .user_agent("DarlingLucia-Launcher/2.2.0")
+        .user_agent(USER_AGENT)
         .timeout(std::time::Duration::from_secs(12))
         .build()
         .map_err(|e| e.to_string())?;
@@ -176,13 +185,21 @@ fn stream_to_file(
     mut resp: reqwest::blocking::Response,
     out_path: &Path,
 ) -> Result<(), String> {
+    CANCEL_DOWNLOAD.store(false, Ordering::SeqCst);
     let total = resp.content_length().unwrap_or(0);
     let mut f = fs::File::create(out_path).map_err(|e| e.to_string())?;
     let mut buf = [0u8; 65536];
     let mut downloaded = 0u64;
     let mut last_pct = 255u8;
+    let start = Instant::now();
+    let mut last_emit = start;
 
     loop {
+        if CANCEL_DOWNLOAD.load(Ordering::SeqCst) {
+            drop(f);
+            let _ = fs::remove_file(out_path);
+            return Err("Download cancelled.".into());
+        }
         let n = resp.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
@@ -194,14 +211,27 @@ fn stream_to_file(
             .checked_div(total)
             .unwrap_or(0)
             .min(100) as u8;
-        if pct != last_pct || downloaded == total {
+        let now = Instant::now();
+        let should_emit = pct != last_pct
+            || downloaded == total
+            || now.duration_since(last_emit).as_millis() >= 250;
+        if should_emit {
             last_pct = pct;
+            last_emit = now;
+            let elapsed = now.duration_since(start).as_secs_f64().max(0.05);
+            let mb = 1024.0 * 1024.0;
+            let downloaded_mb = downloaded as f64 / mb;
+            let total_mb = total as f64 / mb;
+            let speed_mbps = downloaded_mb / elapsed;
             let _ = app.emit(
                 "download-progress",
                 DownloadProgressPayload {
                     tag: tag.to_string(),
                     downloaded_bytes: downloaded,
                     total_bytes: total,
+                    downloaded_mb,
+                    total_mb,
+                    speed_mbps,
                     percent: pct,
                 },
             );
@@ -209,6 +239,213 @@ fn stream_to_file(
     }
     f.flush().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn safe_tag_name(tag: &str) -> String {
+    tag.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect()
+}
+
+#[tauri::command]
+pub fn cancel_download() {
+    CANCEL_DOWNLOAD.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn check_shaders_warm() -> bool {
+    let cache = data_root().join("Cache");
+    let pipes = cache.join("pipelines");
+    if pipes.is_dir() {
+        if let Ok(entries) = fs::read_dir(&pipes) {
+            let mut count = 0usize;
+            for e in entries.flatten() {
+                if e.path().is_file() {
+                    count += 1;
+                    if count >= 4 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for name in ["warm-manifest.json", "warm.bin", "pipelines.cache"] {
+        if cache.join(name).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+pub async fn sha256_runtime(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        if !p.is_file() {
+            return Err("Runtime executable not found.".into());
+        }
+        sha256_file(&p)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn delete_cached_build(tag: String, active_exe: String) -> Result<String, String> {
+    let safe_tag = safe_tag_name(&tag);
+    if safe_tag.is_empty() {
+        return Err("Invalid build tag.".into());
+    }
+    let dir = data_root().join("builds").join(&safe_tag);
+    if !dir.is_dir() {
+        return Err(format!("Cached build '{safe_tag}' not found."));
+    }
+    let active_lower = active_exe.to_ascii_lowercase();
+    let dir_lower = dir.to_string_lossy().to_ascii_lowercase();
+    if !active_lower.is_empty() && active_lower.starts_with(&dir_lower) {
+        return Err("Cannot delete the currently active build.".into());
+    }
+    fs::remove_dir_all(&dir).map_err(|e| format!("Failed to delete build '{safe_tag}': {e}"))?;
+    Ok(format!("Deleted cached build {safe_tag}."))
+}
+
+#[tauri::command]
+pub async fn verify_or_cache_sha256(tag: String, exe_path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || verify_or_cache_sha256_sync(&tag, &exe_path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn verify_or_cache_sha256_sync(tag: &str, exe_path: &str) -> Result<String, String> {
+    let p = PathBuf::from(exe_path);
+    if !p.is_file() {
+        return Err("Runtime executable not found.".into());
+    }
+    let actual = sha256_file(&p)?;
+    let safe_tag = safe_tag_name(tag);
+    if safe_tag.is_empty() {
+        return Ok(actual);
+    }
+    let cache_dir = data_root().join("builds").join(&safe_tag);
+    let cached_sums = cache_dir.join("SHA256SUMS.txt");
+
+    let expected = if let Ok(text) = fs::read_to_string(&cached_sums) {
+        parse_expected_sha(&text, "DarlingLucia.exe")
+    } else if let Ok(client) = reqwest::blocking::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(std::time::Duration::from_secs(6))
+        .build()
+    {
+        let sums_url = format!(
+            "https://github.com/Praisser/DarlingLucia/releases/download/{tag}/SHA256SUMS.txt"
+        );
+        if let Ok(resp) = client.get(&sums_url).send() {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text() {
+                    let _ = fs::create_dir_all(&cache_dir);
+                    let _ = fs::write(&cached_sums, &text);
+                    parse_expected_sha(&text, "DarlingLucia.exe")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(exp) = expected {
+        if actual != exp {
+            return Err(format!(
+                "SHA-256 mismatch for {tag}: expected {exp}, got {actual}"
+            ));
+        }
+    }
+    Ok(actual)
+}
+
+fn parse_expected_sha(text: &str, asset_name: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?;
+        if name.eq_ignore_ascii_case(asset_name) && hash.len() == 64 {
+            Some(hash.to_ascii_lowercase())
+        } else {
+            None
+        }
+    })
+}
+
+#[tauri::command]
+pub async fn self_update_launcher(
+    app: AppHandle,
+    tag: String,
+    url: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || self_update_launcher_sync(&app, &tag, &url))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn self_update_launcher_sync(app: &AppHandle, tag: &str, url: &str) -> Result<String, String> {
+    if !is_trusted_release_url(url) {
+        return Err("Security check: blocked untrusted updater URL.".into());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(std::time::Duration::from_secs(240))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("Updater download failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Updater download returned HTTP {}", resp.status()));
+    }
+    let safe_tag = safe_tag_name(tag);
+    let fname = format!("DarlingLucia-{safe_tag}-Setup.exe");
+    let temp_dir = std::env::temp_dir();
+    let setup_path = temp_dir.join(&fname);
+    stream_to_file(app, tag, resp, &setup_path)?;
+    verify_sha256_if_published(&client, tag, &fname, &setup_path)?;
+
+    let pid = std::process::id();
+    let current_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let script = format!(
+        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400; $p = Start-Process -FilePath '{setup}' -ArgumentList '/S' -Wait -PassThru; if ($p.ExitCode -eq 0 -and (Test-Path '{exe}')) {{ Start-Process -FilePath '{exe}' }}",
+        pid = pid,
+        setup = setup_path.display().to_string().replace('\'', "''"),
+        exe = current_exe.replace('\'', "''"),
+    );
+    let _ = Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .spawn()
+        .map_err(|e| format!("Failed to spawn updater helper: {e}"))?;
+
+    app.exit(0);
+    Ok(format!("Updating to {tag}..."))
 }
 
 fn is_trusted_release_url(url: &str) -> bool {
@@ -235,30 +472,11 @@ fn verify_sha256_if_published(
     let Ok(text) = resp.text() else {
         return Ok(());
     };
-    let expected = text.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?;
-        if name.eq_ignore_ascii_case(asset_name) && hash.len() == 64 {
-            Some(hash.to_ascii_lowercase())
-        } else {
-            None
-        }
-    });
+    let expected = parse_expected_sha(&text, asset_name);
     let Some(expected_hash) = expected else {
         return Ok(());
     };
-    let mut f = fs::File::open(file_path).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let actual = hex::encode(hasher.finalize());
+    let actual = sha256_file(file_path)?;
     if actual != expected_hash {
         let _ = fs::remove_file(file_path);
         return Err(format!(
@@ -279,7 +497,7 @@ fn download_release_sync(
         return Err("Security check: blocked untrusted download URL.".into());
     }
     let client = reqwest::blocking::Client::builder()
-        .user_agent("DarlingLucia-Launcher/2.2.0")
+        .user_agent(USER_AGENT)
         .timeout(std::time::Duration::from_secs(240))
         .build()
         .map_err(|e| e.to_string())?;
@@ -292,10 +510,7 @@ fn download_release_sync(
         return Err(format!("Download returned HTTP {}", resp.status()));
     }
 
-    let safe_tag: String = tag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-        .collect();
+    let safe_tag = safe_tag_name(&tag);
 
     if kind == "installer" {
         let dl_dir = data_root().join("Downloads");

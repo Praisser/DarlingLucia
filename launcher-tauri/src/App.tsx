@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { CheckCircle2, Clapperboard, ImagePlus, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import { CheckCircle2, Clapperboard, Download, ImagePlus, Play, ShieldAlert, ShieldCheck, Square, X } from 'lucide-react';
 import type {
   AppPaths,
   F10MenuConfig,
@@ -12,6 +12,7 @@ import type {
   LauncherSettings,
   LogEntry,
   PreflightReport,
+  ReleaseInfo,
 } from './types';
 import { useDebouncedSave } from './hooks/useAutoSave';
 import { BackdropLayer } from './components/BackdropLayer';
@@ -71,6 +72,10 @@ export default function App() {
   const [pausedByUser, setPausedByUser] = useState(false);
   const [nvBannerDismissed, setNvBannerDismissed] = useState(false);
   const [draggingMedia, setDraggingMedia] = useState(false);
+  const [shadersWarm, setShadersWarm] = useState(false);
+  const [shaStatus, setShaStatus] = useState<'idle' | 'verified' | 'mismatch'>('idle');
+  const [updateRel, setUpdateRel] = useState<ReleaseInfo | null>(null);
+  const [updatingSelf, setUpdatingSelf] = useState(false);
 
   const [uacOpen, setUacOpen] = useState(false);
   const [uacMb, setUacMb] = useState<1024 | 2048>(2048);
@@ -93,7 +98,7 @@ export default function App() {
     invoke<HostHardware>('scan_hardware', { runtimeExe: rt ?? null, checkDir: gd ?? null })
       .then((hw) => {
         setHardware(hw);
-        setUacMb(hw.ramGb >= 20 ? 2048 : 1024);
+        setUacMb(hw.ramGb <= 16 ? 1024 : 2048);
       })
       .catch(() => {});
     if (rt !== undefined && gd !== undefined) {
@@ -101,6 +106,7 @@ export default function App() {
         .then(setPreflight)
         .catch(() => {});
     }
+    invoke<boolean>('check_shaders_warm').then(setShadersWarm).catch(() => {});
   }, []);
 
   // Startup load from real Tauri backend
@@ -118,10 +124,30 @@ export default function App() {
       if (Object.keys(vals).length > 0) setF10Values(vals);
     }).catch(() => {});
     invoke<AppPaths>('get_app_paths').then(setPaths).catch(() => {});
+    invoke<boolean>('check_shaders_warm').then(setShadersWarm).catch(() => {});
+
+    // Async update check after immediate first paint
+    const updTimer = window.setTimeout(() => {
+      invoke<ReleaseInfo[]>('fetch_github_releases')
+        .then((rels) => {
+          const latest = rels.find((r) => !r.prerelease && r.installerUrl);
+          if (!latest) return;
+          const curVer = '2.4.3';
+          const tagVer = latest.tag.replace(/^v/i, '');
+          if (tagVer && tagVer !== curVer && tagVer.localeCompare(curVer, undefined, { numeric: true }) > 0) {
+            setUpdateRel(latest);
+          }
+        })
+        .catch(() => {});
+    }, 1200);
+
     const trimTimer = window.setTimeout(() => {
       invoke('trim_working_set').catch(() => {});
     }, 1800);
-    return () => window.clearTimeout(trimTimer);
+    return () => {
+      window.clearTimeout(trimTimer);
+      window.clearTimeout(updTimer);
+    };
   }, [refreshHardwareAndPreflight]);
 
   // Listen to backend runner events & native file drag-drop
@@ -297,8 +323,45 @@ export default function App() {
       return;
     }
     try {
-      await invoke('save_f10_all', { values: f10Values }).catch(() => {});
       const nextSettings: LauncherSettings = { ...settings, f10Overrides: f10Values };
+      // Flush pending debounced writes synchronously before launch
+      await invoke('save_settings', { settings: nextSettings }).catch(() => {});
+      await invoke('save_f10_all', { values: f10Values }).catch(() => {});
+
+      const activeTag = preflight?.runtimeVersion ?? settings.lastKnownGood ?? 'v2.4.3';
+      try {
+        await invoke<string>('verify_or_cache_sha256', {
+          tag: activeTag,
+          exePath: settings.runtimeExe,
+        });
+        setShaStatus('verified');
+      } catch (shaErr) {
+        setShaStatus('mismatch');
+        showToast(`SHA-256 mismatch detected — attempting 1 auto-repair download...`);
+        try {
+          const rels = await invoke<ReleaseInfo[]>('fetch_github_releases');
+          const match = rels.find((r) => r.exeUrl);
+          if (match?.exeUrl) {
+            await invoke('download_release', {
+              tag: match.tag,
+              url: match.exeUrl,
+              kind: 'exe',
+              currentRuntime: settings.runtimeExe,
+            });
+            await invoke<string>('verify_or_cache_sha256', {
+              tag: match.tag,
+              exePath: settings.runtimeExe,
+            });
+            setShaStatus('verified');
+          } else {
+            throw shaErr;
+          }
+        } catch {
+          showToast('Launch blocked: SHA-256 check failed after 1 retry. Check Windows Defender exclusions.');
+          return;
+        }
+      }
+
       await invoke<string>('launch_game', { settings: nextSettings, preloadOnly });
       setIsRunning(true);
       if (!preloadOnly) {
@@ -339,7 +402,7 @@ export default function App() {
       else env.push(`${s.key} = ${v}`);
     }
     return [
-      '; Synced by DarlingLucia Launcher v2.4.0',
+      '; Synced by DarlingLucia Launcher v2.4.3',
       '[picture]',
       ...(pic.length ? pic : ['; (defaults)']),
       '',
@@ -384,17 +447,63 @@ export default function App() {
       />
 
       <div className="flex-1 min-w-0 h-screen flex flex-col relative overflow-hidden z-10">
-        <header className="h-11 px-6 flex items-center justify-between shrink-0 z-20">
-          <div>
+        <header className="h-12 px-6 flex items-center justify-between gap-3 shrink-0 z-20 border-b border-white/[0.06] bg-[#100B18]/45 backdrop-blur-md">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              onClick={() => doLaunch(false)}
+              className={`h-8 px-4 rounded-lg text-xs flex items-center gap-1.5 shrink-0 ${
+                isRunning ? 'btn-stop' : 'btn-play'
+              }`}
+            >
+              {isRunning ? (
+                <>
+                  <Square className="w-3 h-3 fill-current" />
+                  <span>Stop</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3 h-3 fill-current" />
+                  <span>Play</span>
+                </>
+              )}
+            </button>
+            <span className="text-[11px] font-mono-num text-zinc-300 truncate">
+              {preflight?.runtimeVersion ?? settings.lastKnownGood ?? 'v2.4.3'}
+            </span>
+            {shaStatus === 'verified' && (
+              <span className="hidden md:inline-flex items-center gap-1 text-[10.5px] text-[#2DD4BF]">
+                <ShieldCheck className="w-3 h-3" /> Verified
+              </span>
+            )}
+            {updateRel && (
+              <button
+                disabled={updatingSelf}
+                onClick={() => {
+                  if (!updateRel.installerUrl) return;
+                  setUpdatingSelf(true);
+                  showToast(`Downloading launcher update ${updateRel.tag}...`);
+                  invoke('self_update_launcher', {
+                    tag: updateRel.tag,
+                    url: updateRel.installerUrl,
+                  }).catch((e) => {
+                    showToast(String(e));
+                    setUpdatingSelf(false);
+                  });
+                }}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#2DD4BF]/15 hover:bg-[#2DD4BF]/25 border border-[#2DD4BF]/35 text-[11px] text-[#2DD4BF] font-medium transition"
+              >
+                <Download className="w-3 h-3" />
+                <span>{updatingSelf ? 'Updating...' : `Update ${updateRel.tag}`}</span>
+              </button>
+            )}
             {hardware?.vendor === 'NVIDIA' && hardware.nvHeapUnset && !nvBannerDismissed && (
-              <div className="flex items-center gap-2.5 px-3 py-1 rounded-full bg-[#100B18]/75 border border-amber-500/35 backdrop-blur-md text-[11.5px]">
-                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-                <span className="text-amber-200/95">NVIDIA Shader Heap at 512 MiB default</span>
+              <div className="hidden xl:flex items-center gap-2 px-2.5 py-1 rounded-md bg-amber-500/10 border border-amber-500/30 text-[11px]">
+                <span className="text-amber-200">NVIDIA Heap 512 MiB</span>
                 <button
                   onClick={() => setUacOpen(true)}
-                  className="px-2 py-0.5 rounded-full bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 font-medium transition"
+                  className="text-amber-300 underline font-medium"
                 >
-                  Fix Heap (Admin)
+                  Fix
                 </button>
                 <button onClick={() => setNvBannerDismissed(true)} className="text-zinc-400 hover:text-white">
                   <X className="w-3 h-3" />
@@ -403,19 +512,19 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#100B18]/65 border border-white/[0.08] backdrop-blur-md text-[11px] text-zinc-300">
-              <CheckCircle2 className="w-3.5 h-3.5 text-[#2DD4BF]" />
-              <span>{saveStatus === 'saving' ? 'Saving...' : 'Auto-saved'}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] border border-white/[0.08] text-[11px] text-zinc-300">
+              <CheckCircle2 className="w-3 h-3 text-[#2DD4BF]" />
+              <span>{saveStatus === 'saving' ? 'Saving...' : 'Saved'}</span>
             </div>
             <button
               onClick={() => {
                 setTab('SETTINGS');
                 setSettingsSub('APPEARANCE');
               }}
-              className="h-7 px-2.5 rounded-full bg-[#100B18]/65 hover:bg-white/[0.12] border border-white/[0.08] backdrop-blur-md text-[11px] text-zinc-300 hover:text-white flex items-center gap-1.5 transition"
+              className="h-7 px-2.5 rounded-md bg-white/[0.04] hover:bg-white/[0.10] border border-white/[0.08] text-[11px] text-zinc-300 hover:text-white flex items-center gap-1.5 transition"
             >
-              <Clapperboard className="w-3.5 h-3.5 text-[#FFB35C]" />
+              <Clapperboard className="w-3 h-3 text-zinc-300" />
               <span className="hidden sm:inline">Backdrop</span>
             </button>
           </div>
@@ -426,12 +535,25 @@ export default function App() {
             <PlayView
               settings={settings}
               f10Values={f10Values}
+              hardware={hardware}
+              preflight={preflight}
               activeBuild={preflight?.runtimeVersion ?? settings.lastKnownGood}
+              shadersWarm={shadersWarm}
+              weatherFix={f10Menu.weatherFix}
+              shaStatus={shaStatus}
               isRunning={isRunning}
               elapsedSecs={elapsedSecs}
               saveStatus={saveStatus}
               onPreset={applyPreset}
               onUpdateGraphics={updateGraphics}
+              onEnableWeatherFix={() => {
+                setF10Menu((prev) => ({ ...prev, weatherFix: true }));
+                showToast('Weather Fix enabled');
+              }}
+              onOpenUacModal={() => {
+                setUacLog([]);
+                setUacOpen(true);
+              }}
               onLaunch={doLaunch}
               onOpenTelemetry={() => {
                 setTab('SETTINGS');
@@ -447,11 +569,30 @@ export default function App() {
               schema={f10Schema}
               f10Values={f10Values}
               onChangeF10={(k, v) => {
-                setF10Values((prev) => {
-                  const next = { ...prev };
-                  if (v === 'default') delete next[k];
-                  else next[k] = v;
-                  return next;
+                const nextF10 = { ...f10Values };
+                if (v === 'default') delete nextF10[k];
+                else nextF10[k] = v;
+                setF10Values(nextF10);
+                // Synchronously mirror engine levers into settings.graphics so Play never uses stale values
+                setSettings((prev) => {
+                  if (!prev) return prev;
+                  const g = { ...prev.graphics };
+                  if (k === 'console' && v !== 'default') g.consoleProfile = v;
+                  else if (k === 'stream_budget' && v !== 'default') {
+                    const n = parseInt(v, 10);
+                    if (!Number.isNaN(n) && n > 0) g.streamBudgetMb = n;
+                  } else if (k === 'LARP_SUBRENDER_WORKERS' && v !== 'default') {
+                    g.recordingWorkers = v;
+                  } else if (k === 'LARP_DSP_CONVOLVE' && v !== 'default') {
+                    g.reverb = v;
+                  } else if (k === 'nvapi_cvv') {
+                    g.nvapiCvv = v === '1' || v === 'true' || v === 'on';
+                  } else if (k === 'lod_scale' && v !== 'default') {
+                    g.lodScale = v;
+                  } else if (k === 'texture_detail' && v !== 'default') {
+                    g.textureDetail = v;
+                  }
+                  return { ...prev, graphics: g, f10Overrides: nextF10 };
                 });
               }}
               onApplyRecommended={() => applyPreset('Low Spec')}

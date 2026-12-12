@@ -71,8 +71,8 @@
 /* Single compositor blur ONLY on top-level floating chrome (Sidebar, Dock, Clock Card, Modals) */
 .acrylic {
   background: var(--glass-surface);
-  backdrop-filter: blur(14px) saturate(125%);
-  -webkit-backdrop-filter: blur(14px) saturate(125%);
+  backdrop-filter: blur(12px) saturate(112%);
+  -webkit-backdrop-filter: blur(12px) saturate(112%);
   border: 1px solid var(--glass-border);
 }
 
@@ -129,20 +129,22 @@
 }
 
 .btn-play {
-  background: linear-gradient(135deg, #FF5E62 0%, #FFB35C 100%);
-  color: #140B18;
-  font-weight: 700;
-  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), filter 150ms ease;
+  background: var(--coral);
+  color: #FFFFFF;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  transition: filter 140ms ease, transform 140ms ease;
 }
-.btn-play:hover { transform: translateY(-1px); filter: brightness(1.06); }
-.btn-play:active { transform: translateY(0px) scale(0.985); }
+.btn-play:hover { filter: brightness(1.08); }
+.btn-play:active { transform: scale(0.985); }
 .btn-play:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
 
 .btn-stop {
-  background: linear-gradient(135deg, #E11D48 0%, #BE123C 100%);
+  background: #BE123C;
   color: #FFFFFF;
   font-weight: 600;
-  transition: filter 150ms ease;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  transition: filter 140ms ease;
 }
 .btn-stop:hover { filter: brightness(1.08); }
 

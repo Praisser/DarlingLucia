@@ -231,3 +231,13 @@ export interface LogEntry {
   lvl: string;
   msg: string;
 }
+
+export interface DownloadProgressPayload {
+  tag: string;
+  downloadedBytes: number;
+  totalBytes: number;
+  downloadedMb: number;
+  totalMb: number;
+  speedMbps: number;
+  percent: number;
+}

@@ -280,7 +280,13 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     let _ = fs::create_dir_all(&data_dir);
     let _ = fs::create_dir_all(&mods_dir);
 
-    if g.console_profile != "series-x" {
+    let ov = &settings.f10_overrides;
+    let console_profile = ov
+        .get("console")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| g.console_profile.clone());
+    if console_profile != "series-x" && console_profile != "series x" {
         cmd.arg("--series-s");
     }
     if preload_only {
@@ -310,8 +316,12 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if !g.control_mode.is_empty() {
         cmd.env("LARP_PROMPTS", &g.control_mode);
     }
-    if g.stream_budget_mb > 0 {
-        cmd.env("LARP_STREAM_BUDGET_MB", g.stream_budget_mb.to_string());
+    let stream_budget_mb = ov
+        .get("stream_budget")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(g.stream_budget_mb);
+    if stream_budget_mb > 0 {
+        cmd.env("LARP_STREAM_BUDGET_MB", stream_budget_mb.to_string());
     }
     if g.lod_scale != "default" && !g.lod_scale.is_empty() {
         cmd.env("LARP_LOD_SCALE", &g.lod_scale);
@@ -319,13 +329,27 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if g.texture_detail != "default" && !g.texture_detail.is_empty() {
         cmd.env("LARP_TEXTURE_DETAIL", &g.texture_detail);
     }
-    if g.recording_workers != "default" && !g.recording_workers.is_empty() {
-        cmd.env("LARP_SUBRENDER_WORKERS", &g.recording_workers);
+    let recording_workers = ov
+        .get("LARP_SUBRENDER_WORKERS")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| g.recording_workers.clone());
+    if recording_workers != "default" && !recording_workers.is_empty() {
+        cmd.env("LARP_SUBRENDER_WORKERS", &recording_workers);
     }
-    if g.reverb == "dry" {
+    let reverb = ov
+        .get("LARP_DSP_CONVOLVE")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| g.reverb.clone());
+    if reverb == "dry" {
         cmd.env("LARP_DSP_CONVOLVE", "dry");
     }
-    if g.nvapi_cvv {
+    let nvapi_cvv = ov
+        .get("nvapi_cvv")
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(g.nvapi_cvv);
+    if nvapi_cvv {
         cmd.env("LARP_CVV", "1");
     }
     cmd.env("LARP_HW_RT", if g.ray_tracing { "1" } else { "0" });

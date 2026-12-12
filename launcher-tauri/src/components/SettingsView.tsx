@@ -2,9 +2,11 @@ import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { Film, Image, Pause, Play, Shield } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
 import type {
   AppPaths,
   DisplayStatus,
+  DownloadProgressPayload,
   F10MenuConfig,
   HostHardware,
   InstalledBuild,
@@ -63,9 +65,21 @@ export const SettingsView: React.FC<{
   const [builds, setBuilds] = useState<InstalledBuild[]>([]);
   const [releases, setReleases] = useState<ReleaseInfo[]>([]);
   const [downloadingTag, setDownloadingTag] = useState<string | null>(null);
+  const [dlProgress, setDlProgress] = useState<DownloadProgressPayload | null>(null);
+  const [confirmUninstall, setConfirmUninstall] = useState<{ id: string; name: string } | null>(null);
+  const [confirmDeleteBuild, setConfirmDeleteBuild] = useState<InstalledBuild | null>(null);
   const [pwStatus, setPwStatus] = useState<DisplayStatus | null>(null);
   const [logFilter, setLogFilter] = useState<'ALL' | 'INFO' | 'WARN' | 'ERROR'>('ALL');
   const [toolBusy, setToolBusy] = useState<string | null>(null);
+
+  useEffect(() => {
+    const unsub = listen<DownloadProgressPayload>('download-progress', (ev) => {
+      setDlProgress(ev.payload);
+    });
+    return () => {
+      unsub.then((fn) => fn()).catch(() => {});
+    };
+  }, []);
 
   const loadStorage = () => {
     invoke<StorageStats>('get_storage_stats').then(setStorage).catch(() => {});
@@ -147,7 +161,7 @@ export const SettingsView: React.FC<{
     ['DEVICE', 'Device & Shaders'],
     ['STORAGE', 'Storage & Cache'],
     ['PATHS', 'Paths & Builds'],
-    ['LOGS', 'Logs & PortWatch'],
+    ['LOGS', 'Telemetry, PortWatch & Bottleneck'],
   ];
 
   const bucketColors: Record<string, string> = {
@@ -483,7 +497,13 @@ export const SettingsView: React.FC<{
                     </div>
                     <button
                       disabled={toolBusy !== null}
-                      onClick={() => runTool(sdk.tool, sdk.ok ? sdk.id : undefined)}
+                      onClick={() => {
+                        if (sdk.ok) {
+                          setConfirmUninstall({ id: sdk.id, name: sdk.name });
+                        } else {
+                          runTool(sdk.tool);
+                        }
+                      }}
                       className={`px-3 py-1 rounded-lg text-xs font-medium transition ${
                         sdk.ok
                           ? 'bg-white/[0.07] hover:bg-rose-500/25 text-zinc-300 hover:text-rose-200'
@@ -672,7 +692,7 @@ export const SettingsView: React.FC<{
                 {builds.map((b) => {
                   const active = settings.runtimeExe.toLowerCase() === b.exePath.toLowerCase();
                   return (
-                    <div key={b.tag} className="py-2.5 flex items-center justify-between">
+                    <div key={b.tag} className="py-2.5 flex items-center justify-between gap-2">
                       <div>
                         <span className="font-mono-num font-semibold text-white">{b.tag}</span>
                         {active && (
@@ -682,16 +702,53 @@ export const SettingsView: React.FC<{
                         )}
                       </div>
                       {!active && (
-                        <button
-                          onClick={() => onUpdateSettings({ runtimeExe: b.exePath })}
-                          className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white"
-                        >
-                          Switch
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={() => {
+                              onUpdateSettings({ runtimeExe: b.exePath });
+                              onToast(`Switched active runtime to ${b.tag}`);
+                            }}
+                            className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white"
+                          >
+                            Switch
+                          </button>
+                          <button
+                            onClick={() => setConfirmDeleteBuild(b)}
+                            className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-rose-500/25 text-zinc-400 hover:text-rose-200"
+                          >
+                            Delete
+                          </button>
+                        </div>
                       )}
                     </div>
                   );
                 })}
+                {downloadingTag && dlProgress && (
+                  <div className="py-3 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-white font-mono-num">
+                        Downloading {dlProgress.tag} — {dlProgress.percent}%
+                      </span>
+                      <span className="text-zinc-400 font-mono-num">
+                        {dlProgress.downloadedMb.toFixed(1)} / {dlProgress.totalMb > 0 ? dlProgress.totalMb.toFixed(1) : '?'} MB · {dlProgress.speedMbps.toFixed(1)} MB/s
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1 h-2 rounded-full bg-[#0B0712] overflow-hidden border border-white/[0.08]">
+                        <div
+                          className="h-full bg-[var(--coral)] transition-all duration-150"
+                          style={{ width: `${dlProgress.percent}%` }}
+                        />
+                      </div>
+                      <button
+                        onClick={() => invoke('cancel_download').catch(() => {})}
+                        className="px-2 py-0.5 rounded bg-white/[0.08] hover:bg-rose-500/25 text-[11px] text-zinc-200"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {releases.map((rel) => (
                   <div key={rel.tag} className="py-2.5 flex items-center justify-between">
                     <div>
@@ -703,6 +760,7 @@ export const SettingsView: React.FC<{
                         disabled={downloadingTag !== null}
                         onClick={() => {
                           setDownloadingTag(rel.tag);
+                          setDlProgress(null);
                           invoke('download_release', {
                             tag: rel.tag,
                             url: rel.exeUrl,
@@ -714,7 +772,10 @@ export const SettingsView: React.FC<{
                               invoke<InstalledBuild[]>('list_installed_builds').then(setBuilds);
                             })
                             .catch((e) => onToast(String(e)))
-                            .finally(() => setDownloadingTag(null));
+                            .finally(() => {
+                              setDownloadingTag(null);
+                              setDlProgress(null);
+                            });
                         }}
                         className="px-3 py-1 rounded-lg btn-play text-xs"
                       >
@@ -860,6 +921,76 @@ export const SettingsView: React.FC<{
           </div>
         )}
       </div>
+
+      {confirmUninstall && (
+        <div className="fixed inset-0 z-[160] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="acrylic rounded-xl w-full max-w-sm p-5 space-y-4">
+            <div>
+              <div className="text-sm font-semibold text-white">Uninstall {confirmUninstall.name}?</div>
+              <div className="text-xs text-zinc-400 mt-1">
+                Removes its DLLs from the active runtime bin folder. You can reinstall it anytime.
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setConfirmUninstall(null)}
+                className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs text-zinc-200"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => {
+                  const target = confirmUninstall;
+                  setConfirmUninstall(null);
+                  runTool(`uninstall-${target.id}`, target.id);
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-medium text-white"
+              >
+                Uninstall
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDeleteBuild && (
+        <div className="fixed inset-0 z-[160] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="acrylic rounded-xl w-full max-w-sm p-5 space-y-4">
+            <div>
+              <div className="text-sm font-semibold text-white">Delete cached build {confirmDeleteBuild.tag}?</div>
+              <div className="text-xs text-zinc-400 mt-1">
+                This permanently removes builds/{confirmDeleteBuild.tag} from disk.
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setConfirmDeleteBuild(null)}
+                className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs text-zinc-200"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => {
+                  const b = confirmDeleteBuild;
+                  setConfirmDeleteBuild(null);
+                  invoke<string>('delete_cached_build', {
+                    tag: b.tag,
+                    activeExe: settings.runtimeExe,
+                  })
+                    .then((msg) => {
+                      onToast(msg);
+                      invoke<InstalledBuild[]>('list_installed_builds').then(setBuilds);
+                    })
+                    .catch((e) => onToast(String(e)));
+                }}
+                className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-medium text-white"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
