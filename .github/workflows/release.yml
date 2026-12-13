@@ -246,9 +246,9 @@ jobs:
 
           #### Quick start (Installer)
           1. Download and run **`DarlingLucia-__TAG__-Setup.exe`** (per-user Windows installer — **no Administrator prompt required**, installs to `%LOCALAPPDATA%\DarlingLucia Launcher` with Desktop & Start Menu shortcuts and clean uninstallation).
-          2. Open **DarlingLucia Launcher**, select your local title folder in **Preflight & Tools**, click **Setup D3D12** (plus **Setup DLSS** on NVIDIA or **Setup FSR** on AMD / Intel).
+          2. Open **DarlingLucia Launcher**. On the **Play** page, the readiness checks show what's missing: pick your local title folder and click **Install** for the **D3D12 Agility SDK** (plus **DLSS** on NVIDIA or **FSR** on AMD / Intel). The **Auto** profile sets the rest from your VRAM and RAM.
           3. **NVIDIA users:** Approve the one-time **NVIDIA Shader Heap** prompt (raises the 512 MiB driver default to 1024/2048 MiB to prevent `0x887A0005` Device Removed crashes).
-          4. Click **Play DarlingLucia** (1st run compiles shaders cold — measure FPS on your 2nd+ run).
+          4. Click **Play** (1st run compiles shaders cold — measure FPS on your 2nd+ run).
 
           Licensed under **GPL-3.0-or-later**. Contains no game executables or assets. See `SHA256SUMS.txt` for checksum verification.
           '@.Replace('__TAG__', $tag)

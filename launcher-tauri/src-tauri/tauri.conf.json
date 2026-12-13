@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DarlingLucia Launcher",
-  "version": "2.4.3",
+  "version": "2.4.5",
   "identifier": "io.praisser.darlinglucia.launcher",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -15,15 +15,19 @@
         "title": "DarlingLucia Launcher",
         "width": 1240,
         "height": 820,
-        "minWidth": 1024,
-        "minHeight": 700,
+        "minWidth": 820,
+        "minHeight": 580,
         "center": true,
         "resizable": true,
-        "backgroundColor": "#09090d"
+        "backgroundColor": "#100B18"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      },
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: https://asset.localhost; media-src 'self' data: blob: asset: https://asset.localhost; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {

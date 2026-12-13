@@ -13,8 +13,9 @@ This guide helps AI coding agents and contributors build, verify, and benchmark 
 | `crates/larp-hle/` | Xbox/GDK HLE layer: graphics settings & world LOD hold (`settings.rs`), Aile native D3D12 mod menu (`modmenu.rs`), audio DSP & loudness-matched dry reverb (`modules/dsp.rs`), DirectStorage, input |
 | `crates/larp-game/` | Build-keyed addresses, hooks metadata, and settings block definitions (`settings.rs`) |
 | `crates/larp-shader/` & `crates/larp-pipeline/` | Shader lowering, DXIL emission, and pipeline cache |
-| `launcher-wpf/` | Pitch-black Windows WPF desktop launcher (`Launcher.cs`, `Launcher.xaml`, `Backdrop.cs`, `Build.ps1`, OFL `Fonts/`) |
-| `apps/darlinglucia-launcher/` | Rust `eframe`/`egui` launcher |
+| `launcher-tauri/` | Shipped Windows launcher and installer (React, TypeScript and Tauri) |
+| `launcher-wpf/` | Legacy pitch-black Windows WPF desktop launcher (`Launcher.cs`, `Launcher.xaml`, `Backdrop.cs`, `Build.ps1`, OFL `Fonts/`) |
+| `apps/darlinglucia-launcher/` | Legacy Rust `eframe`/`egui` launcher |
 | `xtask/` | Repository clean-room asset & string policy checker (`cargo xtask policy`) |
 | `docs/` | Setup, environment variables, controls, and troubleshooting guides |
 
@@ -32,12 +33,20 @@ This guide helps AI coding agents and contributors build, verify, and benchmark 
 $env:DXC = (Get-Command dxc.exe).Source
 cargo build --release --locked -p larp
 
-# 2. WPF Desktop Launcher (outputs outside repo so git stays clean)
-.\launcher-wpf\Build.ps1 -OutputName "..\DarlingLucia-play\DarlingLucia Launcher.exe"
+# 2. Shipped Tauri launcher (not in the Cargo workspace; needs resources/bin and icons copied in, both git-ignored)
+cd launcher-tauri
+npm ci
+npx tauri build --no-bundle   # -> src-tauri\target\release\darlinglucia-launcher.exe
 
-# 3. Optional Rust egui launcher
+# 3. Legacy launchers (only when you edit them)
+.\launcher-wpf\Build.ps1 -OutputName "..\DarlingLucia-play\DarlingLucia Launcher.exe"
 cargo build --release --locked -p darlinglucia-launcher
 ```
+
+> **Temp folder tip:** if tests fail creating temp files on a nearly full system drive, point `$env:TMP` and `$env:TEMP` at a folder on a drive with free space.
+
+### Version Bump (one release = these five stamps, nothing else)
+`apps/larp/src/version.rs` (`DL_VERSION`), `launcher-tauri/package.json`, `launcher-tauri/src-tauri/tauri.conf.json`, `launcher-tauri/src-tauri/Cargo.toml` and the `darlinglucia-launcher` entry in `launcher-tauri/src-tauri/Cargo.lock`. CI checks that they agree. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds the installer and publishes the release with notes generated from merged PRs.
 
 > **Disk space tip:** Debug incremental caches under `target\debug\incremental` can grow past 15 GB. Clear `target\debug\incremental` if the linker fails on low-space drives.
 
@@ -60,6 +69,12 @@ cargo test --locked -p larp-hle --lib dsp::tests
 cargo test --locked -p larp-hle --lib settings::tests
 cargo test --locked -p larp-hle --lib modmenu::tests
 cargo test --locked -p larp-gpu --lib
+```
+
+If you edited `launcher-tauri/`, also run (matches the `launcher-tauri` CI job):
+```powershell
+cd launcher-tauri; npx tsc --noEmit; npx vite build
+cd src-tauri; cargo clippy --locked --all-targets -- -D warnings; cargo test --locked
 ```
 
 If you edited `launcher-wpf/`, also run the headless WPF self-test (must exit `0`):
@@ -121,9 +136,23 @@ Matched playtests and fine-grained CPU/GPU profiling on an 8-core / 16 GB RAM / 
 4. **2× Frame Generation (`FSR 3.1.6` / `MVFG`) at 20–25 base FPS:** Produces sky halos and skipped animations.
 5. **Direct memory writes for simulation-owned mod-menu states:** World clock (`CClock`) works live; player health, weapons, and direct entity/physics teleport writes are overwritten by simulation/script threads — keep unverified rows cleanly gated until a proper script-thread invoker exists.
 
+### RT-off Lighting (hardware ray tracing off)
+With RT off the title's rays all report open sky, so the runtime patches several programs. Defaults below were confirmed in playtests; change them only with a before/after playtest at the same spot.
+- **Window/door frost:** the sky gathers' ray distances (`RT_OFF_SKY_GATHER` in `pipeline.rs`, at every render height) are marked unlit while the picture counts as indoors: a held switch on from 0.9 interior share, off below 0.6 (`ambient::indoor_weight`). A plain skip or a smooth blend failed (stale rays, black porch, doorway flicker). `LARP_RT_OFF_SKY_GATHER`.
+- **Blue indoor haze:** the fog composite is skipped (`LARP_RT_OFF_FOG=1` keeps it).
+- **Frosted glass objects:** `LARP_RT_OFF_GLOSS` defaults to `smooth`. `rough` and `1` dim the outdoors seen through windows and flicker near them; `rough` alone does not fix glass.
+- **Red specks on foliage at night:** `LARP_AMBIENT_RED_SCRUB` drops probe light that is almost only red, in reflections and transparent-surface light always, in solid-surface bounce only outdoors (scrub word bit 2). Applying it to indoor bounce brought back frosted doors and beds by removing warm lamplight.
+- **Known open:** a slight bed flicker indoors, present with either gloss pass.
+
+### Launcher Auto Profile
+`launcher-tauri/src/lib/autoProfile.ts` picks settings from VRAM tiers (8/12/16/24/32 GB) and RAM tiers (16/24/32/64 GB); the baseline is an RTX 3070 Laptop 8 GB with 16 GB RAM (1080p DLSS Quality, Series S, stream 2048, RT on, 6 workers). Ray tracing is on in every tier and preset. `src/lib/streamBudget.ts` mirrors the runtime's automatic stream-budget formula; keep the two in step if the runtime formula changes. A setting saved as `default` is removed from `settings.ini` so the title's own value applies.
+
 ---
 
 ## 6. Clean-Room & Git Guardrails
+
+- Keep Rust files below the 786,432-byte policy limit. Preserve headroom in `crates/larp-gpu/src/host.rs` by putting new code in modules under `crates/larp-gpu/src/host/`. Do not grow `host.rs`.
+- Changes under `crates/larp-shader/` or `shaders/replace/` invalidate every player’s shader cache (`Cache: FULL`). Leave both trees unchanged unless that reset is explicitly planned.
 
 - **Clean-room policy:** Never commit proprietary files, retail title/executable/location names, or user machine paths. Keep upstream author/project credits strictly in `README.md` (not scattered in code comments).
 - **Never commit build artifacts:** Keep `target/`, `bin/`, `cache/`, `data/`, `Logs/`, and compiled `.exe` files out of git.

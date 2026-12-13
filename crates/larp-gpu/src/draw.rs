@@ -4587,9 +4587,70 @@ impl State {
         {
             self.host_compute_lost();
         }
-        if self.sky_gather_zero(list, p) {
+        if self.sky_gather_zero(list, p) || self.gloss(list, p).is_some() {
             self.host_compute_lost();
         }
+    }
+
+    fn gloss(&mut self, list: &HostList, p: &HostPipeline) -> Option<()> {
+        use crate::ambient::gloss;
+        let stage = p.stages.first()?;
+        let layout = stage.shader.gloss?;
+        if !gloss::enabled(layout.depth == 688) || self.heaps[0] == 0 {
+            return None;
+        }
+        static SEEN: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+        SEEN[usize::from(layout.depth == 688)].call_once(|| {
+            tracing::info!(program = %stage.shader.hash, depth = layout.depth, "RT off gloss program seen");
+        });
+        let title = crate::descriptor::heap(self.heaps[0] as This);
+        let heap = title.host()?;
+        let key = std::ptr::from_ref(title) as usize;
+        let staged = crate::descriptor::stage::region_in(&heap.heap);
+        let t = stage.translated();
+        // Offsets are candidates only. Require a translated table use and a
+        // matching typed plane on the current resource before binding it.
+        let mut resolve = |slot: u8, offset: u32| {
+            let kind = if slot == 1 { ResourceType::Uav } else { ResourceType::Srv };
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let &Root::Table(table) = self.roots_ref(true).get(usize::from(slot))? else { return None };
+            let raw = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&raw).unwrap_or(raw);
+            let id = match &view {
+                View::Unordered(id, _, d) if slot == 1 && d.as_ref().is_none_or(|v| {
+                    v[1] == 4 && crate::resource::pc_format(v[0]) == 42 && v[2] == 0
+                }) => *id,
+                View::Shader(id, _) if offset == 464 && is_resolve_stencil_view(Some(&view)) => *id,
+                View::Shader(id, Some(v)) if slot == 0 && offset != 464 && v[1] == 4
+                    && matches!(crate::resource::pc_format(v[0]), 21 | 41) && v[3] == 0 => *id,
+                _ => return None,
+            };
+            let resource = crate::resource::host_resource(id as This)?;
+            // SAFETY: resource held for the query.
+            let d = unsafe { resource.GetDesc() };
+            if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1
+                || d.DepthOrArraySize != 1 || (slot == 1 && d.Format.0 != 42)
+            {
+                return None;
+            }
+            let h = self.ambient_table_handle(list, key, heap, staged, slot, offset, table, &view)?;
+            Some(([d.Width as u32, d.Height], h, offset))
+        };
+        let (size, depth, _) = resolve(0, layout.depth)?;
+        let stencil = if layout.depth == 688 {
+            Some(resolve(0, 464).filter(|v| v.0 == size)?.1)
+        } else {
+            None
+        };
+        let (_, target, offset) = layout.targets.into_iter().find_map(|at| resolve(1, at).filter(|v| v.0 == size))?;
+        static LOG: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+        LOG[usize::from(stencil.is_some())].call_once(|| {
+            tracing::info!(program = %stage.shader.hash, ?size, depth = layout.depth, stencil = ?stencil.map(|_| 464),
+                uav = offset, "RT off gloss resolved views");
+        });
+        gloss::record(list, size, depth, stencil, target).then_some(())
     }
 
     /// RT off, the picture partly or wholly indoors: after
@@ -4703,7 +4764,9 @@ impl State {
         };
         // SAFETY: a live resource.
         let d = unsafe { host_res.GetDesc() };
-        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Width != 2304 || d.Height != 576 {
+        // 2304 rays wide at every render size; the height follows the render
+        // height (576 at 1280x720, 432 at 960x544 with DLSS Performance).
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !sky_gather_size_ok(d.Width, d.Height) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::info!(width = d.Width, height = d.Height, "RT off: a sky gather's distances are not where they were looked for; left as they are");
@@ -8114,7 +8177,7 @@ impl State {
         {
             self.host_compute_lost();
         }
-        if kind == DISPATCH && self.sky_gather_zero(list, p) {
+        if kind == DISPATCH && (self.sky_gather_zero(list, p) || self.gloss(list, p).is_some()) {
             self.host_compute_lost();
         }
         true
@@ -9079,6 +9142,12 @@ fn ambient_indirect_eligible(
         }
 }
 
+/// The sky gathers' ray-distance image: 2304 wide, its height following the
+/// render height (576 at 720p, 432 at 960x544).
+fn sky_gather_size_ok(width: u64, height: u32) -> bool {
+    width == 2304 && (256..=1152).contains(&height) && height % 16 == 0
+}
+
 fn sky_miss_should_skip(
     skip_enabled: bool,
     rt_active: bool,
@@ -9199,6 +9268,8 @@ mod ambient_draw_tests {
         assert!(!sky_miss_should_skip(true, false, true, Some(Role::Miss), MISS_OPAQUE));
         assert!(!sky_miss_should_skip(false, false, false, Some(Role::Miss), MISS_OPAQUE));
         assert!(!sky_miss_should_skip(true, false, false, Some(Role::Resolve), MISS_OPAQUE));
+        assert!(sky_gather_size_ok(2304, 576) && sky_gather_size_ok(2304, 432));
+        assert!(!sky_gather_size_ok(1920, 576) && !sky_gather_size_ok(2304, 2160) && !sky_gather_size_ok(2304, 433));
     }
 
     #[test]

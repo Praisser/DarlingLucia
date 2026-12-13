@@ -67,6 +67,7 @@ pub(crate) struct Shader {
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
     /// The indirect-light role of a compute program ([`crate::ambient`]), never cached on disk.
+    pub(crate) gloss: Option<crate::ambient::gloss::Layout>,
     pub(crate) ambient: Option<crate::ambient::Role>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
     pub(crate) cull: bool,
@@ -204,6 +205,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: ContainerSlot::new(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                gloss: crate::ambient::gloss::layout(&full.to_hex()[..16], bytes),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 cull: crate::cullfirst::of_container(stage, bytes),
             })
@@ -620,6 +622,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: ContainerSlot::empty(),
         translated,
         quad: OnceLock::new(),
+        gloss: None,
         ambient: None,
         cull: first.cull,
     }))

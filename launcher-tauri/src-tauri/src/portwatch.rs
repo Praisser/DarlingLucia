@@ -107,8 +107,15 @@ fn query_display_4k() -> (u32, u32, bool) {
     (1920, 1080, false)
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn get_portwatch_status() -> DisplayStatus {
+pub async fn get_portwatch_status() -> DisplayStatus {
+    tauri::async_runtime::spawn_blocking(get_portwatch_status_blocking)
+        .await
+        .expect("get_portwatch_status task")
+}
+
+fn get_portwatch_status_blocking() -> DisplayStatus {
     let (cw, ch, supports_4k) = query_display_4k();
     DisplayStatus {
         current_width: cw,
@@ -148,7 +155,7 @@ pub fn set_windows_resolution(width: u32, height: u32) -> Result<DisplayStatus, 
                 res.0
             ));
         }
-        Ok(get_portwatch_status())
+        Ok(get_portwatch_status_blocking())
     }
     #[cfg(not(windows))]
     {
@@ -281,8 +288,15 @@ pub fn stop_presentmon_capture() -> Result<(), String> {
     Ok(())
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn validate_frametime_log(path: String) -> CaptureValidation {
+pub async fn validate_frametime_log(path: String) -> CaptureValidation {
+    tauri::async_runtime::spawn_blocking(move || validate_frametime_log_blocking(path))
+        .await
+        .expect("validate_frametime_log task")
+}
+
+fn validate_frametime_log_blocking(path: String) -> CaptureValidation {
     let p = Path::new(&path);
     let file_name = p
         .file_name()

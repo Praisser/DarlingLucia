@@ -932,101 +932,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 }
 
 #[cfg(test)]
-mod copy_runs_tests {
-    use super::*;
-
-    #[test]
-    fn repeated_copy_spans_keep_the_last_input_index() {
-        let mut batch = Vec::new();
-        for _ in 0..32 {
-            batch.extend([(1, 12, 7), (2, 12, 7), (1, 19, 7)]);
-        }
-        let runs = copy_runs_core(batch.len(), |i| batch[i]);
-        assert_eq!(runs, vec![vec![93, 94, 95]]);
-        assert_eq!(runs, copy_runs_ref(&batch));
-
-        // A shorter write at the same start, a partial overlap, and
-        // an empty span must retain the general planner's semantics.
-        for tail in [(1, 12, 5), (1, 18, 3), (1, 19, 0)] {
-            batch.push(tail);
-            assert_eq!(copy_runs_core(batch.len(), |i| batch[i]), copy_runs_ref(&batch));
-            batch.pop();
-        }
-    }
-
-    fn copy_runs_ref(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
-        if copies.is_empty() {
-            return Vec::new();
-        }
-        if copies.len() == 1 {
-            return vec![vec![0]];
-        }
-        let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
-        let mut kept = vec![false; copies.len()];
-        let mut scratch = Vec::new();
-        for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
-            let later = later.entry(to).or_default();
-            if !later.covers(at, at + len) {
-                kept[i] = true;
-                later.add(at, at + len, &mut scratch);
-            }
-        }
-        let mut runs: Vec<Vec<usize>> = Vec::new();
-        let mut run: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
-        for (i, &(to, at, len)) in copies.iter().enumerate().filter(|(i, _)| kept[*i]) {
-            if runs.is_empty() || run.get(&to).is_some_and(|s| s.meets(at, at + len)) {
-                runs.push(Vec::new());
-                run.clear();
-            }
-            run.entry(to).or_default().add(at, at + len, &mut scratch);
-            if let Some(last) = runs.last_mut() {
-                last.push(i);
-            }
-        }
-        runs
-    }
-
-    #[test]
-    fn copy_runs_matches_reference_fuzz() {
-        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
-        let mut next = || -> u64 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let fixed: Vec<Vec<(usize, u64, u64)>> = vec![
-            vec![],
-            vec![(1, 0, 16)],
-            vec![(1, 0, 20), (1, 0, 10), (1, 10, 10)],
-            vec![(1, 5, 10), (1, 0, 10), (1, 10, 10)],
-            vec![(1, 0, 10), (1, 10, 10), (1, 5, 10)],
-            vec![(1, 5, 0), (1, 0, 5), (1, 5, 10)],
-            vec![(1, 0, 5), (1, 5, 0), (1, 5, 10)],
-            vec![(1, 0, 10), (2, 0, 10), (1, 0, 10), (3, 0, 10)],
-        ];
-        for case in &fixed {
-            let expected = copy_runs_ref(case);
-            let actual = copy_runs_core(case.len(), |i| case[i]);
-            assert_eq!(actual, expected, "fixed case failed: {case:?}");
-        }
-        for _ in 0..2000 {
-            let n = (next() % 40) as usize;
-            let bufs = 1 + (next() % 5) as usize;
-            let max_off = 1 + (next() % 64);
-            let mut case = Vec::with_capacity(n);
-            for _ in 0..n {
-                let to = 1 + (next() as usize % bufs);
-                let at = next() % max_off;
-                let len = if next() % 20 == 0 { 0 } else { 1 + (next() % 16) };
-                case.push((to, at, len));
-            }
-            let expected = copy_runs_ref(&case);
-            let actual = copy_runs_core(case.len(), |i| case[i]);
-            assert_eq!(actual, expected, "fuzz case failed: {case:?}");
-        }
-    }
-}
+mod copy_runs_tests;
 
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
@@ -1233,37 +1139,7 @@ pub(crate) fn host_ram_ok() -> bool {
 }
 
 #[cfg(test)]
-mod host_ram_floor_tests {
-    use super::*;
-
-    #[test]
-    fn the_ram_floor_scales_with_installed_memory_and_can_be_overridden() {
-        assert_eq!(host_ram_floor_from(None, None), 768);
-        assert_eq!(host_ram_floor_from(None, Some(4 << 30)), 768);
-        assert_eq!(host_ram_floor_from(None, Some(8 << 30)), 1_024);
-        assert_eq!(host_ram_floor_from(None, Some(16 << 30)), 2_048);
-        assert_eq!(host_ram_floor_from(None, Some(32 << 30)), 4_096);
-        assert_eq!(host_ram_floor_from(None, Some(64 << 30)), 4_096);
-        assert_eq!(host_ram_floor_from(Some("512"), Some(32 << 30)), 512);
-        assert_eq!(host_ram_floor_from(Some(" 0 "), Some(32 << 30)), 0);
-        assert_eq!(host_ram_floor_from(Some("soon"), Some(16 << 30)), 2_048);
-    }
-
-    #[test]
-    fn the_measured_death_state_is_not_room() {
-        // 147 MiB resident free with a 768 MiB floor: no new host copies.
-        assert!(!host_ram_ok_for(Some(147 << 20), 768));
-        assert!(host_ram_ok_for(Some(768 << 20), 768));
-        assert!(!host_ram_ok_for(Some((768 << 20) - (1 << 20)), 768));
-    }
-
-    #[test]
-    fn unknown_ram_and_a_zero_floor_count_as_room() {
-        assert!(host_ram_ok_for(None, 768));
-        assert!(host_ram_ok_for(Some(0), 0));
-        assert!(host_ram_ok_for(None, 0));
-    }
-}
+mod host_ram_floor_tests;
 
 /// How many references are held on a host object (its COM count): ours
 /// all, since the host's views and commands hold none. A buffer or texture
@@ -6811,75 +6687,7 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
 }
 
 #[cfg(test)]
-mod late_signal_tests {
-    use super::{Late, Line, settle_late_signal};
-    use crate::object::{self, S_OK, This};
-
-    #[test]
-    fn late_signal_retains_fence_until_settled_or_dropped() {
-        let make_fence = |initial: u64| -> This {
-            let mut out: This = std::ptr::null();
-            assert_eq!(
-                crate::fence::create(
-                    std::ptr::null(),
-                    initial,
-                    0,
-                    &crate::fence::FENCE_IIDS[0],
-                    &mut out,
-                ),
-                S_OK
-            );
-            out
-        };
-        let release_com = |obj: This| -> u32 {
-            let rel: extern "system" fn(This) -> u32 =
-                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
-            rel(obj)
-        };
-        let refs = |obj: This| -> u32 {
-            object::add_ref(obj);
-            release_com(obj)
-        };
-
-        let mut line = Line::new();
-        let f1 = make_fence(0);
-        let f2 = make_fence(0);
-        let f3 = make_fence(0);
-
-        // Idle line does not enqueue or retain.
-        assert!(!line.push_signal(f1, 7));
-        assert_eq!(refs(f1), 1);
-
-        // While a flight is settling, late signals retain their fence.
-        line.settling = true;
-        assert!(line.push_signal(f1, 7));
-        assert_eq!(refs(f1), 2);
-        assert!(line.push_signal(f2, 9));
-        assert_eq!(refs(f2), 2);
-
-        // Title releases f1 before settle: the deferred Late::Signal keeps it alive.
-        assert_eq!(release_com(f1), 1);
-        assert_eq!(crate::fence::value(f1), 0);
-
-        // Settle both signals: f1 is written safely then freed on drop; f2 reaches 9 and drops to 1.
-        for item in line.line.drain(..) {
-            match item {
-                Late::Signal(fence, value) => settle_late_signal(fence, value),
-                _ => unreachable!("only Late::Signal items queued"),
-            }
-        }
-        assert_eq!(crate::fence::value(f2), 9);
-        assert_eq!(refs(f2), 1);
-        assert_eq!(release_com(f2), 0);
-
-        // Dropping an unsettled Late::Signal also releases its fence reference.
-        assert!(line.push_signal(f3, 11));
-        assert_eq!(refs(f3), 2);
-        line.line.clear();
-        assert_eq!(refs(f3), 1);
-        assert_eq!(release_com(f3), 0);
-    }
-}
+mod late_signal_tests;
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
 /// whether it is met once the flights in the air have run. A flight's
@@ -15129,119 +14937,7 @@ fn present_back_end_transitions_with_screenshot(
 }
 
 #[cfg(test)]
-mod present_back_transitions_tests {
-    use super::*;
-
-    fn post_frame_back_state(whole: bool, drawn: bool, capture: bool) -> D3D12_RESOURCE_STATES {
-        let mut state = D3D12_RESOURCE_STATE_PRESENT;
-        if whole {
-            state = D3D12_RESOURCE_STATE_COPY_DEST;
-        }
-        if drawn {
-            state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        }
-        if capture && drawn {
-            state = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        }
-        state
-    }
-
-    #[test]
-    fn skips_copy_dest_bounce_when_overlay_is_hidden() {
-        for whole in [false, true] {
-            for drawn in [false, true] {
-                for capture in [false, true] {
-                    let state = post_frame_back_state(whole, drawn, capture);
-
-                    let hidden = present_back_end_transitions(state, false);
-                    assert_eq!(hidden.0, None, "whole={whole} drawn={drawn} capture={capture}");
-                    match (whole, drawn, capture) {
-                        (_, true, true) => {
-                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)));
-                        }
-                        (_, true, false) => {
-                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)));
-                        }
-                        (true, false, _) => {
-                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
-                        }
-                        (false, false, _) => {
-                            assert_eq!(hidden.1, None);
-                        }
-                    }
-
-                    let shown = present_back_end_transitions(state, true);
-                    match (whole, drawn, capture) {
-                        (true, false, _) => assert_eq!(shown.0, None),
-                        _ => assert_eq!(shown.0, Some((state, D3D12_RESOURCE_STATE_COPY_DEST))),
-                    }
-                    assert_eq!(shown.1, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn screenshot_transitions_capture_after_overlay_and_return_to_present() {
-        for whole in [false, true] {
-            for drawn in [false, true] {
-                for capture in [false, true] {
-                    let state = post_frame_back_state(whole, drawn, capture);
-
-                    // Overlay hidden: move directly from post-frame state to COPY_SOURCE (if needed), then PRESENT.
-                    let (to_overlay, to_shot, to_present) =
-                        present_back_end_transitions_with_screenshot(state, false, true);
-                    assert_eq!(to_overlay, None);
-                    if state == D3D12_RESOURCE_STATE_COPY_SOURCE {
-                        assert_eq!(to_shot, None);
-                    } else {
-                        assert_eq!(to_shot, Some((state, D3D12_RESOURCE_STATE_COPY_SOURCE)));
-                    }
-                    assert_eq!(
-                        to_present,
-                        Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT))
-                    );
-
-                    // Overlay shown: move to COPY_DEST, composite overlay, move COPY_DEST -> COPY_SOURCE, then PRESENT.
-                    let (to_overlay, to_shot, to_present) =
-                        present_back_end_transitions_with_screenshot(state, true, true);
-                    if state == D3D12_RESOURCE_STATE_COPY_DEST {
-                        assert_eq!(to_overlay, None);
-                    } else {
-                        assert_eq!(to_overlay, Some((state, D3D12_RESOURCE_STATE_COPY_DEST)));
-                    }
-                    assert_eq!(
-                        to_shot,
-                        Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE))
-                    );
-                    assert_eq!(
-                        to_present,
-                        Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT))
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn present_touch_orders_compute_writes_to_presented_textures() {
-        let mut present = Touch { from: 4, ..Touch::default() };
-        present.textures.insert(0x1000, TexUse { write: false, bracket: true });
-        present.textures.insert(0x2000, TexUse { write: false, bracket: true });
-
-        let mut compute_writes_shown = Touch::default();
-        compute_writes_shown.textures.insert(0x1000, TexUse { write: true, bracket: false });
-        let shared = meet(&present, &compute_writes_shown);
-        assert!(shared.order);
-        assert!(shared.textures);
-
-        let mut compute_writes_other = Touch::default();
-        compute_writes_other.textures.insert(0x3000, TexUse { write: true, bracket: false });
-        let disjoint = meet(&present, &compute_writes_other);
-        assert!(!disjoint.order);
-        assert!(!disjoint.textures);
-    }
-}
+mod present_back_transitions_tests;
 
 /// Runs the incremental staged-descriptor sweep outside `Host::submitted`
 /// behind a non-blocking re-entry guard so concurrent submitters never stall
@@ -15270,29 +14966,7 @@ impl Drop for SweepGuard<'_> {
 }
 
 #[cfg(test)]
-mod sweep_guard_tests {
-    use super::*;
-
-    #[test]
-    fn sweep_guard_rejects_concurrent_reentry_and_unwinds_cleanly() {
-        let flag = AtomicBool::new(false);
-        {
-            let first = try_enter_sweep(&flag);
-            assert!(first.is_some());
-            assert!(flag.load(Ordering::Acquire));
-            assert!(try_enter_sweep(&flag).is_none());
-        }
-        assert!(!flag.load(Ordering::Acquire));
-
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = try_enter_sweep(&flag).expect("flag should be free");
-            panic!("simulated panic in sweep");
-        }));
-        assert!(panicked.is_err());
-        assert!(!flag.load(Ordering::Acquire));
-        assert!(try_enter_sweep(&flag).is_some());
-    }
-}
+mod sweep_guard_tests;
 
 pub(crate) mod sendprep;
 
@@ -16888,188 +16562,10 @@ fn pump() {
 mod ram_leak_and_telemetry_tests;
 
 #[cfg(test)]
-mod presenter_window_proc_tests {
-    use std::ffi::c_void;
-    use std::sync::Mutex;
-    use std::sync::atomic::Ordering;
-
-    use super::{
-        HWND, LPARAM, LRESULT, SC_KEYMENU, SC_RESTORE, SHOWN_IN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-        WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WPARAM, WindowMessageHandler,
-        dispatch_presenter_message, handle_presenter_window_proc, on_presenter_message,
-        window_proc,
-    };
-
-    static PRESENTER_TEST_LOCK: Mutex<()> = Mutex::new(());
-    static RECORDED: Mutex<Vec<(usize, u32, usize, isize)>> = Mutex::new(Vec::new());
-
-    fn test_handler(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-        RECORDED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((hwnd as usize, message, wparam, lparam));
-        message == WM_LBUTTONDOWN
-    }
-
-    struct RestoreGuard {
-        prev_handler: Option<WindowMessageHandler>,
-        prev_shown_in: usize,
-    }
-
-    impl Drop for RestoreGuard {
-        fn drop(&mut self) {
-            let _ = on_presenter_message(self.prev_handler);
-            SHOWN_IN.store(self.prev_shown_in, Ordering::Release);
-            RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
-    }
-
-    #[test]
-    fn presenter_window_proc_routes_messages_to_registered_handler() {
-        let _lock = PRESENTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_shown_in = SHOWN_IN.load(Ordering::Acquire);
-        let prev_handler = on_presenter_message(None);
-        let _restore = RestoreGuard {
-            prev_handler,
-            prev_shown_in,
-        };
-        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-
-        let fake_hwnd = 0x5050usize as *mut c_void;
-
-        // With no handler installed, messages pass through unconsumed.
-        assert!(!dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
-        assert!(!handle_presenter_window_proc(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
-
-        // Install handler and verify previous was None.
-        assert!(on_presenter_message(Some(test_handler)).is_none());
-
-        // Consumed message returns true / LRESULT(0) without touching DefWindowProcW.
-        assert!(dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 0x11, 0x22));
-        assert_eq!(
-            window_proc(HWND(fake_hwnd), WM_LBUTTONDOWN, WPARAM(0x33), LPARAM(0x44)),
-            LRESULT(0)
-        );
-
-        // Unconsumed message passes through (returns false).
-        assert!(!handle_presenter_window_proc(fake_hwnd, WM_MOUSEMOVE, 0x55, 0x66));
-
-        assert_eq!(
-            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
-            vec![
-                (0x5050, WM_LBUTTONDOWN, 0x11, 0x22),
-                (0x5050, WM_LBUTTONDOWN, 0x33, 0x44),
-                (0x5050, WM_MOUSEMOVE, 0x55, 0x66),
-            ]
-        );
-        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-
-        // SC_KEYMENU (including low-nibble modifiers) is suppressed before reaching the handler,
-        // while other WM_SYSCOMMAND codes still reach the handler.
-        assert_eq!(
-            window_proc(
-                HWND(fake_hwnd),
-                WM_SYSCOMMAND,
-                WPARAM(SC_KEYMENU as usize | 0x0003),
-                LPARAM(0),
-            ),
-            LRESULT(0)
-        );
-        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-        assert!(!handle_presenter_window_proc(
-            fake_hwnd,
-            WM_SYSCOMMAND,
-            SC_RESTORE as usize,
-            0,
-        ));
-        assert_eq!(
-            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
-            vec![(0x5050, WM_SYSCOMMAND, SC_RESTORE as usize, 0)]
-        );
-        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-
-        // Alt+Enter on SHOWN_IN takes precedence over the presenter handler,
-        // while F10 (WM_SYSKEYDOWN VK_F10) falls through to the presenter handler.
-        SHOWN_IN.store(fake_hwnd as usize, Ordering::Release);
-        assert_eq!(
-            window_proc(
-                HWND(fake_hwnd),
-                WM_SYSCHAR,
-                WPARAM(usize::from(b'\r')),
-                LPARAM(1 << 29),
-            ),
-            LRESULT(0)
-        );
-        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-
-        assert!(!handle_presenter_window_proc(
-            fake_hwnd,
-            WM_SYSKEYDOWN,
-            0x79,
-            1 << 29,
-        ));
-        assert_eq!(
-            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
-            vec![(0x5050, WM_SYSKEYDOWN, 0x79, 1 << 29)]
-        );
-
-        // Swapping back to None returns the installed handler and stops dispatch.
-        let removed = on_presenter_message(None);
-        assert!(
-            removed.is_some_and(|f| std::ptr::fn_addr_eq(f, test_handler as WindowMessageHandler))
-        );
-        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        assert!(!dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
-        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
-
-        // Non-repeat F12 WM_KEYDOWN queues a screenshot without consuming the message.
-        let _ = crate::capture::take_screenshot_request();
-        assert!(!handle_presenter_window_proc(fake_hwnd, super::WM_KEYDOWN, 0x7B, 0));
-        assert!(crate::capture::take_screenshot_request());
-        assert!(!handle_presenter_window_proc(fake_hwnd, super::WM_KEYDOWN, 0x7B, 1 << 30));
-        assert!(!crate::capture::take_screenshot_request());
-    }
-}
+mod presenter_window_proc_tests;
 
 #[cfg(test)]
-mod skip_untouched_tests {
-    #[test]
-    fn skippable_after_steps_guards_barriers_queries_and_named_textures() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let has_barrier = AtomicBool::new(false);
-        let queries = crate::query::OnList::default();
-        assert!(super::skippable_after_steps_parts(&has_barrier, &queries, true));
-
-        // Named texture prevents skipping.
-        assert!(!super::skippable_after_steps_parts(&has_barrier, &queries, false));
-
-        // Buffer/global barrier guards `skippable_after_steps` and clears on reset.
-        has_barrier.store(true, Ordering::Relaxed);
-        assert!(!super::skippable_after_steps_parts(&has_barrier, &queries, true));
-        has_barrier.store(false, Ordering::Relaxed);
-        assert!(super::skippable_after_steps_parts(&has_barrier, &queries, true));
-
-        // Occlusion query activity guards `skippable_after_steps` and clears on query reset.
-        queries.mark_touched_for_test();
-        assert!(!super::skippable_after_steps_parts(&has_barrier, &queries, true));
-        queries.reset_for_test();
-        assert!(super::skippable_after_steps_parts(&has_barrier, &queries, true));
-    }
-
-    #[test]
-    fn skip_untouched_lists_flag_defaults_on_and_honors_zero_override() {
-        use std::ffi::OsStr;
-
-        if std::env::var_os("LARP_OPT_SKIP_UNTOUCHED_LISTS").is_none() {
-            assert!(crate::perf_flags::opt_skip_untouched_lists());
-        }
-        assert!(crate::perf_flags::parse_default_on_flag(None));
-        assert!(!crate::perf_flags::parse_default_on_flag(Some(OsStr::new("0"))));
-        assert!(!crate::perf_flags::parse_default_on_flag(Some(OsStr::new("off"))));
-        assert!(!crate::perf_flags::parse_default_on_flag(Some(OsStr::new("false"))));
-    }
-}
+mod skip_untouched_tests;
 
 /// Whether `(vendor_id, device_id, description)` identifies a Turing or Ampere NVIDIA GPU
 /// lacking Ada/Blackwell FP8 Tensor Cores.
@@ -17139,90 +16635,13 @@ fn is_rdna4_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod rdna4_detect_tests {
-    use super::is_amd_rdna4_adapter;
-
-    #[test]
-    fn detects_rdna4_by_pci_id_and_name_without_capping_rdna2_or_rdna3() {
-        // RDNA 4 PCI IDs (0x75xx) and RX 9000 / AI PRO R9000 names match.
-        assert!(is_amd_rdna4_adapter(0x1002, 0x7550, "AMD Radeon RX 9070 XT"));
-        assert!(is_amd_rdna4_adapter(0x1002, 0x7590, "AMD Radeon RX 9060 XT"));
-        assert!(is_amd_rdna4_adapter(0x1002, 0, "Radeon RX9070"));
-        assert!(is_amd_rdna4_adapter(0x1002, 0, "AMD Radeon AI PRO R9700"));
-        // RDNA 2 / RDNA 3 / older AMD GPUs do not match.
-        assert!(!is_amd_rdna4_adapter(0x1002, 0x73bf, "AMD Radeon RX 6900 XT"));
-        assert!(!is_amd_rdna4_adapter(0x1002, 0x744c, "AMD Radeon RX 7900 XTX"));
-        assert!(!is_amd_rdna4_adapter(0x1002, 0x67df, "AMD Radeon RX 580"));
-        assert!(!is_amd_rdna4_adapter(0x1002, 0x164e, "AMD Radeon(TM) Graphics"));
-        // Non-AMD vendors never match.
-        assert!(!is_amd_rdna4_adapter(0x10de, 0x7550, "NVIDIA GeForce RTX 4090"));
-    }
-}
+mod rdna4_detect_tests;
 
 #[cfg(test)]
-mod rdna2_detect_tests {
-    use super::is_amd_rdna2_adapter;
-
-    #[test]
-    fn detects_rdna2_by_pci_id() {
-        // Navi 21 / 22 / 23 / 24 (RX 6900 XT, RX 6700 XT, RX 6600, RX 6500 XT).
-        assert!(is_amd_rdna2_adapter(0x1002, 0x73bf));
-        assert!(is_amd_rdna2_adapter(0x1002, 0x73df));
-        assert!(is_amd_rdna2_adapter(0x1002, 0x73ff));
-        assert!(is_amd_rdna2_adapter(0x1002, 0x743f));
-        // RDNA 1, RDNA 3, RDNA 4 and older AMD GPUs do not match.
-        assert!(!is_amd_rdna2_adapter(0x1002, 0x731f)); // RX 5700 XT
-        assert!(!is_amd_rdna2_adapter(0x1002, 0x73f0)); // RX 7600M XT (Navi 33 / RDNA 3)
-        assert!(!is_amd_rdna2_adapter(0x1002, 0x744c)); // RX 7900 XTX
-        assert!(!is_amd_rdna2_adapter(0x1002, 0x7550)); // RX 9070 XT
-        assert!(!is_amd_rdna2_adapter(0x1002, 0x67df)); // RX 580
-        // Non-AMD vendors never match.
-        assert!(!is_amd_rdna2_adapter(0x10de, 0x73ff));
-    }
-}
+mod rdna2_detect_tests;
 
 #[cfg(test)]
-mod fault_address_tests {
-    use super::*;
-
-    #[test]
-    fn a_fault_cut_to_48_bits_reads_as_the_sign_extended_address() {
-        // The B580 report in #2246: DRED lists the allocation at the full
-        // address and gives the fault without its top 16 bits.
-        assert_eq!(
-            sign_extended_fault(0xb802_1004_0000),
-            Some(0xffff_b802_1004_0000)
-        );
-        assert_eq!(
-            sign_extended_fault(0x8000_0000_0000),
-            Some(0xffff_8000_0000_0000)
-        );
-        assert_eq!(sign_extended_fault(0xffff_ffff_ffff), Some(u64::MAX));
-    }
-
-    #[test]
-    fn other_faults_are_taken_as_they_are() {
-        // Below bit 47 (NVIDIA, AMD), already sign-extended, or past
-        // 48 bits without the extension: nothing to undo.
-        for va in [
-            0x1_2345_6000,
-            0x7fff_ffff_ffff,
-            0xffff_b802_1004_0000,
-            0x1_8000_0000_0000,
-        ] {
-            assert_eq!(sign_extended_fault(va), None, "{va:#x}");
-        }
-    }
-
-    #[test]
-    fn the_extended_fault_lands_inside_the_source_it_was_cut_from() {
-        let source = (0xffff_b802_1000_0000, 0x10_0000);
-        let raw = 0xb802_1004_0000;
-        assert!(fault_in(raw, source).ends_with("below its source)"));
-        let va = sign_extended_fault(raw).unwrap_or(raw);
-        assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
-    }
-}
+mod fault_address_tests;
 
 /// Copy/upload operation index resolved to indices in [`Host::mips_send`]'s `seen` table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -17364,29 +16783,4 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
 }
 
 #[cfg(test)]
-mod mips_retire_batch_tests {
-    use super::dedup_buffers_by_key;
-
-    #[test]
-    fn deduplicates_upload_buffers_and_counts_unique_bytes_once() {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        struct Buf {
-            ptr: usize,
-            bytes: usize,
-        }
-
-        let arena_a = Buf { ptr: 0x1000, bytes: 32 << 20 };
-        let own_b = Buf { ptr: 0x2000, bytes: 12 << 20 };
-        let arena_c = Buf { ptr: 0x3000, bytes: 32 << 20 };
-
-        let input = [arena_a, arena_a, own_b, arena_a, arena_c, own_b];
-        let (unique, total_bytes) = dedup_buffers_by_key(input, |b| b.ptr, |b| b.bytes);
-
-        assert_eq!(unique, vec![arena_a, own_b, arena_c]);
-        assert_eq!(total_bytes, (32 + 12 + 32) << 20);
-
-        let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
-        assert!(empty.is_empty());
-        assert_eq!(empty_bytes, 0);
-    }
-}
+mod mips_retire_batch_tests;

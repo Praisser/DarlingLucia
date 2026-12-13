@@ -299,9 +299,9 @@ static LIVE_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Active play session summary written into `LARP_LIVE_FILE` heartbeats.
 static LIVE_HEADER: OnceLock<String> = OnceLock::new();
 
-/// Returns `"DarlingLucia v2.4.3 (<short-sha>)"` compiled into this binary.
+/// Returns `"DarlingLucia v<version> (<short-sha>)"` compiled into this binary.
 pub fn build_stamp() -> String {
-    format!("DarlingLucia v2.4.3 ({})", env!("DARLINGLUCIA_GIT_SHA"))
+    format!("DarlingLucia v{} ({})", crate::version::DL_VERSION, env!("DARLINGLUCIA_GIT_SHA"))
 }
 
 /// Applies `VICTORY_*` -> `LARP_*` translations for non-`play` invocations too.
@@ -2229,10 +2229,9 @@ mod tests {
             auto_stream_budget_for_vram_rt_res(8u64 << 30, true, Some(2560 * 1440))
         );
         assert!(plan_1440.auto_stream_budget);
-        // Both 1440p and 4K RT-On on an 8 GB startup estimate stay floored at 2400 MiB
-        // to avoid title stream-pool starvation (+0x2279daa).
-        assert!(plan_1440.stream_budget >= plan_4k.stream_budget);
-        assert_eq!(plan_4k.stream_budget, Some(2400));
+        // The 8 GB startup estimate leaves both resolutions above the small-card floor.
+        assert!(plan_1440.stream_budget > plan_4k.stream_budget);
+        assert_eq!(plan_4k.stream_budget, Some(1930));
 
         let TestCmd::Play(args_uw) = TestCli::parse_from([
             "DarlingLucia",

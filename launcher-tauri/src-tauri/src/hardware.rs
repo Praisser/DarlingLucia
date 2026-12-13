@@ -66,7 +66,7 @@ fn detect_dxgi_gpu() -> Option<(String, String, f64)> {
         }
         .to_string();
         let vram = desc.DedicatedVideoMemory as u64;
-        if best.as_ref().map_or(true, |b| vram > b.2) {
+        if best.as_ref().is_none_or(|b| vram > b.2) {
             best = Some((name, vendor, vram));
         }
     }

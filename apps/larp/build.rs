@@ -13,7 +13,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
+#[path = "src/version.rs"]
+mod version;
+
 fn main() {
+    println!("cargo:rerun-if-changed=src/version.rs");
+    println!("cargo:rustc-env=DL_VERSION={}", version::DL_VERSION);
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=agility-gnu.def");
     println!("cargo:rerun-if-env-changed=DARLINGLUCIA_GIT_SHA");

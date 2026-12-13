@@ -55,6 +55,8 @@
 //! reflected direction ([`Role::Miss`]); the screen-space resolve that comes
 //! next still writes what it found over it.
 
+pub(crate) mod gloss;
+
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
 
@@ -503,6 +505,33 @@ fn chroma_scrub() -> bool {
     *ON.get_or_init(|| parse_chroma_scrub(std::env::var("LARP_AMBIENT_CHROMA_SCRUB").ok().as_deref()))
 }
 
+/// Red probe-garbage scrub (default on; `LARP_AMBIENT_RED_SCRUB=0` disables):
+/// drops probe light that is almost only red (red above four times green and
+/// blue), which the other rules let through and the night exposure turns into
+/// red specks on foliage with RT off. Warm lamps (sodium, tungsten) keep
+/// their green and pass.
+fn red_scrub() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_chroma_scrub(std::env::var("LARP_AMBIENT_RED_SCRUB").ok().as_deref()))
+}
+
+/// The scrub word the shaders read: bit 0 the chroma scrub, bit 1 the red one
+/// (reflections), bit 2 the red one on bounce light too: always for the light
+/// of transparent surfaces (`glass`, the Alpha role: frosted glass indoors
+/// without it), and for the rest only while the picture counts as outdoors
+/// (the frost fix's own test, 0.9 / 0.6 of the title's interior stencil):
+/// indoors the lamps' warm bounce on solid surfaces is kept, as dropping it
+/// left doors, beds and frames cold and frosty.
+fn scrub_bits(glass: bool) -> u32 {
+    let red = red_scrub();
+    let bounce = red && (glass || indoor_weight(0.9, 0.6) <= 0.0);
+    scrub_word(chroma_scrub(), red, bounce)
+}
+
+fn scrub_word(chroma: bool, red: bool, red_bounce: bool) -> u32 {
+    u32::from(chroma) | (u32::from(red) << 1) | (u32::from(red && red_bounce) << 2)
+}
+
 const WORDS: usize = 20;
 
 const SOURCE: &str = r#"
@@ -567,13 +596,30 @@ bool is_sky_tinted(float3 c) {
     return c.b > 1.15 * max(c.r, c.g) && dot(c, LUMA) > 1e-5;
 }
 
+// Almost only red: no light the title makes outdoors at night is that bare
+// (sodium and tungsten keep their green). Relative only, as night probes are
+// dim and the exposure lifts them.
+bool is_bare_red(float3 c) {
+    return c.r > 4.0 * max(c.g, c.b) && c.r > 1e-4;
+}
+// In reflections (glass), wherever the red scrub is on.
+bool is_red_garbage(float3 c) {
+    return (chroma_scrub & 2u) != 0 && is_bare_red(c);
+}
+// In bounce light, only while the picture counts as outdoors (bit 2): indoors
+// the lamps' warm bounce stays.
+bool is_red_bounce_garbage(float3 c) {
+    return (chroma_scrub & 4u) != 0 && is_bare_red(c);
+}
+
 // Drops magenta, neon-green, electric blue/violet, and cyan probe-memory
 // spikes controlled by `filter` and `chroma_scrub`.
 float3 scrub_probe_chroma(float3 c) {
     if (filter > 0.5 && c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) c = 0.0;
     if (filter > 0.5 && c.g > 2.5 * max(c.r, c.b) && c.g > 0.02) c = 0.0;
     if (filter > 1.5 && c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) c = 0.0;
-    if (filter > 0.5 && chroma_scrub != 0 && c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) c = 0.0;
+    if (filter > 0.5 && (chroma_scrub & 1u) != 0 && c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) c = 0.0;
+    if (is_red_bounce_garbage(c)) c = 0.0;
     return c;
 }
 
@@ -592,13 +638,16 @@ float3 scrub_found_estimate(float3 c) {
     if (filter > 1.5 && c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) {
         c.b = min(c.b, max(max(c.r, c.g) * 2.5, 0.02));
     }
-    if (filter > 0.5 && chroma_scrub != 0 && c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) {
+    if (filter > 0.5 && (chroma_scrub & 1u) != 0 && c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) {
         float cap_gb = max(c.r / 0.35, 0.02);
         c.g = min(c.g, cap_gb);
         c.b = min(c.b, cap_gb);
     }
     if (c.b > 2.5 * max(c.r, c.g) && c.b > 0.25) {
         c.b = max(max(c.r, c.g) * 2.5, 0.25);
+    }
+    if (is_red_bounce_garbage(c)) {
+        c.r = max(c.g, c.b) * 4.0;
     }
     return c;
 }
@@ -1238,10 +1287,11 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // so specular reflections never tint surfaces green or purple.
     if (filter > 0.5 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     if (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
+    if ((chroma_scrub & 1u) != 0) {
         if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
         if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     }
+    if (is_red_garbage(was)) was = 0.0;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -1276,10 +1326,11 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     if (filter > 0.5 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     if (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
+    if ((chroma_scrub & 1u) != 0) {
         if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
         if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     }
+    if (is_red_garbage(was)) was = 0.0;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -1955,7 +2006,7 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
         *to = v.to_bits();
     }
     words[16] = filter().to_bits();
-    words[17] = u32::from(chroma_scrub());
+    words[17] = scrub_bits(false);
     let l = &list.list;
     crate::barriers::compute_uav_sync(list);
     // SAFETY: an open list with the view heap set; image is already in UAV state
@@ -2150,7 +2201,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         words[15] = floor().to_bits();
     }
     words[16] = filter().to_bits();
-    words[17] = u32::from(chroma_scrub());
+    words[17] = scrub_bits(role == Role::Alpha);
     words[18] = 1.0f32.to_bits();
     words[19] = cell_rise().to_bits();
     let l = &list.list;
@@ -2771,6 +2822,14 @@ mod tests {
     }
 
     #[test]
+    fn red_scrub_word_bits() {
+        assert_eq!(scrub_word(true, false, true), 0b001);
+        assert_eq!(scrub_word(true, true, false), 0b011);
+        assert_eq!(scrub_word(true, true, true), 0b111);
+        assert_eq!(scrub_word(false, true, true), 0b110);
+    }
+
+    #[test]
     fn clean_and_chroma_scrub_default_on_with_zero_kill_switch() {
         assert!(parse_clean(None));
         assert!(parse_clean(Some("")));
@@ -2974,6 +3033,13 @@ mod tests {
                 let row_ptr = ptr.cast::<u8>().add(row * tex_row_pitch as usize).cast::<[f32; 4]>();
                 std::slice::from_raw_parts_mut(row_ptr, 8).copy_from_slice(&seed_pixels);
             }
+            // Row 1: bare-red probe garbage, a sodium streetlight and a
+            // red-orange tail light (the red rule's keep / drop cases).
+            let red_row: [[f32; 4]; 3] = [[0.9, 0.05, 0.04, 1.0], [1.0, 0.55, 0.12, 1.0], [1.0, 0.3, 0.1, 1.0]];
+            {
+                let row_ptr = ptr.cast::<u8>().add(tex_row_pitch as usize).cast::<[f32; 4]>();
+                std::slice::from_raw_parts_mut(row_ptr, 3).copy_from_slice(&red_row);
+            }
             refl_up.Unmap(0, None);
             let readback = make_buf(tex_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
 
@@ -3106,7 +3172,7 @@ mod tests {
             let reflect_clean = make_pass("#define REFLECT\n#define CLEAN\n", s!("reflect_light"));
             let bound_clean = make_pass("#define BOUND\n#define CLEAN\n", s!("bound_light"));
 
-            let mut run = |(root, pso): &(ID3D12RootSignature, ID3D12PipelineState), bound: bool, constant_mix: f32, filter_val: f32, scrub_val: u32| -> [[f32; 4]; 8] {
+            let mut run = |(root, pso): &(ID3D12RootSignature, ID3D12PipelineState), bound: bool, constant_mix: f32, filter_val: f32, scrub_val: u32| -> [[f32; 4]; 16] {
                 let mut words = [0u32; WORDS];
                 words[0] = 1.0f32.to_bits(); // level
                 words[1] = constant_mix.to_bits(); // constant
@@ -3154,10 +3220,15 @@ mod tests {
 
                 let mut out_ptr = std::ptr::null_mut();
                 readback.Map(0, None, Some(&mut out_ptr)).unwrap();
-                let mut row0 = [[0.0f32; 4]; 8];
-                std::ptr::copy_nonoverlapping(out_ptr.cast::<[f32; 4]>(), row0.as_mut_ptr(), 8);
+                let mut rows = [[0.0f32; 4]; 16];
+                std::ptr::copy_nonoverlapping(out_ptr.cast::<[f32; 4]>(), rows.as_mut_ptr(), 8);
+                std::ptr::copy_nonoverlapping(
+                    out_ptr.cast::<u8>().add(tex_row_pitch as usize).cast::<[f32; 4]>(),
+                    rows[8..].as_mut_ptr(),
+                    8,
+                );
                 readback.Unmap(0, None);
-                row0
+                rows
             };
 
             // 1. #define CLEAN caps stand-in reflection `found` from 3.6 down to 1.5.
@@ -3195,6 +3266,18 @@ mod tests {
                 assert!(no_chroma[0][0] < 1e-4 && no_chroma[1][2] < 1e-4, "{name}: expected filter to still catch magenta/blue");
                 assert!((no_chroma[2][1] - 1.0).abs() < 1e-3, "{name}: expected acid-green kept when chroma_scrub=0, got {:?}", no_chroma[2]);
                 assert!((no_chroma[3][1] - 1.0).abs() < 1e-3 && (no_chroma[3][2] - 1.0).abs() < 1e-3, "{name}: expected cyan kept when chroma_scrub=0, got {:?}", no_chroma[3]);
+
+                // 4. Bit 1 (red scrub) drops bare red; sodium, tail-light orange
+                //    and the natural row stay; without it bare red is kept.
+                assert!((scrubbed[8][0] - 0.9).abs() < 1e-3, "{name}: bare red kept without the red bit, got {:?}", scrubbed[8]);
+                let red = run(pass, bound, 1.0, 2.0, 3);
+                assert!(red[8][0] < 1e-4 && red[8][1] < 1e-4 && red[8][2] < 1e-4, "{name}: expected bare red scrubbed, got {:?}", red[8]);
+                for (idx, label, seed) in [(9, "sodium", red_row[1]), (10, "tail light", red_row[2])] {
+                    assert!((red[idx][0] - seed[0]).abs() < 1e-3 && (red[idx][1] - seed[1]).abs() < 1e-3, "{name}: expected {label} kept, got {:?}", red[idx]);
+                }
+                for idx in 4..8 {
+                    assert!((red[idx][0] - seed_pixels[idx][0]).abs() < 1e-3, "{name}: natural pixel {idx} changed by the red scrub: {:?}", red[idx]);
+                }
             }
             let _ = windows::Win32::Foundation::CloseHandle(event);
         }

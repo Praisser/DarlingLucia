@@ -4103,6 +4103,7 @@ mod tests {
             container: super::super::ContainerSlot::empty(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            gloss: None,
             ambient: None,
             cull: false,
         });
@@ -4565,6 +4566,7 @@ mod tests {
             container: super::super::ContainerSlot::empty(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            gloss: None,
             ambient: None,
             cull: false,
         })
