@@ -1725,6 +1725,14 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }
 
+impl Shadow {
+    /// Whether this shadow is backed by a `crate::bufobj::Object` upload.
+    #[inline]
+    pub(crate) fn has_uploaded(&self) -> bool {
+        self.uploaded.is_some()
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         // Never counted (`Shadow::pieces`).

@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -461,6 +461,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list cache of single-slot SRV/UAV views created by [`State::view_entry`]
+    /// for fed-heap `bytes` entries, keyed by `(heap_key, record_words, kind)`.
+    byte_views: crate::host::FastMap<(usize, [u32; 8], u8), u32>,
     /// Per-list cache of single-table `Source::Own` scratch placements for
     /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
@@ -863,6 +866,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.byte_views.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
         self.tables_gone = true;
@@ -960,6 +964,8 @@ struct Built {
     /// How many of `entries` are [`OWED`], and which, a bit by the entry's
     /// slot of the table.
     owed: u32,
+    /// Bitmask of `1u8 << (Lasts::of(e) as u8)` across all entries in `entries`.
+    lasts_mask: u8,
     owing: Vec<u64>,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
@@ -1002,6 +1008,14 @@ struct Counts {
     buffers: u64,
     textures: u64,
     objects: u64,
+}
+
+impl Counts {
+    #[inline]
+    fn dirty_mask(self, now: Self) -> u8 {
+        (u8::from(self.buffers != now.buffers || self.textures != now.textures) << (Lasts::Counts as u8))
+            | (u8::from(self.objects != now.objects) << (Lasts::Opening as u8))
+    }
 }
 
 /// The entries of a table a stage reads: those it names (`TablePlan::named`,
@@ -1060,6 +1074,7 @@ impl Built {
         self.made = false;
         self.prior = false;
         self.owed = 0;
+        self.lasts_mask = 0;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -2226,6 +2241,28 @@ struct Sent {
     had: [Vec<Had>; 2],
 }
 
+/// Returns `Some((lo, hi))` for the minimal changed dword slice when `prev`
+/// and `next` have the same length and differ, `None` when identical, or
+/// `Err(())` when lengths differ (or `prev` is empty).
+#[inline]
+fn minimal_constant_span(prev: &[u32], next: &[u32]) -> Result<Option<(usize, usize)>, ()> {
+    if prev.len() != next.len() {
+        return Err(());
+    }
+    let mut lo = 0usize;
+    while lo < next.len() && prev[lo] == next[lo] {
+        lo += 1;
+    }
+    if lo == next.len() {
+        return Ok(None);
+    }
+    let mut hi = next.len() - 1;
+    while hi > lo && prev[hi] == next[hi] {
+        hi -= 1;
+    }
+    Ok(Some((lo, hi)))
+}
+
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
@@ -2239,6 +2276,7 @@ impl Sent {
         }
     }
 
+    #[inline]
     fn at(&mut self, compute: bool, param: u32) -> &mut Had {
         let had = &mut self.had[usize::from(compute)];
         if had.len() <= param as usize {
@@ -2254,6 +2292,7 @@ impl Sent {
     /// An open list with the root signature of `param` set; the address is
     /// in memory that lives until the list has run, the handle in the bound
     /// heap.
+    #[inline]
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
@@ -2287,12 +2326,32 @@ impl Sent {
     /// # Safety
     /// An open list with the root signature of `param` set; `values` covers
     /// the parameter.
+    #[inline]
     unsafe fn constants(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         use crate::tablefill::{N, add};
         let had = self.at(compute, param);
-        if had.kind == Arg::Constants as u8 && had.words == values {
-            add(N::RootConstantsSame, 1);
-            return;
+        if had.kind == Arg::Constants as u8 {
+            match minimal_constant_span(&had.words, values) {
+                Ok(None) => {
+                    add(N::RootConstantsSame, 1);
+                    return;
+                }
+                Ok(Some((lo, hi))) => {
+                    had.words[lo..=hi].copy_from_slice(&values[lo..=hi]);
+                    add(N::RootConstants, 1);
+                    let (l, span) = (&list.list, (hi - lo + 1) as u32);
+                    // SAFETY: the caller's; `lo..=hi` lies within `values`.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, span, values.as_ptr().add(lo).cast(), lo as u32);
+                        }
+                    }
+                    return;
+                }
+                Err(()) => {}
+            }
         }
         had.kind = Arg::Constants as u8;
         had.words.clear();
@@ -2386,6 +2445,7 @@ impl State {
             lent,
             singles,
             list_views,
+            byte_views,
             own_cache_list,
             own_table_cache,
             tables_gone,
@@ -2456,6 +2516,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
         *tables_gone = false;
@@ -2793,24 +2854,40 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
+        let mut changed = false;
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
+            if let Some(slot) = self.vertex.get_mut(start as usize + i)
+                && *slot != *v
+            {
                 *slot = *v;
+                changed = true;
             }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
+        let mut changed = false;
+        let zero = VertexView::default();
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+            if *slot != zero {
+                *slot = zero;
+                changed = true;
+            }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let next = view.copied().unwrap_or_default();
+        if self.index != next {
+            self.index = next;
+            self.input_index = None;
+        }
     }
 
     /// Render targets and depth, set on the host list at once.
@@ -3292,10 +3369,12 @@ impl State {
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
         let index_stands = !indexed || self.input_index == Some(index_key);
-        // What stands: its copies' use noted.
+        // What stands: its copies' use noted. In release builds, non-uploaded
+        // copies already had `used_again()` stamped for `at.2` (this frame) on
+        // the draw that recorded them and have no open write lock to track.
         for (index, shadow, address, len) in &self.input_copies {
             let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
-            if stands {
+            if stands && (cfg!(feature = "diagnostics") || shadow.has_uploaded()) {
                 shadow.used_by(list, *address, *len, Ask::sized(who, *len));
             }
         }
@@ -6169,11 +6248,6 @@ impl State {
                 .get(usize::from(slot))
                 .filter(|s| s.table == table)
                 .map_or(Described::None, |s| s.described);
-            // (Not while the title rewrites that table: `crate::list::thin`.)
-            let _table = match described {
-                Described::Persistent(i) => crate::list::table_reading(i),
-                _ => None,
-            };
             let at = match described {
                 Described::None => {
                     once!(
@@ -6227,7 +6301,7 @@ impl State {
                     && built.live == live_serial
                     && built.heap == heap_key
                     && built.writes == writes
-                    && built.counts == now
+                    && (built.counts == now || built.lasts_mask & built.counts.dirty_mask(now) == 0)
                     && table_plan.half_dwords.is_empty()
                     && reach as usize <= built.words.len()
                     && (built.owed == 0
@@ -6254,7 +6328,17 @@ impl State {
                     None
                 };
                 if !needs_byte_views {
-                    self.built_mut(compute, at).found.clear();
+                    let built = self.built_mut(compute, at);
+                    if built.counts != now {
+                        if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
+                            crate::tablefill::add(crate::tablefill::N::Emptied, 1);
+                        }
+                        if built.counts.objects != now.objects {
+                            crate::tablefill::add(crate::tablefill::N::Opened, 1);
+                        }
+                        built.counts = now;
+                    }
+                    built.found.clear();
                     crate::tablefill::add(crate::tablefill::N::Found, 1);
                     if b_owed == 0 {
                         crate::tablefill::add(crate::tablefill::N::Skipped, 1);
@@ -6262,7 +6346,17 @@ impl State {
                     starts.push(Placed { slot, source: Source::Table(at), len: b_len, chunk: b_chunk, offset: b_offset });
                     true
                 } else if let Some((own_chunk, own_offset, own_len)) = cached_own {
-                    self.built_mut(compute, at).found.clear();
+                    let built = self.built_mut(compute, at);
+                    if built.counts != now {
+                        if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
+                            crate::tablefill::add(crate::tablefill::N::Emptied, 1);
+                        }
+                        if built.counts.objects != now.objects {
+                            crate::tablefill::add(crate::tablefill::N::Opened, 1);
+                        }
+                        built.counts = now;
+                    }
+                    built.found.clear();
                     crate::tablefill::add(crate::tablefill::N::Found, 1);
                     if b_owed == 0 {
                         crate::tablefill::add(crate::tablefill::N::Skipped, 1);
@@ -6276,6 +6370,12 @@ impl State {
                 false
             };
             if !fast_hit {
+            // Only lock the persistent table's rewrite guard when we actually
+            // fall through to `stand()` / `view_entry()` and read table memory.
+            let _table = match described {
+                Described::Persistent(i) => crate::list::table_reading(i),
+                _ => None,
+            };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
@@ -6711,6 +6811,7 @@ impl State {
             worked += 1;
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                built.lasts_mask |= 1u8 << (lasts as u8);
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
@@ -7192,6 +7293,21 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
+        let words = if handle == 0 {
+            [0u32; 8]
+        } else {
+            crate::descriptor::read_record::<8>(handle)
+        };
+        let kind_tag = match kind {
+            ResourceType::Srv => 0u8,
+            ResourceType::Uav => 1,
+            ResourceType::Cbv => 2,
+            _ => 3,
+        };
+        let key = (heap_key, words, kind_tag);
+        if let Some(&cached) = self.byte_views.get(&key) {
+            return Some(cached);
+        }
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
@@ -7201,6 +7317,7 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+        self.byte_views.insert(key, index);
         Some(index)
     }
 
@@ -8220,18 +8337,21 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
+    /// Sets `owed`, `lasts_mask`, and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+        let mut mask = 0u8;
         for &e in &self.entries {
+            mask |= 1u8 << (Lasts::of(e) as u8);
             if e & OWED != 0 {
                 let k = (e & crate::tablefill::INDEX) as usize;
                 self.owing[k / 64] |= 1 << (k % 64);
                 self.owed += 1;
             }
         }
+        self.lasts_mask = mask;
     }
 
     /// Whether the entry at slot `k` of the table is owed.
@@ -9402,5 +9522,52 @@ mod view_cut_and_root_zero_tests {
             root_source(Some(RESOLVED), || unreachable!("a resolved view needs no zeros")),
             Some(RESOLVED)
         );
+    }
+
+    #[test]
+    fn counts_dirty_mask_and_lasts_mask_skip_unrelated_invalidations() {
+        let mut built = Built {
+            words: vec![0; 3],
+            entries: vec![
+                0 | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                1 | ((Lasts::List as u32) << LASTS_SHIFT) | OWED,
+                2 | ((Lasts::Opening as u32) << LASTS_SHIFT),
+            ],
+            ..Default::default()
+        };
+        built.owe();
+        assert_eq!(built.owed, 1);
+        assert!(built.owes(1));
+        assert_eq!(
+            built.lasts_mask,
+            (1 << (Lasts::Counts as u8)) | (1 << (Lasts::List as u8)) | (1 << (Lasts::Opening as u8))
+        );
+
+        let base = Counts { moved: 1, buffers: 10, textures: 20, objects: 30 };
+        let moved_only = Counts { moved: 2, buffers: 10, textures: 20, objects: 30 };
+        let tex_changed = Counts { moved: 1, buffers: 10, textures: 21, objects: 30 };
+        let obj_changed = Counts { moved: 1, buffers: 10, textures: 20, objects: 31 };
+        assert_eq!(built.lasts_mask & base.dirty_mask(moved_only), 0);
+        assert_ne!(built.lasts_mask & base.dirty_mask(tex_changed), 0);
+        assert_ne!(built.lasts_mask & base.dirty_mask(obj_changed), 0);
+
+        // If a table has only List-lifetime entries, neither Counts nor Opening invalidates it.
+        let mut list_only = Built {
+            words: vec![0; 1],
+            entries: vec![0 | ((Lasts::List as u32) << LASTS_SHIFT)],
+            ..Default::default()
+        };
+        list_only.owe();
+        assert_eq!(list_only.lasts_mask & base.dirty_mask(tex_changed), 0);
+        assert_eq!(list_only.lasts_mask & base.dirty_mask(obj_changed), 0);
+    }
+
+    #[test]
+    fn minimal_constant_span_finds_tightest_changed_dword_range() {
+        assert_eq!(minimal_constant_span(&[1, 2, 3, 4], &[1, 2, 3, 4]), Ok(None));
+        assert_eq!(minimal_constant_span(&[1, 2, 3, 4], &[1, 9, 3, 4]), Ok(Some((1, 1))));
+        assert_eq!(minimal_constant_span(&[1, 2, 3, 4], &[1, 9, 8, 4]), Ok(Some((1, 2))));
+        assert_eq!(minimal_constant_span(&[1, 2, 3, 4], &[7, 2, 3, 8]), Ok(Some((0, 3))));
+        assert_eq!(minimal_constant_span(&[1, 2], &[1, 2, 3]), Err(()));
     }
 }
