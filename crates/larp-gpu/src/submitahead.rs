@@ -179,11 +179,11 @@ fn run(work: Work) {
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
-    // Match title submit priority so queued submissions are not delayed behind bulk workers.
+    // Run above normal title work without starving Windows audio or thin workers on 6C/12T CPUs.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle.
     unsafe {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     loop {
         let (work, at) = {
@@ -286,5 +286,27 @@ mod tests {
         }
         wait_all(Drain::Other);
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn submit_ahead_defaults_off_and_wait_all_present_release_preserve_fifo() {
+        if std::env::var_os("LARP_SUBMIT_AHEAD").is_none() {
+            assert!(!super::on());
+            assert!(!super::busy());
+        }
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for i in 10..=13 {
+            let order = Arc::clone(&order);
+            super::push_call(move || order.lock().unwrap().push(i));
+        }
+        super::wait_all(super::Drain::Present);
+        assert_eq!(order.lock().unwrap().as_slice(), [10, 11, 12, 13]);
+
+        for i in 20..=22 {
+            let order = Arc::clone(&order);
+            super::push_call(move || order.lock().unwrap().push(i));
+        }
+        super::wait_all(super::Drain::Release);
+        assert_eq!(order.lock().unwrap().as_slice(), [10, 11, 12, 13, 20, 21, 22]);
     }
 }

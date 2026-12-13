@@ -759,22 +759,118 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
-/// The lists of ours for the title lists of a submission, in order, each
-/// translated to its end (lists not written down as they are).
-///
-/// Batch-aware submission drain (VODKA Wave 8): closes and marks every front
-/// list in the batch upfront, promotes still-queued recordings of this
-/// blocking submission to the front of [`READY`] ahead of next-frame lists,
-/// and lets the submitting thread steal & translate any queued recording in
-/// the batch before ever sleeping on a condvar.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
+/// A kicked batch of submitted command lists (`kick_submitted`): holds each
+/// `Arc<Recording>` alive until its translated host `Back` list is detached.
+pub(crate) struct SubmittedBatch {
+    slots: Vec<SubmittedSlot>,
+    pending: Vec<Arc<Recording>>,
+    has_direct: bool,
+}
+
+enum SubmittedSlot {
+    Direct(usize),
+    Recording(Arc<Recording>),
+}
+
+// SAFETY: `Recording` is `Send + Sync`, and `Direct(usize)` is only used when
+// `!has_direct` is false (fallback path on the submit thread).
+unsafe impl Send for SubmittedBatch {}
+
+impl SubmittedBatch {
+    pub(crate) fn has_direct(&self) -> bool {
+        self.has_direct
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Waits/steals until every `Recording` in this batch has finished
+    /// translating and returns the host `Back` (and any direct) list pointers in
+    /// exact submission order. Keeps `&mut self` (`Arc<Recording>`s) alive until
+    /// the caller finishes detaching them.
+    pub(crate) fn finish(&mut self) -> Vec<This> {
+        if !self.pending.is_empty() {
+            let mut first_claimed: Option<Arc<Recording>> = None;
+            {
+                let mut ready = held(&READY);
+                if !ready.is_empty() {
+                    let mut promoted: Vec<Arc<Recording>> = Vec::new();
+                    for rec in &self.pending {
+                        if !rec.done()
+                            && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
+                            && let Some(r) = ready.remove(pos)
+                        {
+                            promoted.push(r);
+                        }
+                    }
+                    if let Some((first, rest)) = promoted.split_first() {
+                        first_claimed = Some(first.clone());
+                        for r in rest.iter().rev() {
+                            ready.push_front(r.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(rec) = first_claimed {
+                rec.run_guarded();
+            }
+            loop {
+                self.pending.retain(|r| !r.done());
+                if self.pending.is_empty() {
+                    break;
+                }
+                let claimed = {
+                    let mut ready = held(&READY);
+                    let mut found = None;
+                    for rec in &self.pending {
+                        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+                            found = ready.remove(pos);
+                            break;
+                        }
+                    }
+                    found
+                };
+                if let Some(rec) = claimed {
+                    rec.run_guarded();
+                    continue;
+                }
+                let target = &self.pending[0];
+                let inner = held(&target.inner);
+                if !target.done() {
+                    target.waiters.fetch_add(1, AcqRel);
+                    let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
+                    target.waiters.fetch_sub(1, Release);
+                    drop(res);
+                }
+            }
+        }
+        let mut final_out = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            match slot {
+                SubmittedSlot::Direct(ptr) => final_out.push(*ptr as This),
+                SubmittedSlot::Recording(recording) => {
+                    let back = recording.back();
+                    if !back.is_null() {
+                        final_out.push(back);
+                    }
+                }
+            }
+        }
+        final_out
+    }
+}
+
+/// Closes every `Front` list in `lists`, kicks background translation, and
+/// promotes pending recordings to the front of [`READY`] without blocking.
+pub(crate) fn kick_submitted(lists: &[This]) -> SubmittedBatch {
+    let mut slots = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
+    let mut has_direct = false;
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
-            slots.push(None);
+            has_direct = true;
+            slots.push(SubmittedSlot::Direct(l as usize));
             continue;
         }
         let front = front(l);
@@ -784,85 +880,33 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !recording.done() {
                 pending.push(recording.clone());
             }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
+            slots.push(SubmittedSlot::Recording(recording));
         }
     }
     if !pending.is_empty() {
-        // Promote every queued recording in this blocking submission to the
-        // front of `READY` (preserving batch order) and immediately claim one
-        // for this thread if available.
-        let mut first_claimed: Option<Arc<Recording>> = None;
-        {
-            let mut ready = held(&READY);
-            if !ready.is_empty() {
-                let mut promoted: Vec<Arc<Recording>> = Vec::new();
-                for rec in &pending {
-                    if !rec.done()
-                        && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
-                        && let Some(r) = ready.remove(pos)
-                    {
-                        promoted.push(r);
-                    }
-                }
-                if let Some((first, rest)) = promoted.split_first() {
-                    first_claimed = Some(first.clone());
-                    for r in rest.iter().rev() {
-                        ready.push_front(r.clone());
-                    }
+        let mut ready = held(&READY);
+        if !ready.is_empty() {
+            let mut promoted: Vec<Arc<Recording>> = Vec::new();
+            for rec in &pending {
+                if !rec.done()
+                    && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
+                    && let Some(r) = ready.remove(pos)
+                {
+                    promoted.push(r);
                 }
             }
-        }
-        if let Some(rec) = first_claimed {
-            rec.run_guarded();
-        }
-        // Drain all remaining incomplete recordings: prefer stealing any
-        // queued item in this batch over sleeping on an in-flight item.
-        loop {
-            pending.retain(|r| !r.done());
-            if pending.is_empty() {
-                break;
-            }
-            let claimed = {
-                let mut ready = held(&READY);
-                let mut found = None;
-                for rec in &pending {
-                    if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                        found = ready.remove(pos);
-                        break;
-                    }
-                }
-                found
-            };
-            if let Some(rec) = claimed {
-                rec.run_guarded();
-                continue;
-            }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait briefly on the first one.
-            let target = &pending[0];
-            let inner = held(&target.inner);
-            if !target.done() {
-                target.waiters.fetch_add(1, AcqRel);
-                let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-                target.waiters.fetch_sub(1, Release);
-                drop(res);
+            for r in promoted.into_iter().rev() {
+                ready.push_front(r);
             }
         }
     }
-    let mut final_out = Vec::with_capacity(out.len());
-    for (i, slot) in slots.into_iter().enumerate() {
-        match slot {
-            None => final_out.push(out[i]),
-            Some(recording) => {
-                let back = recording.back();
-                if !back.is_null() {
-                    final_out.push(back);
-                }
-            }
-        }
-    }
-    final_out
+    SubmittedBatch { slots, pending, has_direct }
+}
+
+/// The lists of ours for the title lists of a submission, in order, each
+/// translated to its end (lists not written down as they are).
+pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    kick_submitted(lists).finish()
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
