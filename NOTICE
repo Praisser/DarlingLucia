@@ -928,6 +928,11 @@ Upstream Foundations & Attributions
       `3db3d95`/`b419376` (drawn/no-depth PSO preload, non-blocking startup
       menu, `16x16` DLSS alignment), #2004 (NaN/Inf BLAS sanitize + meshlet
       bounds), and #5484 (deduped `rt::copied` UAV barriers).
+    - Pass 1 FPS & DLSS-RR prep (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      larpcity/larp #6364 (`245c7f9`, skip redundant RT update decodes and
+      unused query barriers), larpcity/larp #6324 (`c0c3d19`, zero unset
+      root views, heap-table zeros, and cut VB/IB views), and skuza-oss/vodka
+      `9ce1d88` (`slfg` `raise_most` multiplier fix).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
