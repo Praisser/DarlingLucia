@@ -2889,7 +2889,7 @@ fn create() -> windows::core::Result<Host> {
             })?,
         };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
+            Type: crate::queues::compute_type(),
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -3036,6 +3036,8 @@ pub(crate) struct HostList {
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
     title: bool,
+    /// True when this host list targets the async compute queue (`LARP_ASYNC_COMPUTE=1`).
+    compute: bool,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
@@ -4458,7 +4460,7 @@ struct CardRange {
     /// As declared (title addresses), for the statistics.
     declared: (usize, usize),
     span: crate::shadow::CardSpan,
-    /// Its first piece's dword in the compare's results.
+    /// Its first piece's dword in the compare's results; unused when `compared` is false.
     at: u32,
     /// Whether the card compares it; else every piece is fetched.
     compared: bool,
@@ -4484,6 +4486,86 @@ struct CardPlan {
     /// The `CardInflight::landed` its [`CARD_FETCH`] was told: which of its
     /// tickets got a slot ([`inflight_gets_slot`]).
     inflight_landed: u32,
+}
+
+/// One compare (and optional in-flight fetch) for consecutive pieces of one buffer.
+struct PieceRun {
+    owner: usize,
+    skew: u32,
+    first: u32,
+    pieces: u32,
+    at: u32,
+}
+
+fn plan_pieces(
+    runs: &mut Vec<PieceRun>,
+    floor: usize,
+    owner: usize,
+    skew: u32,
+    first: u32,
+    pieces: u32,
+    next: &mut u32,
+    capacity: u64,
+) -> Option<u32> {
+    let end = first + pieces;
+    if runs.len() > floor
+        && let Some(last) = runs.last_mut()
+        && last.skew == skew
+        && first <= last.first + last.pieces
+    {
+        let extra = end.saturating_sub(last.first + last.pieces);
+        if u64::from(*next) + u64::from(extra) > capacity {
+            return None;
+        }
+        last.pieces += extra;
+        *next += extra;
+        return Some(last.at + (first - last.first));
+    }
+    if u64::from(*next) + u64::from(pieces) > capacity {
+        return None;
+    }
+    let at = *next;
+    runs.push(PieceRun {
+        owner,
+        skew,
+        first,
+        pieces,
+        at,
+    });
+    *next += pieces;
+    Some(at)
+}
+
+#[cfg(test)]
+#[test]
+fn disjoint_declarations_share_flags_only_for_the_same_buffers_pieces() {
+    let mut runs = Vec::new();
+    let mut next = 7;
+    assert_eq!(plan_pieces(&mut runs, 0, 0, 0, 1, 2, &mut next, 12), Some(7));
+    assert_eq!(plan_pieces(&mut runs, 0, 1, 0, 2, 2, &mut next, 12), Some(8));
+    assert_eq!(plan_pieces(&mut runs, 0, 2, 0, 6, 1, &mut next, 12), Some(10));
+    assert_eq!(plan_pieces(&mut runs, 2, 3, 0, 6, 1, &mut next, 12), Some(11));
+    assert_eq!(plan_pieces(&mut runs, 2, 4, 0, 6, 2, &mut next, 12), None);
+    assert_eq!(plan_pieces(&mut runs, 2, 5, 0, 6, 1, &mut next, 12), Some(11));
+    assert_eq!(next, 12);
+    assert_eq!(
+        runs.iter()
+            .map(|r| (r.owner, r.first, r.pieces))
+            .collect::<Vec<_>>(),
+        [(0, 1, 3), (2, 6, 1), (3, 6, 1)]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn different_skews_never_share_compare_flags() {
+    for first in [1, 2] {
+        let mut runs = Vec::new();
+        let mut next = 0;
+        assert_eq!(plan_pieces(&mut runs, 0, 0, 4, 1, 1, &mut next, 2), Some(0));
+        assert_eq!(plan_pieces(&mut runs, 0, 1, 12, first, 1, &mut next, 2), Some(1));
+        assert_eq!(runs.iter().map(|r| (r.owner, r.skew)).collect::<Vec<_>>(), [(0, 4), (1, 12)]);
+    }
 }
 
 /// What made a copy or fill step (`Step::Copy`, `Step::Fill`), for the
@@ -7414,24 +7496,32 @@ impl Host {
     /// A new list, open for recording on one of this thread's allocators.
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(true)
+        self.counted_list(true, false)
+    }
+
+    /// A new list for `compute` queue (`true` -> `COMPUTE` allocator when
+    /// `LARP_ASYNC_COMPUTE=1`), open for recording.
+    #[track_caller]
+    pub(crate) fn new_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(true, compute)
     }
 
     /// A new list, closed and on no allocator, as one given back is
-    /// ([`HostList::release`]): [`HostList::reset`] opens it.
+    /// ([`HostList::release`]): [`HostList::reset`] opens it; `compute`
+    /// for the compute queue.
     #[track_caller]
-    pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false)
+    pub(crate) fn new_closed_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(false, compute)
     }
 
     #[track_caller]
-    fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn counted_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         crate::made::at("host list", 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list(open);
+        let list = self.make_list(open, compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -7491,20 +7581,21 @@ impl Host {
     /// [`Host::closed_list`] for a host list's prelude or list behind,
     /// counted as a prelude ([`LISTS`]).
     #[track_caller]
-    fn prelude_list(&self) -> Option<ID3D12GraphicsCommandList> {
+    fn prelude_list_for(&self, compute: bool) -> Option<ID3D12GraphicsCommandList> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        self.closed_list(crate::allocators::DIRECT)
+        self.closed_list(crate::queues::allocator_kind(compute))
     }
 
     /// A host list, open on one of this thread's allocators or closed on
     /// none.
-    fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn make_list(&self, open: bool, compute: bool) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
+        let kind = crate::queues::allocator_kind(compute);
         let (lease, list) = if open {
-            let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
+            let (lease, list) = crate::allocators::create(kind, &self.device)?;
             (Some(lease), list)
         } else {
-            (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
+            (None, crate::allocators::closed_list(kind, &self.device)?)
         };
         {
             let prelude = OnceLock::new();
@@ -7525,6 +7616,7 @@ impl Host {
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 title: false,
+                compute,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -9103,7 +9195,9 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
+        let mut compares = Vec::new();
         for (shadow, ranges) in &declared {
+            let floor = compares.len();
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -9118,21 +9212,31 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let result = twin
+                    .then(|| {
+                        plan_pieces(
+                            &mut compares,
+                            floor,
+                            plan.ranges.len(),
+                            span.skew,
+                            span.first,
+                            span.pieces,
+                            &mut at,
+                            work.differs.2 / 4,
+                        )
+                    })
+                    .flatten();
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
-                    at,
-                    compared,
+                    at: result.unwrap_or(0),
+                    compared: result.is_some(),
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        if !compares.is_empty() {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -9158,16 +9262,17 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    for run in &compares {
+                        let r = &plan.ranges[run.owner];
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
                         let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
+                        let constants = [run.first, run.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
+                        list.Dispatch(run.pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
@@ -9189,14 +9294,15 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
                         let mut every = true;
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                        for run in &compares {
+                            let r = &plan.ranges[run.owner];
                             let Some((_, Some(_), size)) = r.shadow.card_sides() else {
                                 every = false;
                                 continue;
                             };
-                            let groups = r.span.pieces.clamp(1, 65535);
+                            let groups = run.pieces.clamp(1, 65535);
                             let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                [run.first, run.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
@@ -11736,6 +11842,10 @@ impl HostList {
         self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
     }
 
+    pub(crate) fn is_compute(&self) -> bool {
+        self.compute
+    }
+
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
     /// place in [`HostList::leases`]) on one of this thread's allocators;
     /// the side's last recording gives its allocator back first. Only once
@@ -11743,7 +11853,8 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
-        let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
+        let kind = crate::queues::allocator_kind(self.compute);
+        let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
@@ -12123,7 +12234,8 @@ impl HostList {
         if fills.is_empty() {
             return None;
         }
-        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
+        let compute = self.compute;
+        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list_for(compute))).as_ref() else {
             fail(format_args!("no host list for a prelude"));
         };
         // SAFETY: the prelude's last submission has finished (the list's
@@ -12565,7 +12677,8 @@ impl HostList {
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
     pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
+        let compute = self.compute;
+        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list_for(compute))).as_ref()?;
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
@@ -14415,6 +14528,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
+        crate::list::thin_frame(now);
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();

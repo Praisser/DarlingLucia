@@ -13,15 +13,15 @@ use std::time::Instant;
 /// Maximum queued calls before the title thread waits for room.
 const MOST_QUEUED: usize = 64;
 
-fn disabled_value(v: &str) -> bool {
-    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+fn opted_value(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
-/// Whether `LARP_SUBMIT_AHEAD` is active (default ON; `0`/`off`/`false`/`no` disables).
+/// Whether `LARP_SUBMIT_AHEAD` is active (default OFF; `1`/`on`/`true`/`yes` enables).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| disabled_value(&v)) {
+        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
             return false;
         }
         if !crate::host::late() {
@@ -179,11 +179,11 @@ fn run(work: Work) {
 fn worker() {
     WORKER.set(true);
     crate::host::frame_thread();
-    // Match title submit priority so queued submissions are not delayed behind bulk workers.
+    // Run above normal title work without starving Windows audio or thin workers on 6C/12T CPUs.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle.
     unsafe {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
     loop {
         let (work, at) = {
@@ -256,20 +256,20 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Work, disabled_value, push, wait_all};
+    use super::{Drain, Work, opted_value, push, wait_all};
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn disabled_values_turn_off_submit_ahead() {
-        assert!(disabled_value("0"));
-        assert!(disabled_value(" 0 "));
-        assert!(disabled_value("off"));
-        assert!(disabled_value("OFF"));
-        assert!(disabled_value("false"));
-        assert!(disabled_value("no"));
-        assert!(!disabled_value("1"));
-        assert!(!disabled_value("on"));
-        assert!(!disabled_value(""));
+    fn opted_values_turn_on_submit_ahead() {
+        assert!(opted_value("1"));
+        assert!(opted_value(" 1 "));
+        assert!(opted_value("on"));
+        assert!(opted_value("ON"));
+        assert!(opted_value("true"));
+        assert!(opted_value("yes"));
+        assert!(!opted_value("0"));
+        assert!(!opted_value("off"));
+        assert!(!opted_value(""));
     }
 
     #[test]
@@ -286,5 +286,27 @@ mod tests {
         }
         wait_all(Drain::Other);
         assert_eq!(*seen.lock().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn submit_ahead_defaults_off_and_wait_all_present_release_preserve_fifo() {
+        if std::env::var_os("LARP_SUBMIT_AHEAD").is_none() {
+            assert!(!super::on());
+            assert!(!super::busy());
+        }
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for i in 10..=13 {
+            let order = Arc::clone(&order);
+            super::push_call(move || order.lock().unwrap().push(i));
+        }
+        super::wait_all(super::Drain::Present);
+        assert_eq!(order.lock().unwrap().as_slice(), [10, 11, 12, 13]);
+
+        for i in 20..=22 {
+            let order = Arc::clone(&order);
+            super::push_call(move || order.lock().unwrap().push(i));
+        }
+        super::wait_all(super::Drain::Release);
+        assert_eq!(order.lock().unwrap().as_slice(), [10, 11, 12, 13, 20, 21, 22]);
     }
 }

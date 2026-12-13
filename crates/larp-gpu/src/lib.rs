@@ -58,6 +58,7 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
+pub(crate) mod rr;
 pub mod dlssfg;
 pub mod slfg;
 pub mod ffx;
