@@ -154,6 +154,96 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
+/// Whether DLSS Ray Reconstruction (`LARP_DLSS_RR`) was asked for (default OFF).
+static RR_ASKED: AtomicBool = AtomicBool::new(false);
+
+fn parse_rr_flag(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(false),
+        "1" | "on" | "true" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+/// Checks for `nvngx_dlssd.dll` in `LARP_DLSS_PATH` or next to the host binary.
+pub fn rr_dll_present() -> bool {
+    let custom = std::env::var("LARP_DLSS_PATH")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(dir) = custom
+        && (dir.join("nvngx_dlssd.dll").is_file() || dir.join("dlss").join("nvngx_dlssd.dll").is_file())
+    {
+        return true;
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.join("nvngx_dlssd.dll").is_file() || dir.join("dlss").join("nvngx_dlssd.dll").is_file();
+    }
+    false
+}
+
+fn rr_active_gate(asked: bool, rt_on: bool, dlss_active: bool) -> bool {
+    asked && rt_on && dlss_active
+}
+
+/// Returns whether the DLSS-RR toggle is currently gated off because RT or DLSS is inactive.
+pub fn rr_gated() -> bool {
+    !crate::rt::active() || upscaler() != DLSS
+}
+
+fn rr_init_env() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if let Ok(raw) = std::env::var("LARP_DLSS_RR")
+            && let Some(on) = parse_rr_flag(&raw)
+        {
+            RR_ASKED.store(on, Relaxed);
+        }
+    });
+}
+
+fn maybe_log_rr_fallback(active: bool, dll_present: bool) {
+    if !active {
+        return;
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        let state = if dll_present { "detected" } else { "missing" };
+        tracing::info!(
+            "[dlss-rr] toggle enabled (nvngx_dlssd {state}), awaiting Pass 3 rr.rs backend — falling back cleanly to standard DLSS SR"
+        );
+    }
+}
+
+/// Asks for DLSS Ray Reconstruction (`LARP_DLSS_RR`, default OFF). Until Pass 3's
+/// `rr.rs` backend lands, enabling it keeps standard DLSS SR active safely.
+pub fn ask_rr(on: bool) {
+    RR_ASKED.store(on, Relaxed);
+    maybe_log_rr_fallback(rr_active_gate(on, crate::rt::active(), upscaler() == DLSS), rr_dll_present());
+}
+
+/// For the settings menu: current status of the DLSS Ray Reconstruction toggle.
+pub fn rr_status() -> String {
+    rr_init_env();
+    let rt_on = crate::rt::active();
+    let dlss_active = upscaler() == DLSS && ready(DLSS);
+    if !rt_on || !dlss_active {
+        return "Requires RT ON + DLSS".to_owned();
+    }
+    let dll_present = rr_dll_present();
+    if RR_ASKED.load(Relaxed) {
+        maybe_log_rr_fallback(true, dll_present);
+        let dll_label = if dll_present { "nvngx_dlssd detected" } else { "nvngx_dlssd missing" };
+        format!("On ({dll_label}; awaiting Pass 3 rr.rs backend, using standard DLSS SR)")
+    } else if dll_present {
+        "Off (default; nvngx_dlssd detected)".to_owned()
+    } else {
+        "Off (default; nvngx_dlssd missing)".to_owned()
+    }
+}
+
 /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
@@ -1553,9 +1643,23 @@ fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT, DITTO, DLSS, FSR, OWN, PRESET_E, PRESET_M, resolve_preset, resolve_upscaler,
-        sanitize_jitter, sanitize_mv_scale, sanitize_scalars,
+        DEFAULT, DITTO, DLSS, FSR, OWN, PRESET_E, PRESET_M, parse_rr_flag, resolve_preset,
+        resolve_upscaler, rr_active_gate, sanitize_jitter, sanitize_mv_scale, sanitize_scalars,
     };
+
+    #[test]
+    fn dlss_rr_toggle_defaults_off_and_requires_rt_and_dlss() {
+        assert_eq!(parse_rr_flag("0"), Some(false));
+        assert_eq!(parse_rr_flag("off"), Some(false));
+        assert_eq!(parse_rr_flag("1"), Some(true));
+        assert_eq!(parse_rr_flag("on"), Some(true));
+        assert_eq!(parse_rr_flag("garbage"), None);
+
+        assert!(!rr_active_gate(false, true, true));
+        assert!(!rr_active_gate(true, false, true));
+        assert!(!rr_active_gate(true, true, false));
+        assert!(rr_active_gate(true, true, true));
+    }
 
     #[test]
     fn dlss_falls_back_to_fsr_when_dlss_unavailable_and_fsr_ready() {
