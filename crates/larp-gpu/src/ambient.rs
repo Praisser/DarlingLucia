@@ -515,9 +515,21 @@ fn red_scrub() -> bool {
     *ON.get_or_init(|| parse_chroma_scrub(std::env::var("LARP_AMBIENT_RED_SCRUB").ok().as_deref()))
 }
 
-/// The scrub word the shaders read: bit 0 the chroma scrub, bit 1 the red one.
-fn scrub_bits() -> u32 {
-    u32::from(chroma_scrub()) | (u32::from(red_scrub()) << 1)
+/// The scrub word the shaders read: bit 0 the chroma scrub, bit 1 the red one
+/// (reflections), bit 2 the red one on bounce light too: always for the light
+/// of transparent surfaces (`glass`, the Alpha role: frosted glass indoors
+/// without it), and for the rest only while the picture counts as outdoors
+/// (the frost fix's own test, 0.9 / 0.6 of the title's interior stencil):
+/// indoors the lamps' warm bounce on solid surfaces is kept, as dropping it
+/// left doors, beds and frames cold and frosty.
+fn scrub_bits(glass: bool) -> u32 {
+    let red = red_scrub();
+    let bounce = red && (glass || indoor_weight(0.9, 0.6) <= 0.0);
+    scrub_word(chroma_scrub(), red, bounce)
+}
+
+fn scrub_word(chroma: bool, red: bool, red_bounce: bool) -> u32 {
+    u32::from(chroma) | (u32::from(red) << 1) | (u32::from(red && red_bounce) << 2)
 }
 
 const WORDS: usize = 20;
@@ -587,8 +599,17 @@ bool is_sky_tinted(float3 c) {
 // Almost only red: no light the title makes outdoors at night is that bare
 // (sodium and tungsten keep their green). Relative only, as night probes are
 // dim and the exposure lifts them.
+bool is_bare_red(float3 c) {
+    return c.r > 4.0 * max(c.g, c.b) && c.r > 1e-4;
+}
+// In reflections (glass), wherever the red scrub is on.
 bool is_red_garbage(float3 c) {
-    return (chroma_scrub & 2u) != 0 && c.r > 4.0 * max(c.g, c.b) && c.r > 1e-4;
+    return (chroma_scrub & 2u) != 0 && is_bare_red(c);
+}
+// In bounce light, only while the picture counts as outdoors (bit 2): indoors
+// the lamps' warm bounce stays.
+bool is_red_bounce_garbage(float3 c) {
+    return (chroma_scrub & 4u) != 0 && is_bare_red(c);
 }
 
 // Drops magenta, neon-green, electric blue/violet, and cyan probe-memory
@@ -598,7 +619,7 @@ float3 scrub_probe_chroma(float3 c) {
     if (filter > 0.5 && c.g > 2.5 * max(c.r, c.b) && c.g > 0.02) c = 0.0;
     if (filter > 1.5 && c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) c = 0.0;
     if (filter > 0.5 && (chroma_scrub & 1u) != 0 && c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) c = 0.0;
-    if (is_red_garbage(c)) c = 0.0;
+    if (is_red_bounce_garbage(c)) c = 0.0;
     return c;
 }
 
@@ -625,7 +646,7 @@ float3 scrub_found_estimate(float3 c) {
     if (c.b > 2.5 * max(c.r, c.g) && c.b > 0.25) {
         c.b = max(max(c.r, c.g) * 2.5, 0.25);
     }
-    if (is_red_garbage(c)) {
+    if (is_red_bounce_garbage(c)) {
         c.r = max(c.g, c.b) * 4.0;
     }
     return c;
@@ -1985,7 +2006,7 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
         *to = v.to_bits();
     }
     words[16] = filter().to_bits();
-    words[17] = scrub_bits();
+    words[17] = scrub_bits(false);
     let l = &list.list;
     crate::barriers::compute_uav_sync(list);
     // SAFETY: an open list with the view heap set; image is already in UAV state
@@ -2180,7 +2201,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         words[15] = floor().to_bits();
     }
     words[16] = filter().to_bits();
-    words[17] = scrub_bits();
+    words[17] = scrub_bits(role == Role::Alpha);
     words[18] = 1.0f32.to_bits();
     words[19] = cell_rise().to_bits();
     let l = &list.list;
@@ -2798,6 +2819,14 @@ mod tests {
         assert!(parse_bound(Some("1")));
         assert!(!parse_bound(Some("0")));
         assert!(!parse_bound(Some(" 0 ")));
+    }
+
+    #[test]
+    fn red_scrub_word_bits() {
+        assert_eq!(scrub_word(true, false, true), 0b001);
+        assert_eq!(scrub_word(true, true, false), 0b011);
+        assert_eq!(scrub_word(true, true, true), 0b111);
+        assert_eq!(scrub_word(false, true, true), 0b110);
     }
 
     #[test]
