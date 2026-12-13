@@ -600,6 +600,13 @@ pub fn rr_available() -> bool {
     NGX.get().is_some_and(|ngx| ngx.rr_available)
 }
 
+/// Whether DLSS Ray Reconstruction is both requested (`LARP_DLSS_RR=1`) and
+/// ready at startup (RT ON + DLSS selected + `nvngx_dlssd.dll` available).
+pub fn rr_at_start() -> bool {
+    rr_init_env();
+    crate::rr::asked() && crate::rt::active() && asked_upscaler() == DLSS && rr_available()
+}
+
 fn rr_runtime_present(model: Option<&str>) -> bool {
     const DLL: &str = "nvngx_dlssd.dll";
     let name = wide(DLL);

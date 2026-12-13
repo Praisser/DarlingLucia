@@ -937,6 +937,11 @@ Upstream Foundations & Attributions
       larpcity/larp #3863 & skuza-oss/vodka (`list/thin.rs` + `adapt.rs`,
       `LARP_DEFER_LISTS` switch, COM `AddRef` pinning from `9ce1d88`,
       zero-copy `stage_lists` standing fast path, and `own_table_cache`).
+    - Pass 3 DLSS 4.5 Ray Reconstruction (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      skuza-oss/vodka (`779af6e`, `08aa0a4`, `8c65543` PR #242 moire fix,
+      `f66e98a` keep SR with RR, `ad61e45` guide age limit): `rr.rs`,
+      `rr/convert.rs`, `rr/gbuffer.rs`, Preset F NGX wiring, G-buffer capture,
+      and byte-verified RAGE 9 reflection denoiser bypasses (`LARP_DLSS_RR=0` default).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
