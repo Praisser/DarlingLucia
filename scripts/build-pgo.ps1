@@ -59,7 +59,7 @@ try {
             Remove-Item -Force $mergedPath
         }
 
-        # Use CARGO_ENCODED_RUSTFLAGS so paths containing spaces (e.g. "gta 6 recomp") are not split,
+        # Use CARGO_ENCODED_RUSTFLAGS so paths containing spaces (e.g. "my projects\game") are not split,
         # and keep -C target-cpu=x86-64-v3 explicit since overriding rustflags replaces .cargo/config.toml.
         $env:CARGO_ENCODED_RUSTFLAGS = "-C${sep}target-cpu=x86-64-v3${sep}-Cprofile-generate=$absProfileDir"
         Write-Host "Building instrumented release binary (Fat LTO + x86-64-v3)..." -ForegroundColor Cyan
