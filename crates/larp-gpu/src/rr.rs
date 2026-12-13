@@ -748,4 +748,21 @@ mod tests {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
     }
+
+    #[test]
+    fn rr_defaults_off_and_release_guides_clears_state() {
+        ASKED_OVERRIDE.store(0, Relaxed);
+        if std::env::var_os("LARP_DLSS_RR").is_none()
+            && std::env::var_os("LARP_RR").is_none()
+            && std::env::var_os("DARNER_RR").is_none()
+        {
+            assert!(!asked(), "DLSS-RR must default OFF");
+        }
+        assert!(!ready(), "RR must be inert when NGX/RT/DLSS are inactive");
+        note_hit_distance(0x1234);
+        assert!(HIT.lock().unwrap().is_some());
+        release_guides();
+        assert!(HIT.lock().unwrap().is_none());
+        assert!(VIEW.lock().unwrap().is_none());
+    }
 }
