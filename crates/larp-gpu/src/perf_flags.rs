@@ -5,7 +5,7 @@
 //! default; set `1`/`on`/`true`/`yes` to enable):
 //! - `LARP_FAST_HEAP_TABLES` (default **ON**): early `(list.id(), heaps)`
 //!   cache check in `draw::State::heap_buffers` and `view_shifts`.
-//! - `LARP_OPT_COPY_BATCH` (default **OFF**): unified `small_and_heap_send` +
+//! - `LARP_OPT_COPY_BATCH` (default **ON**): unified `small_and_heap_send` +
 //!   sorted/coalesced copy runs + `COPY_DEST` global enhanced barrier.
 //! - `LARP_OPT_VIEW_MIRROR` (default **OFF**): descriptor `null_kind` skip,
 //!   `strides_held` shadowing, and lock-free `is_buffer` bitset.
@@ -68,12 +68,13 @@ pub(crate) fn fast_heap_tables() -> bool {
     env_bool_default_on(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
-/// Opt-in (`LARP_OPT_COPY_BATCH=1`): unified copy-upload batching and
-/// coalescing with `COPY_DEST` enhanced barrier. Default: OFF.
+/// Default ON (`LARP_OPT_COPY_BATCH=0|off|false` to disable): unified
+/// copy-upload batching and coalescing with `COPY_DEST` enhanced barrier.
+/// Default: ON.
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+    env_bool_default_on(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
 /// Opt-in (`LARP_OPT_VIEW_MIRROR=1`): descriptor `null_kind` skip, WC
@@ -170,11 +171,11 @@ mod tests {
         if std::env::var_os("LARP_OPT_RELEASE_HELD").is_none() {
             assert!(super::opt_release_held());
         }
+        if std::env::var_os("LARP_OPT_COPY_BATCH").is_none() {
+            assert!(super::opt_copy_batch());
+        }
         if std::env::var_os("LARP_OPT_VIEW_MIRROR").is_none() {
             assert!(!super::opt_view_mirror());
-        }
-        if std::env::var_os("LARP_OPT_COPY_BATCH").is_none() {
-            assert!(!super::opt_copy_batch());
         }
     }
 }
