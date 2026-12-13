@@ -14607,6 +14607,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
+        crate::list::thin_frame(now);
         crate::overlay::perf::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
