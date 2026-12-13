@@ -11079,6 +11079,7 @@ impl Host {
                     }
                 });
                 ranges.extend(spans.values().copied());
+                merge_ask_spans(ranges);
                 crate::watch::ask_once(ranges);
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
@@ -11123,26 +11124,40 @@ impl Host {
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
             if any_waits {
-                let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                    p.borrow().values().filter_map(|v| match v {
-                        &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                        _ => None,
-                    }).collect()
-                });
-                if !waits.is_empty() {
-                    let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
-                    if met(&line()) {
-                        sendprep::blocked();
-                        let waiting = std::time::Instant::now();
-                        {
-                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                            relay_wait(WHY_READ, |line| !met(line));
+                thread_local! {
+                    static WAIT_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let waited = WAIT_SCRATCH.with(|cell| {
+                    let mut waits = cell.borrow_mut();
+                    waits.clear();
+                    PLANNED.with(|p| {
+                        for v in p.borrow().values() {
+                            if let &Planned::Wait(l, a, b) = v
+                                && l == i
+                            {
+                                waits.push((a, b));
+                            }
                         }
-                        let waited = waiting.elapsed();
-                        FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
-                        FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                        settled += waited;
+                    });
+                    if waits.is_empty() {
+                        return None;
                     }
+                    let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
+                    if !met(&line()) {
+                        return None;
+                    }
+                    sendprep::blocked();
+                    let waiting = std::time::Instant::now();
+                    {
+                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                        relay_wait(WHY_READ, |line| !met(line));
+                    }
+                    Some(waiting.elapsed())
+                });
+                if let Some(waited) = waited {
+                    FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
+                    FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                    settled += waited;
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
@@ -12862,10 +12877,16 @@ impl HostList {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
-    /// For `crate::copyback`: the textures the list moved into a write
-    /// state since its reset, by resource, with their host copies.
-    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
-        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    /// For `crate::copyback`: visits the textures the list moved into a write
+    /// state since its reset without allocating a `Vec` or cloning every `Arc`.
+    pub(crate) fn visit_wrote(&self, mut f: impl FnMut(usize, &std::sync::Arc<crate::resource::HostTexture>)) {
+        let d = self.deferred();
+        if d.wrote.is_empty() {
+            return;
+        }
+        for (&k, c) in &d.wrote {
+            f(k, c);
+        }
     }
 
     /// For `crate::copyback`: records the list that runs behind the
@@ -12918,10 +12939,16 @@ impl HostList {
         }
     }
 
-    /// For `crate::copyback`: the readback objects' ranges the list
-    /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
-        self.deferred().readbacks.clone()
+    /// For `crate::copyback`: visits the readback objects' ranges the list
+    /// declared written since its reset without cloning `Vec`s when empty.
+    pub(crate) fn visit_readback_writes(&self, mut f: impl FnMut(&crate::copyback::readbacks::Writes)) {
+        let d = self.deferred();
+        if d.readbacks.is_empty() {
+            return;
+        }
+        for w in &d.readbacks {
+            f(w);
+        }
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind
@@ -17389,4 +17416,35 @@ mod mips_retire_batch_tests {
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
     }
+
+    #[test]
+    fn merge_ask_spans_coalesces_overlapping_and_adjacent_ranges() {
+        let mut ranges = vec![(0x3000, 0x4000), (0x1000, 0x2000), (0x1800, 0x3000), (0x6000, 0x7000)];
+        super::merge_ask_spans(&mut ranges);
+        assert_eq!(ranges, vec![(0x1000, 0x4000), (0x6000, 0x7000)]);
+
+        let mut single = vec![(0x1000, 0x2000)];
+        super::merge_ask_spans(&mut single);
+        assert_eq!(single, vec![(0x1000, 0x2000)]);
+    }
+}
+
+/// Sorts and coalesces overlapping or adjacent `[start, end)` write-watch
+/// spans so `watch::ask_once` does not issue redundant `GetWriteWatch` scans.
+fn merge_ask_spans(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for i in 1..ranges.len() {
+        let (a, b) = ranges[i];
+        if a <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(b);
+        } else {
+            write += 1;
+            ranges[write] = (a, b);
+        }
+    }
+    ranges.truncate(write + 1);
 }
