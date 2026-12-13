@@ -163,6 +163,17 @@ jobs:
           .\launcher-tauri\scripts\gen-icons.ps1
           New-Item -ItemType Directory -Force -Path 'launcher-tauri\src-tauri\resources\bin' | Out-Null
           Copy-Item 'target\release\DarlingLucia.exe' 'launcher-tauri\src-tauri\resources\bin\DarlingLucia.exe' -Force
+          # SDL3 (zlib license) beside the runtime: DualShock 4 / DualSense pads, rumble and triggers.
+          $sdlZip = Join-Path $env:RUNNER_TEMP 'SDL3-3.4.22-win32-x64.zip'
+          curl.exe -sSL --retry 3 -o $sdlZip 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdlHash = (Get-FileHash -Algorithm SHA256 $sdlZip).Hash.ToLowerInvariant()
+          if ($sdlHash -ne '274a51d063f1e66dc4a529af80e52e5f9de382be3f045b84f0560d76b277f417') { throw "SDL3 zip checksum mismatch: $sdlHash" }
+          $sdlDir = Join-Path $env:RUNNER_TEMP 'sdl3'
+          Expand-Archive -Path $sdlZip -DestinationPath $sdlDir -Force
+          $sdlDll = Get-ChildItem -Path $sdlDir -Recurse -Filter 'SDL3.dll' | Select-Object -First 1
+          if (-not $sdlDll) { throw 'SDL3.dll not found in the SDL3 archive' }
+          Copy-Item $sdlDll.FullName 'launcher-tauri\src-tauri\resources\bin\SDL3.dll' -Force
           Push-Location 'launcher-tauri'
           npm ci
           if ($LASTEXITCODE -ne 0) { npm install }

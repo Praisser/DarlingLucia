@@ -1,7 +1,7 @@
 //! Dependency fetchers and launcher compatibility helpers for `DarlingLucia.exe`:
 //! - `get-d3d12`: Microsoft Direct3D 12 Agility SDK `1.620.2` (`D3D12Core.dll` +
 //!   `d3d12SDKLayers.dll`) into `<exe_dir>\D3D12\` (or `--dir <path>`).
-//! - `get-dlss`: NVIDIA Streamline `v2.14.16` + DLSS/DLSS-G DLLs into
+//! - `get-dlss`: NVIDIA Streamline `v2.14.16` + DLSS/DLSS-RR/DLSS-G DLLs into
 //!   `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64` (or `--dir <path>`).
 //! - `get-fsr`: AMD FidelityFX SDK `v2.4.0` DX12 DLLs into
 //!   `%LOCALAPPDATA%\victory\amd-fidelityfx` (or `--dir <path>`).
@@ -107,7 +107,7 @@ $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $tag = 'v2.14.16'
-$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll'
+$dlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssd.dll', 'nvngx_dlssg.dll'
 $url = "https://github.com/NVIDIA-RTX/Streamline/releases/download/$tag/streamline-sdk-$tag.zip"
 
 function Get-File([string]$SrcUrl, [string]$OutPath) {

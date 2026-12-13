@@ -962,3 +962,8 @@ Third-Party Code Included in Source Tree
 
 - mimalloc (`mimalloc` crate / Microsoft mimalloc allocator):
   MIT License.
+
+- SDL3 (Simple DirectMedia Layer, `SDL3.dll`, shipped beside the runtime by the
+  installer for DualShock 4 / DualSense support; downloaded from
+  libsdl-org/SDL release-3.4.22 with a pinned checksum, not kept in git):
+  zlib License, Copyright (C) 1997-2026 Sam Lantinga.
