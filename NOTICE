@@ -942,6 +942,12 @@ Upstream Foundations & Attributions
       `f66e98a` keep SR with RR, `ad61e45` guide age limit): `rr.rs`,
       `rr/convert.rs`, `rr/gbuffer.rs`, Preset F NGX wiring, G-buffer capture,
       and byte-verified RAGE 9 reflection denoiser bypasses (`LARP_DLSS_RR=0` default).
+    - Pass 5 CPU hot-path cuts (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      skuza-oss/vodka (`9ac7af7c`/`2d1dc514` `lasts_mask`/`dirty_mask`, `byte_views`
+      cache, minimal-span `SetRoot32BitConstants`, VB/IB dedup, non-uploaded
+      `used_by` skip; `heapfeed.rs` `writers_done` already superseded in v2.4.0),
+      larpcity/larp #3392 (`336c1906`, coalesced GPU checksum/fetch dispatches),
+      and larpcity/larp #5963 (`4b281624`, pager refusal backoff & scoped wake).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
