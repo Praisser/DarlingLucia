@@ -27,6 +27,8 @@ pub struct GraphicsConfig {
     pub hdr_output: bool,
     #[serde(default)]
     pub nvapi_cvv: bool,
+    #[serde(default)]
+    pub dlss_ray_reconstruction: bool,
 }
 
 impl Default for GraphicsConfig {
@@ -52,6 +54,7 @@ impl Default for GraphicsConfig {
             dynamic_res: false,
             hdr_output: false,
             nvapi_cvv: false,
+            dlss_ray_reconstruction: false,
         }
     }
 }

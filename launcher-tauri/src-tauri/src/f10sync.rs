@@ -506,6 +506,7 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     lever("frame_rate", "picture", "display", "Frame-Rate Cap", "Frames a second the title aims for and minimum game clock step.", &["30","40","60","90","120","144","1000"], "now", None, Some("LARP_FRAME_RATE"), Some("30"), Some("30-60 FPS cap stabilizes frame pacing on mid-range GPUs.")),
     lever("upscaler", "picture", "upscaling", "Upscaler", "Upscaling backend: NVIDIA DLSS, AMD FSR, DittoSR, or title's own (off).", &["off","dlss","fsr","dittosr"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER"), Some("dlss"), Some("DLSS Preset K removes water/edge shimmer on NVIDIA GPUs.")),
     lever("upscaler_mode", "picture", "upscaling", "Upscaler Mode", "Internal render scale while DLSS, FSR or DittoSR upscales.", &["native","ultra quality","quality","balanced","performance","ultra performance"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER_SCALE"), Some("performance"), Some("Performance (~50% render scale) saves ~30-35% GPU fragment time.")),
+    item("dlss_rr", "picture", "upscaling", "DLSS Ray Reconstruction", "Off by default. Replaces RT denoisers with DLSS-RR when supported; can cause heavy FPS loss on some RTX 20/30 cards unless paired with INT8 acceleration. Requires RT ON + DLSS.", SW, "now", Some("LARP_DLSS_RR")),
     item("upscaler_sharpening", "picture", "upscaling", "Upscaler Sharpening", "Sharpening of the upscaled picture (FSR or NVIDIA Image Scaling).", &["off","0.1","0.2","0.3","0.4","0.5","0.6","0.7","0.8","0.9","1"], "now", Some("LARP_SHARPENING")),
     item("exposure", "picture", "lighting", "Exposure (EV)", "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV).", &["-2.0","-1.5","-1.0","-0.75","-0.5","-0.25","0.0","+0.25","+0.5","+0.75","+1.0","+1.5","+2.0"], "now", Some("LARP_EXPOSURE")),
     item("frame_generation", "picture", "upscaling", "Frame Generation", "Generated frames inserted between title frames (2x to 4x).", &["off","2x","3x","4x"], "now", Some("LARP_FRAME_GENERATION")),
@@ -665,6 +666,9 @@ pub fn save_f10_all(values: BTreeMap<String, String>) -> Result<(), String> {
     if let Some(v) = valid.get("nvapi_cvv") {
         cfg.graphics.nvapi_cvv = v == "on" || v == "1";
     }
+    if let Some(v) = valid.get("dlss_rr") {
+        cfg.graphics.dlss_ray_reconstruction = v == "on" || v == "1" || v == "true";
+    }
     cfg.f10_overrides = valid.clone();
     crate::config::save_settings(cfg)?;
 
@@ -697,7 +701,7 @@ mod tests_catalog {
         for item in F10_SCHEMA {
             assert!(keys.insert(item.key), "duplicate F10 key: {}", item.key);
         }
-        assert_eq!(F10_SCHEMA.len(), 112);
+        assert_eq!(F10_SCHEMA.len(), 113);
     }
 }
 

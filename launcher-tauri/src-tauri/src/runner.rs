@@ -272,6 +272,26 @@ fn upscaler_env(mode: &str) -> (&'static str, Option<&'static str>) {
     }
 }
 
+fn resolve_dlss_rr_env(
+    g: &crate::config::GraphicsConfig,
+    ov: &std::collections::BTreeMap<String, String>,
+    upscaler: &str,
+) -> &'static str {
+    let is_dlss_upscaler = ov
+        .get("upscaler")
+        .map(|s| s.trim().eq_ignore_ascii_case("dlss"))
+        .unwrap_or_else(|| upscaler == "dlss");
+    let dlss_rr = ov
+        .get("dlss_rr")
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(g.dlss_ray_reconstruction);
+    if dlss_rr && g.ray_tracing && is_dlss_upscaler {
+        "1"
+    } else {
+        "0"
+    }
+}
+
 fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
     let g = &settings.graphics;
     let base_dir = crate::config::effective_data_dir(settings);
@@ -362,6 +382,7 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
         cmd.env("LARP_CVV", "1");
     }
     cmd.env("LARP_HW_RT", if g.ray_tracing { "1" } else { "0" });
+    cmd.env("LARP_DLSS_RR", resolve_dlss_rr_env(g, ov, upscaler));
     // Frame generation picked on the Graphics page (written to settings.ini)
     // wins: the variable below would seed F10 and hide that choice.
     if let Some(fg) = ov.get("frame_generation") {
@@ -722,5 +743,33 @@ fn run_runtime_tool_sync(
             status.code(),
             combined.lines().last().unwrap_or("unknown error")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_dlss_rr_env;
+    use crate::config::GraphicsConfig;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn dlss_rr_env_requires_rt_and_dlss_and_defaults_off() {
+        let mut g = GraphicsConfig::default();
+        let mut ov = BTreeMap::new();
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "dlss"), "0");
+
+        g.dlss_ray_reconstruction = true;
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "dlss"), "0", "gated off when RT is off");
+
+        g.ray_tracing = true;
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "fsr"), "0", "gated off when upscaler is not DLSS");
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "dlss"), "1");
+
+        ov.insert("dlss_rr".into(), "off".into());
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "dlss"), "0", "F10 off override wins");
+
+        ov.insert("dlss_rr".into(), "on".into());
+        ov.insert("upscaler".into(), "fsr".into());
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "dlss"), "0", "F10 fsr override gates off");
     }
 }
