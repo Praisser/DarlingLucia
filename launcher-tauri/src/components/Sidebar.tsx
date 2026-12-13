@@ -1,13 +1,14 @@
-import React, { useState } from 'react';
-import { Play, SlidersHorizontal, Gamepad2, Settings, Pin } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Play, SlidersHorizontal, Gamepad2, Settings, Pin, SquareTerminal } from 'lucide-react';
 import type { HostHardware } from '../types';
 
-export type NavTab = 'PLAY' | 'GRAPHICS' | 'CONTROLS' | 'SETTINGS';
+export type NavTab = 'PLAY' | 'GRAPHICS' | 'CONTROLS' | 'CONSOLE' | 'SETTINGS';
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: React.FC<{ className?: string }> }[] = [
   { id: 'PLAY', label: 'Play', icon: Play },
   { id: 'GRAPHICS', label: 'Graphics', icon: SlidersHorizontal },
   { id: 'CONTROLS', label: 'Controls', icon: Gamepad2 },
+  { id: 'CONSOLE', label: 'Console & Logs', icon: SquareTerminal },
   { id: 'SETTINGS', label: 'Settings', icon: Settings },
 ];
 
@@ -20,7 +21,14 @@ export const Sidebar: React.FC<{
 }> = ({ active, onSelect, version, modifiedCount, hardware }) => {
   const [pinned, setPinned] = useState(false);
   const [hovered, setHovered] = useState(false);
-  const expanded = hovered || pinned;
+  const [wide, setWide] = useState(() => window.innerWidth >= 1100);
+  useEffect(() => {
+    const onResize = () => setWide(window.innerWidth >= 1100);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  // A pinned sidebar folds to icons on narrow windows so the page keeps its room.
+  const expanded = hovered || (pinned && wide);
 
   const nvOk = hardware && !hardware.nvHeapUnset;
   const heapText = hardware?.vendor === 'NVIDIA'

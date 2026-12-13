@@ -48,11 +48,14 @@ pub(crate) fn layout(hash: &str, bytes: &[u8]) -> Option<Layout> {
 /// both on, `rough` or `smooth` only that one.
 fn parse(raw: Option<&str>) -> u8 {
     match raw.map(str::trim) {
+        Some("0") | Some("off") => 0,
         Some("1") => 3,
         Some("rough") => 1,
         Some("smooth") => 2,
-        // Off unless asked: it dims the outdoors seen through windows.
-        _ => 0,
+        // The smooth pass by default: it clears the sky sheen on glass objects
+        // and leaves the outdoors seen through windows as it is; the rough pass
+        // dimmed them and flickered near them, and alone does not fix glass.
+        _ => 2,
     }
 }
 pub(crate) fn enabled(rough: bool) -> bool {
@@ -213,8 +216,8 @@ mod tests {
     use super::*;
     #[test]
     fn settings() {
-        assert_eq!([parse(None), parse(Some("1")), parse(Some(""))], [0, 3, 0]);
-        assert_eq!([parse(Some(" 0 ")), parse(Some("rough")), parse(Some(" smooth "))], [0, 1, 2]);
+        assert_eq!([parse(None), parse(Some("1")), parse(Some(""))], [2, 3, 2]);
+        assert_eq!([parse(Some(" 0 ")), parse(Some("off")), parse(Some("rough")), parse(Some(" smooth "))], [0, 0, 1, 2]);
     }
     #[test]
     fn shaders_compile() {

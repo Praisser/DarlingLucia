@@ -37,8 +37,15 @@ fn dir_size(path: &Path) -> u64 {
     total
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn get_storage_stats() -> StorageStats {
+pub async fn get_storage_stats() -> StorageStats {
+    tauri::async_runtime::spawn_blocking(get_storage_stats_blocking)
+        .await
+        .expect("get_storage_stats task")
+}
+
+fn get_storage_stats_blocking() -> StorageStats {
     let s = crate::config::load_settings();
     let root = crate::config::effective_data_dir(&s);
     let specs: &[(&'static str, &'static str, PathBuf, bool)] = &[
@@ -71,8 +78,15 @@ pub fn get_storage_stats() -> StorageStats {
     }
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn clear_old_logs(keep_latest: usize) -> Result<u64, String> {
+pub async fn clear_old_logs(keep_latest: usize) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || clear_old_logs_blocking(keep_latest))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn clear_old_logs_blocking(keep_latest: usize) -> Result<u64, String> {
     let logs_dir = crate::config::current_logs_dir();
     let Ok(rd) = fs::read_dir(&logs_dir) else {
         return Ok(0);
@@ -461,8 +475,15 @@ fn summarize(path: &Path, samples: &[TelemetrySample]) -> TelemetryRunSummary {
     }
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn list_telemetry_runs(limit: Option<usize>) -> Vec<TelemetryRunSummary> {
+pub async fn list_telemetry_runs(limit: Option<usize>) -> Vec<TelemetryRunSummary> {
+    tauri::async_runtime::spawn_blocking(move || list_telemetry_runs_blocking(limit))
+        .await
+        .expect("list_telemetry_runs task")
+}
+
+fn list_telemetry_runs_blocking(limit: Option<usize>) -> Vec<TelemetryRunSummary> {
     let logs_dir = crate::config::current_logs_dir();
     let Ok(rd) = fs::read_dir(&logs_dir) else {
         return Vec::new();
@@ -491,11 +512,17 @@ pub fn list_telemetry_runs(limit: Option<usize>) -> Vec<TelemetryRunSummary> {
         .collect()
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn parse_run_telemetry(
-    path: String,
-    max_points: Option<usize>,
-) -> Result<TelemetryRunDetail, String> {
+pub async fn parse_run_telemetry(path: String,
+    max_points: Option<usize>) -> Result<TelemetryRunDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || parse_run_telemetry_blocking(path, max_points))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn parse_run_telemetry_blocking(path: String,
+    max_points: Option<usize>) -> Result<TelemetryRunDetail, String> {
     let p = PathBuf::from(&path);
     let raw = parse_samples_from_file(&p);
     let summary = summarize(&p, &raw);
@@ -504,8 +531,15 @@ pub fn parse_run_telemetry(
     Ok(TelemetryRunDetail { summary, samples })
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn read_raw_log(path: String, max_bytes: Option<usize>) -> Result<String, String> {
+pub async fn read_raw_log(path: String, max_bytes: Option<usize>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || read_raw_log_blocking(path, max_bytes))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn read_raw_log_blocking(path: String, max_bytes: Option<usize>) -> Result<String, String> {
     let raw = fs::read(&path).map_err(|e| e.to_string())?;
     let limit = max_bytes.unwrap_or(256 * 1024);
     let slice = if raw.len() > limit {

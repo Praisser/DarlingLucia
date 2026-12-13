@@ -249,3 +249,11 @@ export interface DownloadProgressPayload {
   speedMbps: number;
   percent: number;
 }
+
+export interface CaptureValidation {
+  valid: boolean;
+  fileName: string;
+  frames: number;
+  durationSecs: number;
+  message: string;
+}

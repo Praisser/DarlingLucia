@@ -15,8 +15,8 @@
         "title": "DarlingLucia Launcher",
         "width": 1240,
         "height": 820,
-        "minWidth": 1024,
-        "minHeight": 700,
+        "minWidth": 820,
+        "minHeight": 580,
         "center": true,
         "resizable": true,
         "backgroundColor": "#100B18"

@@ -53,8 +53,15 @@ pub struct DownloadResult {
     pub message: String,
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn list_installed_builds() -> Vec<InstalledBuild> {
+pub async fn list_installed_builds() -> Vec<InstalledBuild> {
+    tauri::async_runtime::spawn_blocking(list_installed_builds_blocking)
+        .await
+        .expect("list_installed_builds task")
+}
+
+fn list_installed_builds_blocking() -> Vec<InstalledBuild> {
     let builds_dir = data_root().join("builds");
     let mut list = Vec::new();
     if let Ok(entries) = fs::read_dir(&builds_dir) {
@@ -266,8 +273,15 @@ pub fn cancel_download() {
     CANCEL_DOWNLOAD.store(true, Ordering::SeqCst);
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn check_shaders_warm() -> bool {
+pub async fn check_shaders_warm() -> bool {
+    tauri::async_runtime::spawn_blocking(check_shaders_warm_blocking)
+        .await
+        .expect("check_shaders_warm task")
+}
+
+fn check_shaders_warm_blocking() -> bool {
     let cache = crate::config::current_cache_dir();
     let pipes = cache.join("pipelines");
     if pipes.is_dir() {
@@ -304,8 +318,15 @@ pub async fn sha256_runtime(path: String) -> Result<String, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn delete_cached_build(tag: String, active_exe: String) -> Result<String, String> {
+pub async fn delete_cached_build(tag: String, active_exe: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || delete_cached_build_blocking(tag, active_exe))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn delete_cached_build_blocking(tag: String, active_exe: String) -> Result<String, String> {
     let safe_tag = safe_tag_name(&tag);
     if safe_tag.is_empty() {
         return Err("Invalid build tag.".into());

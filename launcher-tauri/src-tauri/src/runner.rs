@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use crate::config::{load_settings, save_settings, LastRunStats, LauncherSettings};
 use crate::preflight::resolve_game_exe;
 use serde::Serialize;
@@ -281,7 +282,14 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     let _ = fs::create_dir_all(&data_dir);
     let _ = fs::create_dir_all(&mods_dir);
 
-    let ov = &settings.f10_overrides;
+    // `default` in the overrides means the title's (or the runtime's) own value.
+    let ov: BTreeMap<String, String> = settings
+        .f10_overrides
+        .iter()
+        .filter(|(_, v)| !crate::f10sync::is_default(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let ov = &ov;
     let console_profile = ov
         .get("console")
         .map(|s| s.trim().to_ascii_lowercase())
@@ -354,7 +362,11 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
         cmd.env("LARP_CVV", "1");
     }
     cmd.env("LARP_HW_RT", if g.ray_tracing { "1" } else { "0" });
-    if g.fg_enabled {
+    // Frame generation picked on the Graphics page (written to settings.ini)
+    // wins: the variable below would seed F10 and hide that choice.
+    if let Some(fg) = ov.get("frame_generation") {
+        cmd.env("LARP_FRAME_GENERATION", fg);
+    } else if g.fg_enabled {
         cmd.env("LARP_FRAME_GENERATION", &g.fg_mode);
         if g.fg_backend != "auto" && !g.fg_backend.is_empty() {
             cmd.env("LARP_FG_BACKEND", &g.fg_backend);
@@ -364,9 +376,6 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     }
     if g.skip_intro {
         cmd.env("LARP_SKIP_INTRO", "1");
-    }
-    if g.dynamic_res {
-        cmd.env("LARP_DYNAMIC_RESOLUTION", "1");
     }
     if g.hdr_output {
         cmd.env("LARP_HDR", "1");

@@ -22,6 +22,9 @@ import { PlayView, type HelpTipData } from './components/PlayView';
 import { GraphicsView } from './components/GraphicsView';
 import { ControlsView } from './components/ControlsView';
 import { SettingsView, type SettingsSubTab } from './components/SettingsView';
+import { Terminal } from './components/Terminal';
+import { TelemetryCharts } from './components/TelemetryCharts';
+import { autoProfile } from './lib/autoProfile';
 
 const DEFAULT_F10_MENU: F10MenuConfig = {
   language: 'default',
@@ -87,6 +90,21 @@ export default function App() {
   const [iniOpen, setIniOpen] = useState(false);
   const [toast, setToast] = useState('');
   const [liveLogs, setLiveLogs] = useState<LogEntry[]>([]);
+  const [busyTool, setBusyTool] = useState<string | null>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.key === '`') {
+        e.preventDefault();
+        setTab((t) => (t === 'CONSOLE' ? 'PLAY' : 'CONSOLE'));
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  const pushLog = useCallback((lvl: string, msg: string) => {
+    const ts = new Date().toTimeString().slice(0, 8);
+    setLiveLogs((prev) => [...prev.slice(-999), { ts, lvl, msg }]);
+  }, []);
   const [tip, setTip] = useState<{ data: HelpTipData; left: number; top: number } | null>(null);
   const toastTimer = useRef<number | null>(null);
 
@@ -160,8 +178,7 @@ export default function App() {
 
     unsubs.push(
       listen<{ lvl: string; msg: string }>('session-log', (ev) => {
-        const ts = new Date().toTimeString().slice(0, 8);
-        setLiveLogs((prev) => [...prev.slice(-199), { ts, lvl: ev.payload.lvl, msg: ev.payload.msg }]);
+        pushLog(ev.payload.lvl, ev.payload.msg);
       }),
     );
 
@@ -181,6 +198,7 @@ export default function App() {
           setSettings(s);
           if (s.f10Overrides) setF10Values(s.f10Overrides);
         }).catch(() => {});
+        pushLog(ev.payload.exitCode === 0 ? 'INFO' : 'WARN', `launcher: session ended (exit code ${ev.payload.exitCode})`);
         showToast(`Session exited (code ${ev.payload.exitCode})`);
       }),
     );
@@ -264,7 +282,13 @@ export default function App() {
       if (!prev) return prev;
       let nextG = { ...prev.graphics };
       let nextF10 = { ...f10Values };
-      if (name === 'Low Spec' || name === 'Auto') {
+      // Auto: settings from this PC's VRAM and RAM (lib/autoProfile.ts).
+      const auto = name === 'Auto' && hardware ? autoProfile(hardware) : null;
+      const tier = name === 'Auto' && !auto ? 'Low Spec' : name;
+      if (auto) {
+        nextG = { ...nextG, ...auto.graphics };
+        Object.assign(nextF10, auto.f10);
+      } else if (tier === 'Low Spec') {
         nextG = {
           ...nextG,
           resolution: '1080p',
@@ -293,7 +317,7 @@ export default function App() {
           grass_lod: '0.5',
           small_cull_threshold: '2',
         });
-      } else if (name === 'Balanced') {
+      } else if (tier === 'Balanced') {
         nextG = {
           ...nextG,
           resolution: '1080p',
@@ -303,9 +327,10 @@ export default function App() {
           textureDetail: 'full',
           rayTracing: false,
           frameCap: '40',
+          streamBudgetMb: 0,
         };
-        Object.assign(nextF10, { lod_scale: '0.75', texture_detail: 'full', console: 'series-s' });
-      } else if (name === 'High 1440p') {
+        Object.assign(nextF10, { lod_scale: '0.75', texture_detail: 'full', console: 'series-s', stream_budget: 'default' });
+      } else if (tier === 'High 1440p') {
         nextG = {
           ...nextG,
           resolution: '1440p',
@@ -321,8 +346,10 @@ export default function App() {
       setF10Values(nextF10);
       return { ...prev, specProfile: name, graphics: nextG, f10Overrides: nextF10 };
     });
-    showToast(`Applied ${name} profile`);
-  }, [f10Values, showToast]);
+    showToast(
+      name === 'Auto' && hardware ? `Auto profile for ${autoProfile(hardware).tier}` : `Applied ${name} profile`,
+    );
+  }, [f10Values, hardware, showToast]);
 
   const doLaunch = async (preloadOnly: boolean) => {
     if (!settings) return;
@@ -370,6 +397,13 @@ export default function App() {
         }
       }
 
+      const g = nextSettings.graphics;
+      pushLog(
+        'INFO',
+        `launcher: ${preloadOnly ? 'warming shaders' : 'starting'} ${activeTag} · ${g.resolution} · ${g.upscaler} · ${
+          g.consoleProfile
+        } · stream ${g.streamBudgetMb > 0 ? `${g.streamBudgetMb} MB` : 'auto'} · RT ${g.rayTracing ? 'on' : 'off'}`,
+      );
       await invoke<string>('launch_game', { settings: nextSettings, preloadOnly });
       setIsRunning(true);
       if (!preloadOnly) {
@@ -383,6 +417,34 @@ export default function App() {
       showToast(String(e));
     }
   };
+
+  const runTool = async (tool: string) => {
+    if (!settings) return;
+    setBusyTool(tool);
+    pushLog('INFO', `launcher: running ${tool}`);
+    try {
+      await invoke<string>('run_runtime_tool', { runtimeExe: settings.runtimeExe, args: [tool] });
+      showToast(`Completed ${tool}`);
+    } catch (e) {
+      pushLog('ERROR', `launcher: ${tool} failed: ${String(e)}`);
+      showToast(String(e));
+    } finally {
+      setBusyTool(null);
+      refreshHardwareAndPreflight(settings.runtimeExe, settings.gameDir);
+    }
+  };
+
+  // A new install starts on Auto: apply it once the PC's memory is known,
+  // so its first run uses settings that fit this PC rather than the defaults.
+  const autoAppliedRef = useRef(false);
+  useEffect(() => {
+    if (autoAppliedRef.current || !hardware || !settings || hardware.vramGb <= 0) return;
+    autoAppliedRef.current = true;
+    if (settings.specProfile === 'Auto' && localStorage.getItem('dl.auto.applied') !== '1') {
+      localStorage.setItem('dl.auto.applied', '1');
+      applyPreset('Auto');
+    }
+  }, [hardware, settings, applyPreset]);
 
   const showTip = useCallback((el: HTMLElement, data: HelpTipData) => {
     const r = el.getBoundingClientRect();
@@ -455,8 +517,9 @@ export default function App() {
       />
 
       <div className="flex-1 min-w-0 h-screen flex flex-col relative overflow-hidden z-10">
-        <header className="h-12 px-6 flex items-center justify-between gap-3 shrink-0 z-20 border-b border-white/[0.06] bg-[#100B18]/45 backdrop-blur-md">
+        <header className="h-12 px-3 sm:px-6 flex items-center justify-between gap-3 shrink-0 z-20 border-b border-white/[0.06] bg-[#100B18]/45 backdrop-blur-md">
           <div className="flex items-center gap-2.5 min-w-0">
+            {tab !== 'PLAY' && (
             <button
               onClick={() => doLaunch(false)}
               className={`h-8 px-4 rounded-lg text-xs flex items-center gap-1.5 shrink-0 ${
@@ -475,6 +538,7 @@ export default function App() {
                 </>
               )}
             </button>
+            )}
             <span className="text-[11px] font-mono-num text-zinc-300 truncate">
               {preflight?.runtimeVersion ?? settings.lastKnownGood ?? (version && `v${version}`)}
             </span>
@@ -563,10 +627,26 @@ export default function App() {
                 setUacOpen(true);
               }}
               onLaunch={doLaunch}
-              onOpenTelemetry={() => {
+              busyTool={busyTool}
+              onRunTool={runTool}
+              onOpenPaths={() => {
                 setTab('SETTINGS');
-                setSettingsSub('LOGS');
+                setSettingsSub('PATHS');
               }}
+              onStreamAuto={() => {
+                setF10Values((prev) => ({ ...prev, stream_budget: 'default' }));
+                setSettings((prev) =>
+                  prev
+                    ? { ...prev, graphics: { ...prev.graphics, streamBudgetMb: 0 }, f10Overrides: { ...prev.f10Overrides, stream_budget: 'default' } }
+                    : prev,
+                );
+                showToast('Stream budget set to auto');
+              }}
+              onRefresh={() => {
+                refreshHardwareAndPreflight(settings.runtimeExe, settings.gameDir);
+                invoke<boolean>('check_shaders_warm').then(setShadersWarm).catch(() => {});
+              }}
+              onOpenTelemetry={() => setTab('CONSOLE')}
               onShowTip={showTip}
               onHideTip={hideTip}
             />
@@ -577,18 +657,20 @@ export default function App() {
               schema={f10Schema}
               f10Values={f10Values}
               onChangeF10={(k, v) => {
-                const nextF10 = { ...f10Values };
-                if (v === 'default') delete nextF10[k];
-                else nextF10[k] = v;
+                // `default` is kept (not deleted) so the save drops the line from
+                // settings.ini; a deleted key let the old ini line come back on load.
+                const nextF10 = { ...f10Values, [k]: v };
                 setF10Values(nextF10);
                 // Synchronously mirror engine levers into settings.graphics so Play never uses stale values
                 setSettings((prev) => {
                   if (!prev) return prev;
                   const g = { ...prev.graphics };
+                  const edited = { ...prev, specProfile: 'Custom' };
                   if (k === 'console' && v !== 'default') g.consoleProfile = v;
-                  else if (k === 'stream_budget' && v !== 'default') {
+                  else if (k === 'stream_budget') {
+                    // Default = the game's own estimate from the card's memory (0).
                     const n = parseInt(v, 10);
-                    if (!Number.isNaN(n) && n > 0) g.streamBudgetMb = n;
+                    g.streamBudgetMb = v === 'default' || Number.isNaN(n) ? 0 : n;
                   } else if (k === 'LARP_SUBRENDER_WORKERS' && v !== 'default') {
                     g.recordingWorkers = v;
                   } else if (k === 'LARP_DSP_CONVOLVE' && v !== 'default') {
@@ -600,7 +682,7 @@ export default function App() {
                   } else if (k === 'texture_detail' && v !== 'default') {
                     g.textureDetail = v;
                   }
-                  return { ...prev, graphics: g, f10Overrides: nextF10 };
+                  return { ...edited, graphics: g, f10Overrides: nextF10 };
                 });
               }}
               onApplyRecommended={() => applyPreset('Low Spec')}
@@ -617,6 +699,42 @@ export default function App() {
               onShowTip={showTip}
               onHideTip={hideTip}
             />
+          )}
+
+          {tab === 'CONSOLE' && (
+            <div className="h-full flex flex-col px-3 sm:px-6 pb-3 pt-1 gap-3 overflow-y-auto">
+              <div className="flex items-center justify-between gap-3 flex-wrap shrink-0">
+                <div>
+                  <h1 className="text-lg font-semibold tracking-tight text-white">Console &amp; Logs</h1>
+                  <p className="text-xs text-zinc-400">
+                    The game&apos;s output while it runs, launcher messages and SDK installs. Past runs and their logs are below.
+                  </p>
+                </div>
+                <button
+                  disabled={busyTool !== null}
+                  onClick={() => runTool('zip-logs')}
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.10] text-xs text-zinc-200 disabled:opacity-50"
+                >
+                  Zip Logs
+                </button>
+              </div>
+              <div className="flex flex-col shrink-0" style={{ height: 'max(320px, 58vh)' }}>
+                <Terminal
+                  page
+                  logs={liveLogs}
+                  open
+                  height={0}
+                  isRunning={isRunning}
+                  logsDir={paths?.logsDir}
+                  onToggle={() => {}}
+                  onResize={() => {}}
+                  onClear={() => setLiveLogs([])}
+                  onToast={showToast}
+                  onOpenFolder={(p) => invoke('open_folder', { path: p }).catch((e) => showToast(String(e)))}
+                />
+              </div>
+              <TelemetryCharts onToast={showToast} />
+            </div>
           )}
 
           {tab === 'SETTINGS' && (
@@ -640,11 +758,11 @@ export default function App() {
               onRefreshHardwareAndPreflight={() =>
                 refreshHardwareAndPreflight(settings.runtimeExe, settings.gameDir)
               }
-              onClearLogs={() => setLiveLogs([])}
               onToast={showToast}
             />
           )}
         </main>
+
       </div>
 
       {/* Single Portal-Style Fixed Hover Popover */}
