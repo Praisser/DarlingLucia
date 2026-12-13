@@ -145,7 +145,7 @@ With RT off the title's rays all report open sky, so the runtime patches several
 - **Known open:** a slight bed flicker indoors, present with either gloss pass.
 
 ### Launcher Auto Profile
-`launcher-tauri/src/lib/autoProfile.ts` picks settings from VRAM tiers (8/12/16/24/32 GB) and RAM tiers (16/24/32/64 GB); the baseline is an RTX 3070 Laptop 8 GB with 16 GB RAM (1080p DLSS Quality, Series S, stream 2048, RT off, 6 workers). `src/lib/streamBudget.ts` mirrors the runtime's automatic stream-budget formula; keep the two in step if the runtime formula changes. A setting saved as `default` is removed from `settings.ini` so the title's own value applies.
+`launcher-tauri/src/lib/autoProfile.ts` picks settings from VRAM tiers (8/12/16/24/32 GB) and RAM tiers (16/24/32/64 GB); the baseline is an RTX 3070 Laptop 8 GB with 16 GB RAM (1080p DLSS Quality, Series S, stream 2048, RT on, 6 workers). Ray tracing is on in every tier and preset. `src/lib/streamBudget.ts` mirrors the runtime's automatic stream-budget formula; keep the two in step if the runtime formula changes. A setting saved as `default` is removed from `settings.ini` so the title's own value applies.
 
 ---
 

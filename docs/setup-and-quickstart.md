@@ -55,12 +55,12 @@ If your PC has both an integrated GPU and a dedicated RTX / Radeon GPU:
 .\DarlingLucia.exe play "<title_dir>\<title_exe>" --series-s --dlss quality --fps 60
 ```
 
-The launcher's **Auto** profile applies these for you (NVIDIA; other GPUs get FSR and RT off). The baseline is an RTX 3070 Laptop 8 GB with 16 GB RAM. With 16 GB of RAM, Auto stays on Series S and 1080p whatever the card; Series X needs 12 GB+ VRAM and 24 GB+ RAM.
+The launcher's **Auto** profile applies these for you with ray tracing on for every card (it turns itself off on a GPU without DXR 1.1); AMD and Intel GPUs get FSR instead of DLSS. The baseline is an RTX 3070 Laptop 8 GB with 16 GB RAM. With 16 GB of RAM, Auto stays on Series S and 1080p whatever the card; Series X needs 12 GB+ VRAM and 24 GB+ RAM.
 
 | GPU VRAM | Profile | `--stream-budget` | Upscaler | Ray tracing |
 |---|---|---|---|---|
-| **8 GB** (baseline) | **`--series-s`**, 1080p | `2048` | DLSS Quality | off |
-| **12 GB** | Series X, 1440p | `3072` | DLSS Quality | off |
+| **8 GB** (baseline) | **`--series-s`**, 1080p | `2048` | DLSS Quality | on |
+| **12 GB** | Series X, 1440p | `3072` | DLSS Quality | on |
 | **16 GB** | Series X, 1440p | `4096` | DLSS Quality | on |
 | **24 GB** | Series X, 4K | `6144` | DLSS Balanced | on |
 | **32 GB** | Series X, 4K | `6144` | DLSS Quality | on |

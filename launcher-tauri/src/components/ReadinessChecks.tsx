@@ -126,17 +126,15 @@ export function buildChecks(args: {
   if (hw) {
     const low = hw.ramGb <= 18 || hw.vramGb <= 8.5;
     const safe =
-      !g.rayTracing && g.consoleProfile === 'series-s' && (g.streamBudgetMb === 0 || g.streamBudgetMb <= 2500);
+      g.consoleProfile === 'series-s' && (g.streamBudgetMb === 0 || g.streamBudgetMb <= 2500);
     out.push({
       id: 'tuning',
       label: low ? `${Math.round(hw.ramGb)} GB RAM / ${Math.round(hw.vramGb)} GB VRAM tuning` : 'Memory profile',
       detail: !low
         ? 'Enough memory for any profile'
         : safe
-          ? 'Series S · RT off · safe stream budget'
-          : `${g.rayTracing ? 'RT on' : ''}${g.rayTracing && g.consoleProfile === 'series-x' ? ' · ' : ''}${
-              g.consoleProfile === 'series-x' ? 'Series X' : ''
-            }${!g.rayTracing && g.consoleProfile !== 'series-x' ? 'High stream budget' : ''} may stutter or crash on this PC`,
+          ? 'Series S · safe stream budget'
+          : `${g.consoleProfile === 'series-x' ? 'Series X' : 'High stream budget'} may stutter or crash on this PC`,
       state: !low || safe ? 'ok' : 'warn',
       action: !low || safe ? undefined : { label: 'Apply Low Spec', run: () => args.onPreset('Low Spec') },
     });

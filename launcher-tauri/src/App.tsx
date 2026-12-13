@@ -299,7 +299,7 @@ export default function App() {
           textureDetail: '1 level down',
           recordingWorkers: '6',
           reverb: 'dry',
-          rayTracing: false,
+          rayTracing: true,
           frameCap: '30',
         };
         Object.assign(nextF10, {
@@ -325,7 +325,7 @@ export default function App() {
           consoleProfile: 'series-s',
           lodScale: '0.75',
           textureDetail: 'full',
-          rayTracing: false,
+          rayTracing: true,
           frameCap: '40',
           streamBudgetMb: 0,
         };

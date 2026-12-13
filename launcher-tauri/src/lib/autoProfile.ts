@@ -1,6 +1,6 @@
 // The Auto profile: settings picked from the PC's graphics memory (VRAM) and
 // system memory (RAM). The baseline is the tested 8 GB VRAM / 16 GB RAM laptop
-// (1080p, DLSS Quality, Series S, RT off, 2048 MB stream budget, medium global
+// (1080p, DLSS Quality, Series S, RT on, 2048 MB stream budget, medium global
 // illumination); every step up in VRAM or RAM raises the values that memory
 // pays for. VRAM drives picture size, textures, streaming and ray tracing; RAM
 // drives the console profile (Series X keeps more of the world in memory) and
@@ -18,8 +18,8 @@ export interface AutoProfile {
 
 const VRAM_TIERS = [
   // label, resolution, upscaler, texture, stream MB, GI, reflections, volumetrics, RT, RT shadows
-  { gb: 8, res: '1080p', up: 'quality', tex: 'full', stream: '2048', gi: 'medium', refl: 'low', vol: 'low', rt: false, rts: 'low' },
-  { gb: 12, res: '1440p', up: 'quality', tex: 'full', stream: '3072', gi: 'medium', refl: 'medium', vol: 'medium', rt: false, rts: 'low' },
+  { gb: 8, res: '1080p', up: 'quality', tex: 'full', stream: '2048', gi: 'medium', refl: 'low', vol: 'low', rt: true, rts: 'low' },
+  { gb: 12, res: '1440p', up: 'quality', tex: 'full', stream: '3072', gi: 'medium', refl: 'medium', vol: 'medium', rt: true, rts: 'low' },
   { gb: 16, res: '1440p', up: 'quality', tex: 'full', stream: '4096', gi: 'high', refl: 'high', vol: 'medium', rt: true, rts: 'medium' },
   { gb: 24, res: '4k', up: 'balanced', tex: 'full', stream: '6144', gi: 'high', refl: 'high', vol: 'high', rt: true, rts: 'high' },
   { gb: 32, res: '4k', up: 'quality', tex: 'full', stream: '6144', gi: 'ultra', refl: 'ultra', vol: 'high', rt: true, rts: 'ultra' },
@@ -76,7 +76,9 @@ export function autoProfile(hw: HostHardware): AutoProfile {
   const tex = belowBaseline ? '1 level down' : v.tex;
   const stream = belowBaseline ? '2048' : v.stream;
   const lod = belowBaseline ? '0.5' : r.lod;
-  const rt = !belowBaseline && v.rt && nvidia;
+  // Ray tracing on for every card; the runtime turns it off by itself on a GPU
+  // without DXR 1.1.
+  const rt = v.rt;
   const gi = belowBaseline ? 'low' : v.gi;
 
   const graphics: Partial<GraphicsConfig> = {
