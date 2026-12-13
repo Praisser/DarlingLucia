@@ -46,6 +46,8 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod placeline;
+
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +173,12 @@ static ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 /// be taken under (`crate::pager`'s loan).
 pub(crate) fn room() -> u64 {
     ROOM.load(Relaxed)
+}
+
+/// Room remaining under the placement target for [`placeline::mover`].
+pub(crate) fn placement_room() -> u64 {
+    let r = room();
+    if r == u64::MAX { 0 } else { r }
 }
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the

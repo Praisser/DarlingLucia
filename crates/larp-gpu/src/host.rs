@@ -10936,6 +10936,7 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         if late {
+            crate::cardmem::placeline::mover();
             plan_card_order(runs);
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());

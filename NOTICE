@@ -953,6 +953,9 @@ Upstream Foundations & Attributions
       queue, `allocators::COMPUTE`, and Enhanced Barrier sanitization
       (`compute_global_side`, `compute_texture_side`), gated behind
       default-OFF `LARP_ASYNC_COMPUTE=0`.
+    - Shared-RAM spill promotion (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      skuza-oss/vodka `cardmem::placeline` (`LARP_PLACE_MOVE`, default OFF):
+      promotes hot read-only shadows back into free dedicated VRAM.
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
