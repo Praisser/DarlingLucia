@@ -961,7 +961,9 @@ Upstream Foundations & Attributions
       HLSL replacements + `.hlsli` helpers) and `crates/larp-shader/`
       (`bitcode/opt.rs`, `bitcode/loops.rs`, `f16native.rs`, `interphigh.rs`,
       `meshcounts.rs`, `meshexact.rs`, `postfx.rs`, `lower.rs`, Wave32 lowering,
-      and `LARP_SHADER_OPT` bitmask `0x3fff` with cache-key versioning).
+      and `LARP_SHADER_OPT` bitmask `0x3fff` with cache-key versioning), plus
+      `STRUCTURED_SHADOW` digest auto-enablement for `191ecaed66eea3b1` on
+      NVIDIA 616.x–620.x drivers.
 
 Third-Party Code Included in Source Tree
 ----------------------------------------

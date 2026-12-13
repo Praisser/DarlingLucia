@@ -349,17 +349,20 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
     }
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
-    let (written, by_copy) = {
+    let sums: Vec<Summary> = {
         let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
+        lists
+            .iter()
+            .zip(&hosts)
+            .map(|(&list, hosts)| {
+                let mut summary = summary(hosts, Some((&line.written, &line.by_copy)));
+                // Keep setup syncs in the first group because they order the whole
+                // submission behind earlier work on the other queue.
+                summary.run |= crate::list::has_setup_sync(list);
+                summary
+            })
+            .collect()
     };
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((&written, &by_copy)));
-        // Keep setup syncs in the first group because they order the whole
-        // submission behind earlier work on the other queue.
-        summary.run |= crate::list::has_setup_sync(list);
-        summary
-    }).collect();
     let bounds = cut_bounds_with(&sums, parts(), threshold);
     Plan { bounds, hosts: counts, summaries: sums }
 }
@@ -449,6 +452,43 @@ impl Drop for Clear {
 /// From `crate::queue`'s `submit_cut`, for the lists of a call that run at
 /// once, sent ahead ([`super::late`]): `false` with the switch off (the
 /// caller sends them as before), else they are sent here.
+/// Consecutive un-splittable `groups == 1` plans before engaging cooldown.
+const MISS_STREAK_LIMIT: u32 = 4;
+/// Number of calls skipped after `MISS_STREAK_LIMIT` consecutive misses.
+const MISS_COOLDOWN_CALLS: u32 = 4;
+
+thread_local! {
+    static MISS_COOLDOWN: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn should_skip_cooldown() -> bool {
+    MISS_COOLDOWN.with(|c| {
+        let (streak, skip) = c.get();
+        if skip > 0 {
+            c.set((streak, skip - 1));
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn record_plan_outcome(split: bool) {
+    MISS_COOLDOWN.with(|c| {
+        if split {
+            c.set((0, 0));
+        } else {
+            let (streak, _) = c.get();
+            let next = streak.saturating_add(1);
+            if next >= MISS_STREAK_LIMIT {
+                c.set((0, MISS_COOLDOWN_CALLS));
+            } else {
+                c.set((next, 0));
+            }
+        }
+    });
+}
+
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
     let m = mode();
     if m == OFF {
@@ -464,14 +504,20 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
+    if should_skip_cooldown() {
+        add(SMALL, 1);
+        return false;
+    }
     let planning = Instant::now();
-    let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = plan.bounds.len() - 1;
     if groups == 1 {
+        record_plan_outcome(false);
         return false;
     }
+    record_plan_outcome(true);
+    let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let _clear = Clear;
     if m == REPORT {
         let (taken, order) = crate::list::detach(lists);
@@ -780,6 +826,21 @@ mod tests {
         let bounds = cut_bounds_with(&deferred_batch, 2, threshold_12t);
         assert_eq!(bounds.len(), 3, "12T deferred batch of weight 320 must split into 2 groups");
         assert_eq!(bounds, [0, 2, 4]);
+    }
+
+    #[test]
+    fn miss_cooldown_skips_unsplit_streaks_and_resets_on_split() {
+        record_plan_outcome(true);
+        for _ in 0..MISS_STREAK_LIMIT {
+            assert!(!should_skip_cooldown());
+            record_plan_outcome(false);
+        }
+        for _ in 0..MISS_COOLDOWN_CALLS {
+            assert!(should_skip_cooldown());
+        }
+        assert!(!should_skip_cooldown(), "must re-probe after cooldown expires");
+        record_plan_outcome(true);
+        assert!(!should_skip_cooldown());
     }
 }
 
