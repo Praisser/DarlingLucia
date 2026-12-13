@@ -669,6 +669,12 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn default_threads_for_cpus(cpus: usize) -> usize {
+    // On <= 12T (e.g. 6C/12T i5-12400F), 4 translators + 5 subrender workers
+    // avoids core oversubscription while keeping GPU utilization high.
+    if cpus <= 12 { 4 } else { (cpus / 2).clamp(2, 8) }
+}
+
 fn threads() -> usize {
     if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
         && let Ok(n) = raw.trim().parse::<usize>()
@@ -677,12 +683,7 @@ fn threads() -> usize {
         return n.min(MOST_THREADS);
     }
     let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    default_threads_for_cpus(cpus)
 }
 
 fn start() {
@@ -1876,7 +1877,9 @@ mod upload_tests {
 
     #[test]
     fn defer_flag_defaults_on_and_respects_zero_off() {
-        use super::parse_defer_flag;
+        use super::{default_threads_for_cpus, parse_defer_flag};
+        assert_eq!(default_threads_for_cpus(12), 4);
+        assert_eq!(default_threads_for_cpus(16), 8);
         assert_eq!(parse_defer_flag(None), (true, false));
         assert_eq!(parse_defer_flag(Some("1")), (true, false));
         assert_eq!(parse_defer_flag(Some("auto")), (true, true));
