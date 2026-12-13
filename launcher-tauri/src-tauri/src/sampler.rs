@@ -47,22 +47,22 @@ mod hw {
     impl NvmlHandle {
         pub fn try_load() -> Option<Self> {
             unsafe {
-                let lib = LoadLibraryA(PCSTR(b"nvml.dll\0".as_ptr())).ok()?;
-                let init: FnNvmlInit = std::mem::transmute(GetProcAddress(lib, PCSTR(b"nvmlInit_v2\0".as_ptr()))?);
+                let lib = LoadLibraryA(PCSTR(c"nvml.dll".as_ptr().cast())).ok()?;
+                let init: FnNvmlInit = std::mem::transmute(GetProcAddress(lib, PCSTR(c"nvmlInit_v2".as_ptr().cast()))?);
                 if init() != 0 {
                     return None;
                 }
                 let get_handle: FnNvmlGetHandle =
-                    std::mem::transmute(GetProcAddress(lib, PCSTR(b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr()))?);
+                    std::mem::transmute(GetProcAddress(lib, PCSTR(c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast()))?);
                 let mut dev: *mut c_void = std::ptr::null_mut();
                 if get_handle(0, &mut dev) != 0 || dev.is_null() {
                     return None;
                 }
-                let get_util = GetProcAddress(lib, PCSTR(b"nvmlDeviceGetUtilizationRates\0".as_ptr()))
+                let get_util = GetProcAddress(lib, PCSTR(c"nvmlDeviceGetUtilizationRates".as_ptr().cast()))
                     .map(|p| std::mem::transmute(p));
-                let get_mem = GetProcAddress(lib, PCSTR(b"nvmlDeviceGetMemoryInfo\0".as_ptr()))
+                let get_mem = GetProcAddress(lib, PCSTR(c"nvmlDeviceGetMemoryInfo".as_ptr().cast()))
                     .map(|p| std::mem::transmute(p));
-                let shutdown = GetProcAddress(lib, PCSTR(b"nvmlShutdown\0".as_ptr()))
+                let shutdown = GetProcAddress(lib, PCSTR(c"nvmlShutdown".as_ptr().cast()))
                     .map(|p| std::mem::transmute(p));
                 Some(Self {
                     _lib: lib,

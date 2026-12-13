@@ -5,7 +5,7 @@
 //! session ends the launcher reads that delta, maps each key it knows back into
 //! its own [`GraphicsConfig`], and leaves the rest alone.
 
-use crate::config::{data_root, GraphicsConfig};
+use crate::config::GraphicsConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -216,6 +216,12 @@ fn parse_ini_map(path: &std::path::Path) -> BTreeMap<String, String> {
     map
 }
 
+/// The launcher's word for "the title's own value": no line in `settings.ini`.
+pub fn is_default(v: &str) -> bool {
+    let v = v.trim();
+    v.is_empty() || v.eq_ignore_ascii_case("default")
+}
+
 fn write_ini_updates(path: &std::path::Path, updates: &[(&str, &str)], default_header: Option<&str>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -238,7 +244,10 @@ fn write_ini_updates(path: &std::path::Path, updates: &[(&str, &str)], default_h
                 if let Some((k, _)) = trimmed.split_once('=') {
                     let key_low = k.trim().to_ascii_lowercase();
                     if let Some((orig_k, new_v)) = remaining.remove(&key_low) {
-                        out_lines.push(format!("{orig_k} = {new_v}"));
+                        // `default` hands the option back to the title: drop its line.
+                        if !is_default(new_v) {
+                            out_lines.push(format!("{orig_k} = {new_v}"));
+                        }
                         continue;
                     }
                 }
@@ -248,7 +257,9 @@ fn write_ini_updates(path: &std::path::Path, updates: &[(&str, &str)], default_h
     }
 
     for (_, (orig_k, new_v)) in remaining {
-        out_lines.push(format!("{orig_k} = {new_v}"));
+        if !is_default(new_v) {
+            out_lines.push(format!("{orig_k} = {new_v}"));
+        }
     }
 
     let content = format!("{}\n", out_lines.join("\n"));
@@ -622,7 +633,8 @@ pub fn load_f10_all() -> BTreeMap<String, String> {
     if let Some(dir) = title_data_dir() {
         let on_disk = parse_ini_map(&dir.join("settings.ini"));
         for (k, v) in on_disk {
-            if !v.is_empty() {
+            let reset = merged.get(&k).is_some_and(|m| is_default(m));
+            if !v.is_empty() && !reset {
                 merged.insert(k, v);
             }
         }
@@ -638,16 +650,17 @@ pub fn save_f10_all(values: BTreeMap<String, String>) -> Result<(), String> {
         .collect();
 
     let mut cfg = crate::config::load_settings();
-    if let Some(v) = valid.get("console") {
+    if let Some(v) = valid.get("console").filter(|v| !is_default(v)) {
         cfg.graphics.console_profile = v.clone();
     }
-    if let Some(v) = valid.get("stream_budget").and_then(|s| s.parse::<u32>().ok()) {
-        cfg.graphics.stream_budget_mb = v;
+    if let Some(v) = valid.get("stream_budget") {
+        // `default` is the runtime's own estimate from the card's memory (0).
+        cfg.graphics.stream_budget_mb = if is_default(v) { 0 } else { v.trim().parse().unwrap_or(cfg.graphics.stream_budget_mb) };
     }
-    if let Some(v) = valid.get("LARP_SUBRENDER_WORKERS") {
+    if let Some(v) = valid.get("LARP_SUBRENDER_WORKERS").filter(|v| !is_default(v)) {
         cfg.graphics.recording_workers = v.clone();
     }
-    if let Some(v) = valid.get("LARP_DSP_CONVOLVE") {
+    if let Some(v) = valid.get("LARP_DSP_CONVOLVE").filter(|v| !is_default(v)) {
         cfg.graphics.reverb = v.clone();
     }
     if let Some(v) = valid.get("nvapi_cvv") {
@@ -698,6 +711,28 @@ mod tests {
 
     fn changes(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    #[test]
+    fn default_drops_the_line_from_settings_ini() {
+        let dir = std::env::temp_dir().join(format!("dl-ini-default-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let ini = dir.join("settings.ini");
+        fs::write(&ini, "[picture]\nstream_budget = 4096\nlod_scale = 0.5\n").unwrap();
+        write_ini_updates(&ini, &[("stream_budget", "default"), ("grass_lod", "default"), ("lod_scale", "1")], None).unwrap();
+        let text = fs::read_to_string(&ini).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!text.contains("stream_budget"), "{text}");
+        assert!(!text.contains("grass_lod"), "{text}");
+        assert!(text.contains("lod_scale = 1"), "{text}");
+    }
+
+    #[test]
+    fn default_means_title_value() {
+        assert!(is_default("default"));
+        assert!(is_default(" Default "));
+        assert!(is_default(""));
+        assert!(!is_default("2048"));
     }
 
     #[test]

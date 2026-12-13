@@ -24,7 +24,7 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 
-/// Optional build version stamp shown in the performance overlay (`DarlingLucia v2.4.3 (<sha>)`).
+/// Optional build version stamp shown in the performance overlay (`DarlingLucia v<version> (<sha>)`).
 static BUILD_LABEL: OnceLock<String> = OnceLock::new();
 
 /// Sets the build stamp displayed inside the F3 performance overlay. Later calls are ignored.
@@ -360,6 +360,7 @@ mod sampler {
             Pool::ReadBack => [204, 164, 126],
             Pool::Diagnostics => [164, 164, 196],
             Pool::AliasPool => [226, 232, 120],
+            Pool::RayReconstruction => [130, 210, 255],
         }
     }
 

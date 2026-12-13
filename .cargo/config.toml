@@ -6,3 +6,8 @@ xtask = "run --quiet --package xtask --"
 # layer asks for none, and on Windows their set-up loads every module's
 # symbols through DbgHelp and changes `_NT_SYMBOL_PATH`.
 TRACY_CLIENT_SYS_CXXFLAGS = "-DTRACY_NO_CALLSTACK"
+
+# Target x86-64-v3 (AVX2, BMI2, FMA; Intel Haswell / AMD Zen 1 or newer)
+# for host translation, BVH math, and copy-back throughput.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

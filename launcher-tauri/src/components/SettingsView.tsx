@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
-import { Film, Image, Pause, Play, Shield } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, FileCheck2, Film, FolderOpen, Image, Monitor, Pause, Play, Shield, Timer } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
 import type {
+  CaptureValidation,
   AppPaths,
   DisplayStatus,
   DownloadProgressPayload,
@@ -16,7 +17,19 @@ import type {
   ReleaseInfo,
   StorageStats,
 } from '../types';
-import { TelemetryCharts } from './TelemetryCharts';
+
+function versionOf(v?: string | null): string {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(v ?? '');
+  return m ? `${m[1]}.${m[2]}.${m[3]}` : '';
+}
+
+function cmpVersion(a?: string | null, b?: string | null): number {
+  const pa = versionOf(a).split('.').map(Number);
+  const pb = versionOf(b).split('.').map(Number);
+  if (pa.length < 3 || pb.length < 3) return 0;
+  for (let i = 0; i < 3; i++) if (pa[i] !== pb[i]) return pa[i] - pb[i];
+  return 0;
+}
 
 export type SettingsSubTab = 'APPEARANCE' | 'DEVICE' | 'STORAGE' | 'PATHS' | 'LOGS';
 
@@ -41,7 +54,6 @@ export const SettingsView: React.FC<{
   onUpdateMenu: (patch: Partial<F10MenuConfig>) => void;
   onOpenUacModal: () => void;
   onRefreshHardwareAndPreflight: () => void;
-  onClearLogs: () => void;
   onToast: (m: string) => void;
 }> = ({
   subtab,
@@ -58,7 +70,6 @@ export const SettingsView: React.FC<{
   onUpdateMenu,
   onOpenUacModal,
   onRefreshHardwareAndPreflight,
-  onClearLogs,
   onToast,
 }) => {
   const [storage, setStorage] = useState<StorageStats | null>(null);
@@ -69,7 +80,6 @@ export const SettingsView: React.FC<{
   const [confirmUninstall, setConfirmUninstall] = useState<{ id: string; name: string } | null>(null);
   const [confirmDeleteBuild, setConfirmDeleteBuild] = useState<InstalledBuild | null>(null);
   const [pwStatus, setPwStatus] = useState<DisplayStatus | null>(null);
-  const [logFilter, setLogFilter] = useState<'ALL' | 'INFO' | 'WARN' | 'ERROR'>('ALL');
   const [toolBusy, setToolBusy] = useState<string | null>(null);
 
   useEffect(() => {
@@ -81,6 +91,40 @@ export const SettingsView: React.FC<{
     };
   }, []);
 
+  const [releasesBusy, setReleasesBusy] = useState(false);
+  // PortWatch: recorder and display state
+  const [captureSecs, setCaptureSecs] = useState(120);
+  const [captureEnd, setCaptureEnd] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [lastCapture, setLastCapture] = useState<string | null>(null);
+  const [validation, setValidation] = useState<CaptureValidation | null>(null);
+  const [origRes, setOrigRes] = useState<{ w: number; h: number } | null>(null);
+  const [pmBusy, setPmBusy] = useState(false);
+  useEffect(() => {
+    if (captureEnd === null) return;
+    const id = window.setInterval(() => {
+      const t = Date.now();
+      setNowMs(t);
+      if (t >= captureEnd) {
+        setCaptureEnd(null);
+        onToast('Capture finished; open the captures folder to see it');
+      }
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [captureEnd, onToast]);
+  const refreshPw = () => invoke<DisplayStatus>('get_portwatch_status').then(setPwStatus).catch(() => {});
+  const fmtClock = (sec: number) => `${Math.floor(sec / 60)}:${String(Math.max(0, sec) % 60).padStart(2, '0')}`;
+  const checkReleases = (loud: boolean) => {
+    setReleasesBusy(true);
+    invoke<ReleaseInfo[]>('fetch_github_releases')
+      .then((r) => {
+        setReleases(r.filter((x) => !x.prerelease));
+        if (loud) onToast('Checked GitHub releases');
+      })
+      .catch((e) => loud && onToast(String(e)))
+      .finally(() => setReleasesBusy(false));
+  };
+
   const loadStorage = () => {
     invoke<StorageStats>('get_storage_stats').then(setStorage).catch(() => {});
   };
@@ -89,6 +133,7 @@ export const SettingsView: React.FC<{
     if (subtab === 'STORAGE') loadStorage();
     if (subtab === 'PATHS') {
       invoke<InstalledBuild[]>('list_installed_builds').then(setBuilds).catch(() => {});
+      checkReleases(false);
     }
     if (subtab === 'LOGS') {
       invoke<DisplayStatus>('get_portwatch_status').then(setPwStatus).catch(() => {});
@@ -103,11 +148,12 @@ export const SettingsView: React.FC<{
           : [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }];
       const picked = await open({ multiple: false, filters });
       if (typeof picked === 'string' && picked) {
+        const copied = await invoke<string>('import_backdrop', { path: picked });
         onUpdateSettings({
           appearance: {
             ...settings.appearance,
             backdropMode: kind,
-            customMediaPath: picked,
+            customMediaPath: copied,
           },
         });
         onToast(`${kind === 'video' ? 'Live video' : 'Image'} backdrop loaded from disk`);
@@ -185,7 +231,7 @@ export const SettingsView: React.FC<{
     ['DEVICE', 'Device & Shaders'],
     ['STORAGE', 'Storage & Cache'],
     ['PATHS', 'Paths & Builds'],
-    ['LOGS', 'Telemetry, PortWatch & Bottleneck'],
+    ['LOGS', 'PortWatch 4K'],
   ];
 
   const bucketColors: Record<string, string> = {
@@ -196,10 +242,9 @@ export const SettingsView: React.FC<{
     mods: '#FFB35C',
   };
 
-  const filteredLogs = logFilter === 'ALL' ? liveLogs : liveLogs.filter((l) => l.lvl === logFilter);
 
   return (
-    <div className="h-full flex flex-col px-6 pb-5 pt-1 gap-4 overflow-hidden">
+    <div className="h-full flex flex-col px-3 sm:px-6 pb-3 pt-1 gap-4 overflow-hidden">
       <div className="flex items-center justify-between gap-3 flex-wrap shrink-0">
         <h1 className="text-lg font-semibold tracking-tight text-white">Settings</h1>
         <div className="acrylic rounded-xl p-1 flex items-center gap-1 overflow-x-auto">
@@ -259,7 +304,7 @@ export const SettingsView: React.FC<{
                   );
                 })}
               </div>
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 {[
                   {
                     id: 'preset:twilight',
@@ -792,19 +837,65 @@ export const SettingsView: React.FC<{
 
             <div className="acrylic-card rounded-2xl p-5 space-y-3">
               <div className="flex items-center justify-between">
-                <div className="text-sm font-semibold text-white">Installed &amp; GitHub Releases</div>
+                <div className="text-sm font-semibold text-white">Builds &amp; Releases</div>
                 <button
-                  onClick={() =>
-                    invoke<ReleaseInfo[]>('fetch_github_releases')
-                      .then(setReleases)
-                      .catch((e) => onToast(String(e)))
-                  }
-                  className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-white"
+                  disabled={releasesBusy}
+                  onClick={() => checkReleases(true)}
+                  className="px-3 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs text-white disabled:opacity-50"
                 >
-                  Check Releases
+                  {releasesBusy ? 'Checking...' : 'Check again'}
                 </button>
               </div>
               <div className="divide-y divide-white/[0.06] text-xs">
+                <div className="py-2.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div>
+                      <span className="font-mono-num font-semibold text-white">{preflight?.runtimeVersion ?? 'Runtime'}</span>
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-[#2DD4BF]/15 text-[#2DD4BF] text-[10px]">Running now</span>
+                    </div>
+                    <div className="text-[11px] text-zinc-500 font-mono-num truncate">{settings.runtimeExe}</div>
+                  </div>
+                </div>
+                {releases.length > 0 && (
+                  <div className="pt-2.5 pb-1 text-[10.5px] uppercase tracking-wide text-zinc-500">GitHub releases</div>
+                )}
+                {releases.slice(0, 5).map((rel, i) => {
+                  const installed = versionOf(preflight?.runtimeVersion) === versionOf(rel.tag);
+                  const newer = cmpVersion(rel.tag, preflight?.runtimeVersion) > 0;
+                  return (
+                    <div key={rel.tag} className="py-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono-num font-semibold text-white">{rel.tag}</span>
+                          {i === 0 && <span className="px-1.5 py-0.5 rounded bg-white/[0.10] text-zinc-200 text-[10px]">Latest</span>}
+                          {installed && <span className="px-1.5 py-0.5 rounded bg-[#2DD4BF]/15 text-[#2DD4BF] text-[10px]">Installed</span>}
+                          <span className="text-[11px] text-zinc-500 font-mono-num">{rel.publishedAt}</span>
+                        </div>
+                        <div className="text-[11px] text-zinc-400 truncate">{rel.name}</div>
+                      </div>
+                      {newer && rel.installerUrl && (
+                        <button
+                          disabled={downloadingTag !== null}
+                          onClick={() => {
+                            setDownloadingTag(rel.tag);
+                            onToast(`Downloading ${rel.tag}; the launcher restarts when it is installed`);
+                            invoke('self_update_launcher', { tag: rel.tag, url: rel.installerUrl })
+                              .catch((e) => onToast(String(e)))
+                              .finally(() => setDownloadingTag(null));
+                          }}
+                          className="px-3 py-1 rounded-lg btn-play text-xs shrink-0"
+                        >
+                          {downloadingTag === rel.tag ? 'Updating...' : `Update to ${rel.tag}`}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {builds.length > 0 && (
+                  <div className="pt-2.5 pb-1 text-[10.5px] uppercase tracking-wide text-zinc-500">
+                    Older downloaded builds ({builds.length}) · safe to delete
+                  </div>
+                )}
                 {builds.map((b) => {
                   const active = settings.runtimeExe.toLowerCase() === b.exePath.toLowerCase();
                   return (
@@ -865,177 +956,262 @@ export const SettingsView: React.FC<{
                     </div>
                   </div>
                 )}
-                {releases.map((rel) => (
-                  <div key={rel.tag} className="py-2.5 flex items-center justify-between">
-                    <div>
-                      <div className="font-mono-num font-semibold text-white">{rel.tag}</div>
-                      <div className="text-[11px] text-zinc-400">{rel.name}</div>
-                    </div>
-                    {rel.exeUrl && (
-                      <button
-                        disabled={downloadingTag !== null}
-                        onClick={() => {
-                          setDownloadingTag(rel.tag);
-                          setDlProgress(null);
-                          invoke('download_release', {
-                            tag: rel.tag,
-                            url: rel.exeUrl,
-                            kind: 'exe',
-                            currentRuntime: settings.runtimeExe,
-                          })
-                            .then(() => {
-                              onToast(`Downloaded ${rel.tag}`);
-                              invoke<InstalledBuild[]>('list_installed_builds').then(setBuilds);
-                            })
-                            .catch((e) => onToast(String(e)))
-                            .finally(() => {
-                              setDownloadingTag(null);
-                              setDlProgress(null);
-                            });
-                        }}
-                        className="px-3 py-1 rounded-lg btn-play text-xs"
-                      >
-                        {downloadingTag === rel.tag ? 'Downloading...' : 'Download'}
-                      </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {subtab === 'LOGS' && (() => {
+          const remaining = captureEnd ? Math.max(0, Math.round((captureEnd - nowMs) / 1000)) : 0;
+          const g = settings.graphics;
+          const checks: { label: string; ok: boolean; detail: string }[] = pwStatus
+            ? [
+                {
+                  label: '3840×2160 mode on this display',
+                  ok: pwStatus.supports4k,
+                  detail: pwStatus.supports4k ? 'Available' : 'Turn on DSR (NVIDIA) or VSR (AMD) first',
+                },
+                {
+                  label: 'Windows desktop at 4K',
+                  ok: pwStatus.is4kActive,
+                  detail: `${pwStatus.currentWidth}×${pwStatus.currentHeight}`,
+                },
+                {
+                  label: 'Game output at 4K',
+                  ok: g.resolution === '4k',
+                  detail: g.resolution === '4k' ? '3840×2160' : `${g.resolution}; set 4K on Play`,
+                },
+                {
+                  label: 'Quality upscaler',
+                  ok: g.upscaler === 'quality' || g.upscaler === 'fsr-quality',
+                  detail: g.upscaler,
+                },
+                {
+                  label: 'Frame generation off',
+                  ok: !g.fgEnabled,
+                  detail: g.fgEnabled ? `on (${g.fgMode})` : 'off',
+                },
+                {
+                  label: 'PresentMon installed',
+                  ok: pwStatus.presentmonInstalled,
+                  detail: pwStatus.presentmonInstalled ? 'Ready' : 'Install it on the right',
+                },
+              ]
+            : [];
+          return (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="acrylic-card rounded-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-sm font-semibold text-white flex items-center gap-2">
+                  <Monitor className="w-4 h-4 text-zinc-400" /> PortWatch 4K checks
+                </div>
+                <button onClick={refreshPw} className="text-xs text-zinc-400 hover:text-white">
+                  Recheck
+                </button>
+              </div>
+              <div className="space-y-2 text-xs">
+                {checks.length === 0 && <div className="text-zinc-500">Checking the display...</div>}
+                {checks.map((c) => (
+                  <div key={c.label} className="flex items-start gap-2">
+                    {c.ok ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#2DD4BF] shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
                     )}
+                    <span className="text-zinc-200 flex-1">{c.label}</span>
+                    <span className={`font-mono-num text-[11px] ${c.ok ? 'text-zinc-400' : 'text-amber-200'}`}>{c.detail}</span>
                   </div>
                 ))}
               </div>
-            </div>
-          </div>
-        )}
-
-        {subtab === 'LOGS' && (
-          <div className="space-y-4">
-            <TelemetryCharts onToast={onToast} />
-
-            <div className="acrylic-card rounded-2xl p-5 space-y-3">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-semibold text-white">Live Session Console</span>
-                  <div className="flex gap-1">
-                    {(['ALL', 'INFO', 'WARN', 'ERROR'] as const).map((lv) => (
-                      <button
-                        key={lv}
-                        onClick={() => setLogFilter(lv)}
-                        className={`px-2 py-1 rounded-md text-[11px] font-mono-num ${
-                          logFilter === lv ? 'bg-white/[0.14] text-white' : 'text-zinc-400 hover:text-white'
-                        }`}
-                      >
-                        {lv}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="flex gap-1.5 text-xs">
+              {pwStatus && (
+                <div className="flex flex-wrap gap-2 text-xs">
                   <button
+                    disabled={!pwStatus.supports4k || pwStatus.is4kActive}
                     onClick={() => {
-                      navigator.clipboard.writeText(filteredLogs.map((l) => `[${l.ts}] [${l.lvl}] ${l.msg}`).join('\n'));
-                      onToast('Copied console log');
+                      setOrigRes({ w: pwStatus.currentWidth, h: pwStatus.currentHeight });
+                      invoke<DisplayStatus>('set_windows_resolution', { width: 3840, height: 2160 })
+                        .then((d) => {
+                          setPwStatus(d);
+                          onToast(`Display: ${d.currentWidth}×${d.currentHeight}`);
+                        })
+                        .catch((e) => onToast(String(e)));
                     }}
-                    className="px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-zinc-200"
+                    className="px-3 py-1.5 rounded-lg btn-play disabled:opacity-40"
                   >
-                    Copy Console
+                    Switch Windows to 3840×2160
                   </button>
-                  <button
-                    disabled={toolBusy !== null}
-                    onClick={() => runTool('zip-logs')}
-                    className="px-2.5 py-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-zinc-200"
-                  >
-                    Zip Logs
-                  </button>
-                  <button
-                    onClick={onClearLogs}
-                    className="px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.10] text-zinc-400"
-                  >
-                    Clear
-                  </button>
+                  {(pwStatus.is4kActive || origRes) && (
+                    <button
+                      onClick={() => {
+                        const r = origRes ?? { w: 1920, h: 1080 };
+                        invoke<DisplayStatus>('set_windows_resolution', { width: r.w, height: r.h })
+                          .then((d) => {
+                            setPwStatus(d);
+                            setOrigRes(null);
+                            onToast(`Display: ${d.currentWidth}×${d.currentHeight}`);
+                          })
+                          .catch((e) => onToast(String(e)));
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-zinc-200"
+                    >
+                      Restore {origRes ? `${origRes.w}×${origRes.h}` : '1920×1080'}
+                    </button>
+                  )}
                 </div>
-              </div>
-              <div className="h-48 overflow-y-auto rounded-xl bg-[#0B0712]/80 border border-white/[0.07] p-3 font-mono-num text-[11.5px] space-y-1 select-text">
-                {filteredLogs.length === 0 ? (
-                  <div className="text-zinc-500">No session log messages yet.</div>
-                ) : (
-                  filteredLogs.map((l, idx) => (
-                    <div key={idx}>
-                      <span className="text-zinc-500">{l.ts}</span>{' '}
-                      <span
-                        className={
-                          l.lvl === 'WARN' ? 'text-amber-400' : l.lvl === 'ERROR' ? 'text-rose-400' : 'text-[#2DD4BF]'
-                        }
-                      >
-                        [{l.lvl}]
-                      </span>{' '}
-                      <span className="text-zinc-200">{l.msg}</span>
-                    </div>
-                  ))
-                )}
+              )}
+              <div className="pt-3 border-t border-white/[0.07] space-y-1.5 text-[11px] text-zinc-400 leading-relaxed">
+                <p>
+                  <span className="text-zinc-200 font-medium">NVIDIA:</span> NVIDIA App → Graphics → Global → DSR Factors (tick{' '}
+                  <span className="font-mono-num text-zinc-300">2.25x DL</span> on 1440p or <span className="font-mono-num text-zinc-300">4.00x</span> on 1080p).
+                </p>
+                <p>
+                  <span className="text-zinc-200 font-medium">AMD:</span> AMD Software → Gaming → Display → Virtual Super Resolution.
+                </p>
+                <p>
+                  <span className="text-zinc-200 font-medium">Intel Arc:</span> needs a native 4K display.
+                </p>
               </div>
             </div>
 
-            <div className="acrylic-card rounded-2xl p-5 flex items-center justify-between gap-4 flex-wrap">
-              <div>
-                <div className="text-sm font-semibold text-white">PortWatch 4K &amp; PresentMon</div>
-                <div className="text-xs text-zinc-400 mt-0.5">
-                  Display: {pwStatus ? `${pwStatus.currentWidth}×${pwStatus.currentHeight}` : '—'} · Global F11 hotkey
+            <div className="acrylic-card rounded-2xl p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-sm font-semibold text-white flex items-center gap-2">
+                  <Timer className="w-4 h-4 text-zinc-400" /> Frame-time recorder (PresentMon)
                 </div>
+                <span className={`text-xs ${pwStatus?.presentmonInstalled ? 'text-[#2DD4BF]' : 'text-zinc-500'}`}>
+                  {pwStatus?.presentmonInstalled ? 'Ready' : 'Not installed'}
+                </span>
               </div>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                Records every frame of the running game (60 to 180 s). Press{' '}
+                <span className="font-mono-num text-zinc-200 px-1.5 py-0.5 rounded bg-white/[0.08]">F11</span> in game to start or stop.
+                Windows asks for admin approval each time.
+              </p>
               <div className="flex items-center gap-2.5 flex-wrap text-xs">
-                {!pwStatus?.presentmonInstalled && (
+                <label className="flex items-center gap-2 text-zinc-400">
+                  Duration
+                  <select
+                    value={captureSecs}
+                    disabled={captureEnd !== null}
+                    onChange={(e) => setCaptureSecs(Number(e.target.value))}
+                    className="dl-select text-[11.5px] py-1 px-2"
+                  >
+                    <option value={60}>60 s</option>
+                    <option value={120}>120 s</option>
+                    <option value={180}>180 s</option>
+                  </select>
+                </label>
+                {!pwStatus?.presentmonInstalled ? (
                   <button
-                    onClick={() =>
+                    disabled={pmBusy}
+                    onClick={() => {
+                      setPmBusy(true);
                       invoke<string>('download_presentmon')
                         .then(() => {
                           onToast('Installed PresentMon');
-                          invoke<DisplayStatus>('get_portwatch_status').then(setPwStatus);
+                          refreshPw();
+                        })
+                        .catch((e) => onToast(String(e)))
+                        .finally(() => setPmBusy(false));
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white disabled:opacity-50"
+                  >
+                    {pmBusy ? 'Downloading...' : 'Install PresentMon'}
+                  </button>
+                ) : captureEnd === null ? (
+                  <button
+                    onClick={() =>
+                      invoke<string>('start_presentmon_capture', { durationSecs: captureSecs })
+                        .then((p) => {
+                          setLastCapture(p);
+                          setValidation(null);
+                          setNowMs(Date.now());
+                          setCaptureEnd(Date.now() + captureSecs * 1000);
                         })
                         .catch((e) => onToast(String(e)))
                     }
-                    className="px-3 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-white"
+                    className="px-3.5 py-1.5 rounded-lg btn-play"
                   >
-                    Install PresentMon
+                    Record {captureSecs} s
+                  </button>
+                ) : (
+                  <button
+                    onClick={() =>
+                      invoke('stop_presentmon_capture')
+                        .then(() => {
+                          setCaptureEnd(null);
+                          onToast('Stopped the capture');
+                        })
+                        .catch((e) => onToast(String(e)))
+                    }
+                    className="px-3.5 py-1.5 rounded-lg btn-stop"
+                  >
+                    Stop ({fmtClock(remaining)})
+                  </button>
+                )}
+              </div>
+              {captureEnd !== null && (
+                <div className="space-y-1.5">
+                  <div className="flex justify-between font-mono-num text-[11px] text-zinc-300">
+                    <span>Recording victory.exe...</span>
+                    <span>
+                      {fmtClock(captureSecs - remaining)} / {fmtClock(captureSecs)}
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-[var(--coral)] transition-all duration-1000"
+                      style={{ width: `${((captureSecs - remaining) / captureSecs) * 100}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+              {lastCapture && (
+                <div className="text-[11px] text-zinc-400 break-all">
+                  Last capture: <span className="font-mono-num text-zinc-200">{lastCapture}</span>
+                </div>
+              )}
+              <div className="flex items-center gap-2 flex-wrap text-xs">
+                {pwStatus && (
+                  <button
+                    onClick={() => invoke('open_folder', { path: pwStatus.capturesDir }).catch((e) => onToast(String(e)))}
+                    className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-zinc-200 flex items-center gap-1.5"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" /> Open captures folder
                   </button>
                 )}
                 <button
-                  onClick={() =>
-                    invoke<DisplayStatus>('set_windows_resolution', {
-                      width: pwStatus?.is4kActive ? 1920 : 3840,
-                      height: pwStatus?.is4kActive ? 1080 : 2160,
-                    })
-                      .then((d) => {
-                        setPwStatus(d);
-                        onToast(`Display: ${d.currentWidth}×${d.currentHeight}`);
-                      })
-                      .catch((e) => onToast(String(e)))
-                  }
-                  className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-zinc-200"
+                  onClick={async () => {
+                    const picked = await open({
+                      multiple: false,
+                      defaultPath: pwStatus?.capturesDir,
+                      filters: [{ name: 'Frame-time log', extensions: ['csv', 'json'] }],
+                    });
+                    if (typeof picked === 'string') {
+                      invoke<CaptureValidation>('validate_frametime_log', { path: picked }).then(setValidation);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.10] text-zinc-200 flex items-center gap-1.5"
                 >
-                  {pwStatus?.is4kActive ? 'Restore 1080p' : 'Switch 3840×2160'}
-                </button>
-                <button
-                  onClick={() =>
-                    invoke<string>('start_presentmon_capture', { durationSecs: 120 })
-                      .then((p) => onToast(`Capture saved: ${p}`))
-                      .catch((e) => onToast(String(e)))
-                  }
-                  className="px-3.5 py-1.5 rounded-lg btn-play"
-                >
-                  Record 120s
-                </button>
-                <button
-                  onClick={() =>
-                    invoke('stop_presentmon_capture')
-                      .then(() => onToast('Stopped PresentMon'))
-                      .catch((e) => onToast(String(e)))
-                  }
-                  className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-zinc-200"
-                >
-                  Stop
+                  <FileCheck2 className="w-3.5 h-3.5" /> Validate a log
                 </button>
               </div>
+              {validation && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-[11px] ${
+                    validation.valid
+                      ? 'border-emerald-500/30 bg-emerald-950/20 text-emerald-300'
+                      : 'border-rose-500/30 bg-rose-950/20 text-rose-300'
+                  }`}
+                >
+                  <p className="font-mono-num">{validation.fileName}</p>
+                  <p>{validation.message}</p>
+                </div>
+              )}
             </div>
           </div>
-        )}
+          );
+        })()}
       </div>
 
       {confirmUninstall && (

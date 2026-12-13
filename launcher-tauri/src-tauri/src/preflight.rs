@@ -1,4 +1,3 @@
-use crate::config::data_root;
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -337,8 +336,15 @@ pub fn toggle_mod(file: String) -> Result<bool, String> {
     Ok(now_enabled)
 }
 
+/// Runs off the window's thread: it reads the disk.
 #[tauri::command]
-pub fn clean_pipeline_cache() -> Result<u64, String> {
+pub async fn clean_pipeline_cache() -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(clean_pipeline_cache_blocking)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn clean_pipeline_cache_blocking() -> Result<u64, String> {
     let pipe_dir = crate::config::current_cache_dir().join("pipelines");
     let freed_mb = dir_size_bytes(&pipe_dir) / (1024 * 1024);
     if pipe_dir.exists() {

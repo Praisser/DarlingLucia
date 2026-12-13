@@ -920,6 +920,39 @@ Upstream Foundations & Attributions
     - larpcity/larp #936 (`60cf468`, GPL-3.0-or-later): small fed-heap write
       coalescing before upload staging (`crates/larp-gpu/src/heapfeed.rs`),
       hand-ported onto our feed; `LARP_HEAP_COALESCE_GAP` added here.
+    - Stage A FPS & RT pack (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      #3830 (4-pool streamed mip `texheap`), #2691 (vectorized
+      `s_buffer_load_dwordx2/x4/x8/x16`), #3825 (17-op nearest-even `f32->f16`),
+      #5514, #5498 (`PREFER_FAST_TRACE`), #5513, #5516, #5706
+      (`submitahead`), `sendprep` (`LARP_SEND_AS_PREPARED`), `7240810`/
+      `3db3d95`/`b419376` (drawn/no-depth PSO preload, non-blocking startup
+      menu, `16x16` DLSS alignment), #2004 (NaN/Inf BLAS sanitize + meshlet
+      bounds), and #5484 (deduped `rt::copied` UAV barriers).
+    - Pass 1 FPS & DLSS-RR prep (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      larpcity/larp #6364 (`245c7f9`, skip redundant RT update decodes and
+      unused query barriers), larpcity/larp #6324 (`c0c3d19`, zero unset
+      root views, heap-table zeros, and cut VB/IB views), and skuza-oss/vodka
+      `9ce1d88` (`slfg` `raise_most` multiplier fix).
+    - Pass 2 deferred MT command lists (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      larpcity/larp #3863 & skuza-oss/vodka (`list/thin.rs` + `adapt.rs`,
+      `LARP_DEFER_LISTS` switch, COM `AddRef` pinning from `9ce1d88`,
+      zero-copy `stage_lists` standing fast path, and `own_table_cache`).
+    - Pass 3 DLSS 4.5 Ray Reconstruction (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      skuza-oss/vodka (`779af6e`, `08aa0a4`, `8c65543` PR #242 moire fix,
+      `f66e98a` keep SR with RR, `ad61e45` guide age limit): `rr.rs`,
+      `rr/convert.rs`, `rr/gbuffer.rs`, Preset F NGX wiring, G-buffer capture,
+      and byte-verified RAGE 9 reflection denoiser bypasses (`LARP_DLSS_RR=0` default).
+    - Pass 5 CPU hot-path cuts (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      skuza-oss/vodka (`9ac7af7c`/`2d1dc514` `lasts_mask`/`dirty_mask`, `byte_views`
+      cache, minimal-span `SetRoot32BitConstants`, VB/IB dedup, non-uploaded
+      `used_by` skip; `heapfeed.rs` `writers_done` already superseded in v2.4.0),
+      larpcity/larp #3392 (`336c1906`, coalesced GPU checksum/fetch dispatches),
+      and larpcity/larp #5963 (`4b281624`, pager refusal backoff & scoped wake).
+    - VODKA #206 true async compute (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      skuza-oss/vodka (`fb9c548`/`79a6612`): `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+      queue, `allocators::COMPUTE`, and Enhanced Barrier sanitization
+      (`compute_global_side`, `compute_texture_side`), gated behind
+      default-OFF `LARP_ASYNC_COMPUTE=0`.
 
 Third-Party Code Included in Source Tree
 ----------------------------------------

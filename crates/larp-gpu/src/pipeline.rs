@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -66,6 +67,7 @@ pub(crate) struct Shader {
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
     /// The indirect-light role of a compute program ([`crate::ambient`]), never cached on disk.
+    pub(crate) gloss: Option<crate::ambient::gloss::Layout>,
     pub(crate) ambient: Option<crate::ambient::Role>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
     pub(crate) cull: bool,
@@ -203,6 +205,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: ContainerSlot::new(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                gloss: crate::ambient::gloss::layout(&full.to_hex()[..16], bytes),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 cull: crate::cullfirst::of_container(stage, bytes),
             })
@@ -619,6 +622,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: ContainerSlot::empty(),
         translated,
         quad: OnceLock::new(),
+        gloss: None,
         ambient: None,
         cull: first.cull,
     }))
@@ -1387,10 +1391,36 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-/// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
+// Set once, before title code starts, only for builds with a verified loading
+// barrier. An unknown build or a failed hook retains the original menu hold.
+static PHASE_WAIT_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+pub fn render_phase_wait_installed() {
+    PHASE_WAIT_INSTALLED.store(true, Ordering::Release);
+}
+
+fn gate_menu_input(startup: bool, phase_wait_installed: bool) -> bool {
+    startup && !phase_wait_installed
+}
+
+/// All keyboard, controller and mouse paths consult the same gate. Background
+/// compilation still uses its full startup worker pool until the queue drains.
 pub fn holding_input() -> bool {
-    make::holding_input()
+    gate_menu_input(make::startup_active(), PHASE_WAIT_INSTALLED.load(Ordering::Acquire))
+}
+
+#[allow(dead_code)]
+pub(crate) fn startup_active() -> bool {
+    make::startup_active()
+}
+
+#[test]
+fn only_a_working_render_phase_barrier_allows_input_during_startup() {
+    assert!(gate_menu_input(true, false));
+    assert!(!gate_menu_input(true, true));
+    for installed in [false, true] {
+        assert!(!gate_menu_input(false, installed));
+    }
 }
 
 /// Whether pipeline workers are shutting down (`--preload` teardown).

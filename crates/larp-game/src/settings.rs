@@ -36,6 +36,8 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    /// DLSS Ray Reconstruction (`larp_gpu::dlss`): 0 off (default), 1 on.
+    DlssRr,
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -84,6 +86,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::DlssRr => Some("off"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -107,6 +110,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssRr
             | Target::Sharpening
             | Target::Exposure
             | Target::FrameGeneration
@@ -365,6 +369,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
+    },
+    Setting {
+        key: "dlss_rr",
+        page: Page::Picture,
+        label: "DLSS Ray Reconstruction",
+        about: "Experimental DLSS Ray Reconstruction toggle (off by default). Replaces RT denoisers when Pass 3 rr.rs backend lands; requires RT ON + DLSS.",
+        target: Target::DlssRr,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR"),
     },
     Setting {
         key: "upscaler_mode",

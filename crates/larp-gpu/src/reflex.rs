@@ -149,12 +149,12 @@ const NONE: u8 = u8::MAX;
 /// `1` = off (skip sleep, keep markers active), `2` = on.
 static SLEEP_STATE: AtomicU8 = AtomicU8::new(0);
 
-/// Parses `LARP_REFLEX_SLEEP`: enabled by default; `0`/`off`/`false`/`no` skips
-/// the pre-tick Reflex sleep while keeping Reflex mode and PCL/NVAPI markers
-/// active for Streamline frame generation.
+/// Parses `LARP_REFLEX_SLEEP`: disabled by default to avoid pre-tick CPU sleep
+/// starving the GPU on 6-core CPUs; `1`/`on`/`true`/`yes` enables pre-tick
+/// Reflex sleep while keeping Reflex mode and PCL/NVAPI markers active.
 fn parse_reflex_sleep_env(value: Option<&str>) -> bool {
-    let Some(raw) = value else { return true };
-    !matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    let Some(raw) = value else { return false };
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
 
 /// Whether `tick_begin` calls `slfg::reflex_sleep` / `NvAPI_D3D_Sleep` before
@@ -536,9 +536,9 @@ mod tests {
     use super::{parse_reflex_sleep_env, set_sleep_enabled, sleep_enabled};
 
     #[test]
-    fn reflex_sleep_env_defaults_on_and_honors_off_values() {
-        assert!(parse_reflex_sleep_env(None));
-        assert!(parse_reflex_sleep_env(Some("")));
+    fn reflex_sleep_env_defaults_off_and_honors_on_values() {
+        assert!(!parse_reflex_sleep_env(None));
+        assert!(!parse_reflex_sleep_env(Some("")));
         assert!(parse_reflex_sleep_env(Some("1")));
         assert!(parse_reflex_sleep_env(Some("on")));
         assert!(parse_reflex_sleep_env(Some("true")));

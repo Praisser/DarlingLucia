@@ -63,7 +63,7 @@ export const ControlsView: React.FC<{
   };
 
   return (
-    <div className="h-full flex flex-col px-6 pb-5 pt-1 gap-4 overflow-hidden">
+    <div className="h-full flex flex-col px-3 sm:px-6 pb-3 pt-1 gap-4 overflow-hidden">
       <div className="shrink-0">
         <h1 className="text-lg font-semibold tracking-tight text-white">Controls &amp; Input</h1>
         <p className="text-xs text-zinc-400">

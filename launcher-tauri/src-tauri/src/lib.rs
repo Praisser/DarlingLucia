@@ -22,6 +22,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(runner::RunnerState::default())
         .setup(|app| {
+            use tauri::Manager;
+            let backdrops = config::backdrop_dir();
+            let _ = std::fs::create_dir_all(&backdrops);
+            app.asset_protocol_scope()
+                .allow_directory(&backdrops, false)
+                .map_err(|e| e.to_string())?;
             portwatch::spawn_global_hotkey(app.handle().clone());
             Ok(())
         })
@@ -31,6 +37,7 @@ pub fn run() {
             config::load_settings,
             config::save_settings,
             config::get_app_paths,
+            config::import_backdrop,
             f10sync::load_f10_menu,
             f10sync::save_f10_menu,
             f10sync::get_f10_schema,

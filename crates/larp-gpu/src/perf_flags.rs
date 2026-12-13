@@ -1,23 +1,21 @@
-//! Environment-variable feature flags for experimental post-`v1.1.2` GPU
-//! CPU-overhead fast paths.
+//! Feature flags for post-`v1.1.2` GPU CPU-overhead fast paths.
 //!
-//! Every flag defaults to **OFF** (safe/known-good path) to prevent upstream
-//! regressions (such as all-black world textures reported in `larp` #285 / #252).
-//! Set `<FLAG>=1` (or `on`/`true`/`yes`) to explicitly opt in for A/B testing
-//! without rebuilding:
-//! - `LARP_FAST_HEAP_TABLES`: early `(list.id(), heaps)` cache check in
-//!   `draw::State::heap_buffers` and `view_shifts`.
-//! - `LARP_OPT_COPY_BATCH`: unified `small_and_heap_send` + sorted/coalesced
-//!   copy runs + `COPY_DEST` global enhanced barrier.
-//! - `LARP_OPT_VIEW_MIRROR`: descriptor `null_kind` skip, `strides_held`
-//!   shadowing, and lock-free `is_buffer` bitset.
-//! - `LARP_OPT_LIST_REUSE`: skip `HostList::clear()` on clean reset, guard
-//!   empty `own_back()`, and batch `SPARE_STATES`/`IDLE` locks.
-//! - `LARP_OPT_RELEASE_HELD`: non-blocking `try_lock` + `RECHECK` handoff in
-//!   `queue::release_held` and bounded `larp-reaper` COM drop thread.
-//! - `LARP_OPT_SKIP_UNTOUCHED_LISTS`: defaults **ON** (`0`/`off`/`false` to
-//!   disable); skip submitting untouched empty title command lists to
-//!   `ExecuteCommandLists`.
+//! Verified-safe CPU fast paths default to **ON** (`0`/`off`/`false`/`no` to
+//! disable), while flags pending further validation remain opt-in (**OFF** by
+//! default; set `1`/`on`/`true`/`yes` to enable):
+//! - `LARP_FAST_HEAP_TABLES` (default **ON**): early `(list.id(), heaps)`
+//!   cache check in `draw::State::heap_buffers` and `view_shifts`.
+//! - `LARP_OPT_COPY_BATCH` (default **ON**): unified `small_and_heap_send` +
+//!   sorted/coalesced copy runs + `COPY_DEST` global enhanced barrier.
+//! - `LARP_OPT_VIEW_MIRROR` (default **OFF**): descriptor `null_kind` skip,
+//!   `strides_held` shadowing, and lock-free `is_buffer` bitset.
+//! - `LARP_OPT_LIST_REUSE` (default **ON**): skip `HostList::clear()` on clean
+//!   reset, guard empty `own_back()`, and batch `SPARE_STATES`/`IDLE` locks.
+//! - `LARP_OPT_RELEASE_HELD` (default **ON**): non-blocking `try_lock` +
+//!   `RECHECK` handoff in `queue::release_held` and bounded `larp-reaper` COM
+//!   drop thread.
+//! - `LARP_OPT_SKIP_UNTOUCHED_LISTS` (default **ON**): skip submitting
+//!   untouched empty title command lists to `ExecuteCommandLists`.
 
 use std::sync::OnceLock;
 
@@ -61,20 +59,22 @@ fn env_bool_default_on(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
-/// Opt-in (`LARP_FAST_HEAP_TABLES=1`): early `(list.id(), heaps)` cache check
-/// in `draw::State::heap_buffers` and `view_shifts`. Default: OFF.
+/// Default ON (`LARP_FAST_HEAP_TABLES=0|off|false` to disable): early
+/// `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and
+/// `view_shifts`. Default: ON.
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
+    env_bool_default_on(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
-/// Opt-in (`LARP_OPT_COPY_BATCH=1`): unified copy-upload batching and
-/// coalescing with `COPY_DEST` enhanced barrier. Default: OFF.
+/// Default ON (`LARP_OPT_COPY_BATCH=0|off|false` to disable): unified
+/// copy-upload batching and coalescing with `COPY_DEST` enhanced barrier.
+/// Default: ON.
 #[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+    env_bool_default_on(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
 /// Opt-in (`LARP_OPT_VIEW_MIRROR=1`): descriptor `null_kind` skip, WC
@@ -85,20 +85,20 @@ pub(crate) fn opt_view_mirror() -> bool {
     env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
 }
 
-/// Opt-in (`LARP_OPT_LIST_REUSE=1`): command-list reset/recycle fast path.
-/// Default: OFF.
+/// Default ON (`LARP_OPT_LIST_REUSE=0|off|false` to disable): command-list
+/// reset/recycle fast path. Default: ON.
 #[inline]
 pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+    env_bool_default_on(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
 }
 
-/// Opt-in (`LARP_OPT_RELEASE_HELD=1`): non-blocking `release_held` + bounded
-/// `larp-reaper` COM drop thread. Default: OFF.
+/// Default ON (`LARP_OPT_RELEASE_HELD=0|off|false` to disable): non-blocking
+/// `release_held` + bounded `larp-reaper` COM drop thread. Default: ON.
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_default_on(
         &ON,
         "LARP_OPT_RELEASE_HELD",
         "non-blocking release_held + bounded COM reaper",
@@ -144,7 +144,7 @@ mod tests {
     }
 
     #[test]
-    fn skip_untouched_lists_defaults_on_unless_explicitly_disabled() {
+    fn default_on_flags_respect_zero_and_false_kill_switches() {
         assert!(parse_default_on_flag(None));
         assert!(parse_default_on_flag(Some(OsStr::new(""))));
         assert!(parse_default_on_flag(Some(OsStr::new("1"))));
@@ -157,5 +157,25 @@ mod tests {
         assert!(!parse_default_on_flag(Some(OsStr::new("false"))));
         assert!(!parse_default_on_flag(Some(OsStr::new("False"))));
         assert!(!parse_default_on_flag(Some(OsStr::new("no"))));
+    }
+
+    #[test]
+    fn verified_safe_flags_default_on_while_cautious_flags_default_off() {
+        // Only check unset defaults when not overridden in the test process environment.
+        if std::env::var_os("LARP_FAST_HEAP_TABLES").is_none() {
+            assert!(super::fast_heap_tables());
+        }
+        if std::env::var_os("LARP_OPT_LIST_REUSE").is_none() {
+            assert!(super::opt_list_reuse());
+        }
+        if std::env::var_os("LARP_OPT_RELEASE_HELD").is_none() {
+            assert!(super::opt_release_held());
+        }
+        if std::env::var_os("LARP_OPT_COPY_BATCH").is_none() {
+            assert!(super::opt_copy_batch());
+        }
+        if std::env::var_os("LARP_OPT_VIEW_MIRROR").is_none() {
+            assert!(!super::opt_view_mirror());
+        }
     }
 }

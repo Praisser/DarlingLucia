@@ -744,6 +744,19 @@ const fn dlssg_result_ok(code: i32) -> bool {
     code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
 }
 
+/// Raises `known` only when Streamline succeeds and reports a higher multiplier
+/// (`raise_most`), so transient failures or early `1` polls never pin `state.most`.
+fn raise_most(known: &mut u32, code: i32, max_frames: u32) -> bool {
+    if dlssg_result_ok(code) {
+        let reported = max_frames.max(1);
+        if reported > *known {
+            *known = reported;
+            return true;
+        }
+    }
+    false
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -756,8 +769,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
-        state.most = if dlssg_result_ok(code) { s.num_frames_to_generate_max.max(1) } else { 1 };
-        tracing::info!(most = state.most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        if raise_most(&mut state.most, code, s.num_frames_to_generate_max) {
+            tracing::info!(most = state.most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
     if on == state.on && generated == state.generated {
@@ -890,7 +904,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{abi, dlssg_result_ok};
+    use super::{abi, dlssg_result_ok, raise_most};
 
     #[test]
     fn dlssg_result_accepts_ok_and_out_of_vram_warning() {
@@ -898,5 +912,18 @@ mod tests {
         assert!(dlssg_result_ok(abi::RESULT_WARN_OUT_OF_VRAM));
         assert!(!dlssg_result_ok(24)); // eErrorExceptionHandler
         assert!(!dlssg_result_ok(1));
+    }
+
+    #[test]
+    fn raise_most_never_lowers_and_ignores_errors() {
+        let mut most = 0;
+        assert!(!raise_most(&mut most, 1, 4));
+        assert_eq!(most, 0);
+        assert!(raise_most(&mut most, abi::RESULT_OK, 1));
+        assert_eq!(most, 1);
+        assert!(raise_most(&mut most, abi::RESULT_WARN_OUT_OF_VRAM, 3));
+        assert_eq!(most, 3);
+        assert!(!raise_most(&mut most, abi::RESULT_OK, 1));
+        assert_eq!(most, 3);
     }
 }
