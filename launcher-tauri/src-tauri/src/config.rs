@@ -250,7 +250,7 @@ impl Default for LauncherSettings {
             allow_native_mods: false,
             skip_nv_heap_prompt: false,
             spec_profile: "Auto".into(),
-            last_known_good: "v2.2.0".into(),
+            last_known_good: concat!("v", env!("CARGO_PKG_VERSION")).into(),
             last_run: None,
             graphics: GraphicsConfig::default(),
             appearance: AppearanceConfig::default(),
@@ -311,6 +311,29 @@ pub fn current_data_dir() -> PathBuf {
     effective_data_dir(&load_settings())
 }
 
+/// Whether `runtime` is the game of another launcher install (its folder, the
+/// parent of `bin`, holds a `DarlingLucia Launcher.exe`) while this launcher
+/// has its own game in `own`. Every install keeps to its own game, so a test
+/// install (say on D:) and the release install (on G:) never run each other's
+/// build, though they share one settings file. Builds picked from the version
+/// manager's `builds` folder are not installs and are kept.
+fn runs_another_install(runtime: &str, own: &str) -> bool {
+    if own.is_empty() {
+        return false;
+    }
+    let rt = Path::new(runtime);
+    let install = rt.parent().filter(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"))).and_then(Path::parent);
+    let Some(install) = install else { return false };
+    if !install.join("DarlingLucia Launcher.exe").is_file() {
+        return false;
+    }
+    let same = |a: &Path, b: &Path| {
+        let (a, b) = (a.canonicalize().unwrap_or_else(|_| a.to_path_buf()), b.canonicalize().unwrap_or_else(|_| b.to_path_buf()));
+        a == b
+    };
+    !same(rt, Path::new(own))
+}
+
 fn settings_file() -> PathBuf {
     data_root().join("launcher-settings.json")
 }
@@ -320,8 +343,16 @@ pub fn load_settings() -> LauncherSettings {
     let path = settings_file();
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(mut parsed) = serde_json::from_str::<LauncherSettings>(&raw) {
-            if parsed.runtime_exe.is_empty() || !Path::new(&parsed.runtime_exe).is_file() {
-                parsed.runtime_exe = default_bundled_runtime();
+            let own = default_bundled_runtime();
+            if parsed.runtime_exe.is_empty()
+                || !Path::new(&parsed.runtime_exe).is_file()
+                || runs_another_install(&parsed.runtime_exe, &own)
+            {
+                parsed.runtime_exe = own;
+            }
+            // The old built-in fallback, shown when the game's version could not be read.
+            if parsed.last_known_good == "v2.2.0" {
+                parsed.last_known_good = concat!("v", env!("CARGO_PKG_VERSION")).into();
             }
             return parsed;
         }
@@ -360,4 +391,29 @@ pub fn get_app_paths() -> serde_json::Value {
         "modsDir": root.join("Mods").to_string_lossy(),
         "backupsDir": root.join("Backups").to_string_lossy(),
     })
+}
+
+#[cfg(test)]
+mod install_tests {
+    #[test]
+    fn each_install_runs_its_own_game() {
+        let root = std::env::temp_dir().join(format!("dl-installs-{}", std::process::id()));
+        let mk = |name: &str, launcher: bool| {
+            let bin = root.join(name).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("DarlingLucia.exe"), b"x").unwrap();
+            if launcher {
+                std::fs::write(root.join(name).join("DarlingLucia Launcher.exe"), b"x").unwrap();
+            }
+            bin.join("DarlingLucia.exe").to_string_lossy().to_string()
+        };
+        let release = mk("release", true);
+        let test = mk("test", true);
+        let picked = mk("builds-v2.4.4", false);
+        assert!(super::runs_another_install(&test, &release), "another install's game is replaced");
+        assert!(!super::runs_another_install(&release, &release), "its own game is kept");
+        assert!(!super::runs_another_install(&picked, &release), "a version-manager build is kept");
+        assert!(!super::runs_another_install(&test, ""), "no own game: keep the setting");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
