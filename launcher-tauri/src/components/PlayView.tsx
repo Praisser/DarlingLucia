@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, AlertTriangle, BarChart3, Check, Flame, Play, Square, CloudSun } from 'lucide-react';
+import { Activity, BarChart3, Check, Flame, Play, Square, CloudSun } from 'lucide-react';
 import type { GraphicsConfig, HostHardware, LauncherSettings, PreflightReport } from '../types';
 import type { SaveStatus } from '../hooks/useAutoSave';
+import { ReadinessChecks, buildChecks } from './ReadinessChecks';
 
 export interface HelpTipData {
   about: string;
@@ -55,6 +56,11 @@ export const PlayView: React.FC<{
   onOpenUacModal: () => void;
   onLaunch: (preloadOnly: boolean) => void;
   onOpenTelemetry: () => void;
+  busyTool: string | null;
+  onRunTool: (tool: string) => void;
+  onOpenPaths: () => void;
+  onStreamAuto: () => void;
+  onRefresh: () => void;
   onShowTip: (el: HTMLElement, data: HelpTipData) => void;
   onHideTip: () => void;
 }> = ({
@@ -75,6 +81,11 @@ export const PlayView: React.FC<{
   onOpenUacModal,
   onLaunch,
   onOpenTelemetry,
+  busyTool,
+  onRunTool,
+  onOpenPaths,
+  onStreamAuto,
+  onRefresh,
   onShowTip,
   onHideTip,
 }) => {
@@ -89,89 +100,31 @@ export const PlayView: React.FC<{
   const r = settings.lastRun;
   const g = settings.graphics;
 
-  // Build real readiness warnings only — card auto-hides completely when empty
-  const readinessWarnings: { id: string; text: string; action?: () => void; actionLabel?: string }[] = [];
-  if (hardware?.vendor === 'NVIDIA' && hardware.nvHeapUnset) {
-    readinessWarnings.push({
-      id: 'nv-heap',
-      text: `NVIDIA Shader Heap is at 512 MiB default (recommended: ${hardware.ramGb <= 16 ? '1024' : '2048'} MiB).`,
-      action: onOpenUacModal,
-      actionLabel: 'Fix Heap',
-    });
-  }
-  if (hardware && g.consoleProfile === 'series-x' && hardware.vramGb > 0 && hardware.vramGb < 10) {
-    readinessWarnings.push({
-      id: 'vram-fit',
-      text: `Series X profile selected on ${hardware.vramGb.toFixed(1)} GB VRAM — Series S is recommended for stability.`,
-    });
-  }
-  if (hardware && hardware.commitHeadroomGb > 0 && hardware.commitHeadroomGb < 4) {
-    readinessWarnings.push({
-      id: 'commit',
-      text: `Low Windows commit headroom (${hardware.commitHeadroomGb.toFixed(1)} GB free). Consider increasing pagefile.`,
-    });
-  }
-  if (preflight && !preflight.runtimeExists) {
-    readinessWarnings.push({ id: 'runtime', text: 'Runtime executable not found. Check Paths & Builds.' });
-  }
-  if (preflight && !preflight.gameValid) {
-    readinessWarnings.push({ id: 'game-dir', text: 'Title folder validation failed. Check Paths & Builds.' });
-  }
-  if (preflight && !preflight.dlssInstalled && !preflight.fsrInstalled) {
-    readinessWarnings.push({ id: 'upscaler-sdk', text: 'No DLSS or FSR SDK detected in bin\\ folder.' });
-  }
-  if (shaStatus === 'mismatch') {
-    readinessWarnings.push({ id: 'sha', text: 'SHA-256 verification mismatch detected on active runtime.' });
-  }
+  const checks = buildChecks({
+    hardware,
+    preflight,
+    graphics: g,
+    specProfile: settings.specProfile,
+    shaStatus,
+    shadersWarm,
+    isRunning,
+    onRunTool,
+    onOpenPaths,
+    onOpenUacModal,
+    onPreset,
+    onStreamAuto,
+    onWarm: () => onLaunch(true),
+  });
 
   const bottleneck = r ? deriveBottleneck(r.avgGpuPct, r.avgCpuPct, r.avgDraws, r.avgFps) : null;
 
   return (
-    <div className="h-full w-full flex flex-col justify-between px-6 pb-5 pt-2 relative">
-      {/* FIXED RIGHT-HAND CLOCK */}
-      <div className="fixed top-14 right-6 z-20 pointer-events-none text-right">
-        <div className="text-[42px] leading-none font-light tracking-tight text-white/95 font-mono-num drop-shadow-[0_2px_10px_rgba(16,11,24,0.85)]">
-          {timeText}
-        </div>
-        <div className="mt-1 flex items-center justify-end gap-2 text-xs text-zinc-200/85">
-          {isRunning ? (
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#2DD4BF]/15 border border-[#2DD4BF]/35 text-[#2DD4BF] font-mono-num text-[11px] font-medium">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#2DD4BF] animate-pulse" />
-              Running · {fmtMMSS(elapsedSecs)}
-            </span>
-          ) : (
-            <span className="text-zinc-300 font-medium">{dateText}</span>
-          )}
-        </div>
-      </div>
-
-      {/* TOP/MIDDLE REGION: Auto-hiding alerts (left) + Last Run Telemetry (right) */}
-      <div className="flex items-start justify-between gap-4 pt-[64px] z-10">
-        <div className="flex flex-col gap-2.5 max-w-[440px]">
-          {/* Auto-hidden when all checks pass */}
-          {readinessWarnings.length > 0 && (
-            <div className="acrylic rounded-xl p-3.5 space-y-2 border border-amber-500/25">
-              <div className="flex items-center gap-2 text-xs font-semibold text-amber-300">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span>Optimization &amp; Readiness Checks ({readinessWarnings.length})</span>
-              </div>
-              <div className="space-y-1.5">
-                {readinessWarnings.map((w) => (
-                  <div key={w.id} className="flex items-center justify-between gap-2 text-[11.5px] text-zinc-300">
-                    <span>{w.text}</span>
-                    {w.action && (
-                      <button
-                        onClick={w.action}
-                        className="shrink-0 px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 text-[11px] font-medium transition"
-                      >
-                        {w.actionLabel}
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
+    <div className="h-full w-full overflow-y-auto overflow-x-hidden">
+      <div className="min-h-full flex flex-col gap-4 px-3 sm:px-6 pb-4 pt-2">
+      {/* TOP REGION: readiness + notes (left), clock + last run (right); wraps on narrow windows */}
+      <div className="flex flex-wrap-reverse items-start justify-between gap-4 z-10">
+        <div className="flex flex-col gap-2.5 flex-1 min-w-[280px] max-w-[540px]">
+          <ReadinessChecks checks={checks} busyTool={busyTool} onRefresh={onRefresh} />
 
           {/* Weather Fix callout — auto-hides once weatherFix is ON; RT-off lighting note stays minimal when !rayTracing */}
           {(!weatherFix || !g.rayTracing) && (
@@ -197,8 +150,24 @@ export const PlayView: React.FC<{
           )}
         </div>
 
+        <div className="flex flex-col items-stretch gap-3 w-full sm:w-[332px] shrink-0">
+        <div className="text-right pointer-events-none">
+          <div className="text-[32px] lg:text-[42px] leading-none font-light tracking-tight text-white/95 font-mono-num drop-shadow-[0_2px_10px_rgba(16,11,24,0.85)]">
+            {timeText}
+          </div>
+          <div className="mt-1 flex items-center justify-end gap-2 text-xs text-zinc-200/85">
+            {isRunning ? (
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#2DD4BF]/15 border border-[#2DD4BF]/35 text-[#2DD4BF] font-mono-num text-[11px] font-medium">
+                <span className="w-1.5 h-1.5 rounded-full bg-[#2DD4BF] animate-pulse" />
+                Running · {fmtMMSS(elapsedSecs)}
+              </span>
+            ) : (
+              <span className="text-zinc-300 font-medium">{dateText}</span>
+            )}
+          </div>
+        </div>
         {/* COMPACT RIGHT-HAND TELEMETRY CARD */}
-        <div className="w-[332px] max-w-full acrylic rounded-xl p-4 flex flex-col gap-3 shrink-0">
+        <div className="acrylic rounded-xl p-4 flex flex-col gap-3">
           <div className="flex items-center justify-between gap-2">
             <div className="text-xs font-semibold text-white flex items-center gap-2">
               <Activity className="w-3.5 h-3.5 text-[var(--coral)]" />
@@ -259,12 +228,15 @@ export const PlayView: React.FC<{
             <p className="text-xs text-zinc-400">No completed run logged yet.</p>
           )}
         </div>
+        </div>
       </div>
+
+      <div className="flex-1" />
 
       {/* BOTTOM REGION: Compact Quick Settings (bottom-left) + Play / Warm Shaders (bottom-right) */}
       <div className="flex items-end justify-between gap-4 z-10 flex-wrap">
         {/* BOTTOM-LEFT COMPACT QUICK SETTINGS */}
-        <div className="acrylic rounded-xl p-3.5 flex flex-col gap-2.5 max-w-[680px]">
+        <div className="acrylic rounded-xl p-3.5 flex flex-col gap-2.5 flex-1 min-w-[280px] max-w-[720px]">
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[#0B0712]/65 border border-white/[0.07]">
               {['Auto', 'Low Spec', 'Balanced', 'High 1440p', 'Custom'].map((p) => (
@@ -323,6 +295,7 @@ export const PlayView: React.FC<{
                 ['quality', 'DLSS Quality'],
                 ['dlaa', 'DLAA'],
                 ['fsr-performance', 'FSR 3 Perf'],
+                ['fsr-balanced', 'FSR 3 Balanced'],
                 ['fsr-quality', 'FSR 3 Quality'],
                 ['off', 'Off'],
               ].map(([v, l]) => (
@@ -405,7 +378,7 @@ export const PlayView: React.FC<{
         </div>
 
         {/* BOTTOM-RIGHT: Prominent Play + conditional Warm Shaders directly below */}
-        <div className="flex flex-col items-stretch gap-2 min-w-[200px]">
+        <div className="flex flex-col items-stretch gap-2 min-w-[200px] flex-1 sm:flex-none">
           <button
             onClick={() => onLaunch(false)}
             className={`h-12 px-8 rounded-xl text-sm flex items-center justify-center gap-2 ${
@@ -436,6 +409,7 @@ export const PlayView: React.FC<{
             </button>
           )}
         </div>
+      </div>
       </div>
     </div>
   );

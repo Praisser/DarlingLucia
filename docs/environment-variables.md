@@ -93,6 +93,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` and skips `victory_on_title_mapped` host extension callbacks when `1`. |
+| `LARP_MODS_DIR` | `<path>` | unset | One more folder to load `.dll`/`.asi` mods from, searched before `mods\`. The launcher sets it to its own `Mods` folder when native mods are allowed. |
 | `LARP_REFLEX_SLEEP` | `0` (`off`, `false`, `no`) | on | When `0`, skips the pre-tick `slReflexSleep` / `NvAPI_D3D_Sleep` call while keeping NVIDIA Reflex mode and PCL/NVAPI latency markers active (also toggleable live in `F1` / `F10 → Frames`). |
 | `LARP_TITLE_MEMORY` | `title`, `process` | `process` | What `XMemGetWorkingSetStatistics` tells the title it uses. `process`: everything the process has committed (larp's own memory included). `title`: only the title's own memory (its `XMemVirtualAlloc` reservations' committed pages, its default-allocator blocks and its physical pages); the `title memory:` info line then shows both. Another value is taken as `process`, with a warning. |
 | `LARP_LOAD_DLLS` | `<path>;<path>` | unset | Additional native GDK host extension DLLs to load, by full path. When `LARP_NO_MODS` is not `1`, each DLL loaded here or from `mods\` that exports the C ABI callback `victory_on_title_mapped` receives the mapped title image header (`TitleInfo` v1) before title code runs. `VICTORY_LOAD_DLLS` is read too. |

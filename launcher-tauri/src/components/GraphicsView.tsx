@@ -59,7 +59,7 @@ export const GraphicsView: React.FC<{
   }, [schema, f10Values, group, query, modifiedOnly]);
 
   return (
-    <div className="h-full flex flex-col px-6 pb-5 pt-1 gap-3 overflow-hidden">
+    <div className="h-full flex flex-col px-3 sm:px-6 pb-3 pt-1 gap-3 overflow-hidden">
       <div className="flex items-center justify-between gap-3 flex-wrap shrink-0">
         <div>
           <h1 className="text-lg font-semibold tracking-tight text-white">Graphics (F10)</h1>
