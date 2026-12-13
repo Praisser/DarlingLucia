@@ -28,7 +28,7 @@ Console titles target a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 
 ### 4. Why does a low-VRAM (8 GB) GPU crash after a few minutes or hitch while moving quickly?
 1. Verify `.\DarlingLucia.exe nv-profile --exe DarlingLucia.exe` reports `1024 MiB` or `2048 MiB` for `DarlingLucia.exe`.
-2. Launch with `--series-s` and pass `--stream-budget 2200` (or `2500`) so streamed mip/geometry residency fits inside 8 GB VRAM.
+2. Use the launcher's **Auto** profile, or launch with `--series-s --stream-budget 2048`, so streamed mip/geometry residency fits inside 8 GB VRAM. Do not go below `2048` (missing roads and buildings, `TileHeap` crashes).
 3. Press **`F1`** or **`F10`** in-game and set **Texture Detail** to `-1` (1 level down) if VRAM pressure stays near 100%.
 4. Ensure your system has an SSD-backed Windows pagefile (System Managed or 16–32 GB).
 
@@ -43,8 +43,9 @@ Console titles target a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 6. Building from source
 Every line of `DarlingLucia` is open-source (`GPL-3.0-or-later`). Install Rust (`rustup`, matching `rust-toolchain.toml`), Visual Studio C++ Build Tools + Windows SDK (with `dxc.exe`), and build with:
 ```powershell
-cargo build --release --locked --bin DarlingLucia --bin darlinglucia-launcher
+cargo build --release --locked -p larp
 ```
+The launcher is built separately from `launcher-tauri\` (`npm ci`, then `npx tauri build`); see [`AGENTS.md`](../AGENTS.md).
 
 ---
 

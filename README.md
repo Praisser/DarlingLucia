@@ -11,9 +11,9 @@
 
 1. Download and run **`DarlingLucia-vX.Y.Z-Setup.exe`** from [Releases](https://github.com/Praisser/DarlingLucia/releases/latest).
    - Per-user Windows installer (**zero Administrator prompt**), creates Desktop & Start Menu shortcuts, and registers cleanly in Windows **Apps & Features**.
-2. Open **DarlingLucia Launcher**, select your local title folder in **Setup**, and install **D3D12 Agility SDK** (plus optional **DLSS**, **FSR 3**, or **MVFG Unlocker**).
+2. Open **DarlingLucia Launcher**. The **Play** page's readiness checks show what's missing: pick your local title folder and click **Install** for the **D3D12 Agility SDK** and **DLSS** (NVIDIA) or **FSR 3** (AMD / Intel). The **Auto** profile sets everything else from your VRAM and RAM.
 3. **NVIDIA users:** Approve the one-time **NVIDIA Shader Heap** prompt (raises the 512 MiB driver default to 1024/2048 MiB to prevent `0x887A0005` Device Removed crashes).
-4. Click **Launch**. Future launcher & runtime releases update directly from inside the launcher while preserving your saves, caches, and previous builds.
+4. Click **Play**. Future launcher & runtime releases update directly from inside the launcher while preserving your saves, caches, and previous builds.
 
 > **Important — 1st Run vs. 2nd Run:**  
 > Your **first launch** compiles shaders cold — do not judge performance or submit a benchmark report from it. Your **2nd launch** loads pipelines much faster and shows real FPS and 1% lows.
@@ -23,14 +23,38 @@
 
 ---
 
-## Highlights
+## What's New in v2.4.5
 
-- **Smooth Frame Pacing & Stability:** Best-fit `D3D12MA` texture packing, `32 MiB` card heaps on `<9 GiB` GPUs, VRAM-local RT counters, descriptor/fence/heap-span crash fixes (`0x887A0005` & RT-ON hard-freeze prevention), wave-batched mip barriers, and 86 embedded HLSL replacement shaders.
-- **Minimal Desktop Launcher (`launcher-tauri/`):**
-  - **Hardware Auto-Tune** (`Low Spec`, `Balanced`, `High 1440p`, and `Auto` presets).
-  - **Last Run Stats** on the Home screen (Avg FPS, 1% Low, p99 frame time, Peak Commit/VRAM, Warm/Cold badge, and 1-click Copy Report).
-  - **Version Manager & Cloud Updates:** Download, switch, and keep older builds in a dedicated `builds\` folder with live progress bars and automatic SHA-256 verification.
-  - **Low Memory Footprint:** Auto-minimizes on launch (WebView2 Efficiency Mode) and trims its working set while you play.
+- **Launcher overhaul**
+  - **Hardware Auto profile:** reads your VRAM (8 / 12 / 16 / 24 / 32 GB) and RAM (16 / 24 / 32 / 64 GB) and picks resolution, upscaler, stream budget, lighting quality, LOD, grass and workers to match. An RTX 3070 Laptop (8 GB) with 16 GB RAM is the baseline; bigger machines get more. Change anything and it becomes **Custom**.
+  - **Readiness checks** on the Play page: runtime, title folder, D3D12, DLSS / FSR, NVIDIA shader heap, memory tuning, stream budget, commit (RAM + page file), disk and shader cache, with an "x/y ready" summary.
+  - **Console & Logs tab:** live game console with filters, search, copy and follow, plus run telemetry charts and one-click log zip (Ctrl+` jumps to it).
+  - **Resizes cleanly** from 820×580 up; no freezes when switching Settings tabs.
+  - **Paths & Builds** checks GitHub for the latest release on open and updates in place.
+  - **PortWatch 4K:** 4K readiness checks, switch Windows to 3840×2160 and back, a PresentMon recorder with countdown, and an "Open captures folder" button.
+  - **Stream budget "auto"** now follows the game's own VRAM-based formula instead of a fixed 4096 MB.
+- **Cleaner RT-off lighting:** no frosted doors, windows, beds or glass objects indoors, at every render size (DLSS Performance included); no red specks on foliage at night.
+- **Sturdier memory and streaming:** the streaming floor scales with your VRAM, pooled heaps retry after brief memory pressure, and water keeps its CPU targets when a readback fails.
+
+---
+
+## Performance
+
+Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM), warm cache (2nd+ run), in-world medians:
+
+| | Before | DarlingLucia | Change |
+|---|---|---|---|
+| FPS, median (v2.1 vs v2.0.3) | 22.6 | **22.8** | steady |
+| p99 frame time | 100.4 ms | **89.7 ms** | **−11 %** (fewer hitches) |
+| CPU frame preparation | ~9.0 ms | **7.2 ms** | **−20 %** |
+| Low spec preset vs previous defaults | 20.5 FPS | **22.6 FPS** | **+10 %** |
+| Committed memory (built-in allocator tuning) | 15.10 GiB | **14.12 GiB** | **−1 GiB** |
+
+- **Fewer stalls:** thousands of tiny GPU uploads a frame are merged into a few (larp #936), and the D3D12MA texture packer, 32 MiB card heaps on <9 GiB GPUs and wave-batched mip barriers cut descriptor and memory churn.
+- **Fits in 16 GB:** the allocator returns memory sooner, the stream budget stays inside your VRAM so nothing spills into system RAM, and the launcher warns when RAM + page file is too small.
+- **Crash fixes:** descriptor, fence and heap-span fixes against `0x887A0005` (device removed) and the RT-on hard freeze; 86 embedded HLSL replacement shaders.
+
+> On this laptop the game itself and the GPU queue set the frame-rate ceiling, so most of the gain shows up as smoother frames and lower memory rather than a higher average. Faster CPUs and bigger GPUs gain more. Numbers vary about ±2 FPS between sessions; compare runs from one sitting.
 
 ---
 

@@ -1,4 +1,5 @@
-use crate::config::{data_root, load_settings, save_settings, LastRunStats, LauncherSettings};
+use std::collections::BTreeMap;
+use crate::config::{load_settings, save_settings, LastRunStats, LauncherSettings};
 use crate::preflight::resolve_game_exe;
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -15,6 +16,67 @@ use std::os::windows::process::CommandExt;
 #[derive(Default)]
 pub struct RunnerState {
     pub active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+#[tauri::command]
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SET_QUOTA,
+        };
+
+        unsafe {
+            let _ = K32EmptyWorkingSet(GetCurrentProcess());
+            let my_pid = GetCurrentProcessId();
+            let mut tree = vec![my_pid];
+            let mut all_procs: Vec<(u32, u32)> = Vec::new();
+            if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+                let mut pe = PROCESSENTRY32W {
+                    dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                    ..Default::default()
+                };
+                if Process32FirstW(snap, &mut pe).is_ok() {
+                    loop {
+                        all_procs.push((pe.th32ProcessID, pe.th32ParentProcessID));
+                        if Process32NextW(snap, &mut pe).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseHandle(snap);
+            }
+            // BFS to collect all child + grandchild msedgewebview2 processes under our launcher.
+            let mut idx = 0;
+            while idx < tree.len() {
+                let parent = tree[idx];
+                for &(pid, ppid) in &all_procs {
+                    if ppid == parent && !tree.contains(&pid) {
+                        tree.push(pid);
+                    }
+                }
+                idx += 1;
+            }
+            for pid in tree.into_iter().skip(1) {
+                if let Ok(child) = OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                ) {
+                    let _ = K32EmptyWorkingSet(child);
+                    let _ = CloseHandle(child);
+                }
+            }
+            let _: HANDLE = GetCurrentProcess();
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -166,6 +228,8 @@ impl LiveStats {
             samples: n,
             cold_cache: self.cold_cache,
             exit_code,
+            avg_cpu_pct: 0.0,
+            avg_gpu_pct: 0.0,
         })
     }
 }
@@ -208,16 +272,50 @@ fn upscaler_env(mode: &str) -> (&'static str, Option<&'static str>) {
     }
 }
 
+fn resolve_dlss_rr_env(
+    g: &crate::config::GraphicsConfig,
+    ov: &std::collections::BTreeMap<String, String>,
+    upscaler: &str,
+) -> &'static str {
+    let is_dlss_upscaler = ov
+        .get("upscaler")
+        .map(|s| s.trim().eq_ignore_ascii_case("dlss"))
+        .unwrap_or_else(|| upscaler == "dlss");
+    let dlss_rr = ov
+        .get("dlss_rr")
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(g.dlss_ray_reconstruction);
+    if dlss_rr && g.ray_tracing && is_dlss_upscaler {
+        "1"
+    } else {
+        "0"
+    }
+}
+
 fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
     let g = &settings.graphics;
-    let cache_dir = data_root().join("Cache");
-    let data_dir = data_root().join("data");
-    let mods_dir = data_root().join("Mods");
+    let base_dir = crate::config::effective_data_dir(settings);
+    let cache_dir = crate::config::effective_cache_dir(settings);
+    let data_dir = crate::config::effective_saves_dir(settings);
+    let mods_dir = base_dir.join("Mods");
     let _ = fs::create_dir_all(&cache_dir);
     let _ = fs::create_dir_all(&data_dir);
     let _ = fs::create_dir_all(&mods_dir);
 
-    if g.console_profile != "series-x" {
+    // `default` in the overrides means the title's (or the runtime's) own value.
+    let ov: BTreeMap<String, String> = settings
+        .f10_overrides
+        .iter()
+        .filter(|(_, v)| !crate::f10sync::is_default(v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let ov = &ov;
+    let console_profile = ov
+        .get("console")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| g.console_profile.clone());
+    if console_profile != "series-x" && console_profile != "series x" {
         cmd.arg("--series-s");
     }
     if preload_only {
@@ -247,8 +345,12 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if !g.control_mode.is_empty() {
         cmd.env("LARP_PROMPTS", &g.control_mode);
     }
-    if g.stream_budget_mb > 0 {
-        cmd.env("LARP_STREAM_BUDGET_MB", g.stream_budget_mb.to_string());
+    let stream_budget_mb = ov
+        .get("stream_budget")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(g.stream_budget_mb);
+    if stream_budget_mb > 0 {
+        cmd.env("LARP_STREAM_BUDGET_MB", stream_budget_mb.to_string());
     }
     if g.lod_scale != "default" && !g.lod_scale.is_empty() {
         cmd.env("LARP_LOD_SCALE", &g.lod_scale);
@@ -256,14 +358,36 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if g.texture_detail != "default" && !g.texture_detail.is_empty() {
         cmd.env("LARP_TEXTURE_DETAIL", &g.texture_detail);
     }
-    if g.recording_workers != "default" && !g.recording_workers.is_empty() {
-        cmd.env("LARP_RECORDING_WORKERS", &g.recording_workers);
+    let recording_workers = ov
+        .get("LARP_SUBRENDER_WORKERS")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| g.recording_workers.clone());
+    if recording_workers != "default" && !recording_workers.is_empty() {
+        cmd.env("LARP_SUBRENDER_WORKERS", &recording_workers);
     }
-    if g.reverb == "dry" {
+    let reverb = ov
+        .get("LARP_DSP_CONVOLVE")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| g.reverb.clone());
+    if reverb == "dry" {
         cmd.env("LARP_DSP_CONVOLVE", "dry");
     }
+    let nvapi_cvv = ov
+        .get("nvapi_cvv")
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+        .unwrap_or(g.nvapi_cvv);
+    if nvapi_cvv {
+        cmd.env("LARP_CVV", "1");
+    }
     cmd.env("LARP_HW_RT", if g.ray_tracing { "1" } else { "0" });
-    if g.fg_enabled {
+    cmd.env("LARP_DLSS_RR", resolve_dlss_rr_env(g, ov, upscaler));
+    // Frame generation picked on the Graphics page (written to settings.ini)
+    // wins: the variable below would seed F10 and hide that choice.
+    if let Some(fg) = ov.get("frame_generation") {
+        cmd.env("LARP_FRAME_GENERATION", fg);
+    } else if g.fg_enabled {
         cmd.env("LARP_FRAME_GENERATION", &g.fg_mode);
         if g.fg_backend != "auto" && !g.fg_backend.is_empty() {
             cmd.env("LARP_FG_BACKEND", &g.fg_backend);
@@ -273,9 +397,6 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     }
     if g.skip_intro {
         cmd.env("LARP_SKIP_INTRO", "1");
-    }
-    if g.dynamic_res {
-        cmd.env("LARP_DYNAMIC_RESOLUTION", "1");
     }
     if g.hdr_output {
         cmd.env("LARP_HDR", "1");
@@ -370,7 +491,7 @@ pub fn launch_game(
     let game_exe = resolve_game_exe(&settings.game_dir)
         .ok_or_else(|| "Select a valid title folder or executable first.".to_string())?;
 
-    let logs_dir = data_root().join("Logs");
+    let logs_dir = crate::config::effective_logs_dir(&settings);
     fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -391,6 +512,7 @@ pub fn launch_game(
     if let Some(dir) = rt.parent() {
         cmd.current_dir(dir);
     }
+    let _ = crate::f10sync::flush_f10_to_ini(&settings.f10_overrides);
     apply_settings_to_command(&mut cmd, &settings, preload_only);
     crate::f10sync::clear();
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -446,6 +568,8 @@ pub fn launch_game(
 
     let active_pid = Arc::clone(&state.active_pid);
     let log_path_str = log_path.to_string_lossy().to_string();
+    let stop_sampler = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::sampler::spawn_hardware_sampler(log_path.clone(), Arc::clone(&stop_sampler));
     let started = Instant::now();
     std::thread::spawn(move || {
         let code = child
@@ -453,6 +577,7 @@ pub fn launch_game(
             .ok()
             .and_then(|s| s.code())
             .unwrap_or(-1);
+        stop_sampler.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut guard) = active_pid.lock() {
             *guard = None;
         }
@@ -552,7 +677,7 @@ fn run_runtime_tool_sync(
     if let Some(dir) = rt.parent() {
         cmd.current_dir(dir);
     }
-    cmd.env("LARP_CACHE_DIR", data_root().join("Cache"));
+    cmd.env("LARP_CACHE_DIR", crate::config::current_cache_dir());
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
@@ -618,5 +743,33 @@ fn run_runtime_tool_sync(
             status.code(),
             combined.lines().last().unwrap_or("unknown error")
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_dlss_rr_env;
+    use crate::config::GraphicsConfig;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn dlss_rr_env_requires_rt_and_dlss_and_defaults_off() {
+        let mut g = GraphicsConfig::default();
+        let mut ov = BTreeMap::new();
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "dlss"), "0");
+
+        g.dlss_ray_reconstruction = true;
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "dlss"), "0", "gated off when RT is off");
+
+        g.ray_tracing = true;
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "fsr"), "0", "gated off when upscaler is not DLSS");
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "dlss"), "1");
+
+        ov.insert("dlss_rr".into(), "off".into());
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "dlss"), "0", "F10 off override wins");
+
+        ov.insert("dlss_rr".into(), "on".into());
+        ov.insert("upscaler".into(), "fsr".into());
+        assert_eq!(resolve_dlss_rr_env(&g, &ov, "dlss"), "0", "F10 fsr override gates off");
     }
 }

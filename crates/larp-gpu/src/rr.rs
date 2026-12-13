@@ -459,6 +459,7 @@ pub(crate) struct Guides {
     pub reactive: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
+    #[allow(dead_code)] // set where the guides are made; nothing reads it yet
     pub converted: bool,
     pub view: Option<View>,
     _held: Vec<crate::resource::Held>,

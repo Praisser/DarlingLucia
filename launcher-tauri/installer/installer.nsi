@@ -46,6 +46,8 @@ Section "DarlingLucia Launcher & Runtime" SecMain
 
   SetOutPath "$INSTDIR\bin"
   File "/oname=DarlingLucia.exe" "${RUNTIME_EXE}"
+  ; SDL3 (zlib license): DualShock 4 / DualSense support; staged by the release workflow.
+  File /nonfatal "/oname=SDL3.dll" "..\src-tauri\resources\bin\SDL3.dll"
 
   ; Shortcuts
   CreateDirectory "$SMPROGRAMS\DarlingLucia"
@@ -74,6 +76,7 @@ Section "Uninstall"
 
   Delete "$INSTDIR\DarlingLucia Launcher.exe"
   Delete "$INSTDIR\bin\DarlingLucia.exe"
+  Delete "$INSTDIR\bin\SDL3.dll"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR\bin"
   RMDir "$INSTDIR"

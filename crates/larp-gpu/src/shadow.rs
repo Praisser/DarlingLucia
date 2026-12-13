@@ -6031,6 +6031,6 @@ mod take_stored_tests {
     fn the_zeros_of_a_heap_table_hold_every_index_a_shader_can_name() {
         let last = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
         assert!((last + 1) * 4 <= super::HEAP_TABLE_BYTES);
-        assert!(super::HEAP_TABLE_BYTES > super::NULL_PAGE);
+        const { assert!(super::HEAP_TABLE_BYTES > super::NULL_PAGE) };
     }
 }
