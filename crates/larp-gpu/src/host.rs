@@ -3166,6 +3166,8 @@ pub(crate) struct HostList {
     title: bool,
     /// True when this host list targets the async compute queue (`LARP_ASYNC_COMPUTE=1`).
     compute: bool,
+    /// Bumped whenever commands that may mutate indirect-argument buffers run on this list.
+    indirect_epoch: std::sync::atomic::AtomicU64,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
@@ -7817,6 +7819,7 @@ impl Host {
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 compute,
+                indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -13251,6 +13254,14 @@ impl HostList {
     /// one). A clamp's write is ordered after nothing, so it must not land
     /// where an earlier execution of the list fetches. The buffer and the
     /// offset.
+    pub(crate) fn bump_indirect_epoch(&self) {
+        self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn indirect_epoch(&self) -> u64 {
+        self.indirect_epoch.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
         let at = self.deferred().indirect_used;
         let buffer = self.indirect_scratch(at.checked_add(size)?)?;

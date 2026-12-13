@@ -488,7 +488,26 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
+    /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
+    rect_indirect_cache: Option<RectIndirectCache>,
 }
+
+/// Cached GPU-expanded indirect argument buffer for zero-GS `TOPO(19)` draws.
+struct RectIndirectCache {
+    list_id: u64,
+    epoch: u64,
+    kind: u32,
+    stride: u32,
+    max: u32,
+    arguments: u64,
+    count: Option<u64>,
+    buffer: ID3D12Resource,
+    offset: u64,
+    dst_stride: u32,
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for RectIndirectCache {}
 
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
@@ -840,6 +859,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
+        self.rect_indirect_cache = None;
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
@@ -2456,6 +2476,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            rect_indirect_cache,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2527,6 +2548,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *rect_indirect_cache = None;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3332,8 +3354,8 @@ impl State {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
         }
-        if p.rects && self.topology != RECTANGLES {
-            // Its geometry stage would turn each triangle into a rectangle.
+        if p.rects != crate::pipeline::host::RectMode::None && self.topology != RECTANGLES {
+            // Its geometry stage or zero-GS expansion would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
@@ -7515,18 +7537,22 @@ impl State {
             self.before_shown_target(list, vertices == 3 && instances == 1, p);
         }
         let ready = p.is_some_and(|p| self.prepare_for_with(list, false, false, p));
-        // A pipeline with the rectangle geometry stage draws the title's
-        // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !p.is_some_and(|p| p.rects);
-        let ran = ready && (!rects || p.is_some_and(|p| self.rectangles(list, p, vertices, first)));
-        if rects {
+        let rect_mode = p.map_or(crate::pipeline::host::RectMode::None, |p| p.rects);
+        let cpu_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
+        let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
+        let ran = ready && (!cpu_rects || p.is_some_and(|p| self.rectangles(list, p, vertices, first)));
+        if cpu_rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
         }
         if ran {
-            // Rectangles were expanded into their own vertex buffers.
-            let (count, from) = if rects {
-                (vertices / 3 * 6, 0)
+            let (count, from) = if cpu_rects {
+                (crate::indirect::expand_rect_vertices(vertices), 0)
+            } else if expand_rects {
+                (
+                    crate::indirect::expand_rect_vertices(vertices),
+                    crate::indirect::expand_rect_vertices(first),
+                )
             } else {
                 (vertices, first)
             };
@@ -7762,9 +7788,11 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
-        // Indexed rectangles are drawn by the rectangle geometry stage
-        // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !p.is_some_and(|p| p.rects);
+        // Indexed rectangles are drawn by the rectangle geometry stage or
+        // expanded directly for zero-GS vertex replacements.
+        let rect_mode = p.map_or(crate::pipeline::host::RectMode::None, |p| p.rects);
+        let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
+        let lost = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
         if lost {
             once!("rectangles: indexed ones not drawn");
         }
@@ -7773,7 +7801,7 @@ impl State {
         {
             self.before_shown_target(list, false, p);
         }
-        let ran = !lost && p.is_some_and(|p| self.prepare_for_with(list, true, false, p));
+        let ran = !lost && p.is_some_and(|p| self.prepare_for_with(list, !expand_rects, false, p));
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -7789,8 +7817,17 @@ impl State {
             });
             // SAFETY: an open list with everything set.
             unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                if expand_rects {
+                    list.list.DrawInstanced(
+                        crate::indirect::expand_rect_vertices(indices),
+                        instances,
+                        crate::indirect::expand_rect_vertices(first),
+                        first_instance,
+                    );
+                } else {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance);
+                }
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -7885,7 +7922,11 @@ impl State {
         // shortcut: in a pipeline without that stage, a rectangle with no
         // per-vertex inputs is drawn as its first triangle (three vertices,
         // half of it), and one with vertex buffers is not drawn.
-        let made_rects = !p.rects
+        let rect_mode = p.rects;
+        let expand_rects = self.topology == RECTANGLES
+            && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles
+            && matches!(kind, DRAW | INDEXED);
+        let made_rects = rect_mode == crate::pipeline::host::RectMode::None
             && kind == DRAW
             && self.topology == RECTANGLES
             && !p.inputs.iter().any(|e| !e.per_instance);
@@ -7894,7 +7935,11 @@ impl State {
         }
         let matches_kind = match kind {
             DRAW | INDEXED => {
-                (self.topology != RECTANGLES || made_rects || p.rects) && !p.compute && !p.mesh
+                (self.topology != RECTANGLES
+                    || made_rects
+                    || rect_mode != crate::pipeline::host::RectMode::None)
+                    && !p.compute
+                    && !p.mesh
             }
             MESH => !p.compute && p.mesh,
             DISPATCH => p.compute,
@@ -7979,43 +8024,75 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let (bounded, at) = {
+        let (bounded, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
             }
-            // The title's own record is executed where it is, in its host
-            // copy: an indirect execution as the title made it. By the
-            // title's ordering a record holds what its writer put there when
-            // it is executed (its barrier to execute-indirect after the
-            // write, passed through, or its wait for the writer's value: a
-            // barrier at the start of the host list after it, `crate::list`
-            // `cut`), and the title bounds nothing itself;
-            // a clamp pass per such
-            // record changed the counts of none. The list's budget does not
-            // apply to it. Records executed in parts are clamped: a clamp
-            // binds a compute pipeline of its own and copies clamped active
-            // records into a place of a scratch buffer.
-            // (After a refused program's dispatch was dropped, every record is clamped:
-            // `crate::indirect::guard`.)
-            let guarded = parts.is_none() && crate::indirect::guarded();
-            let unclamped = parts.is_none() && !guarded;
-            let bounded = if parts.is_some() {
+            let mut ran_compute = false;
+            let resolved = if expand_rects {
+                let list_id = list.id();
+                let epoch = list.indirect_epoch();
+                let cached = self.rect_indirect_cache.as_ref().filter(|c| {
+                    c.list_id == list_id
+                        && c.epoch == epoch
+                        && c.kind == kind
+                        && c.stride == stride
+                        && c.max == max
+                        && c.arguments == arguments
+                        && c.count == count
+                });
+                if let Some(c) = cached {
+                    Some((Some(c.buffer.clone()), c.offset, DRAW, c.dst_stride))
+                } else {
+                    let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                    match crate::indirect::expand_rect_draw(
+                        list,
+                        (&args.buffer, offset),
+                        count_arg,
+                        kind,
+                        stride,
+                        max,
+                    ) {
+                        Some((buf, off, dst_stride)) => {
+                            if max > 0 {
+                                ran_compute = true;
+                            }
+                            self.rect_indirect_cache = Some(RectIndirectCache {
+                                list_id,
+                                epoch,
+                                kind,
+                                stride,
+                                max,
+                                arguments,
+                                count,
+                                buffer: buf.clone(),
+                                offset: off,
+                                dst_stride,
+                            });
+                            Some((Some(buf), off, DRAW, dst_stride))
+                        }
+                        None => None,
+                    }
+                }
+            } else if parts.is_some() {
+                ran_compute = true;
                 crate::indirect::bound_split(list, (&args.buffer, offset))
-            } else if guarded {
+                    .map(|(b, o)| (Some(b), o, kind, stride))
+            } else if crate::indirect::guarded() {
                 let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                ran_compute = true;
                 crate::indirect::bound(list, (&args.buffer, offset), count, (kind, stride, max))
+                    .map(|(b, o)| (Some(b), o, kind, stride))
             } else {
-                Some((args.buffer.clone(), offset))
+                Some((Some(args.buffer.clone()), offset, kind, stride))
             };
-            let Some((bounded, at)) = bounded else {
+            let Some((Some(bounded), at, exec_kind, exec_stride)) = resolved else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
-            // Diagnostics: whether a record executed as made by its count's
-            // bound asks more than the host runs.
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
@@ -8023,21 +8100,29 @@ impl State {
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
-            // (A clamp or a check bound its own compute pipeline and root.)
-            if !unclamped || checked {
+            if ran_compute || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
-            // Where the record is in what the execution reads: in the
-            // scratch buffer, or in the host copy itself.
-            (bounded, at)
+            (bounded, at, exec_kind, exec_stride)
         };
-        let ran = match kind {
-            DRAW | INDEXED => self.prepare_for_with(list, kind == INDEXED, false, p),
+        let Some(signature) = (exec_kind == kind && exec_stride == stride)
+            .then_some(signature)
+            .or_else(|| host_signature(exec_kind, exec_stride))
+        else {
+            why("no host signature");
+            return false;
+        };
+        let ran = match exec_kind {
+            DRAW | INDEXED => self.prepare_for_with(list, exec_kind == INDEXED && !expand_rects, false, p),
             MESH => self.prepare_for_with(list, false, true, p),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        if ran && kind == DISPATCH {
+            list.bump_indirect_epoch();
+            self.rect_indirect_cache = None;
+        }
         if !ran {
             why("prepare failed");
             return false;
