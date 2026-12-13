@@ -12,14 +12,38 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
-pub struct Host {
-    pub device: ID3D12Device,
+/// Borrowed inputs to one D3D12 creation call. The GPU layer can protect
+/// this call during offline checks without wrapping Rust code in SEH.
+pub enum PipelineDesc<'a> {
+    Compute(&'a ID3D12Device, &'a D3D12_COMPUTE_PIPELINE_STATE_DESC),
+    Graphics(&'a ID3D12Device, &'a D3D12_GRAPHICS_PIPELINE_STATE_DESC),
+    Stream(&'a ID3D12Device2, &'a D3D12_PIPELINE_STATE_STREAM_DESC),
 }
 
-/// Serialises GPU/WARP shader tests across modules (concurrent WARP devices
-/// can crash the test process).
-#[cfg(test)]
-pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// # Safety
+/// All pointers in the descriptor must be valid for the D3D12 call.
+pub unsafe fn create_pipeline(desc: PipelineDesc<'_>) -> windows::core::Result<ID3D12PipelineState> {
+    // SAFETY: the caller keeps the referenced data alive.
+    unsafe {
+        match desc {
+            PipelineDesc::Compute(device, d) => device.CreateComputePipelineState(d),
+            PipelineDesc::Graphics(device, d) => device.CreateGraphicsPipelineState(d),
+            PipelineDesc::Stream(device, d) => device.CreatePipelineState(d),
+        }
+    }
+}
+
+/// A host device for the checks. One is shared by every thread of a batch
+/// (`larp` `translate`): `ID3D12Device` is `Send` and `Sync` in the
+/// `windows` crate and D3D12 devices are free-threaded, pipeline and root
+/// signature creation included. The one thing the threads share beyond
+/// that is the debug layer's message queue, with `LARP_D3D12_DEBUG` only:
+/// `Host::explained` reads and clears it, so two compute pipelines
+/// refused at once can carry each other's messages, or none.
+pub struct Host {
+    pub device: ID3D12Device,
+    create: unsafe fn(PipelineDesc<'_>) -> windows::core::Result<ID3D12PipelineState>,
+}
 
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
@@ -67,6 +91,16 @@ fn err(e: windows::core::Error) -> String {
 }
 
 impl Host {
+    /// # Safety
+    /// `create` must accept any valid descriptor for the supplied device
+    /// and must finish using its borrowed data before returning.
+    pub unsafe fn with_creator(
+        device: ID3D12Device,
+        create: unsafe fn(PipelineDesc<'_>) -> windows::core::Result<ID3D12PipelineState>,
+    ) -> Self {
+        Self { device, create }
+    }
+
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
@@ -74,7 +108,7 @@ impl Host {
         unsafe {
             // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
             // refused pipeline's error then carries.
-            if larp_core::switch::on("LARP_D3D12_DEBUG") {
+            if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug
@@ -121,7 +155,7 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(Host { device, create: create_pipeline })
         }
     }
 
@@ -264,7 +298,8 @@ impl Host {
         };
         let _zone = larp_tracy::zone!("pipeline: create (compute)");
         // SAFETY: the description points at live data.
-        unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(|e| self.explained(e))
+        unsafe { (self.create)(PipelineDesc::Compute(&self.device, &desc)) }
+            .map_err(|e| self.explained(e))
     }
 
     /// The error with the debug layer's messages since the last call, if
@@ -383,7 +418,7 @@ impl Host {
         }
         let _zone = larp_tracy::zone!("pipeline: create (graphics)");
         // SAFETY: the description points at live data.
-        let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
+        let pso = unsafe { (self.create)(PipelineDesc::Graphics(&self.device, &desc)) };
         pso.map_err(err)
     }
 
@@ -495,7 +530,7 @@ impl Host {
         let device: ID3D12Device2 = self.device.cast().map_err(err)?;
         let _zone = larp_tracy::zone!("pipeline: create (mesh)");
         // SAFETY: the stream points at live data and outlives the call.
-        unsafe { device.CreatePipelineState(&desc) }.map_err(err)
+        unsafe { (self.create)(PipelineDesc::Stream(&device, &desc)) }.map_err(err)
     }
 }
 

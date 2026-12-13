@@ -5,13 +5,12 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub mod loops;
 pub mod opt;
 mod pairs;
-mod reuse;
-mod uniformity;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -120,6 +119,8 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// Internal and written: a per-invocation variable (`init` is undef).
+    private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -131,7 +132,7 @@ enum Const {
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bin {
     Add = 0,
     Sub = 1,
@@ -298,6 +299,16 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    fast_fp: bool,
+    /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
+    /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
+    /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
+    strict_outputs: Vec<u32>,
+    /// Allows contracting single-use same-block non-strict `fmul + fadd` into
+    /// `dx.op.tertiary.f32(FMad)` during optimisation (enabled by `Shader::finish`).
+    allow_fmad_contract: bool,
+    /// Pixel blocks where the lowerer proved the quad executes together.
+    whole_quad: HashSet<usize>,
 }
 
 impl Module {
@@ -431,46 +442,203 @@ impl Module {
         }
     }
 
-    #[cfg(all(test, windows))]
-    pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
-        self.insts.iter().filter_map(move |inst| {
-            let Op::Call(func, args) = &inst.op else { return None };
-            let name = self.funcs[*func as usize].name.as_str();
-            let store = name.starts_with("dx.op.bufferStore.");
-            if !store && !name.starts_with("dx.op.bufferLoad.") {
-                return None;
-            }
-            let V::Inst(handle) = *args.get(1)? else { return None };
-            let Op::Call(annotate, props) = &self.insts[handle as usize].op else { return None };
-            if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
-                return None;
-            }
-            let V::Const(props) = *props.get(2)? else { return None };
-            let Const::Aggregate(values) = &self.consts[props as usize].1 else { return None };
-            let [kind, format] = values.as_slice() else { return None };
-            let props = [self.int_value(V::Const(*kind))?, self.int_value(V::Const(*format))?];
-            let mask = if store { self.int_value(*args.last()?) } else { None };
-            Some((name, props, mask))
-        })
+    /// The value of an f32 constant; `None` for anything else.
+    pub fn f32_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
-    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
-    /// value added to that row if the row is `row + value` (`None` for a constant row).
-    #[cfg(test)]
-    pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
-        self.insts.iter().filter_map(|inst| {
-            let Op::Call(func, args) = &inst.op else { return None };
-            if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
-                return None;
+    /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
+    pub fn float_k(&self, mut v: V) -> Option<f32> {
+        loop {
+            match v {
+                V::Const(i) => {
+                    return match self.consts[i as usize].1 {
+                        Const::Float(bits) => Some(f32::from_bits(bits)),
+                        Const::Int(bits)
+                            if matches!(self.types[self.consts[i as usize].0.0 as usize], TypeDef::Int(32)) =>
+                        {
+                            Some(f32::from_bits(bits as u32))
+                        }
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = inner,
+                    _ => return None,
+                },
+                _ => return None,
             }
-            let row = *args.get(2)?;
-            if let Some(r) = self.int_value(row) {
-                return Some((r, None));
+        }
+    }
+
+    /// Enables LLVM/DXIL `fast` math flags on non-position/non-depth f32 binary
+    /// instructions and fast-math algebraic folding in [`Module::optimise`].
+    pub fn set_fast_fp(&mut self, on: bool) {
+        self.fast_fp = on;
+    }
+
+    /// Marks output signature IDs whose backward dataflow cone must stay
+    /// strictly IEEE-exact (no LLVM `fast` flags and no `FMad` contraction).
+    pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
+        self.strict_outputs = ids;
+    }
+
+    /// Enables safe non-strict `fmul + fadd -> FMad` contraction in
+    /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
+    pub fn set_allow_fmad_contract(&mut self, on: bool) {
+        self.allow_fmad_contract = on;
+    }
+
+    /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
+    /// non-finite-producing op (`fdiv`/`v_rcp_f32`, `log2`, `rsqrt`, `exp2`, or
+    /// a non-finite constant), traced up to `depth` hops through selects, phis,
+    /// bitcasts, negations, and `fabs`.
+    pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => {
+                        matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.unary.f32" {
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                // 21 = Exp, 23 = Log, 25 = Rsqrt
+                                Some(21 | 23 | 25) => true,
+                                // 6 = FAbs
+                                Some(6) if depth > 0 => {
+                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b)
+                        if depth > 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && self.f32_value(*a) == Some(0.0) =>
+                    {
+                        self.may_be_non_finite(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        self.may_be_non_finite(*t, depth - 1)
+                            || self.may_be_non_finite(*f, depth - 1)
+                    }
+                    Op::Phi(arms) if depth > 0 => {
+                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
+                    }
+                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
+                        self.may_be_non_finite(*x, depth - 1)
+                    }
+                    _ => false,
+                }
             }
-            let V::Inst(i) = row else { return None };
-            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
-            Some((self.int_value(a)?, Some(b)))
-        }).collect()
+            _ => false,
+        }
+    }
+
+    /// Instructions whose f32 binary ops must stay strictly IEEE-exact (no
+    /// LLVM `fast` flags and no `FMad` contraction):
+    /// - The full backward dataflow cone of every `storeOutput` /
+    ///   `storeVertexOutput` targeting `self.strict_outputs` (`SV_Position`,
+    ///   `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`), including through
+    ///   LDS loads/stores.
+    /// - The full backward dataflow cone of `dx.op.isSpecialFloat.*` and
+    ///   `fcmp ord` / `uno` so `nnan`/`ninf` never eliminates NaN/Inf checks
+    ///   in iterative simulations (`ShallowWaterSim`, `PS_InteractionFoam`).
+    /// - Float `fdiv` (`v_rcp_f32`) and float binary ops directly consuming a
+    ///   potentially non-finite operand (`fdiv`, `log2`, `rsqrt`, `exp2`) so
+    ///   expected `±Inf` values (e.g. `log2(0.0) * 0.25 -> exp2(-Inf) = 0.0`
+    ///   in `PS_FoamIntensity`, or `1.0 / 0.0` in `ShallowWaterSim`) are never
+    ///   poisoned by LLVM `ninf`/`nnan`.
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !strict[idx as usize]
+            {
+                strict[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                match &inst.op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Bin(Bin::SDiv, _, _)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && (self.may_be_non_finite(*a, 2)
+                                || self.may_be_non_finite(*b, 2)) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if !self.strict_outputs.is_empty()
+                            && (name.starts_with("dx.op.storeOutput.")
+                                || name.starts_with("dx.op.storeVertexOutput."))
+                            && let Some(&sig_v) = args.get(1)
+                            && let Some(sig_id) = self.int_value(sig_v)
+                            && u32::try_from(sig_id)
+                                .ok()
+                                .is_some_and(|id| self.strict_outputs.contains(&id))
+                            && let Some(&val) = args.get(4)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name.starts_with("dx.op.isSpecialFloat.")
+                            && let Some(&val) = args.get(1)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_lds = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
+                seeded_lds = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(v, &mut strict, &mut work);
+            });
+        }
+        strict
+    }
+
+    pub fn mark_whole_quad(&mut self, block: usize) {
+        self.whole_quad.insert(block);
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -542,8 +710,22 @@ impl Module {
             ptr,
             space,
             init: None,
+            private: false,
         });
         V::Global(self.globals.len() as u32 - 1)
+    }
+
+    /// A per-invocation variable (an internal, written global, `static` in
+    /// HLSL terms), first undefined.
+    pub fn private_global(&mut self, name: &str, ty: Ty) -> V {
+        let undef = self.undef(ty);
+        let V::Const(u) = undef else { unreachable!() };
+        let g = self.global(name, ty, 0);
+        if let V::Global(n) = g {
+            self.globals[n as usize].init = Some(u);
+            self.globals[n as usize].private = true;
+        }
+        g
     }
 
     /// An internal constant global initialised with the constant `init`.
@@ -562,6 +744,16 @@ impl Module {
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
+    }
+
+    /// Blocks made so far.
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Instructions made so far (`LARP_F16_NATIVE`'s operation counts).
+    pub fn inst_count(&self) -> usize {
+        self.insts.len()
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -725,81 +917,6 @@ impl Module {
             });
         }
         live
-    }
-
-    /// The blocks block `b` branches to.
-    fn successors(&self, b: usize) -> Succs {
-        successors(self.blocks[b].term)
-    }
-
-    /// `LARP_JOIN_EDGES` (on by default on AMD Windows hosts, `super::join_edges`): a block with
-    /// no phi and no instruction that only jumps on (the lowering gives every forward edge into a
-    /// join a block of its own, for what it computes on that edge, and most stay empty) is left
-    /// out: the block before it goes straight on and the target's phis name that block. A loop
-    /// whose exits all lead to one join then has one exit block, as DXC's code has, not one empty
-    /// block per exit, which the AMD compiler joined behind per-lane flags. Not where the block
-    /// before already reaches the target (its two sides would be one block with two values), nor
-    /// for the entry. Exact: no instruction moves. A block left out keeps no way in, so
-    /// [`Self::write`] (blocks reached from the entry) leaves it out.
-    /// CFG edge simplification pass.
-    pub fn skip_empty_edges(&mut self) {
-        let n = self.blocks.len();
-        let reached = {
-            let mut seen = vec![false; n];
-            let mut stack = Vec::new();
-            if n > 0 {
-                seen[0] = true;
-                stack.push(0usize);
-            }
-            while let Some(b) = stack.pop() {
-                for &s in self.successors(b).iter() {
-                    if !seen[s] {
-                        seen[s] = true;
-                        stack.push(s);
-                    }
-                }
-            }
-            seen
-        };
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for b in (0..n).filter(|&b| reached[b]) {
-            for &s in self.successors(b).iter() {
-                preds[s].push(b);
-            }
-        }
-        for t in 1..n {
-            if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
-                continue;
-            }
-            let Some(Term::Br(target)) = self.blocks[t].term else {
-                continue;
-            };
-            let [p] = preds[t][..] else { continue };
-            if target == t || p == t || self.successors(p).contains(&target) {
-                continue;
-            }
-            let to = |x: usize| if x == t { target } else { x };
-            self.blocks[p].term = match self.blocks[p].term {
-                Some(Term::Br(x)) => Some(Term::Br(to(x))),
-                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
-                other => other,
-            };
-            for &id in &self.blocks[target].phis {
-                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
-                    for (_, from) in incoming.iter_mut() {
-                        if *from == t {
-                            *from = p;
-                        }
-                    }
-                }
-            }
-            // (no way in: not written)
-            preds[t].clear();
-            if let Some(k) = preds[target].iter().position(|&q| q == t) {
-                preds[target][k] = p;
-            }
-            self.blocks[t].term = Some(Term::Ret);
-        }
     }
 
     /// Gives every loop one latch ([`Self::split_shared_latches`],
@@ -986,463 +1103,6 @@ impl Module {
         (rpo, preds, idom)
     }
 
-    /// `LARP_MESH_LS32`: folds a formally-proven-safe `32 * passes`-thread mesh shader
-    /// (`passes in 2..=4`) into a single 32-lane warp (`[32, 1, 1]`) executing `passes`
-    /// iterations (`flat = lane + iter * 32`), hoisting `setMeshOutputCounts`, `lane`, and
-    /// loop-invariant pure setup/handles out of the loop into block `0`.
-    ///
-    /// Safety preconditions verified strictly before mutating anything:
-    /// - Zero uninitialized globals (no LDS / TGSM).
-    /// - Entry block `0` has no phis and no predecessors.
-    /// - Reachable blocks contain zero `Store` / `AtomicRmw` / `CmpXchg`, zero `dx.op.barrier`,
-    ///   zero UAV stores or atomics, zero non-mesh-output `Effect::Writes` intrinsics
-    ///   (strict whitelist: `setMeshOutputCounts`, `emitIndices`, `storeVertexOutput*`,
-    ///   `storePrimitiveOutput*`), zero `quad*` ops, zero cross-lane `wave*` ops other than
-    ///   `waveReadLaneFirst` (already per-32-lane-warp on Wave32 hardware), zero `threadId`
-    ///   (93), and zero non-x `threadIdInGroup` (95).
-    /// - Exactly one `dx.op.setMeshOutputCounts` (168) call, in entry block `0`, with constant
-    ///   vertex and primitive counts.
-    /// - At least one reachable `Term::Ret`.
-    ///
-    /// Returns `true` iff the module was transformed; otherwise leaves `self` untouched.
-    pub(crate) fn fold_mesh_wave32(&mut self, passes: u32, i32t: Ty) -> bool {
-        use std::collections::HashSet;
-
-        if !(2..=4).contains(&passes) || self.blocks.is_empty() {
-            return false;
-        }
-        // Zero LDS / uninitialized globals.
-        if self.globals.iter().any(|g| g.init.is_none()) {
-            return false;
-        }
-        if !self.blocks[0].phis.is_empty() {
-            return false;
-        }
-        let old_n = self.blocks.len();
-        let reached = self.reached();
-        // Entry block 0 must have no predecessors.
-        for b in (0..old_n).filter(|&b| reached[b]) {
-            if successors(self.blocks[b].term).contains(&0) {
-                return false;
-            }
-        }
-
-        let effects = self.effects();
-        let mut counts_inst: Option<u32> = None;
-        let mut tid_insts: HashSet<u32> = HashSet::new();
-        let mut ret_count = 0usize;
-
-        for b in (0..old_n).filter(|&b| reached[b]) {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                ret_count += 1;
-            }
-            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
-                match &self.insts[i as usize].op {
-                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => return false,
-                    Op::Call(f, args) => {
-                        let name = self.funcs[*f as usize].name.as_str();
-                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                        let code = self.dx_code(i);
-                        // Disallow barriers, UAV stores/atomics, discard.
-                        if code == Some(80)
-                            || short == "barrier"
-                            || short == "discard"
-                            || short.starts_with("bufferStore")
-                            || short.starts_with("rawBufferStore")
-                            || short.starts_with("textureStore")
-                            || short.starts_with("atomic")
-                        {
-                            return false;
-                        }
-                        // Disallow all quad ops and any wave op other than waveReadLaneFirst (118).
-                        if short.starts_with("quad")
-                            || (short.starts_with("wave") && code != Some(118))
-                        {
-                            return false;
-                        }
-                        // Strict Effect::Writes whitelist: only standard mesh output intrinsics
-                        // (setMeshOutputCounts, emitIndices, storeVertexOutput*, storePrimitiveOutput*)
-                        // are permitted; rejects allocateRayQuery (178), rayQuery_* (179/180/182),
-                        // UAV stores/atomics, barriers, discard, or any other stateful intrinsic.
-                        if self.class(&effects, i) == opt::Effect::Writes {
-                            let allowed_mesh_write = code == Some(168)
-                                || code == Some(169)
-                                || short.starts_with("storeVertexOutput")
-                                || short.starts_with("storePrimitiveOutput");
-                            if !allowed_mesh_write {
-                                return false;
-                            }
-                        }
-                        // Disallow threadId (93) and non-x threadIdInGroup (95).
-                        if code == Some(93) {
-                            return false;
-                        }
-                        if code == Some(95) {
-                            let comp = args.get(1).and_then(|&a| self.int_value(a));
-                            if comp != Some(0) {
-                                return false;
-                            }
-                            tid_insts.insert(i);
-                        } else if code == Some(96) {
-                            tid_insts.insert(i);
-                        } else if code == Some(168) {
-                            // setMeshOutputCounts must appear once in entry block 0 with constant counts.
-                            if b != 0 || counts_inst.is_some() {
-                                return false;
-                            }
-                            let v_const = args.get(1).is_some_and(|a| matches!(a, V::Const(_)));
-                            let p_const = args.get(2).is_some_and(|a| matches!(a, V::Const(_)));
-                            if !v_const || !p_const {
-                                return false;
-                            }
-                            counts_inst = Some(i);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let Some(counts_inst) = counts_inst else {
-            return false;
-        };
-        if ret_count == 0 || tid_insts.is_empty() {
-            return false;
-        }
-
-        // --- All preconditions verified. Perform exact SSA/CFG transform. ---
-        // 1. Move original block 0's body/term out and allocate `old_entry`.
-        let old_body = std::mem::take(&mut self.blocks[0].body);
-        let old_term = self.blocks[0].term.take();
-        let old_entry = self.new_block();
-
-        // 2. Rewrite original phis referencing predecessor block 0 to reference `old_entry`
-        //    (must happen BEFORE creating `loop_header`'s `iter` phi that references block 0).
-        for b in (1..old_n).filter(|&b| reached[b]) {
-            for &pid in &self.blocks[b].phis {
-                if let Op::Phi(inc) = &mut self.insts[pid as usize].op {
-                    for (_, from) in inc.iter_mut() {
-                        if *from == 0 {
-                            *from = old_entry;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Populate block 0 (`outer_entry`): `setMeshOutputCounts`, single `lane` read,
-        //    and hoisted loop-invariant pure instructions from original block 0.
-        self.blocks[0].body.push(counts_inst);
-        let fty = self.func_ty(i32t, vec![i32t]);
-        self.ptr(fty);
-        let flat_fn = self.function(
-            "dx.op.flattenedThreadIdInGroup.i32",
-            fty,
-            Some(Attr::ReadNone),
-            false,
-        );
-        let op96 = self.i32(96);
-        let lane = self.call(0, flat_fn, vec![op96]);
-
-        let mut hoisted: HashSet<u32> = HashSet::new();
-        let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
-        for inst_id in old_body {
-            if inst_id == counts_inst || tid_insts.contains(&inst_id) {
-                continue;
-            }
-            let pure = self.class(&effects, inst_id) == opt::Effect::Pure;
-            let mut deps_ok = pure;
-            if deps_ok {
-                for_each_operand(&self.insts[inst_id as usize].op, |v| {
-                    if let V::Inst(dep) = v
-                        && (tid_insts.contains(&dep) || !hoisted.contains(&dep))
-                    {
-                        deps_ok = false;
-                    }
-                });
-            }
-            if deps_ok {
-                self.blocks[0].body.push(inst_id);
-                hoisted.insert(inst_id);
-            } else {
-                old_entry_body.push(inst_id);
-            }
-        }
-        self.blocks[old_entry].body = old_entry_body;
-        self.blocks[old_entry].term = old_term;
-
-        // 4. Create outer single-warp loop: outer_entry(0) -> loop_header -> old_entry -> ... -> loop_latch -> exit_block.
-        let loop_header = self.new_block();
-        let loop_latch = self.new_block();
-        let exit_block = self.new_block();
-
-        self.terminate(0, Term::Br(loop_header));
-
-        let iter = self.phi(loop_header, i32t);
-        let five = self.i32(5);
-        let base = self.bin(loop_header, Bin::Shl, iter, five);
-        let flat = self.bin(loop_header, Bin::Add, lane, base);
-        self.terminate(loop_header, Term::Br(old_entry));
-
-        let one = self.i32(1);
-        let next_iter = self.bin(loop_latch, Bin::Add, iter, one);
-        let limit = self.i32(passes);
-        let cont = self.cmp(loop_latch, pred::IULT, next_iter, limit);
-        self.terminate(loop_latch, Term::CondBr(cont, loop_header, exit_block));
-
-        self.terminate(exit_block, Term::Ret);
-
-        let zero = self.i32(0);
-        self.set_phi(iter, vec![(zero, 0), (next_iter, loop_latch)]);
-
-        // 5. Remove original tid calls from body blocks, rewrite all uses to `flat`,
-        //    redirect all original `Term::Ret` to `Term::Br(loop_latch)`, and clean
-        //    any unreachable legacy blocks.
-        for b in 1..old_n {
-            if !reached[b] {
-                self.blocks[b].phis.clear();
-                self.blocks[b].body.clear();
-                self.blocks[b].term = Some(Term::Ret);
-                continue;
-            }
-            self.blocks[b].body.retain(|id| !tid_insts.contains(id));
-        }
-        for b in (1..old_n)
-            .filter(|&b| reached[b])
-            .chain(std::iter::once(old_entry))
-        {
-            if matches!(self.blocks[b].term, Some(Term::Ret)) {
-                self.blocks[b].term = Some(Term::Br(loop_latch));
-            }
-            if let Some(Term::CondBr(ref mut c, _, _)) = self.blocks[b].term
-                && let V::Inst(id) = *c
-                && tid_insts.contains(&id)
-            {
-                *c = flat;
-            }
-            let ids: Vec<u32> = self.blocks[b]
-                .phis
-                .iter()
-                .chain(&self.blocks[b].body)
-                .copied()
-                .collect();
-            for id in ids {
-                map_operands(&mut self.insts[id as usize].op, |v| {
-                    if let V::Inst(orig) = *v
-                        && tid_insts.contains(&orig)
-                    {
-                        *v = flat;
-                    }
-                });
-            }
-        }
-        true
-    }
-
-    /// Test-only counts for mesh LocalSize=32 folding verification:
-    /// `(set_mesh_counts_in_block0, total_set_mesh_counts, flat_tid_calls, reached_blocks)`.
-    #[cfg(test)]
-    pub(crate) fn mesh_fold_summary(&self) -> (usize, usize, usize, usize) {
-        let reached = self.reached();
-        let mut counts_b0 = 0;
-        let mut counts_all = 0;
-        let mut flat_calls = 0;
-        let mut n_reached = 0;
-        for (b, blk) in self.blocks.iter().enumerate() {
-            if !reached[b] {
-                continue;
-            }
-            n_reached += 1;
-            for &i in &blk.body {
-                match self.dx_code(i) {
-                    Some(168) => {
-                        counts_all += 1;
-                        if b == 0 {
-                            counts_b0 += 1;
-                        }
-                    }
-                    Some(96) => flat_calls += 1,
-                    _ => {}
-                }
-            }
-        }
-        (counts_b0, counts_all, flat_calls, n_reached)
-    }
-
-    /// Threads a global `i1` ping-pong parity across reachable blocks so every
-    /// unified 2-bank LDS exchange/gone site (`Op::Select(cond, stride, 0)`)
-    /// alternates banks (`0` / `stride`) between consecutive uses across
-    /// straight-line code, branches, and loops (#432).
-    pub(crate) fn wire_ping_pong_parity(&mut self, sites: &[u32]) {
-        if sites.is_empty() {
-            return;
-        }
-        let mut is_site = vec![false; self.insts.len()];
-        for &s in sites {
-            is_site[s as usize] = true;
-        }
-        let i1t = self.int(1);
-        let false_v = self.bool(false);
-        let true_v = self.bool(true);
-        let (rpo, preds, _) = self.analyze();
-        let n = self.blocks.len();
-        let mut out_parity: Vec<Option<V>> = vec![None; n];
-        let mut entry_phis: Vec<(usize, V)> = Vec::new();
-        let mut xor_base: HashMap<V, V> = HashMap::new();
-        let mut live_xors: Vec<(usize, V)> = Vec::new();
-
-        for &b in &rpo {
-            let mut cur_p = if b == 0 || preds[b].is_empty() {
-                false_v
-            } else if preds[b].len() == 1 {
-                out_parity[preds[b][0]].expect("reachable single predecessor visited in RPO")
-            } else {
-                let p = self.phi(b, i1t);
-                entry_phis.push((b, p));
-                p
-            };
-
-            let old_body = std::mem::take(&mut self.blocks[b].body);
-            let mut new_body = Vec::with_capacity(old_body.len() + 2);
-            for &id in &old_body {
-                if is_site[id as usize] {
-                    if let Op::Select(ref mut cond, _, _) = self.insts[id as usize].op {
-                        *cond = cur_p;
-                    }
-                    new_body.push(id);
-                    cur_p = if cur_p == false_v {
-                        true_v
-                    } else if cur_p == true_v {
-                        false_v
-                    } else if let Some(&base) = xor_base.get(&cur_p) {
-                        base
-                    } else {
-                        let x_id = self.insts.len() as u32;
-                        self.insts.push(Inst {
-                            ty: i1t,
-                            op: Op::Bin(Bin::Xor, cur_p, true_v),
-                        });
-                        new_body.push(x_id);
-                        let xv = V::Inst(x_id);
-                        xor_base.insert(xv, cur_p);
-                        live_xors.push((b, xv));
-                        xv
-                    };
-                } else {
-                    new_body.push(id);
-                }
-            }
-            self.blocks[b].body = new_body;
-            out_parity[b] = Some(cur_p);
-        }
-
-        for &(b, phi_v) in &entry_phis {
-            let inc = preds[b]
-                .iter()
-                .map(|&pred| (out_parity[pred].expect("reachable predecessor parity"), pred))
-                .collect();
-            self.set_phi(phi_v, inc);
-        }
-
-        let mut subst: HashMap<V, V> = HashMap::new();
-        let resolve = |map: &HashMap<V, V>, mut v: V| {
-            while let Some(&next) = map.get(&v) {
-                if next == v {
-                    break;
-                }
-                v = next;
-            }
-            v
-        };
-        let mut dead_phis: std::collections::HashSet<V> = std::collections::HashSet::new();
-        let mut dead_xors: std::collections::HashSet<V> = std::collections::HashSet::new();
-        loop {
-            let mut changed = false;
-            for &(_, xv) in &live_xors {
-                if dead_xors.contains(&xv) {
-                    continue;
-                }
-                let V::Inst(xi) = xv else { continue };
-                let Op::Bin(Bin::Xor, a, _) = self.insts[xi as usize].op else {
-                    continue;
-                };
-                let ra = resolve(&subst, a);
-                if ra != a {
-                    self.insts[xi as usize].op = Op::Bin(Bin::Xor, ra, true_v);
-                }
-                let replacement = if ra == false_v {
-                    Some(true_v)
-                } else if ra == true_v {
-                    Some(false_v)
-                } else if let V::Inst(inner_i) = ra
-                    && !dead_xors.contains(&ra)
-                    && matches!(self.insts[inner_i as usize].op, Op::Bin(Bin::Xor, _, c) if c == true_v)
-                {
-                    let Op::Bin(Bin::Xor, base, _) = self.insts[inner_i as usize].op else {
-                        unreachable!()
-                    };
-                    Some(resolve(&subst, base))
-                } else {
-                    None
-                };
-                if let Some(rep) = replacement {
-                    subst.insert(xv, rep);
-                    dead_xors.insert(xv);
-                    changed = true;
-                }
-            }
-            for &(b, pv) in &entry_phis {
-                if dead_phis.contains(&pv) {
-                    continue;
-                }
-                let V::Inst(pi) = pv else { continue };
-                let Op::Phi(ref mut inc) = self.insts[pi as usize].op else {
-                    continue;
-                };
-                for (val, _) in inc.iter_mut() {
-                    *val = resolve(&subst, *val);
-                }
-                let mut same: Option<V> = None;
-                let mut uniform = true;
-                for &(val, _) in inc.iter() {
-                    if val == pv {
-                        continue;
-                    }
-                    match same {
-                        None => same = Some(val),
-                        Some(s) if s != val => {
-                            uniform = false;
-                            break;
-                        }
-                        Some(_) => {}
-                    }
-                }
-                if uniform && let Some(rep) = same {
-                    subst.insert(pv, rep);
-                    dead_phis.insert(pv);
-                    self.blocks[b].phis.retain(|&id| V::Inst(id) != pv);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
-        for &s in sites {
-            if let Op::Select(ref mut cond, _, _) = self.insts[s as usize].op {
-                *cond = resolve(&subst, *cond);
-            }
-        }
-        if !dead_xors.is_empty() {
-            for &(b, _) in &live_xors {
-                self.blocks[b]
-                    .body
-                    .retain(|&id| !dead_xors.contains(&V::Inst(id)));
-            }
-        }
-    }
-
     pub fn write(&self) -> Vec<u8> {
         let est_words = self
             .insts
@@ -1524,7 +1184,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.private), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(
@@ -1729,6 +1389,12 @@ impl Module {
         }
         w.exit();
 
+        let strict_fp = if self.fast_fp {
+            self.strict_fp_insts()
+        } else {
+            Vec::new()
+        };
+
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
@@ -1741,7 +1407,25 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        // Emit LLVM 3.7 `fast` (`0x1f`) on non-position/non-depth f32
+                        // arithmetic so NVIDIA's DXIL->SASS backend can emit 1-inst
+                        // `MUFU.RCP` for `1.0 / x` and fuse `FFMA`, while keeping the
+                        // entire `SV_Position` / `SV_Depth*` / clip / cull backward cone,
+                        // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
+                        // sign-bit negations strictly IEEE-exact.
+                        let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
+                        if self.fast_fp
+                            && !strict_fp[i as usize]
+                            && !is_fneg
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                        {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1848,156 +1532,6 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
             f(p);
             idx.iter_mut().for_each(f);
         }
-    }
-}
-
-#[cfg(test)]
-impl Module {
-    pub fn block_count(&self) -> usize {
-        self.blocks.len()
-    }
-
-    pub fn phi_count(&self) -> usize {
-        self.blocks.iter().map(|b| b.phis.len()).sum()
-    }
-
-    pub fn cond_br_count(&self) -> usize {
-        self.blocks.iter().filter(|b| matches!(b.term, Some(Term::CondBr(..)))).count()
-    }
-
-    pub fn call_count(&self, needle: &str) -> usize {
-        self.blocks
-            .iter()
-            .flat_map(|b| &b.body)
-            .filter(|&&i| {
-                matches!(self.insts[i as usize].op, Op::Call(f, _) if self.funcs[f as usize].name.contains(needle))
-            })
-            .count()
-    }
-
-    pub fn has_and_mask(&self, mask: u32) -> bool {
-        self.blocks.iter().flat_map(|b| &b.body).any(|&i| {
-            matches!(self.insts[i as usize].op, Op::Bin(Bin::And, _, c) if self.int_value(c) == Some(i64::from(mask as i32)))
-        })
-    }
-
-    pub fn cond_br_cmp_rhs(&self, predicate: u8) -> Vec<i64> {
-        self.blocks
-            .iter()
-            .filter_map(|b| match b.term {
-                Some(Term::CondBr(V::Inst(c), _, _)) => match self.insts[c as usize].op {
-                    Op::Cmp(p, _, rhs) if p == predicate => self.int_value(rhs),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn raw_load_summary(&self) -> Vec<(usize, String, Option<i64>, Option<i64>)> {
-        self.blocks
-            .iter()
-            .enumerate()
-            .flat_map(|(bi, b)| {
-                b.body.iter().filter_map(move |&i| match &self.insts[i as usize].op {
-                    Op::Call(f, args) if self.funcs[*f as usize].name.contains("rawBufferLoad") => Some((
-                        bi,
-                        self.funcs[*f as usize].name.clone(),
-                        args.get(2).and_then(|&o| self.int_value(o)),
-                        args.get(4).and_then(|&m| self.int_value(m)),
-                    )),
-                    _ => None,
-                })
-            })
-            .collect()
-    }
-
-    /// Verifies basic SSA well-formedness across all reachable blocks: every
-    /// instruction operand defined in another instruction must appear in a
-    /// dominating block (or earlier in the same block for non-PHIs), and every
-    /// PHI must match its block's reachable predecessors (#432 tests).
-    pub fn verify_ssa(&self) -> Result<(), String> {
-        let (rpo, preds, idom) = self.analyze();
-        let mut def_block: Vec<Option<usize>> = vec![None; self.insts.len()];
-        let mut def_pos: Vec<usize> = vec![usize::MAX; self.insts.len()];
-        let mut in_rpo = vec![false; self.blocks.len()];
-        for &b in &rpo {
-            in_rpo[b] = true;
-            for (pos, &id) in self.blocks[b]
-                .phis
-                .iter()
-                .chain(&self.blocks[b].body)
-                .enumerate()
-            {
-                def_block[id as usize] = Some(b);
-                def_pos[id as usize] = pos;
-            }
-        }
-        let dominates = |a: usize, b: usize| -> bool {
-            let mut cur = b;
-            loop {
-                if cur == a {
-                    return true;
-                }
-                let p = idom[cur];
-                if cur == 0 || p == usize::MAX || p == cur {
-                    return a == 0 && cur == 0;
-                }
-                cur = p;
-            }
-        };
-        let _ = &mut def_block;
-        for &b in &rpo {
-            for &pi in &self.blocks[b].phis {
-                let Op::Phi(ref inc) = self.insts[pi as usize].op else {
-                    return Err(format!("non-phi {pi} in block {b} phis"));
-                };
-                if inc.len() != preds[b].len() {
-                    return Err(format!("phi {pi} in block {b}: {} incoming vs {} preds", inc.len(), preds[b].len()));
-                }
-                for &(v, pred) in inc {
-                    if !preds[b].contains(&pred) {
-                        return Err(format!("phi {pi} in block {b}: non-pred {pred}"));
-                    }
-                    if let V::Inst(vi) = v {
-                        let Some(db) = def_block[vi as usize] else {
-                            return Err(format!("phi {pi} uses undefined inst {vi}"));
-                        };
-                        if !dominates(db, pred) {
-                            return Err(format!("phi {pi} incoming ({vi} from block {db}) does not dominate pred {pred}"));
-                        }
-                    }
-                }
-            }
-            let phi_len = self.blocks[b].phis.len();
-            for (k, &id) in self.blocks[b].body.iter().enumerate() {
-                let pos = phi_len + k;
-                let check = |v: V| -> Result<(), String> {
-                    if let V::Inst(vi) = v {
-                        let Some(db) = def_block[vi as usize] else {
-                            return Err(format!("inst {id} in block {b} uses undefined inst {vi}"));
-                        };
-                        if db == b {
-                            if def_pos[vi as usize] >= pos {
-                                return Err(format!("inst {id} in block {b} forward-refs inst {vi}"));
-                            }
-                        } else if !dominates(db, b) {
-                            return Err(format!("inst {id} in block {b} uses {vi} from non-dominator block {db}"));
-                        }
-                    }
-                    Ok(())
-                };
-                let mut err = Ok(());
-                let mut op = self.insts[id as usize].op.clone();
-                map_operands(&mut op, |v| {
-                    if err.is_ok() {
-                        err = check(*v);
-                    }
-                });
-                err?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -2151,51 +1685,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_edge_blocks_are_left_out() {
-        let mut m = Module::default();
-        let i32t = m.int(32);
-        let void = m.void();
-        let fty = m.func_ty(i32t, vec![i32t, i32t]);
-        let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
-        let main_ty = m.func_ty(void, vec![]);
-        m.function("main", main_ty, None, true);
-        let (b0, e1, b2, e2, j, e3, k) = (
-            m.new_block(),
-            m.new_block(),
-            m.new_block(),
-            m.new_block(),
-            m.new_block(),
-            m.new_block(),
-            m.new_block(),
-        );
-        let (zero, one) = (m.i32(0), m.i32(1));
-        let c = m.cmp(b0, pred::EQ, zero, one);
-        m.terminate(b0, Term::CondBr(c, e1, b2));
-        m.terminate(e1, Term::Br(j));
-        let x = m.call(b2, f, vec![zero, one]);
-        m.terminate(b2, Term::Br(e2));
-        m.terminate(e2, Term::Br(j));
-        let p = m.phi(j, i32t);
-        m.set_phi(p, vec![(zero, e1), (x, e2)]);
-        // j also reaches k directly: its edge block on the other side stays
-        m.terminate(j, Term::CondBr(c, e3, k));
-        m.terminate(e3, Term::Br(k));
-        let q = m.phi(k, i32t);
-        m.set_phi(q, vec![(p, e3), (one, j)]);
-        let _ = m.call(k, f, vec![q, p]);
-        m.terminate(k, Term::Ret);
-        m.skip_empty_edges();
-        assert!(matches!(m.blocks[b0].term, Some(Term::CondBr(_, t, f)) if t == j && f == b2));
-        assert!(matches!(m.blocks[b2].term, Some(Term::Br(t)) if t == j));
-        let V::Inst(pi) = p else { unreachable!() };
-        let Op::Phi(inc) = &m.insts[pi as usize].op else { panic!() };
-        assert_eq!(inc.iter().map(|&(_, b)| b).collect::<Vec<_>>(), [b0, b2]);
-        assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
-        assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
-        let _ = m.write();
-    }
-
-    #[test]
     fn writer_record_bytes_and_finish_match_reference() {
         let payloads: &[(&[u64], &[u8])] = &[
             (&[], b""),
@@ -2234,13 +1723,23 @@ mod tests {
         let i1t = m.int(1);
         let i8t = m.int(8);
         let void = m.void();
-        assert_eq!(m.types, vec![TypeDef::Float, TypeDef::Int(32), TypeDef::Int(1), TypeDef::Int(8), TypeDef::Void]);
+        assert_eq!(
+            m.types,
+            vec![
+                TypeDef::Float,
+                TypeDef::Int(32),
+                TypeDef::Int(1),
+                TypeDef::Int(8),
+                TypeDef::Void,
+            ]
+        );
         assert_eq!(m.float(), f);
         assert_eq!(m.int(32), i32t);
         assert_eq!(m.int(1), i1t);
         assert_eq!(m.int(8), i8t);
         assert_eq!(m.void(), void);
 
+        // Nested loop with shared latch (triggers split_shared_latches + unify_latches).
         let fty = m.func_ty(void, vec![]);
         m.ptr(fty);
         let _main = m.function("main", fty, None, true);
@@ -2267,170 +1766,5 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
-    }
-
-    #[test]
-    fn ping_pong_straight_line_alternation_and_fold() {
-        let mut m = Module::default();
-        let (void, i32t) = (m.void(), m.int(32));
-        let fty = m.func_ty(void, vec![]);
-        m.ptr(fty);
-        let main = m.function("main", fty, None, true);
-        let entry = m.new_block();
-        let dummy = m.bool(false);
-        let (k0, stride) = (m.i32(0), m.i32(8));
-        let mut sites = Vec::new();
-        let mut sels = Vec::new();
-        for _ in 0..4 {
-            let sel = m.select(entry, dummy, stride, k0);
-            let V::Inst(id) = sel else { unreachable!() };
-            sites.push(id);
-            sels.push(sel);
-        }
-        let sum01 = m.bin(entry, Bin::Add, sels[0], sels[1]);
-        let sum23 = m.bin(entry, Bin::Add, sels[2], sels[3]);
-        let total = m.bin(entry, Bin::Add, sum01, sum23);
-        let sink_ty = m.func_ty(void, vec![i32t]);
-        m.ptr(sink_ty);
-        let sink = m.function("sink", sink_ty, None, false);
-        let _ = main;
-        m.call(entry, sink, vec![total]);
-        m.terminate(entry, Term::Ret);
-        m.wire_ping_pong_parity(&sites);
-
-        // Straight-line parity alternates 0, 1, 0, 1 as constants (zero Xors/Phis).
-        let conds: Vec<Option<i64>> = sites
-            .iter()
-            .map(|&id| match m.insts[id as usize].op {
-                Op::Select(c, _, _) => m.int_value(c),
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(conds, vec![Some(0), Some(-1), Some(0), Some(-1)]);
-        assert_eq!(m.phi_count(), 0);
-        // Constant folding collapses [s0..s3] -> [0, 8, 0, 8] -> total = 16.
-        m.optimise(opt::FOLD);
-        let sink_arg = m.blocks[entry]
-            .body
-            .iter()
-            .rev()
-            .find_map(|&id| match &m.insts[id as usize].op {
-                Op::Call(_, args) => Some(args[0]),
-                _ => None,
-            })
-            .expect("sink call");
-        assert_eq!(m.int_value(sink_arg), Some(16));
-        assert!(m.verify_ssa().is_ok());
-        assert!(m.write().starts_with(b"BC\xC0\xDE"));
-    }
-
-    #[test]
-    fn ping_pong_loops_and_multi_block_cfgs_preserve_ssa() {
-        let make_site = |m: &mut Module, b: usize, stride: u32| -> u32 {
-            let d = m.bool(false);
-            let (s, z) = (m.i32(stride), m.i32(0));
-            let sel = m.select(b, d, s, z);
-            let V::Inst(id) = sel else { unreachable!() };
-            id
-        };
-
-        // Case A: Diamond with 1 site in `then`, 0 in `else`, 1 in `join`.
-        {
-            let mut m = Module::default();
-            let (void, i32t) = (m.void(), m.int(32));
-            let fty = m.func_ty(void, vec![]);
-            m.ptr(fty);
-            let _main = m.function("main", fty, None, true);
-            let (entry, then_b, else_b, join) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
-            let (z, o) = (m.i32(0), m.i32(1));
-            let c = m.cmp(entry, pred::EQ, z, o);
-            let _ = i32t;
-            m.terminate(entry, Term::CondBr(c, then_b, else_b));
-            let s0 = make_site(&mut m, then_b, 8);
-            m.terminate(then_b, Term::Br(join));
-            m.terminate(else_b, Term::Br(join));
-            let s1 = make_site(&mut m, join, 8);
-            m.terminate(join, Term::Ret);
-            m.wire_ping_pong_parity(&[s0, s1]);
-            assert_eq!(m.phi_count(), 1, "diamond should need one i1 parity phi");
-            m.verify_ssa().expect("diamond SSA");
-            assert!(m.write().starts_with(b"BC\xC0\xDE"));
-        }
-
-        // Case B: Single loop with 1 site in header (must get loop-carried i1 PHI + Xor).
-        {
-            let mut m = Module::default();
-            let void = m.void();
-            let fty = m.func_ty(void, vec![]);
-            m.ptr(fty);
-            let _main = m.function("main", fty, None, true);
-            let (entry, hdr, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
-            m.terminate(entry, Term::Br(hdr));
-            let s0 = make_site(&mut m, hdr, 8);
-            let (z, o) = (m.i32(0), m.i32(1));
-            let c = m.cmp(hdr, pred::EQ, z, o);
-            m.terminate(hdr, Term::CondBr(c, latch, exit));
-            m.terminate(latch, Term::Br(hdr));
-            let s1 = make_site(&mut m, exit, 8);
-            m.terminate(exit, Term::Ret);
-            m.wire_ping_pong_parity(&[s0, s1]);
-            assert_eq!(m.phi_count(), 1, "1-site loop should keep loop-carried i1 PHI");
-            m.verify_ssa().expect("1-site loop SSA");
-            assert!(m.write().starts_with(b"BC\xC0\xDE"));
-        }
-
-        // Case C: Loop with 2 sites inside loop body (even parity -> loop PHI folds away).
-        {
-            let mut m = Module::default();
-            let void = m.void();
-            let fty = m.func_ty(void, vec![]);
-            m.ptr(fty);
-            let _main = m.function("main", fty, None, true);
-            let (entry, hdr, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
-            m.terminate(entry, Term::Br(hdr));
-            let s0 = make_site(&mut m, hdr, 8);
-            let s1 = make_site(&mut m, hdr, 8);
-            let (z, o) = (m.i32(0), m.i32(1));
-            let c = m.cmp(hdr, pred::EQ, z, o);
-            m.terminate(hdr, Term::CondBr(c, latch, exit));
-            m.terminate(latch, Term::Br(hdr));
-            let s2 = make_site(&mut m, exit, 8);
-            m.terminate(exit, Term::Ret);
-            m.wire_ping_pong_parity(&[s0, s1, s2]);
-            assert_eq!(m.phi_count(), 0, "2-site loop parity should cancel and drop loop PHI");
-            m.verify_ssa().expect("2-site loop SSA");
-            assert!(m.write().starts_with(b"BC\xC0\xDE"));
-        }
-
-        // Case D: Nested loop with conditional site inside inner loop.
-        {
-            let mut m = Module::default();
-            let void = m.void();
-            let fty = m.func_ty(void, vec![]);
-            m.ptr(fty);
-            let _main = m.function("main", fty, None, true);
-            let entry = m.new_block();
-            let outer_h = m.new_block();
-            let inner_h = m.new_block();
-            let inner_t = m.new_block();
-            let inner_l = m.new_block();
-            let outer_l = m.new_block();
-            let exit = m.new_block();
-            let (z, o) = (m.i32(0), m.i32(1));
-            let c = m.cmp(entry, pred::EQ, z, o);
-            m.terminate(entry, Term::Br(outer_h));
-            let s0 = make_site(&mut m, outer_h, 8);
-            m.terminate(outer_h, Term::Br(inner_h));
-            m.terminate(inner_h, Term::CondBr(c, inner_t, inner_l));
-            let s1 = make_site(&mut m, inner_t, 8);
-            m.terminate(inner_t, Term::Br(inner_l));
-            m.terminate(inner_l, Term::CondBr(c, inner_h, outer_l));
-            m.terminate(outer_l, Term::CondBr(c, outer_h, exit));
-            let s2 = make_site(&mut m, exit, 8);
-            m.terminate(exit, Term::Ret);
-            m.wire_ping_pong_parity(&[s0, s1, s2]);
-            m.verify_ssa().expect("nested loop conditional SSA");
-            assert!(m.write().starts_with(b"BC\xC0\xDE"));
-        }
     }
 }

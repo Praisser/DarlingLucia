@@ -2965,6 +2965,10 @@ fn create() -> windows::core::Result<Host> {
                 None => o1.WaveLaneCountMax,
             };
             larp_shader::emit::set_host_max_wave(widest);
+            tracing::info!(
+                shader_opt = format_args!("{:#x}", larp_shader::emit::shader_opt()),
+                "host device: shader optimizer passes (LARP_SHADER_OPT)"
+            );
             let rdna = is_amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
             larp_shader::emit::set_host_rdna(rdna);
             if rdna {

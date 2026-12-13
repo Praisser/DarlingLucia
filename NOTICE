@@ -956,6 +956,12 @@ Upstream Foundations & Attributions
     - Shared-RAM spill promotion (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
       skuza-oss/vodka `cardmem::placeline` (`LARP_PLACE_MOVE`, default OFF):
       promotes hot read-only shadows back into free dedicated VRAM.
+    - VODKA GPU replacement shaders & IR/DXIL optimizer (`feat/vodka-gpu-shaders`,
+      GPL-3.0-or-later): skuza-oss/vodka `shaders/replace/` (updated and new
+      HLSL replacements + `.hlsli` helpers) and `crates/larp-shader/`
+      (`bitcode/opt.rs`, `bitcode/loops.rs`, `f16native.rs`, `interphigh.rs`,
+      `meshcounts.rs`, `meshexact.rs`, `postfx.rs`, `lower.rs`, Wave32 lowering,
+      and `LARP_SHADER_OPT` bitmask `0x3fff` with cache-key versioning).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------
