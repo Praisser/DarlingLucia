@@ -483,6 +483,62 @@ export const SettingsView: React.FC<{
                     ))}
                   </select>
                 </div>
+                {(() => {
+                  const f10Up = settings.f10Overrides?.upscaler;
+                  const isDlss =
+                    f10Up && f10Up !== 'default'
+                      ? f10Up === 'dlss'
+                      : !settings.graphics.upscaler.startsWith('fsr') &&
+                        settings.graphics.upscaler !== 'off';
+                  const rrAllowed = settings.graphics.rayTracing && isDlss;
+                  const rrOn = rrAllowed && Boolean(settings.graphics.dlssRayReconstruction);
+                  return (
+                    <div
+                      className={`p-3 rounded-xl bg-[#0B0712]/55 border border-white/[0.07] md:col-span-2 ${
+                        rrAllowed ? '' : 'opacity-60'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-zinc-200">DLSS Ray Reconstruction</span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] ${
+                              preflight?.dlssRrInstalled
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : 'bg-zinc-500/15 text-zinc-400'
+                            }`}
+                          >
+                            {preflight?.dlssRrInstalled
+                              ? 'nvngx_dlssd.dll detected'
+                              : 'nvngx_dlssd.dll missing'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!rrAllowed}
+                          onClick={() => {
+                            const nextVal = !settings.graphics.dlssRayReconstruction;
+                            onUpdateSettings({
+                              graphics: { ...settings.graphics, dlssRayReconstruction: nextVal },
+                              f10Overrides: {
+                                ...settings.f10Overrides,
+                                dlss_rr: nextVal ? 'on' : 'off',
+                              },
+                            });
+                          }}
+                          className={`dl-switch ${rrOn ? 'on' : ''} ${
+                            !rrAllowed ? 'cursor-not-allowed opacity-50' : ''
+                          }`}
+                        />
+                      </div>
+                      <div className="text-[11px] text-zinc-400 mt-1.5 leading-snug">
+                        Off by default. Replaces RT denoisers with DLSS-RR when supported; can cause
+                        heavy FPS loss on some RTX 20/30 cards unless paired with INT8 acceleration.
+                        Requires RT ON + DLSS.
+                      </div>
+                    </div>
+                  );
+                })()}
                 <div className="flex items-center justify-between p-3 rounded-xl bg-[#0B0712]/55 border border-white/[0.07]">
                   <span className="text-zinc-200">FG Backend</span>
                   <select

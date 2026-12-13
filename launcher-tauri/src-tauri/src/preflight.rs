@@ -25,6 +25,7 @@ pub struct PreflightReport {
     pub defender_locked: bool,
     pub d3d12_installed: bool,
     pub dlss_installed: bool,
+    pub dlss_rr_installed: bool,
     pub fsr_installed: bool,
     pub mfg_installed: bool,
     pub sdl3_installed: bool,
@@ -181,6 +182,7 @@ pub async fn run_preflight(runtime_exe: String, game_dir: String) -> PreflightRe
             defender_locked: false,
             d3d12_installed: false,
             dlss_installed: false,
+            dlss_rr_installed: false,
             fsr_installed: false,
             mfg_installed: false,
             sdl3_installed: false,
@@ -236,6 +238,10 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
             || d.join("sl.dlss.dll").is_file()
             || d.join("sl.interposer.dll").is_file()
     });
+    let dlss_rr_installed = bin_dir.join("nvngx_dlssd.dll").is_file()
+        || dlss_candidates
+            .iter()
+            .any(|d| d.join("nvngx_dlssd.dll").is_file());
     let fsr_installed = fsr_candidates
         .iter()
         .any(|d| d.join("amd_fidelityfx_loader_dx12.dll").is_file());
@@ -294,6 +300,7 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         defender_locked,
         d3d12_installed,
         dlss_installed,
+        dlss_rr_installed,
         fsr_installed,
         mfg_installed,
         sdl3_installed,

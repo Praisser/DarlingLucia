@@ -568,6 +568,9 @@ export default function App() {
             <GraphicsView
               schema={f10Schema}
               f10Values={f10Values}
+              rayTracing={settings.graphics.rayTracing}
+              upscaler={settings.graphics.upscaler}
+              dlssRrInstalled={preflight?.dlssRrInstalled}
               onChangeF10={(k, v) => {
                 const nextF10 = { ...f10Values };
                 if (v === 'default') delete nextF10[k];
@@ -587,6 +590,8 @@ export default function App() {
                     g.reverb = v;
                   } else if (k === 'nvapi_cvv') {
                     g.nvapiCvv = v === '1' || v === 'true' || v === 'on';
+                  } else if (k === 'dlss_rr') {
+                    g.dlssRayReconstruction = v === '1' || v === 'true' || v === 'on';
                   } else if (k === 'lod_scale' && v !== 'default') {
                     g.lodScale = v;
                   } else if (k === 'texture_detail' && v !== 'default') {

@@ -19,6 +19,9 @@ const GROUPS: { id: string; label: string }[] = [
 export const GraphicsView: React.FC<{
   schema: F10SchemaItem[];
   f10Values: Record<string, string>;
+  rayTracing?: boolean;
+  upscaler?: string;
+  dlssRrInstalled?: boolean;
   onChangeF10: (key: string, val: string) => void;
   onApplyRecommended: () => void;
   onViewIni: () => void;
@@ -27,6 +30,9 @@ export const GraphicsView: React.FC<{
 }> = ({
   schema,
   f10Values,
+  rayTracing = false,
+  upscaler = 'performance',
+  dlssRrInstalled = false,
   onChangeF10,
   onApplyRecommended,
   onViewIni,
@@ -137,6 +143,13 @@ export const GraphicsView: React.FC<{
             const val = f10Values[item.key] ?? 'default';
             const isRec = item.recommended && val === item.recommended;
             const isSwitch = item.choices.length === 2 && item.choices[0] === 'off' && item.choices[1] === 'on';
+            const f10Up = f10Values.upscaler;
+            const dlssUpscalerActive =
+              f10Up && f10Up !== 'default'
+                ? f10Up === 'dlss'
+                : !upscaler.startsWith('fsr') && upscaler !== 'off';
+            const isDlssRr = item.key === 'dlss_rr';
+            const rrAllowed = !isDlssRr || (rayTracing && dlssUpscalerActive);
             const tipData: HelpTipData = {
               about: item.about,
               key: item.key,
@@ -149,43 +162,67 @@ export const GraphicsView: React.FC<{
             return (
               <div
                 key={item.key}
-                className="acrylic-card rounded-xl px-4 py-3 flex items-center justify-between gap-3 hover:border-white/[0.15] transition"
+                className={`acrylic-card rounded-xl px-4 py-3 flex items-center justify-between gap-3 transition ${
+                  rrAllowed ? 'hover:border-white/[0.15]' : 'opacity-60'
+                }`}
               >
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-[13px] font-medium text-zinc-100 truncate">{item.label}</span>
-                  {item.when === 'reset' && (
-                    <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/25 shrink-0">
-                      On Launch
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="text-[13px] font-medium text-zinc-100 truncate">{item.label}</span>
+                    {item.when === 'reset' && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/25 shrink-0">
+                        On Launch
+                      </span>
+                    )}
+                    {item.when === 'start' && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] bg-rose-500/15 text-rose-300 border border-rose-500/25 shrink-0">
+                        Restart
+                      </span>
+                    )}
+                    {item.when === 'now' && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#2DD4BF]/80 shrink-0" title="Applies live" />
+                    )}
+                    {isRec && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#2DD4BF]/15 text-[#2DD4BF] shrink-0">
+                        Rec
+                      </span>
+                    )}
+                    {isDlssRr && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
+                          dlssRrInstalled
+                            ? 'bg-emerald-500/15 text-emerald-300'
+                            : 'bg-zinc-500/15 text-zinc-400'
+                        }`}
+                      >
+                        {dlssRrInstalled ? 'nvngx_dlssd.dll detected' : 'nvngx_dlssd.dll missing'}
+                      </span>
+                    )}
+                    <span
+                      className="help-q"
+                      onMouseEnter={(e) => onShowTip(e.currentTarget, tipData)}
+                      onMouseLeave={onHideTip}
+                    >
+                      ?
                     </span>
+                  </div>
+                  {isDlssRr && (
+                    <div className="text-[10.5px] text-zinc-400 mt-1 leading-snug">
+                      Off by default. Replaces RT denoisers with DLSS-RR when supported; can cause heavy FPS loss on
+                      some RTX 20/30 cards unless paired with INT8 acceleration. Requires RT ON + DLSS.
+                    </div>
                   )}
-                  {item.when === 'start' && (
-                    <span className="px-1.5 py-0.5 rounded text-[10px] bg-rose-500/15 text-rose-300 border border-rose-500/25 shrink-0">
-                      Restart
-                    </span>
-                  )}
-                  {item.when === 'now' && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#2DD4BF]/80 shrink-0" title="Applies live" />
-                  )}
-                  {isRec && (
-                    <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#2DD4BF]/15 text-[#2DD4BF] shrink-0">
-                      Rec
-                    </span>
-                  )}
-                  <span
-                    className="help-q"
-                    onMouseEnter={(e) => onShowTip(e.currentTarget, tipData)}
-                    onMouseLeave={onHideTip}
-                  >
-                    ?
-                  </span>
                 </div>
 
                 <div className="shrink-0">
                   {isSwitch ? (
                     <button
                       type="button"
+                      disabled={!rrAllowed}
                       onClick={() => onChangeF10(item.key, val === 'on' ? 'off' : 'on')}
-                      className={`dl-switch ${val === 'on' ? 'on' : ''}`}
+                      className={`dl-switch ${rrAllowed && val === 'on' ? 'on' : ''} ${
+                        !rrAllowed ? 'cursor-not-allowed opacity-50' : ''
+                      }`}
                     />
                   ) : (
                     <select

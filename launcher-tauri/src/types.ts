@@ -35,6 +35,7 @@ export interface GraphicsConfig {
   dynamicRes: boolean;
   hdrOutput: boolean;
   nvapiCvv?: boolean;
+  dlssRayReconstruction?: boolean;
 }
 
 export interface AppearanceConfig {
@@ -95,6 +96,7 @@ export interface PreflightReport {
   defenderLocked: boolean;
   d3d12Installed: boolean;
   dlssInstalled: boolean;
+  dlssRrInstalled?: boolean;
   fsrInstalled: boolean;
   mfgInstalled: boolean;
   sdl3Installed: boolean;
