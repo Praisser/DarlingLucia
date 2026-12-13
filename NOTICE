@@ -933,6 +933,10 @@ Upstream Foundations & Attributions
       unused query barriers), larpcity/larp #6324 (`c0c3d19`, zero unset
       root views, heap-table zeros, and cut VB/IB views), and skuza-oss/vodka
       `9ce1d88` (`slfg` `raise_most` multiplier fix).
+    - Pass 2 deferred MT command lists (`feat/shader-fps-v2.4.3`, GPL-3.0-or-later):
+      larpcity/larp #3863 & skuza-oss/vodka (`list/thin.rs` + `adapt.rs`,
+      `LARP_DEFER_LISTS` switch, COM `AddRef` pinning from `9ce1d88`,
+      zero-copy `stage_lists` standing fast path, and `own_table_cache`).
 
 Third-Party Code Included in Source Tree
 ----------------------------------------

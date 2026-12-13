@@ -461,6 +461,11 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list cache of single-table `Source::Own` scratch placements for
+    /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
+    /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
+    own_cache_list: u64,
+    own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -858,6 +863,8 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.own_cache_list = 0;
+        self.own_table_cache.clear();
         self.tables_gone = true;
     }
 }
@@ -2379,6 +2386,8 @@ impl State {
             lent,
             singles,
             list_views,
+            own_cache_list,
+            own_table_cache,
             tables_gone,
             upload_blocks,
             part,
@@ -2447,6 +2456,8 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        *own_cache_list = 0;
+        own_table_cache.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -6036,6 +6047,12 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        let list_id = list.id();
+        if self.own_cache_list != list_id {
+            self.own_cache_list = list_id;
+            self.own_table_cache.clear();
+        }
+        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -6101,12 +6118,77 @@ impl State {
                 &selected[..]
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+            let part = self.part;
+            let live_serial = self.live.serial();
+            let writes = match described {
+                Described::Persistent(i) => crate::tablefill::writes(i),
+                _ => 0,
+            };
+            let single_table_stage = plan.tables.len() == 1;
+            let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
+            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
+            let standing_info = self.built_ref_opt(compute, at).and_then(|built| {
+                let stands = built.made
+                    && built.part == part
+                    && built.list == list_id
+                    && built.live == live_serial
+                    && built.heap == heap_key
+                    && built.writes == writes
+                    && built.counts == now
+                    && table_plan.half_dwords.is_empty()
+                    && reach as usize <= built.words.len()
+                    && (built.owed == 0
+                        || (built.found.is_empty()
+                            && (0..built.owing.len().min(table_plan.named_bits.len()))
+                                .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
+                            && picks.iter().all(|&k| !built.owes(k))));
+                if !stands {
+                    return None;
+                }
+                let needs_byte_views = takes_slots
+                    && !built.bytes.is_empty()
+                    && built.bytes.iter().any(|&k| {
+                        let slot_bit = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                        (table_plan.every_slot || slot_bit) && reads.has(u32::from(k))
+                    });
+                Some((built.chunk, built.offset, built.words.len(), built.owed, needs_byte_views))
+            });
+            let fast_hit = if let Some((b_chunk, b_offset, b_len, b_owed, needs_byte_views)) = standing_info {
+                let cached_own = if needs_byte_views && single_table_stage {
+                    let key = (b_chunk, b_offset, table_plan_ptr);
+                    self.own_table_cache.get(&key).copied()
+                } else {
+                    None
+                };
+                if !needs_byte_views {
+                    self.built_mut(compute, at).found.clear();
+                    crate::tablefill::add(crate::tablefill::N::Found, 1);
+                    if b_owed == 0 {
+                        crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                    }
+                    starts.push(Placed { slot, source: Source::Table(at), len: b_len, chunk: b_chunk, offset: b_offset });
+                    true
+                } else if let Some((own_chunk, own_offset, own_len)) = cached_own {
+                    self.built_mut(compute, at).found.clear();
+                    crate::tablefill::add(crate::tablefill::N::Found, 1);
+                    if b_owed == 0 {
+                        crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                    }
+                    starts.push(Placed { slot, source: Source::Table(at), len: own_len, chunk: own_chunk, offset: own_offset });
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !fast_hit {
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
-            let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             twins.clear();
@@ -6115,13 +6197,13 @@ impl State {
             }
             let built = self.built_ref(compute, at);
             let len = built.words.len();
+            let (built_chunk, built_offset) = (built.chunk, built.offset);
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
             // (None where the program takes no entry so, with no look at
             // each: most stages.)
             viewed.clear();
-            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
             if takes_slots {
                 viewed.extend(
                     built
@@ -6182,7 +6264,11 @@ impl State {
                         *w = word;
                     }
                 }
+                if single_table_stage && twins.is_empty() && !viewed.is_empty() && reach as usize <= len {
+                    last_own_cache_key = Some((built_chunk, built_offset, table_plan_ptr));
+                }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+            }
             }
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
@@ -6216,6 +6302,11 @@ impl State {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
+            }
+            if starts.len() == 1
+                && let Some(key) = last_own_cache_key
+            {
+                self.own_table_cache.insert(key, (starts[0].chunk, starts[0].offset, starts[0].len));
             }
         }
         // One chunk: that of the stage's own lists, written just now, else
@@ -6666,6 +6757,13 @@ impl State {
 
     /// The list at `at` (a root slot's of graphics or of compute, or a
     /// persistent table's), made empty where there is none yet.
+    fn built_ref_opt(&self, compute: bool, at: At) -> Option<&Built> {
+        match at {
+            At::Slot(slot) => self.table_slots[usize::from(compute)].get(usize::from(slot)).map(|s| &*s.built),
+            At::Persistent(i) => self.persistent.get(&i).map(|b| &**b),
+        }
+    }
+
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
             At::Slot(slot) => {

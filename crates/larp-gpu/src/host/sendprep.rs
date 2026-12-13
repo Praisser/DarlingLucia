@@ -764,5 +764,22 @@ mod tests {
         let read = Summary { reads: vec![(1, 35, 45, K_REFRESH), (0, 40, 50, K_HOST)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[read]), None);
     }
+
+    #[test]
+    fn deferred_12t_batch_hits_split_calls_above_160() {
+        let threshold_12t = default_min_weight_for_threads(12);
+        assert_eq!(threshold_12t, 160);
+        // Simulate 4 independent deferred lists totaling weight 320 (> 160).
+        let deferred_batch: Vec<Summary> = (0..4)
+            .map(|i| Summary {
+                weight: 80,
+                reads: vec![(1, i * 100, i * 100 + 50, K_HOST)],
+                ..Summary::default()
+            })
+            .collect();
+        let bounds = cut_bounds_with(&deferred_batch, 2, threshold_12t);
+        assert_eq!(bounds.len(), 3, "12T deferred batch of weight 320 must split into 2 groups");
+        assert_eq!(bounds, [0, 2, 4]);
+    }
 }
 

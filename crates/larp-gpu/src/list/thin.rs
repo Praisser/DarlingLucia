@@ -67,18 +67,19 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
+fn parse_defer_flag(asked: Option<&str>) -> (bool, bool) {
+    let auto = asked == Some("auto");
+    let enabled = !matches!(asked, Some("0" | "off" | "false" | "no"));
+    (enabled, auto)
+}
+
 /// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
 /// host device).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
-        let auto = asked.as_deref() == Some("auto");
-        // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
-        let enabled = match asked.as_deref() {
-            Some("0" | "off" | "false" | "no") => false,
-            _ => true,
-        };
+        let (enabled, auto) = parse_defer_flag(asked.as_deref());
         if !enabled {
             return false;
         }
@@ -1871,5 +1872,68 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn defer_flag_defaults_on_and_respects_zero_off() {
+        use super::parse_defer_flag;
+        assert_eq!(parse_defer_flag(None), (true, false));
+        assert_eq!(parse_defer_flag(Some("1")), (true, false));
+        assert_eq!(parse_defer_flag(Some("auto")), (true, true));
+        assert_eq!(parse_defer_flag(Some("0")), (false, false));
+        assert_eq!(parse_defer_flag(Some("off")), (false, false));
+    }
+
+    #[test]
+    fn thin_replay_preserves_compute_dispatch_and_root_view_order() {
+        use std::sync::atomic::AtomicBool;
+        let back = Box::new(List {
+            object: Object::new(&NEWER_LIST_FUNCTIONS),
+            kind: 0,
+            put: [0; 5],
+            reserved: [0; 64],
+            graphics_root_headers: [0; 128],
+            compute_root_headers: [0; 128],
+            pipeline_shadow: [0; 8],
+            newer: [0; 256],
+            uploads: Default::default(),
+            host: None,
+            state: Default::default(),
+            earlier: Vec::new(),
+            gate: Vec::new(),
+            taken: std::sync::atomic::AtomicBool::new(false),
+            worked: std::sync::atomic::AtomicBool::new(false),
+            syncs: std::sync::atomic::AtomicU32::new(0),
+            thin: thin::Front::default(),
+        });
+        let back_this: This = (&*back as *const List).cast();
+        let mut front = closed_list();
+        let front_this: This = (&*front as *const List).cast();
+        front.thin.begin(0, std::ptr::null());
+        // Record compute SRV root view (0 = unset -> #6324 null/zero path) + dispatch + close.
+        super::thin::compute_srv(front_this, 1, 0);
+        super::thin::dispatch_x(front_this, 8, 8, 1, 0);
+        super::thin::list_close(front_this);
+        let chunks: Vec<Vec<u64>> = front
+            .thin
+            .recording
+            .as_ref()
+            .unwrap()
+            .inner
+            .lock()
+            .unwrap()
+            .chunks
+            .drain(..)
+            .collect();
+        let mut closed = false;
+        let mut total_calls = 0u64;
+        for chunk in chunks {
+            let (calls, c) = super::thin::translate(back_this, &chunk, &AtomicBool::new(false));
+            total_calls += calls;
+            closed |= c;
+        }
+        assert!(closed, "CLOSE must replay at the end of the stream");
+        assert_eq!(total_calls, 4, "RESET + compute_srv + dispatch_x + CLOSE must replay in order");
+        front.thin.leave();
     }
 }
