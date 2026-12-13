@@ -44,14 +44,15 @@ pub(crate) fn layout(hash: &str, bytes: &[u8]) -> Option<Layout> {
 }
 
 /// Bit 1: rough-specular GI (`CS_ScreenProbes_TemporalResolve*`); bit 2: smooth
-/// opaque reflections (`CS_TemporalResolve*Opaque*`). `0` turns both off,
-/// `rough` or `smooth` keeps only that one.
+/// opaque reflections (`CS_TemporalResolve*Opaque*`). Off by default; `1` turns
+/// both on, `rough` or `smooth` only that one.
 fn parse(raw: Option<&str>) -> u8 {
     match raw.map(str::trim) {
-        Some("0") => 0,
+        Some("1") => 3,
         Some("rough") => 1,
         Some("smooth") => 2,
-        _ => 3,
+        // Off unless asked: it dims the outdoors seen through windows.
+        _ => 0,
     }
 }
 pub(crate) fn enabled(rough: bool) -> bool {
@@ -212,8 +213,8 @@ mod tests {
     use super::*;
     #[test]
     fn settings() {
-        assert_eq!([parse(None), parse(Some("1")), parse(Some(""))], [3, 3, 3]);
-        assert_eq!([parse(Some(" 0 ")), parse(Some("rough")), parse(Some("smooth"))], [0, 1, 2]);
+        assert_eq!([parse(None), parse(Some("1")), parse(Some(""))], [0, 3, 0]);
+        assert_eq!([parse(Some(" 0 ")), parse(Some("rough")), parse(Some(" smooth "))], [0, 1, 2]);
     }
     #[test]
     fn shaders_compile() {
