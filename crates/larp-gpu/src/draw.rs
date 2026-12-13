@@ -9600,7 +9600,7 @@ mod view_cut_and_root_zero_tests {
         let mut built = Built {
             words: vec![0; 3],
             entries: vec![
-                0 | ((Lasts::Counts as u32) << LASTS_SHIFT),
+                (Lasts::Counts as u32) << LASTS_SHIFT,
                 1 | ((Lasts::List as u32) << LASTS_SHIFT) | OWED,
                 2 | ((Lasts::Opening as u32) << LASTS_SHIFT),
             ],
@@ -9625,7 +9625,7 @@ mod view_cut_and_root_zero_tests {
         // If a table has only List-lifetime entries, neither Counts nor Opening invalidates it.
         let mut list_only = Built {
             words: vec![0; 1],
-            entries: vec![0 | ((Lasts::List as u32) << LASTS_SHIFT)],
+            entries: vec![(Lasts::List as u32) << LASTS_SHIFT],
             ..Default::default()
         };
         list_only.owe();

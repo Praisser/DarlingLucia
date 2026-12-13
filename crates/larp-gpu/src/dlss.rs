@@ -184,6 +184,7 @@ pub fn rr_dll_present() -> bool {
     false
 }
 
+#[cfg(test)]
 fn rr_active_gate(asked: bool, rt_on: bool, dlss_active: bool) -> bool {
     asked && rt_on && dlss_active
 }

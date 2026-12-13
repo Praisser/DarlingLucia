@@ -7507,12 +7507,8 @@ impl Host {
     }
 
     /// A new list, closed and on no allocator, as one given back is
-    /// ([`HostList::release`]): [`HostList::reset`] opens it.
-    #[track_caller]
-    pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false, false)
-    }
-
+    /// ([`HostList::release`]): [`HostList::reset`] opens it; `compute`
+    /// for the compute queue.
     #[track_caller]
     pub(crate) fn new_closed_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
         self.counted_list(false, compute)
