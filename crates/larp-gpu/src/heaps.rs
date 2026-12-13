@@ -50,6 +50,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -128,21 +129,64 @@ impl Heap {
     }
 }
 
-#[derive(Default)]
+/// A failed growth only pauses new heaps of this kind. Existing ranges
+/// remain available. Epochs distinguish pre-failure calls still in the driver.
+enum Growth {
+    Ready(u64),
+    Cooling(u64, Instant),
+    Retrying(u64),
+    Refused,
+}
+
+impl Growth {
+    fn begin(&mut self, now: impl FnOnce() -> Instant) -> Option<u64> {
+        match *self {
+            Self::Ready(epoch) => Some(epoch),
+            Self::Cooling(epoch, due) if now() >= due => {
+                *self = Self::Retrying(epoch);
+                Some(epoch)
+            }
+            _ => None,
+        }
+    }
+
+    fn success(&mut self, attempt: u64) {
+        if matches!(*self, Self::Retrying(epoch) if epoch == attempt) {
+            *self = Self::Ready(attempt);
+        }
+    }
+
+    fn failure(&mut self, attempt: u64, error: Option<HRESULT>, now: Instant) -> Option<&'static str> {
+        if matches!(self, Self::Refused) {
+            return None;
+        }
+        if error != Some(HRESULT(crate::object::E_OUTOFMEMORY)) {
+            *self = Self::Refused;
+            return Some("no heap for placed buffers: buffers of this kind are committed from now on");
+        }
+        let first = match *self {
+            Self::Ready(epoch) if epoch == attempt => true,
+            Self::Retrying(epoch) if epoch == attempt => false,
+            _ => return None,
+        };
+        *self = Self::Cooling(attempt.wrapping_add(1), now + Duration::from_secs(1));
+        first.then_some("placed buffer heap out of memory, retrying growth after one second")
+    }
+}
+
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    growth: Growth,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), growth: Growth::Ready(0) },
+    Pool { heaps: Vec::new(), growth: Growth::Ready(0) },
+    Pool { heaps: Vec::new(), growth: Growth::Ready(0) },
+    Pool { heaps: Vec::new(), growth: Growth::Ready(0) },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -168,7 +212,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// that empties goes by the rule for empty heaps, as any other.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    {
+    let attempt = {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
         let fullest = pool
@@ -191,10 +235,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free_bytes -= len;
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
-            return None;
-        }
-    }
+        pool.growth.begin(Instant::now)?
+    };
     let heap_bytes = heap_size_for(kind);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_bytes,
@@ -215,12 +257,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let error = made.as_ref().err().map(|e| e.code());
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        let notice = pools()[kind as usize].growth.failure(attempt, error, Instant::now());
+        if let Some(message) = notice {
+            tracing::warn!(kind = kind as usize, ?error, "{message}");
         }
         return None;
     };
@@ -234,6 +275,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap { heap: heap.clone(), size: heap_bytes, free, free_bytes: heap_bytes - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
+    pool.growth.success(attempt);
     let number = match pool.heaps.iter().position(Option::is_none) {
         Some(i) => {
             pool.heaps[i] = Some(made);
@@ -488,4 +530,40 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::*;
+
+    #[test]
+    fn transient_failure_then_success() {
+        let now = Instant::now();
+        let due = now + Duration::from_secs(1);
+        let oom = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+        let mut growth = Growth::Ready(0);
+        let early = growth.begin(|| now).unwrap();
+        assert!(growth.failure(early, oom, now).is_some());
+        assert_eq!(growth.begin(|| now), None);
+        let retry = growth.begin(|| due).unwrap();
+        growth.success(early);
+        assert_eq!(growth.begin(|| due), None);
+        assert!(growth.failure(retry, oom, due).is_none());
+        assert_eq!(growth.begin(|| due), None);
+        let last = growth.begin(|| due + Duration::from_secs(1)).unwrap();
+        growth.success(last);
+        assert!(growth.failure(early, oom, due).is_none());
+        assert_eq!(growth.begin(|| due), Some(last));
+    }
+
+    #[test]
+    fn permanent_error_wins_over_retry() {
+        let now = Instant::now();
+        let mut growth = Growth::Ready(0);
+        growth.failure(0, Some(HRESULT(crate::object::E_OUTOFMEMORY)), now);
+        let retry = growth.begin(|| now + Duration::from_secs(1)).unwrap();
+        assert!(growth.failure(0, None, now).is_some());
+        growth.success(retry);
+        assert_eq!(growth.begin(|| now), None);
+    }
 }

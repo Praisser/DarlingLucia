@@ -77,3 +77,29 @@ jobs:
           if (-not (Test-Path "$env:RUNNER_TEMP\DarlingLucia Launcher.exe")) {
             throw "WPF launcher build did not produce executable"
           }
+
+  launcher-tauri:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - run: rustup toolchain install
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare launcher resources
+        shell: pwsh
+        run: |
+          .\launcher-tauri\scripts\gen-icons.ps1
+          New-Item -ItemType Directory -Force -Path 'launcher-tauri\src-tauri\resources\bin' | Out-Null
+          New-Item -ItemType File -Path 'launcher-tauri\src-tauri\resources\bin\DarlingLucia.exe' | Out-Null
+      - run: npm ci
+        working-directory: launcher-tauri
+      - run: npx tsc --noEmit -p .
+        working-directory: launcher-tauri
+      - run: npm run build
+        working-directory: launcher-tauri
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: launcher-tauri/src-tauri
+      - run: cargo test --locked
+        working-directory: launcher-tauri/src-tauri

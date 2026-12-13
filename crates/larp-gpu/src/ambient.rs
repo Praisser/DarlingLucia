@@ -55,6 +55,8 @@
 //! reflected direction ([`Role::Miss`]); the screen-space resolve that comes
 //! next still writes what it found over it.
 
+pub(crate) mod gloss;
+
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
 

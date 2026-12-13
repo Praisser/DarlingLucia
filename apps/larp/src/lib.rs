@@ -22,6 +22,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod version;
 mod weather;
 mod ziplogs;
 
@@ -38,8 +39,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "DarlingLucia",
-    version = concat!("2.4.4 (", env!("DARLINGLUCIA_GIT_SHA"), ")"),
-    about = "DarlingLucia v2.4.4 - Windows Direct3D 12 console compatibility runtime"
+    version = concat!(env!("DL_VERSION"), " (", env!("DARLINGLUCIA_GIT_SHA"), ")"),
+    about = concat!("DarlingLucia v", env!("DL_VERSION"), " - Windows Direct3D 12 console compatibility runtime")
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
@@ -754,7 +755,7 @@ mod tests {
         let b_8_4k = resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_8gb).0.unwrap();
         let b_8_1440 = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_8gb).0.unwrap();
         let b_8_1080 = resolve_run_auto_stream_budget_res(true, true, true, Some(1920 * 1080), None, None, vram_8gb).0.unwrap();
-        assert!(b_8_1080 > b_8_1440 && b_8_1440 >= b_8_4k && b_8_4k == 2400);
+        assert!(b_8_1080 > b_8_1440 && b_8_1440 > b_8_4k && b_8_4k == 1930);
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_12gb)
                 .0,

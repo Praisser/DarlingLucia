@@ -11,7 +11,7 @@ use tauri::{AppHandle, Emitter};
 
 static CANCEL_DOWNLOAD: AtomicBool = AtomicBool::new(false);
 
-const USER_AGENT: &str = "DarlingLucia-Launcher/2.4.4";
+const USER_AGENT: &str = concat!("DarlingLucia-Launcher/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -610,5 +610,19 @@ mod trust_tests {
         assert!(!is_clean_tag("v2/x"));
         assert!(!is_clean_tag(""));
         assert!(is_clean_tag("v2.4.3"));
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../apps/larp/src/version.rs"]
+mod runtime_version;
+
+#[test]
+fn launcher_and_runtime_versions_agree() {
+    let version = runtime_version::DL_VERSION;
+    assert_eq!(env!("CARGO_PKG_VERSION"), version);
+    for manifest in [include_str!("../../package.json"), include_str!("../tauri.conf.json")] {
+        let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        assert_eq!(manifest["version"], version);
     }
 }

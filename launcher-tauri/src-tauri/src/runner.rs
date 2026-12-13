@@ -1,4 +1,4 @@
-use crate::config::{data_root, load_settings, save_settings, LastRunStats, LauncherSettings};
+use crate::config::{load_settings, save_settings, LastRunStats, LauncherSettings};
 use crate::preflight::resolve_game_exe;
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
