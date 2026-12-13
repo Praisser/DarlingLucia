@@ -142,17 +142,21 @@ export function buildChecks(args: {
     const auto = autoStreamBudgetMb(hw.vramGb, g.rayTracing, g.resolution);
     const set = g.streamBudgetMb;
     const over = auto !== null && set > 0 && set > auto;
+    // Far below what the card holds: the game thins far textures to their
+    // blurriest level once the pool fills, with VRAM left unused (seen on a
+    // 16 GB card set to 2048 MB). Never on 8 GB cards, where 2048 is the floor.
+    const under = auto !== null && set > 0 && hw.vramGb >= 10 && set < auto * 0.6 && auto - set >= 1536;
     out.push({
       id: 'stream',
       label: 'Stream budget',
       detail:
         set > 0
           ? `${set} MB set${auto !== null ? ` · auto would be ~${auto} MB for ${hw.vramGb.toFixed(0)} GB VRAM` : ''}${
-              over ? ' · above what the card holds' : ''
+              over ? ' · above what the card holds' : under ? ' · far below what the card holds: textures will turn blurry' : ''
             }`
           : `Auto · ~${auto ?? '?'} MB from ${hw.vramGb.toFixed(0)} GB VRAM, ${g.resolution}, RT ${g.rayTracing ? 'on' : 'off'}`,
-      state: over ? 'warn' : 'ok',
-      action: over ? { label: 'Use auto', run: args.onStreamAuto } : undefined,
+      state: over || under ? 'warn' : 'ok',
+      action: over || under ? { label: 'Use auto', run: args.onStreamAuto } : undefined,
     });
 
     const commit = hw.commitHeadroomGb;
