@@ -2841,6 +2841,10 @@ fn create() -> windows::core::Result<Host> {
                 None => o1.WaveLaneCountMax,
             };
             larp_shader::emit::set_host_max_wave(widest);
+            tracing::info!(
+                shader_opt = format_args!("{:#x}", larp_shader::emit::shader_opt()),
+                "host device: shader optimizer passes (LARP_SHADER_OPT)"
+            );
             let rdna = is_amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
             larp_shader::emit::set_host_rdna(rdna);
             if rdna {
@@ -3038,6 +3042,8 @@ pub(crate) struct HostList {
     title: bool,
     /// True when this host list targets the async compute queue (`LARP_ASYNC_COMPUTE=1`).
     compute: bool,
+    /// Bumped whenever commands that may mutate indirect-argument buffers run on this list.
+    indirect_epoch: std::sync::atomic::AtomicU64,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
@@ -7617,6 +7623,7 @@ impl Host {
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 compute,
+                indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -10740,6 +10747,7 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         if late {
+            crate::cardmem::placeline::mover();
             plan_card_order(runs);
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());
@@ -10883,6 +10891,7 @@ impl Host {
                     }
                 });
                 ranges.extend(spans.values().copied());
+                merge_ask_spans(ranges);
                 crate::watch::ask_once(ranges);
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
@@ -10927,26 +10936,40 @@ impl Host {
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
             if any_waits {
-                let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                    p.borrow().values().filter_map(|v| match v {
-                        &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                        _ => None,
-                    }).collect()
-                });
-                if !waits.is_empty() {
-                    let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
-                    if met(&line()) {
-                        sendprep::blocked();
-                        let waiting = std::time::Instant::now();
-                        {
-                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                            relay_wait(WHY_READ, |line| !met(line));
+                thread_local! {
+                    static WAIT_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let waited = WAIT_SCRATCH.with(|cell| {
+                    let mut waits = cell.borrow_mut();
+                    waits.clear();
+                    PLANNED.with(|p| {
+                        for v in p.borrow().values() {
+                            if let &Planned::Wait(l, a, b) = v
+                                && l == i
+                            {
+                                waits.push((a, b));
+                            }
                         }
-                        let waited = waiting.elapsed();
-                        FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
-                        FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                        settled += waited;
+                    });
+                    if waits.is_empty() {
+                        return None;
                     }
+                    let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
+                    if !met(&line()) {
+                        return None;
+                    }
+                    sendprep::blocked();
+                    let waiting = std::time::Instant::now();
+                    {
+                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                        relay_wait(WHY_READ, |line| !met(line));
+                    }
+                    Some(waiting.elapsed())
+                });
+                if let Some(waited) = waited {
+                    FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
+                    FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                    settled += waited;
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
@@ -11168,29 +11191,23 @@ impl Host {
             }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+            let mut backs: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+            for l in runs.iter() {
+                for &(_, at, [row, rows, pitch]) in &l.deferred().backs {
+                    if row > 0 && rows > 0 {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+            }
             // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let mut writes = Vec::with_capacity(runs.len());
+            for (l, &group) in runs.iter().zip(&groups_of) {
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                for &(at, what, bytes) in &l.deferred().writes {
+                    writes.push((at, what, bytes, mark));
+                }
+            }
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -12096,6 +12113,10 @@ impl HostList {
             }
             from
         };
+        let on_compute = self.compute && crate::queues::async_compute_enabled();
+        let Some((from, to)) = mask_compute_states(on_compute, from, to) else {
+            return;
+        };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -12107,12 +12128,14 @@ impl HostList {
         if crate::perf_flags::opt_list_reuse() && !self.has_away.swap(false, Ordering::Relaxed) {
             return;
         }
+        let on_compute = self.compute && crate::queues::async_compute_enabled();
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
             .iter()
             .filter_map(|(copy, state)| {
                 let rest = copy.rest()?;
-                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(*state as i32), D3D12_RESOURCE_STATES(rest as i32)))
+                let (from, to) = mask_compute_states(on_compute, *state, rest)?;
+                Some(transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32)))
             })
             .collect();
         if !barriers.is_empty() {
@@ -12197,6 +12220,9 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        if self.compute && crate::queues::async_compute_enabled() {
+            return;
+        }
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         if !self.twin_copy(depth, twin, sub, false) {
@@ -12260,9 +12286,10 @@ impl HostList {
                         chunks.push(chunk);
                     }
                 }
+                let read_state = prelude_read_state(compute && crate::queues::async_compute_enabled());
                 let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
                     .iter()
-                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
+                    .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
                     .collect();
                 list.ResourceBarrier(&read);
                 crate::cardzones::layer_close(list);
@@ -12500,10 +12527,8 @@ impl HostList {
         let at = *used;
         *used += room;
         // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        // table's constants): every read state valid for the list's queue type.
+        let constants = card_constants_state(self.compute && crate::queues::async_compute_enabled());
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -12666,10 +12691,16 @@ impl HostList {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
-    /// For `crate::copyback`: the textures the list moved into a write
-    /// state since its reset, by resource, with their host copies.
-    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
-        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    /// For `crate::copyback`: visits the textures the list moved into a write
+    /// state since its reset without allocating a `Vec` or cloning every `Arc`.
+    pub(crate) fn visit_wrote(&self, mut f: impl FnMut(usize, &std::sync::Arc<crate::resource::HostTexture>)) {
+        let d = self.deferred();
+        if d.wrote.is_empty() {
+            return;
+        }
+        for (&k, c) in &d.wrote {
+            f(k, c);
+        }
     }
 
     /// For `crate::copyback`: records the list that runs behind the
@@ -12722,10 +12753,16 @@ impl HostList {
         }
     }
 
-    /// For `crate::copyback`: the readback objects' ranges the list
-    /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
-        self.deferred().readbacks.clone()
+    /// For `crate::copyback`: visits the readback objects' ranges the list
+    /// declared written since its reset without cloning `Vec`s when empty.
+    pub(crate) fn visit_readback_writes(&self, mut f: impl FnMut(&crate::copyback::readbacks::Writes)) {
+        let d = self.deferred();
+        if d.readbacks.is_empty() {
+            return;
+        }
+        for w in &d.readbacks {
+            f(w);
+        }
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind
@@ -13015,6 +13052,14 @@ impl HostList {
     /// one). A clamp's write is ordered after nothing, so it must not land
     /// where an earlier execution of the list fetches. The buffer and the
     /// offset.
+    pub(crate) fn bump_indirect_epoch(&self) {
+        self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn indirect_epoch(&self) -> u64 {
+        self.indirect_epoch.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
         let at = self.deferred().indirect_used;
         let buffer = self.indirect_scratch(at.checked_add(size)?)?;
@@ -16780,3 +16825,61 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
 
 #[cfg(test)]
 mod mips_retire_batch_tests;
+
+/// Resource state bits valid on `D3D12_COMMAND_LIST_TYPE_COMPUTE` command lists (#206).
+const COMPUTE_RESOURCE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+
+/// Returns the post-copy read state for [`HostList::prelude`] (#206: `D3D12_RESOURCE_STATE_GENERIC_READ`
+/// includes `INDEX_BUFFER` and `PIXEL_SHADER_RESOURCE`, which fail `Close()` on `COMPUTE` lists).
+fn prelude_read_state(on_compute: bool) -> D3D12_RESOURCE_STATES {
+    if on_compute {
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+            | D3D12_RESOURCE_STATE_COPY_SOURCE
+    } else {
+        D3D12_RESOURCE_STATE_GENERIC_READ
+    }
+}
+
+/// Returns the constant-buffer read state for [`HostList::card_constants_at`] (#206: omit
+/// `PIXEL_SHADER_RESOURCE` on `COMPUTE` lists).
+fn card_constants_state(on_compute: bool) -> D3D12_RESOURCE_STATES {
+    if on_compute {
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    } else {
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+    }
+}
+
+/// Strips graphics-only resource state bits when `on_compute` is true, returning `None` if no transition remains.
+fn mask_compute_states(on_compute: bool, from: u32, to: u32) -> Option<(u32, u32)> {
+    let (from, to) = if on_compute {
+        (from & COMPUTE_RESOURCE_STATES, to & COMPUTE_RESOURCE_STATES)
+    } else {
+        (from, to)
+    };
+    (from != to).then_some((from, to))
+}
+
+/// Sorts and coalesces overlapping or adjacent `[start, end)` write-watch
+/// spans so `watch::ask_once` does not issue redundant `GetWriteWatch` scans.
+fn merge_ask_spans(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for i in 1..ranges.len() {
+        let (a, b) = ranges[i];
+        if a <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(b);
+        } else {
+            write += 1;
+            ranges[write] = (a, b);
+        }
+    }
+    ranges.truncate(write + 1);
+}

@@ -1586,7 +1586,6 @@ name = "larp-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "larp-core",
  "larp-tracy",
  "thiserror 2.0.21",
  "windows",

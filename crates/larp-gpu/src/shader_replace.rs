@@ -828,15 +828,30 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
-fn skip_nvidia_shadow_oom_now(warn: bool) -> bool {
-    match std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok().as_deref().map(str::trim) {
+// Known structured -O3 `191ecaed66eea3b1.compute.dxil` builds (40,636 bytes,
+// DXC 1.8.2502.11 and Windows SDK 10.0.26100.0, cs_6_6, -Qstrip_reflect).
+// These do not trigger the #249 NVIDIA 616-620 compiler OOM (#939).
+const STRUCTURED_SHADOW_DXC18: [u8; 16] = [
+    0x81, 0xe6, 0xd9, 0xbc, 0xb4, 0xe0, 0x88, 0x58, 0x03, 0xea, 0x12, 0x92, 0xe8, 0x74, 0x84, 0xa3,
+];
+const STRUCTURED_SHADOW_WINSDK: [u8; 16] = [
+    0x6f, 0xb8, 0xd1, 0x0f, 0x4b, 0xe5, 0xb7, 0x3e, 0xb4, 0xad, 0x39, 0xf9, 0x53, 0x4c, 0x2d, 0x9a,
+];
+
+fn structured_shadow(bytes: &[u8]) -> bool {
+    bytes.len() == 40_636
+        && (bytes[4..20] == STRUCTURED_SHADOW_DXC18 || bytes[4..20] == STRUCTURED_SHADOW_WINSDK)
+}
+
+fn skip_nvidia_shadow_oom_for_version(version: u32, env_override: Option<&str>, structured: bool, warn: bool) -> bool {
+    match env_override.map(str::trim) {
         Some("1") => return false,
         Some("0") => return true,
         _ => {}
     }
-    let Some(version) = crate::host::host().and_then(|h| h.nvidia_driver_version()) else {
+    if structured {
         return false;
-    };
+    }
     if (61600..62100).contains(&version) {
         if warn {
             tracing::warn!(
@@ -848,6 +863,15 @@ fn skip_nvidia_shadow_oom_now(warn: bool) -> bool {
         return true;
     }
     false
+}
+
+fn skip_nvidia_shadow_oom_now(warn: bool) -> bool {
+    let env_val = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+    let structured = file("191ecaed66eea3b1", "compute").is_some_and(|f| structured_shadow(&f.bytes));
+    let Some(version) = crate::host::host().and_then(|h| h.nvidia_driver_version()) else {
+        return matches!(env_val.as_deref().map(str::trim), Some("0"));
+    };
+    skip_nvidia_shadow_oom_for_version(version, env_val.as_deref(), structured, warn)
 }
 
 /// Checks whether the `191ecaed66eea3b1` replacement shader should be skipped
@@ -1204,5 +1228,27 @@ mod tests {
         std::fs::write(dir.join("191ecaed66eea3b1.compute.dxil"), b"v2").unwrap();
         assert_ne!(disk, super::folder_identity(b"disk-dir", &dir));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn structured_shadow_accepts_known_digests_on_617_42() {
+        let mut dxc18 = vec![0u8; 40_636];
+        dxc18[4..20].copy_from_slice(&super::STRUCTURED_SHADOW_DXC18);
+        assert!(super::structured_shadow(&dxc18));
+
+        let mut winsdk = vec![0u8; 40_636];
+        winsdk[4..20].copy_from_slice(&super::STRUCTURED_SHADOW_WINSDK);
+        assert!(super::structured_shadow(&winsdk));
+
+        let mut legacy = vec![0u8; 40_636];
+        legacy[4] = 0xAA;
+        assert!(!super::structured_shadow(&legacy));
+
+        // On 617.42 without env var: structured builds are NOT skipped; legacy builds ARE skipped.
+        assert!(!super::skip_nvidia_shadow_oom_for_version(61742, None, true, false));
+        assert!(super::skip_nvidia_shadow_oom_for_version(61742, None, false, false));
+        // Explicit env overrides still win.
+        assert!(super::skip_nvidia_shadow_oom_for_version(61742, Some("0"), true, false));
+        assert!(!super::skip_nvidia_shadow_oom_for_version(61742, Some("1"), false, false));
     }
 }

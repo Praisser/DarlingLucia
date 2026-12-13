@@ -46,7 +46,10 @@ if (-not (Test-Path $llvmProfdata)) {
 
 Push-Location $repoRoot
 $prevRustflags = $env:RUSTFLAGS
+$prevEncoded = $env:CARGO_ENCODED_RUSTFLAGS
+$sep = [char]0x1f
 try {
+    Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $absProfileDir | Out-Null
 
     if ($Stage -eq "Instrument") {
@@ -56,8 +59,9 @@ try {
             Remove-Item -Force $mergedPath
         }
 
-        # Setting RUSTFLAGS overrides .cargo/config.toml, so keep -C target-cpu=x86-64-v3 explicit.
-        $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -Cprofile-generate=$absProfileDir"
+        # Use CARGO_ENCODED_RUSTFLAGS so paths containing spaces (e.g. "my projects\game") are not split,
+        # and keep -C target-cpu=x86-64-v3 explicit since overriding rustflags replaces .cargo/config.toml.
+        $env:CARGO_ENCODED_RUSTFLAGS = "-C${sep}target-cpu=x86-64-v3${sep}-Cprofile-generate=$absProfileDir"
         Write-Host "Building instrumented release binary (Fat LTO + x86-64-v3)..." -ForegroundColor Cyan
         & cargo build --release -p larp
         if ($LASTEXITCODE -ne 0) {
@@ -88,8 +92,9 @@ try {
             throw "llvm-profdata merge failed with exit code $LASTEXITCODE."
         }
 
-        # Setting RUSTFLAGS overrides .cargo/config.toml, so keep -C target-cpu=x86-64-v3 explicit.
-        $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -Cprofile-use=$mergedPath -Cllvm-args=-pgo-warn-missing-function"
+        # Use CARGO_ENCODED_RUSTFLAGS so paths containing spaces are not split,
+        # and keep -C target-cpu=x86-64-v3 explicit.
+        $env:CARGO_ENCODED_RUSTFLAGS = "-C${sep}target-cpu=x86-64-v3${sep}-Cprofile-use=$mergedPath${sep}-Cllvm-args=-pgo-warn-missing-function"
         Write-Host "Building PGO-optimized release binary (Fat LTO + x86-64-v3)..." -ForegroundColor Cyan
         & cargo build --release -p larp
         if ($LASTEXITCODE -ne 0) {
@@ -106,6 +111,11 @@ finally {
         Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
     } else {
         $env:RUSTFLAGS = $prevRustflags
+    }
+    if ($null -eq $prevEncoded) {
+        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:CARGO_ENCODED_RUSTFLAGS = $prevEncoded
     }
     Pop-Location
 }

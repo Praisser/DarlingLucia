@@ -148,6 +148,8 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Shared-RAM spill promotion tracking (`crate::cardmem::placeline`).
+    pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
 /// The host heap a copy's buffer is placed over, whole, and the buffers
@@ -2119,6 +2121,7 @@ impl Shadow {
     /// two uses).
     pub(crate) fn used_by(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         self.used_again();
+        self.place.asked(ask.who());
         if let Some(object) = &self.uploaded
             && object.lock_open()
             && list.note_open_use(object)
@@ -2151,6 +2154,7 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
+        self.place.asked(ask.who());
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
@@ -2228,6 +2232,7 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
+        self.place.asked(ask.who());
         let len = len.min(self.start + self.len - address);
         list.defer_exact(self, address as usize, len as usize, ask);
     }
@@ -2283,6 +2288,7 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            place: crate::cardmem::placeline::Mark::new(),
         }
     }
 
@@ -2597,6 +2603,7 @@ impl Shadow {
         if self.owned {
             return;
         }
+        self.place.wrote();
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
@@ -2619,6 +2626,7 @@ impl Shadow {
         if self.owned {
             return;
         }
+        self.place.wrote();
         if self.mapped {
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
         }
@@ -5156,6 +5164,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
+            crate::cardmem::placeline::note(&copy);
             return Some(copy);
         }
     }
@@ -5243,8 +5252,12 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     // A small one in the PC's memory alone: counted alive until its drop.
-    if card.is_none() && size < CARD_LEAST {
-        SMALL[0].fetch_add(1, Ordering::Relaxed);
+    if card.is_none() {
+        if size < CARD_LEAST {
+            SMALL[0].fetch_add(1, Ordering::Relaxed);
+        } else {
+            shadow.place.spilled();
+        }
     }
     shadow.card = card;
     Some(shadow)
@@ -5449,11 +5462,78 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
+    if !is_mapped {
+        shadow.place.spilled();
+    }
     let shadow = Arc::new(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
     crate::descriptor::stage::changed(start, start + len);
+    drop(map);
+    crate::cardmem::placeline::note(&shadow);
     Some(shadow)
+}
+
+/// Promotes a recent read-only `Shadow` that spilled into Shared RAM into
+/// dedicated VRAM (`LARP_PLACE_MOVE=1`).
+pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
+    let (start, len) = copy.span();
+    let replacement = if copy.window {
+        let Some((buffer, data)) = window_mapped_for(len) else {
+            return false;
+        };
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut s = Shadow::new(buffer, data, gpu, start, len);
+        s.window = true;
+        s.mapped = true;
+        s
+    } else {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+            return false;
+        }
+        let Some(s) = mirrored(start, len) else {
+            return false;
+        };
+        if s.card.is_none() {
+            return false;
+        }
+        s
+    };
+    let replacement = Arc::new(replacement);
+    let old = if copy.window {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(&(start, len)).filter(|s| Arc::ptr_eq(s, copy)) else {
+            return false;
+        };
+        if !copy.place.recent(frame) {
+            return false;
+        }
+        let old = std::mem::replace(entry, replacement);
+        crate::descriptor::stage::changed(start, start + len);
+        old
+    } else {
+        let mut map = buffers_mut();
+        let Some(entry) = map
+            .range_mut((start, 0)..=(start, usize::MAX))
+            .map(|(_, entry)| entry)
+            .find(|entry| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, copy)))
+        else {
+            return false;
+        };
+        if !copy.place.recent(frame) {
+            return false;
+        }
+        let old = entry.shadow.replace(replacement.clone()).expect("matched the old shadow");
+        crate::descriptor::stage::changed(start, entry.end);
+        drop(map);
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&replacement));
+        old
+    };
+    old.place.promoted();
+    crate::host::retire(old);
+    true
 }
 
 /// For device-removed reports: the copy of title memory whose host range

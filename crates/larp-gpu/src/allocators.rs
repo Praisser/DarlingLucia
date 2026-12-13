@@ -106,7 +106,7 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; KINDS.len()]> = Mutex::new([const { Vec::new() }; KINDS.len()]);
 
 /// Maximum reset command allocators kept warm per kind (DIRECT / COPY) so bursts
 /// do not retain hundreds of heavyweight native command heaps in RAM forever.
@@ -160,7 +160,7 @@ pub(crate) fn trim_free(keep: usize) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; KINDS.len()],
 }
 
 impl Taken {
@@ -185,7 +185,9 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const {
+        RefCell::new(Taken { frame: 0, by_kind: [const { Vec::new() }; KINDS.len()] })
+    };
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a

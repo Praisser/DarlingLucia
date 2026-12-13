@@ -1827,6 +1827,9 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
+    if list.is_compute() && crate::queues::async_compute_enabled() {
+        return;
+    }
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -1878,6 +1881,9 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
+    if list.is_compute() && crate::queues::async_compute_enabled() {
+        return;
+    }
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),

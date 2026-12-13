@@ -38,8 +38,9 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
 }
 
 /// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` (#5602): avoids
-/// 1 ms OS timer wakeup storms while `fence::set()` still wakes immediately.
-const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+/// 1 ms OS timer wakeup storms and spurious 25 ms timeouts on 25–50 ms frames
+/// while `fence::set()` still wakes via `WakeByAddressAll` immediately.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 100;
 
 #[repr(C)]
 struct FenceDesc {
