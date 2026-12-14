@@ -491,8 +491,6 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
-    /// Per-`State` cache for `memory::ready` keyed on `(list.id(), frame, memory_gen, addr_hash, const_hash)`.
-    memory_ready_cache: Option<crate::memory::ReadyCache>,
     /// Incremented whenever bound heaps, root tables, or root bindings change on this `State`.
     tables_epoch: u64,
     /// Per-`State` cache for [`State::table_lists`] across consecutive draws with unchanged
@@ -2547,7 +2545,6 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
-            memory_ready_cache,
             tables_epoch,
             table_lists_cache,
         } = self;
@@ -2622,7 +2619,6 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *rect_indirect_cache = None;
-        *memory_ready_cache = None;
         *tables_epoch = tables_epoch.wrapping_add(1);
         table_lists_cache.clear();
     }
@@ -3413,7 +3409,7 @@ impl State {
                 _ => {}
             }
         }
-        let ready = crate::memory::ready_cached(list, heap, &addresses, &constants, writes, &mut self.memory_ready_cache);
+        let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
         ready

@@ -151,7 +151,6 @@ unsafe impl Send for Memory {}
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
 /// What a draw binds.
-#[derive(Clone)]
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
@@ -578,61 +577,6 @@ pub(crate) fn report(frames: f64) {
 /// has its view in `heap`'s run and is brought up to date when `list` is
 /// submitted (and, with `writes`, copied back after). None if the host
 /// cannot hold it; the draw is then dropped.
-static MEMORY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-/// Per-`State` cache for [`ready_cached`], cleared on `State::reset()`.
-#[derive(Clone)]
-pub(crate) struct ReadyCache {
-    list_id: u64,
-    frame: u64,
-    epoch: u64,
-    addr_hash: u64,
-    const_hash: u64,
-    ready: Ready,
-}
-
-fn slice_hash<T: std::hash::Hash>(slice: &[T]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    slice.hash(&mut h);
-    h.finish()
-}
-
-/// Cached wrapper around [`ready`] that skips locking `memory()` when `(list.id(), frame, MEMORY_GEN, addresses, constants)` is unchanged.
-pub(crate) fn ready_cached(
-    list: &HostList,
-    heap: &HostHeap,
-    addresses: &[u64],
-    constants: &[u32],
-    writes: bool,
-    cache: &mut Option<ReadyCache>,
-) -> Option<Ready> {
-    let list_id = list.id();
-    let frame = crate::frame::current();
-    let epoch = MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let addr_hash = slice_hash(addresses);
-    let const_hash = slice_hash(constants);
-    if let Some(c) = cache.as_ref()
-        && c.list_id == list_id
-        && c.frame == frame
-        && c.epoch == epoch
-        && c.addr_hash == addr_hash
-        && c.const_hash == const_hash
-    {
-        return Some(c.ready.clone());
-    }
-    let r = ready(list, heap, addresses, constants, writes)?;
-    *cache = Some(ReadyCache {
-        list_id,
-        frame,
-        epoch,
-        addr_hash,
-        const_hash,
-        ready: r.clone(),
-    });
-    Some(r)
-}
-
 pub(crate) fn ready(
     list: &HostList,
     heap: &HostHeap,
@@ -651,7 +595,6 @@ pub(crate) fn ready(
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
-        MEMORY_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
     for &address in addresses {
         m.name(address);
