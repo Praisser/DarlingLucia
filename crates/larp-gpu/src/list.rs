@@ -161,7 +161,12 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    {
+        let lock = crate::prep_meter::wave5::span(crate::prep_meter::wave5::LOCK);
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        drop(lock);
+        f(list, &mut guard);
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -212,14 +217,10 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+pub(crate) fn host_lists_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
+    // SAFETY: the submitter owns the closed list throughout iteration.
+    let list = unsafe { this.cast::<List>().as_ref() };
+    list.into_iter().flat_map(|l| l.earlier.iter().map(|p| &p.host).chain(l.host.as_ref()))
 }
 
 /// Whether submission of this title list orders the whole batch behind
@@ -1124,6 +1125,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            let _zone10 = crate::cardzones::segment(list, "w10 barrier", crate::prep_meter::wave10::options().barriers);
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -1235,6 +1237,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
+    let _zone10 = crate::cardzones::segment(list, "w10 buffer", crate::prep_meter::wave10::options().transfers);
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
@@ -1328,6 +1331,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if crate::texture::title_written(from) {
             crate::texture::used(src);
         }
+        let _zone10 = crate::cardzones::segment(list, "w10 resource", crate::prep_meter::wave10::options().transfers);
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
@@ -1380,6 +1384,7 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    let _zone10 = crate::cardzones::segment(list, "w10 texture", crate::prep_meter::wave10::options().transfers);
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -1771,6 +1776,7 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        let _zone10 = crate::cardzones::segment(list, "w10 resolve", crate::prep_meter::wave10::options().transfers);
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);

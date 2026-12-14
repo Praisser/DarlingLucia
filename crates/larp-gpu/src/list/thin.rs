@@ -47,6 +47,8 @@
 //! translation).
 
 use super::*;
+use crate::prep_meter as meter;
+use meter::wave4 as w4;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -135,6 +137,7 @@ pub(crate) fn frame(now: std::time::Instant) {
 }
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    let _timer = meter::wave7::span(3, meter::wave7::options().locks && meter::wave7::sample(1));
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -294,7 +297,8 @@ impl Front {
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            let queued = if w4::options().profile { Some(std::time::Instant::now()) } else { meter::stamp() };
+            inner.chunks.push_back((words, queued));
             if !refs.is_empty() {
                 inner.refs.extend(refs);
             }
@@ -312,7 +316,7 @@ impl Front {
             recording.clone().run_guarded();
             return;
         }
-        held(&READY).push_back(recording.clone());
+        enqueue(&mut held(&READY), recording);
         WORK.notify_one();
     }
 
@@ -433,6 +437,59 @@ fn give_back(streams: Vec<Vec<u64>>) {
 /// Recordings with words to translate, waiting for a thread.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+static ARRIVALS: AtomicU64 = AtomicU64::new(0);
+
+fn enqueue(ready: &mut VecDeque<Arc<Recording>>, rec: &Arc<Recording>) {
+    if w4::options().profile { rec.enqueued.store(w4::now(), Relaxed); }
+    ready.push_back(rec.clone());
+    if w4::options().wait { ARRIVALS.fetch_add(1, Release); }
+}
+
+// Serve the oldest entry after seven priority bypasses, even under continuous
+// submission. Never change the order of the chunks inside an individual list.
+fn pick(ready: &mut VecDeque<Arc<Recording>>, streak: &mut u8, priority: bool) -> Option<Arc<Recording>> {
+    if !priority || ready.is_empty() { return ready.pop_front(); }
+    if *streak >= 7 {
+        *streak = 0;
+        w4::add(SHARD.get(), w4::FAIR, 1);
+        return ready.pop_front();
+    }
+    let mut pos = ready.iter().position(|rec| rec.critical.load(Acquire) != 0).unwrap_or(0);
+    if meter::wave9::options().cost && ready.len() > 1 && ready[pos].critical.load(Acquire) != 0 {
+        let mut best = 0;
+        let first = pos;
+        for (i, r) in ready.iter().enumerate().skip(first).take(8) {
+            if r.critical.load(Acquire) == 0 { continue; }
+            let n = r.handed.load(Acquire).saturating_sub(r.translated.load(Acquire));
+            let score = meter::wave9::score(n, r.estimate_ns.load(Relaxed));
+            if score > best { pos = i; best = score; }
+        }
+        meter::wave9::note(if pos == first { 15 } else { 16 });
+    }
+    // Critical timestamps use the same monotonic origin. Retain cost ranking on ties.
+    if meter::wave12::options().oldest && w4::options().profile && ready.len() > 1 {
+        let mut stamp = ready[pos].critical.load(Acquire);
+        let prior = pos;
+        if stamp != 0 {
+            for (i, rec) in ready.iter().enumerate().take(16) {
+                let age = rec.critical.load(Acquire);
+                if age != 0 && age < stamp { stamp = age; pos = i; }
+            }
+            if prior != pos { meter::wave12::add(4, 1); }
+        }
+    }
+    if pos == 0 {
+        *streak = 0;
+    } else {
+        *streak += 1;
+        w4::add(SHARD.get(), w4::PRIORITIZED, 1);
+    }
+    ready.remove(pos)
+}
+
+fn should_yield(burst: usize, critical: bool, waiting: bool, competing: bool) -> bool {
+    burst >= 8 && !critical && !waiting && competing
+}
 
 
 /// Lists of ours no recording uses.
@@ -441,6 +498,9 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
 pub(crate) struct Recording {
+    estimate_ns: AtomicU64,
+    critical: AtomicU64,
+    enqueued: AtomicU64,
     kind: u32,
     inner: Mutex<Inner>,
     /// Translated to its end.
@@ -452,6 +512,8 @@ pub(crate) struct Recording {
     back_ptr: std::sync::atomic::AtomicUsize,
     /// Told when chunks are translated and when it is done.
     moved: Condvar,
+    /// Only submitted lists use this channel. Partial readers still use moved.
+    finished: Condvar,
     abandoned: AtomicBool,
     /// Chunks handed over, and translated.
     handed: AtomicU64,
@@ -460,7 +522,9 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<(Vec<u64>, Option<std::time::Instant>)>,
+    finish_waiters: usize,
+    completed_at: Option<std::time::Instant>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// COM objects (`This`) pinned via `AddRef` for the duration of this
@@ -477,12 +541,16 @@ struct Inner {
 impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
+            estimate_ns: AtomicU64::new(0),
+            critical: AtomicU64::new(0),
+            enqueued: AtomicU64::new(0),
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
             back_ptr: std::sync::atomic::AtomicUsize::new(0),
             moved: Condvar::new(),
+            finished: Condvar::new(),
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
@@ -543,6 +611,20 @@ impl Recording {
         }
     }
 
+    // Registration and publication use the same mutex. A late submitter
+    // observes done under the lock instead of missing its notification.
+    fn publish_done(&self, mut inner: std::sync::MutexGuard<'_, Inner>) {
+        let wake = inner.finish_waiters != 0;
+        let single = inner.finish_waiters == 1 && meter::wave11::options().wake;
+        if wake || self.waiters.load(Acquire) != 0 { inner.completed_at = meter::stamp(); }
+        self.done.store(true, Release);
+        drop(inner);
+        if single {
+            self.finished.notify_one();
+            meter::wave11::add(1, 1);
+        } else if wake { self.finished.notify_all(); }
+    }
+
     fn run_guarded(self: &Arc<Self>) {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())).is_err() {
             crate::host::fail(format_args!("a thread that translates lists panicked"));
@@ -552,6 +634,10 @@ impl Recording {
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with popping the next chunk under a single `self.inner` lock.
     fn run(self: &Arc<Self>) {
+        let cfg = w4::options();
+        let worker = TRANSLATOR.get();
+        let mut burst = 0;
+        let mut previous = None;
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut back: This = std::ptr::null();
         loop {
@@ -571,8 +657,7 @@ impl Recording {
                         } else {
                             Vec::new()
                         };
-                        self.done.store(true, Release);
-                        drop(inner);
+                        self.publish_done(inner);
                         give_back(kept);
                         if !refs.is_empty() {
                             release_refs(refs);
@@ -583,11 +668,29 @@ impl Recording {
                         let Some(next_chunk) = next_chunk else {
                             return;
                         };
-                        prev = Some((next_chunk, false));
-                        // Re-enter with `next_chunk` already popped below.
-                        let (c, _) = prev.take().unwrap();
-                        (c, false)
+                        (next_chunk, false)
                     } else {
+                        // Only hand off at a translated boundary. Keep scheduled
+                        // true and the next chunk intact. Never block on READY
+                        // while holding inner or yield a synchronous caller.
+                        if worker && burst >= 4 && !inner.chunks.is_empty() && (cfg.distribution || meter::wave12::options().redirect) {
+                            let redirect = meter::wave12::options().redirect && meter::wave12::blocked();
+                            let normal = cfg.distribution && burst >= 8;
+                            if normal { burst = 0; }
+                            if (normal || redirect) && let Ok(mut ready) = READY.try_lock()
+                                && should_yield(8, self.critical.load(Acquire) != 0,
+                                    wake || inner.finish_waiters != 0, !ready.is_empty())
+                                && (normal || ready.iter().take(8).any(|r| r.critical.load(Acquire) != 0))
+                            {
+                                if !normal { meter::wave12::add(3, 1); }
+                                enqueue(&mut ready, self);
+                                drop(inner);
+                                drop(ready);
+                                w4::add(SHARD.get(), w4::YIELDS, 1);
+                                WORK.notify_one();
+                                return;
+                            }
+                        }
                         let next_chunk = inner.chunks.pop_front();
                         if next_chunk.is_none() {
                             inner.scheduled = false;
@@ -622,7 +725,36 @@ impl Recording {
                 self.moved.notify_all();
             }
             // (A global table is read under [`reading`], at each draw.)
+            let (chunk, queued) = chunk;
+            let started = queued.filter(|_| worker).map(|_| std::time::Instant::now());
+            let w9 = meter::wave9::options();
+            let stalls = meter::wave6::options().stalls;
+            let chunk_timer = (stalls || w9.cost || w9.profile).then(std::time::Instant::now);
+            let chunk8 = meter::wave8::begin(SHARD.get(), worker);
+            let chunk7 = meter::wave7::begin(SHARD.get(), worker);
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            drop(chunk7);
+            drop(chunk8);
+            if let Some(begin) = chunk_timer {
+                let ns = begin.elapsed().as_nanos() as u64;
+                if w9.cost {
+                    self.estimate_ns.store(meter::wave9::smooth(self.estimate_ns.load(Relaxed), ns), Relaxed);
+                }
+                if w9.profile { meter::wave9::tail(ns); }
+                if stalls { meter::wave6::chunk(begin, SHARD.get(), worker, _calls, chunk.len()); }
+            }
+            burst += 1;
+            if let (Some(start), Some(enqueued)) = (started, queued) {
+                let end = std::time::Instant::now();
+                let duration = end.duration_since(start).as_nanos() as u64;
+                if meter::enabled() {
+                    meter::chunk(SHARD.get(), start.duration_since(enqueued).as_nanos() as u64, duration);
+                }
+                if cfg.profile {
+                    w4::chunk(SHARD.get(), enqueued, start, previous, duration, self.translated.load(Relaxed) + 1);
+                    previous = Some(end);
+                }
+            }
             prev = Some((chunk, closed));
         }
     }
@@ -631,7 +763,7 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(inner.chunks.drain(..).map(|(words, _)| words).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -676,7 +808,9 @@ fn default_threads_for_cpus(cpus: usize) -> usize {
 }
 
 fn threads() -> usize {
-    if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
+    let requested = std::env::var("LARP_THIN_THREADS");
+    if matches!(requested, Err(std::env::VarError::NotPresent)) { return 8; }
+    if let Ok(raw) = requested
         && let Ok(n) = raw.trim().parse::<usize>()
         && n >= 1
     {
@@ -692,16 +826,26 @@ fn start() {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            let cfg = w4::options();
+            let mut streak = 0;
             loop {
-                let recording = {
+                let mut idle_ns = 0;
+                let (recording, depth) = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = ready.pop_front() {
-                            break r;
+                        if let Some(r) = pick(&mut ready, &mut streak, cfg.priority) {
+                            break (r, ready.len() + 1);
                         }
+                        let idle = if cfg.profile { Some(std::time::Instant::now()) } else { meter::stamp() };
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
+                        if let Some(t) = idle { idle_ns += t.elapsed().as_nanos() as u64; }
                     }
                 };
+                if meter::enabled() { meter::dispatch(SHARD.get(), idle_ns, depth); }
+                if cfg.profile {
+                    w4::dispatch(i, recording.enqueued.load(Relaxed), recording.critical.load(Acquire),
+                        recording.handed.load(Acquire).saturating_sub(recording.translated.load(Acquire)), idle_ns);
+                }
                 recording.run_guarded();
             }
         };
@@ -763,7 +907,6 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// `Arc<Recording>` alive until its translated host `Back` list is detached.
 pub(crate) struct SubmittedBatch {
     slots: Vec<SubmittedSlot>,
-    pending: Vec<Arc<Recording>>,
     has_direct: bool,
 }
 
@@ -790,61 +933,86 @@ impl SubmittedBatch {
     /// exact submission order. Keeps `&mut self` (`Arc<Recording>`s) alive until
     /// the caller finishes detaching them.
     pub(crate) fn finish(&mut self) -> Vec<This> {
-        if !self.pending.is_empty() {
-            let mut first_claimed: Option<Arc<Recording>> = None;
+        crate::prep_meter::measure(crate::prep_meter::THIN, || self.finish_inner())
+    }
+
+    fn unfinished(&self) -> impl Iterator<Item = &Arc<Recording>> {
+        self.slots.iter().filter_map(|slot| match slot {
+            SubmittedSlot::Recording(r) if !r.done() => Some(r),
+            _ => None,
+        })
+    }
+
+    fn finish_inner(&self) -> Vec<This> {
+        let cfg11 = meter::wave11::options();
+        let started = cfg11.profile.then(std::time::Instant::now);
+        let mut stats = meter::Completion::default();
+        stats.events[meter::BATCHES] = 1;
+        stats.events[meter::SLOTS] = self.slots.len() as u64;
+        // Slots keep all recordings alive. No extra Arc owners or pending
+        // allocation when workers have already finished the batch.
+        let mut pending = stats.timed(meter::PENDING, || self.unfinished().collect::<Vec<_>>());
+        stats.events[meter::INCOMPLETE] = pending.len() as u64;
+        stats.events[meter::FAST] = u64::from(pending.is_empty());
+        let tail = if pending.is_empty() { None } else { meter::stamp() };
+        let mut first = true;
+        let cfg = w4::options();
+        let mut retry = None;
+        while let Some(&target) = pending.first() {
+            // After a failed claim, no new recording can become claimable
+            // without an enqueue. Skip at most one scan, never extend a wait.
+            if let Some((epoch, prior)) = retry.take()
+                && can_skip(epoch, ARRIVALS.load(Acquire), std::ptr::eq(prior, target.as_ref()), target.done())
             {
-                let mut ready = held(&READY);
-                if !ready.is_empty() {
-                    let mut promoted: Vec<Arc<Recording>> = Vec::new();
-                    for rec in &self.pending {
-                        if !rec.done()
-                            && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
-                            && let Some(r) = ready.remove(pos)
-                        {
-                            promoted.push(r);
-                        }
-                    }
-                    if let Some((first, rest)) = promoted.split_first() {
-                        first_claimed = Some(first.clone());
-                        for r in rest.iter().rev() {
-                            ready.push_front(r.clone());
-                        }
-                    }
-                }
+                w4::add(SHARD.get(), w4::SAVED, 1);
+                meter::wave12::add(5, 1);
+                wait_for_progress(target, &mut stats);
+                stats.timed(meter::PENDING, || pending.retain(|r| !r.done()));
+                continue;
             }
-            if let Some(rec) = first_claimed {
-                rec.run_guarded();
-            }
-            loop {
-                self.pending.retain(|r| !r.done());
-                if self.pending.is_empty() {
-                    break;
-                }
-                let claimed = {
-                    let mut ready = held(&READY);
-                    let mut found = None;
-                    for rec in &self.pending {
-                        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                            found = ready.remove(pos);
-                            break;
-                        }
+            let epoch = if cfg.wait { ARRIVALS.load(Acquire) } else { 0 };
+            let claimed = {
+                stats.events[meter::LOCKS] += 1;
+                let mut ready = stats.timed(meter::READY_LOCK, || held(&READY));
+                let action = if first && !cfg.priority { QueueAction::ClaimAndPromote } else { QueueAction::Claim };
+                if cfg11.batch && action == QueueAction::Claim && pending.len() > 1 && !ready.is_empty() {
+                    // Match the batch against a bounded ready prefix in one
+                    // scan. Claim exactly one, leaving the rest for workers.
+                    let hit = stats.timed(meter::SEARCH, || ready.iter().take(8).position(|r| {
+                        !r.done() && pending.iter().take(16).any(|p| Arc::ptr_eq(r, p))
+                    }));
+                    stats.events[meter::SEARCHES] += 1;
+                    if let Some(i) = hit {
+                        meter::wave11::add(3, 1);
+                        stats.timed(meter::PROMOTE, || ready.remove(i))
+                    } else {
+                        meter::wave11::add(4, 1);
+                        order_pending(&mut ready, pending.iter().copied(), action, &mut stats)
                     }
-                    found
-                };
-                if let Some(rec) = claimed {
-                    rec.run_guarded();
-                    continue;
+                } else {
+                    order_pending(&mut ready, pending.iter().copied(), action, &mut stats)
                 }
-                let target = &self.pending[0];
-                let inner = held(&target.inner);
-                if !target.done() {
-                    target.waiters.fetch_add(1, AcqRel);
-                    let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
-                    target.waiters.fetch_sub(1, Release);
-                    drop(res);
-                }
+            };
+            first = false;
+            if let Some(rec) = claimed {
+                stats.events[meter::CLAIMS] += 1;
+                stats.timed(meter::TRANSLATE_HERE, || rec.run_guarded());
+            } else if wait_for_progress(target, &mut stats) && cfg.wait {
+                retry = Some((epoch, Arc::as_ptr(target)));
             }
+            stats.timed(meter::PENDING, || pending.retain(|r| !r.done()));
         }
+        if let Some(t) = tail { stats.tail(t.elapsed().as_nanos() as u64); }
+        let out = stats.timed(meter::COLLECT, || self.collect_lists());
+        if let Some(t) = started {
+            meter::wave11::batch(t, self.slots.len(), stats.events[meter::INCOMPLETE] as usize,
+                stats.events[meter::CLAIMS], stats.events[meter::WAITS]);
+        }
+        stats.publish();
+        out
+    }
+
+    fn collect_lists(&self) -> Vec<This> {
         let mut final_out = Vec::with_capacity(self.slots.len());
         for slot in &self.slots {
             match slot {
@@ -861,12 +1029,116 @@ impl SubmittedBatch {
     }
 }
 
-/// Closes every `Front` list in `lists`, kicks background translation, and
-/// promotes pending recordings to the front of [`READY`] without blocking.
-pub(crate) fn kick_submitted(lists: &[This]) -> SubmittedBatch {
+// Claim only work still owned by READY. On the first pass place the rest
+// in a stable prefix for workers, without allocating or cloning in the lock.
+// The suffix retains its original order, including non-batch recordings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueAction { Promote, ClaimAndPromote, Claim }
+
+fn order_pending<'a>(
+    ready: &mut VecDeque<Arc<Recording>>,
+    pending: impl Iterator<Item = &'a Arc<Recording>>,
+    action: QueueAction,
+    stats: &mut meter::Completion,
+) -> Option<Arc<Recording>> {
+    let mut claimed = None;
+    let mut prefix = 0;
+    for rec in pending {
+        if prefix == ready.len() {
+            break;
+        }
+        if rec.done() {
+            continue;
+        }
+        stats.events[meter::SEARCHES] += 1;
+        let found = stats.timed(meter::SEARCH, || ready.range(prefix..).position(|r| Arc::ptr_eq(r, rec)));
+        let Some(distance) = found else { continue };
+        let pos = prefix + distance;
+        if action != QueueAction::Promote && claimed.is_none() {
+            claimed = stats.timed(meter::PROMOTE, || ready.remove(pos));
+            if action == QueueAction::Claim {
+                break;
+            }
+        } else {
+            if pos != prefix {
+                stats.events[meter::MOVES] += 1;
+                stats.timed(meter::PROMOTE, || {
+                    let item = ready.remove(pos).expect("matched ready entry");
+                    ready.insert(prefix, item);
+                });
+            }
+            prefix += 1;
+        }
+    }
+    claimed
+}
+
+fn can_skip(epoch: u64, current: u64, same: bool, done: bool) -> bool {
+    same && !done && epoch == current
+}
+
+fn wait_for_progress(target: &Recording, stats: &mut meter::Completion) -> bool {
+    if target.done() { return false; }
+    if meter::wave11::options().wake && meter::wave11::pause(|| target.done()) {
+        meter::wave11::add(2, 1);
+        return false;
+    }
+    let mut inner = stats.timed(meter::INNER_LOCK, || held(&target.inner));
+    if target.done() { return false; }
+    let before = target.translated.load(Acquire);
+    let only_done = meter::completion_only();
+    let signal = if only_done {
+        inner.finish_waiters += 1;
+        &target.finished
+    } else {
+        target.waiters.fetch_add(1, AcqRel);
+        &target.moved
+    };
+    let start = meter::stamp();
+    let blocked = meter::wave12::options().profile && meter::wave12::blocked();
+    let (mut guard, timeout) = stats.timed(meter::WAIT, || {
+        signal.wait_timeout(inner, std::time::Duration::from_millis(1))
+            .unwrap_or_else(|e| e.into_inner())
+    });
+    let end = meter::stamp();
+    if only_done {
+        guard.finish_waiters -= 1;
+    } else {
+        target.waiters.fetch_sub(1, Release);
+    }
+    let completed = guard.completed_at;
+    let advanced = timeout.timed_out() && !target.done() && target.translated.load(Acquire) != before;
+    drop(guard);
+    if advanced { w4::add(SHARD.get(), w4::PROGRESS, 1); }
+    if let (Some(a), Some(b)) = (start, end) {
+        let ns = b.duration_since(a).as_nanos() as u64;
+        meter::wave12::add(if blocked { 6 } else { 7 }, ns);
+        meter::wave12::add(if timeout.timed_out() { 8 } else { 9 }, 1);
+        stats.wake(timeout.timed_out(), ns,
+            completed.map(|c| b.duration_since(c).as_nanos() as u64));
+    }
+    stats.events[meter::WAITS] += 1;
+    stats.events[meter::TIMEOUTS] += u64::from(timeout.timed_out());
+    // Skip at most one redundant scan, guarded by target identity and ARRIVALS.
+    let idle = meter::wave12::options().retry && timeout.timed_out() && !advanced && !target.done();
+    if idle { meter::wave12::add(11, 1); }
+    advanced || idle
+}
+
+fn close_submitted(lists: &[This]) -> SubmittedBatch {
     let mut slots = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
     let mut has_direct = false;
+    let pre = meter::wave11::options().prepare && lists.len() > 1 && w4::options().priority;
+    // Promote work already handed to translators before closing the
+    // first list. Neither close order nor GPU submission order changes.
+    if pre {
+        for &l in lists {
+            if is_front(l) && let Some(rec) = &front(l).recording && !rec.done() {
+                rec.critical.store(if w4::options().profile { w4::now() } else { 1 }, Release);
+                meter::wave11::add(0, 1);
+            }
+        }
+    }
     for &l in lists {
         if !is_front(l) {
             has_direct = true;
@@ -874,39 +1146,194 @@ pub(crate) fn kick_submitted(lists: &[This]) -> SubmittedBatch {
             continue;
         }
         let front = front(l);
+        let cfg = w4::options();
+        if !pre && (cfg.priority || cfg.distribution || cfg.profile) && let Some(rec) = &front.recording {
+            rec.critical.store(if cfg.profile { w4::now() } else { 1 }, Release);
+        }
         front.close();
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
-            if !recording.done() {
-                pending.push(recording.clone());
-            }
             slots.push(SubmittedSlot::Recording(recording));
         }
     }
-    if !pending.is_empty() {
-        let mut ready = held(&READY);
-        if !ready.is_empty() {
-            let mut promoted: Vec<Arc<Recording>> = Vec::new();
-            for rec in &pending {
-                if !rec.done()
-                    && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec))
-                    && let Some(r) = ready.remove(pos)
-                {
-                    promoted.push(r);
-                }
+    SubmittedBatch { slots, has_direct }
+}
+
+/// Async callers may delay finish, so keep the early promotion here.
+pub(crate) fn kick_submitted(lists: &[This]) -> SubmittedBatch {
+    let batch = close_submitted(lists);
+    if w4::options().priority { return batch; }
+    let mut stats = meter::Completion::default();
+    {
+        let mut pending = batch.unfinished().peekable();
+        if pending.peek().is_some() {
+            let mut ready = stats.timed(meter::KICK, || held(&READY));
+            order_pending(&mut ready, pending, QueueAction::Promote, &mut stats);
+        }
+    }
+    stats.publish();
+    batch
+}
+
+/// Synchronous batches claim and promote together at finish. Keep the
+/// two-pass scheduling path available for controlled comparisons.
+pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    static COMBINE: OnceLock<bool> = OnceLock::new();
+    if *COMBINE.get_or_init(|| meter::switch("LARP_WAVE2_COMBINE", true)) {
+        close_submitted(lists).finish()
+    } else {
+        kick_submitted(lists).finish()
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    #[test]
+    fn wave4_priority_is_bounded_and_stable() {
+        let background = Arc::new(Recording::new(0));
+        let mut ready = VecDeque::from([background.clone()]);
+        for i in 1..10 {
+            let rec = Arc::new(Recording::new(i));
+            rec.critical.store(1, Release);
+            ready.push_back(rec);
+        }
+        let mut streak = 0;
+        let mut fifo = ready.clone();
+        assert_eq!(pick(&mut fifo, &mut streak, false).unwrap().kind, 0);
+        let order: Vec<_> = std::iter::from_fn(|| pick(&mut ready, &mut streak, true)).map(|r| r.kind).collect();
+        assert_eq!(order, [1,2,3,4,5,6,7,0,8,9]);
+    }
+
+    #[test]
+    fn wave4_handoff_requires_background_work_and_competition() {
+        for n in 0..16 {
+            let take = should_yield(if n & 1 == 0 { 7 } else { 8 }, n & 2 != 0, n & 4 != 0, n & 8 != 0);
+            assert_eq!(take, n == 9);
+        }
+    }
+
+    #[test]
+    fn wave4_retry_rechecks_arrivals_and_target() {
+        assert!(can_skip(11, 11, true, false));
+        assert!(!can_skip(11, 12, true, false));
+        assert!(!can_skip(11, 11, false, false));
+        assert!(!can_skip(11, 11, true, true));
+    }
+
+    #[test]
+    fn wave4_switches_match_process_and_category_map() {
+        let cfg = w4::options();
+        for (flag, key) in [(cfg.priority,"PRIORITY"),(cfg.distribution,"DISTRIBUTION"),(cfg.wait,"WAIT"),(cfg.profile,"PROFILE")] {
+            assert_eq!(flag, if key == "PROFILE" { meter::enabled() && meter::switch("LARP_WAVE4_PROFILE", true) } else { meter::switch(&format!("LARP_WAVE4_{key}"), true) });
+        }
+        let mut q = VecDeque::new();
+        let normal = Arc::new(Recording::new(0));
+        let urgent = Arc::new(Recording::new(1));
+        urgent.critical.store(1, Release);
+        enqueue(&mut q, &normal);
+        enqueue(&mut q, &urgent);
+        assert_eq!(pick(&mut q, &mut 0, cfg.priority).unwrap().kind, u32::from(cfg.priority));
+        assert_eq!(normal.enqueued.load(Relaxed) != 0, cfg.profile);
+        assert_eq!([Plain::DRAW as u64, Plain::SET_PIPELINE as u64, BARRIER, UPLOAD, CLOSE, TABLE].map(category), [0,1,2,3,4,5]);
+    }
+
+    #[test]
+    fn completion_waiters_are_released_together_at_close() {
+        let rec = Recording::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let tx = tx.clone();
+                let rec = &rec;
+                scope.spawn(move || {
+                    let mut guard = held(&rec.inner);
+                    guard.finish_waiters += 1;
+                    tx.send(()).unwrap();
+                    let (mut guard, timeout) = rec.finished.wait_timeout_while(
+                        guard, std::time::Duration::from_secs(5), |_| !rec.done()
+                    ).unwrap();
+                    guard.finish_waiters -= 1;
+                    assert!(!timeout.timed_out() && rec.done());
+                });
             }
-            for r in promoted.into_iter().rev() {
-                ready.push_front(r);
+            for _ in 0..3 { rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(); }
+            let guard = held(&rec.inner);
+            assert_eq!(guard.finish_waiters, 3);
+            assert_eq!(rec.waiters.load(Acquire), 0);
+            rec.moved.notify_all();
+            assert!(!rec.done());
+            rec.publish_done(guard);
+        });
+        assert_eq!(held(&rec.inner).finish_waiters, 0);
+    }
+
+    #[test]
+    fn unfinished_wait_unregisters_even_on_timeout() {
+        let rec = Recording::new(0);
+        let mut stats = meter::Completion::default();
+        wait_for_progress(&rec, &mut stats);
+        assert_eq!(stats.events[meter::WAITS], 1);
+        assert_eq!(held(&rec.inner).finish_waiters, 0);
+        assert_eq!(rec.waiters.load(Acquire), 0);
+        rec.publish_done(held(&rec.inner));
+        wait_for_progress(&rec, &mut stats);
+        assert_eq!(stats.events[meter::WAITS], 1);
+    }
+
+    #[test]
+    fn ready_order_matches_extract_and_restore() {
+        let pool: Vec<_> = (0..8).map(|i| Arc::new(Recording::new(i))).collect();
+        pool[7].done.store(true, Release);
+        for seed in 0..1024usize {
+            let pending: Vec<_> = (0..6).map(|i| &pool[(seed >> (2 * i)) & 7]).collect();
+            for action in [QueueAction::ClaimAndPromote, QueueAction::Promote, QueueAction::Claim] {
+                let mut ready: VecDeque<_> = pool.iter().cycle().skip(seed % 7).take(7).cloned().collect();
+                let mut expected = ready.clone();
+                let mut selected = VecDeque::new();
+                for rec in &pending {
+                    if !rec.done() && let Some(pos) = expected.iter().position(|x| Arc::ptr_eq(x, rec)) {
+                        selected.push_back(expected.remove(pos).unwrap());
+                        if action == QueueAction::Claim {
+                            break;
+                        }
+                    }
+                }
+                let first = if action == QueueAction::Promote { None } else { selected.pop_front() };
+                selected.append(&mut expected);
+                let actual = order_pending(&mut ready, pending.iter().copied(), action, &mut meter::Completion::default());
+                assert_eq!(actual.map(|x| x.kind), first.map(|x| x.kind));
+                assert!(ready.iter().map(|x| x.kind).eq(selected.iter().map(|x| x.kind)));
             }
         }
     }
-    SubmittedBatch { slots, pending, has_direct }
-}
 
-/// The lists of ours for the title lists of a submission, in order, each
-/// translated to its end (lists not written down as they are).
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    kick_submitted(lists).finish()
+    #[test]
+    fn completed_slots_keep_order_and_omit_null_backs() {
+        let rec = Arc::new(Recording::new(0));
+        rec.done.store(true, Release);
+        let values = [1usize, 2, 3];
+        let [a, b, c] = values.each_ref().map(|v| std::ptr::from_ref(v).cast::<Object>());
+        let mut batch = SubmittedBatch {
+            slots: vec![SubmittedSlot::Direct(a as usize), SubmittedSlot::Recording(rec.clone()), SubmittedSlot::Direct(c as usize)],
+            has_direct: true,
+        };
+        assert_eq!(batch.unfinished().count(), 0);
+        assert_eq!(batch.finish(), [a, c]);
+        rec.back_ptr.store(b as usize, Release);
+        assert_eq!(batch.finish(), [a, b, c]);
+    }
+
+    #[test]
+    fn already_completed_recording_never_waits() {
+        let rec = Recording::new(0);
+        rec.done.store(true, Release);
+        let mut stats = meter::Completion::default();
+        wait_for_progress(&rec, &mut stats);
+        assert_eq!(stats.events[meter::WAITS], 0);
+        assert_eq!(rec.waiters.load(Acquire), 0);
+    }
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -1004,7 +1431,14 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
         return None;
     }
     let lane = SHARD.get().min(lanes() - 1);
-    Some(LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner()))
+    let timer = w4::sample_read().then(std::time::Instant::now);
+    let _read7 = meter::wave7::span(4, meter::wave7::options().locks && meter::wave7::sample(2));
+    let guard = LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = timer {
+        w4::add(SHARD.get(), w4::TABLE_NS, t.elapsed().as_nanos() as u64);
+        w4::add(SHARD.get(), w4::TABLE_COUNT, 1);
+    }
+    Some(guard)
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,11 +1931,26 @@ extern "system" fn copy_texture_region_x(
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
+fn category(op: u64) -> usize {
+    if (Plain::DRAW as u64..=Plain::DISPATCH_MESH_X as u64).contains(&op) || op == Plain::EXECUTE_INDIRECT as u64 {
+        0
+    } else if op == Plain::SET_PIPELINE as u64 { 1 }
+    else if matches!(op, BARRIER | BARRIER_GROUPS) { 2 }
+    else if matches!(op, UPLOAD | COPY_TEXTURE) || (Plain::COPY_BUFFER as u64..=Plain::RESOLVE as u64).contains(&op) { 3 }
+    else if matches!(op, RESET | CLOSE) { 4 }
+    else { 5 }
+}
+
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    let _detail = meter::wave6::sample();
+    let deep = meter::wave5::sample();
+    let sample = w4::sample_chunk();
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        let _deep = deep.then(|| meter::wave5::Command::new(category(op)));
+        let _sample = sample.then(|| w4::Sample::new(category(op)));
         let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
         i += 1 + len;
         calls += 1;
@@ -1971,6 +2420,7 @@ mod upload_tests {
             .unwrap()
             .chunks
             .drain(..)
+            .map(|(words, _)| words)
             .collect();
         let mut closed = false;
         let mut total_calls = 0u64;
