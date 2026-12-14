@@ -493,6 +493,43 @@ pub(crate) struct State {
     rect_indirect_cache: Option<RectIndirectCache>,
     /// Per-`State` cache for `memory::ready` keyed on `(list.id(), frame, memory_gen, addr_hash, const_hash)`.
     memory_ready_cache: Option<crate::memory::ReadyCache>,
+    /// Incremented whenever bound heaps, root tables, or root bindings change on this `State`.
+    tables_epoch: u64,
+    /// Per-`State` cache for [`State::table_lists`] across consecutive draws with unchanged
+    /// `(compute, plan_ptr, list_id, heap, tables_epoch, counts)`.
+    table_lists_cache: Vec<TableListsCache>,
+}
+
+/// Cached [`State::table_lists`] output for a `(compute, plan_ptr)` pair.
+struct TableListsCache {
+    compute: bool,
+    plan_ptr: usize,
+    list_id: u64,
+    heap: usize,
+    tables_epoch: u64,
+    counts: Counts,
+    handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    made: Vec<(u8, u32)>,
+}
+
+impl TableListsCache {
+    #[inline]
+    fn matches(
+        &self,
+        compute: bool,
+        plan_ptr: usize,
+        list_id: u64,
+        heap: usize,
+        tables_epoch: u64,
+        counts: Counts,
+    ) -> bool {
+        self.compute == compute
+            && self.plan_ptr == plan_ptr
+            && self.list_id == list_id
+            && self.heap == heap
+            && self.tables_epoch == tables_epoch
+            && self.counts == counts
+    }
 }
 
 /// Cached GPU-expanded indirect argument buffer for zero-GS `TOPO(19)` draws.
@@ -2488,6 +2525,8 @@ impl State {
             input_copies,
             rect_indirect_cache,
             memory_ready_cache,
+            tables_epoch,
+            table_lists_cache,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2561,6 +2600,8 @@ impl State {
         input_copies.reuse();
         *rect_indirect_cache = None;
         *memory_ready_cache = None;
+        *tables_epoch = tables_epoch.wrapping_add(1);
+        table_lists_cache.clear();
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -2818,6 +2859,7 @@ impl State {
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
         self.heap_tables = Default::default();
+        self.tables_epoch = self.tables_epoch.wrapping_add(1);
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -2866,10 +2908,12 @@ impl State {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
         set(self.roots(compute), slot, Root::Table(handle));
+        self.tables_epoch = self.tables_epoch.wrapping_add(1);
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
         set(self.roots(compute), slot, Root::View(address, size));
+        self.tables_epoch = self.tables_epoch.wrapping_add(1);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -2885,6 +2929,7 @@ impl State {
             }
             c[offset as usize..end].copy_from_slice(values);
         }
+        self.tables_epoch = self.tables_epoch.wrapping_add(1);
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -6225,6 +6270,32 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let plan_ptr = std::ptr::from_ref(plan) as usize;
+        let list_id = list.id();
+        let view_heap = self.heaps[0];
+        let now_counts = {
+            let moved = crate::descriptor::stage::moved();
+            self.seen.refreshes_now(list);
+            self.seen.textures_now(list);
+            self.seen.objects_now();
+            Counts {
+                moved,
+                buffers: self.seen.buffers_emptied,
+                textures: self.seen.textures_emptied,
+                objects: self.seen.objects_emptied,
+            }
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        if !self.tables_gone
+            && view_heap != 0
+            && let Some(cached) = self
+                .table_lists_cache
+                .iter()
+                .find(|c| c.matches(compute, plan_ptr, list_id, view_heap, self.tables_epoch, now_counts))
+        {
+            made.extend_from_slice(&cached.made);
+            return Some(cached.handle);
+        }
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
@@ -6234,6 +6305,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected, &mut twins, &mut viewed, &mut kinds);
+        let made_start = made.len();
         let handle = self.stage_lists(list, t, plan, compute, made, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
@@ -6241,11 +6313,70 @@ impl State {
         self.scratch.twins = twins;
         self.scratch.viewed = viewed;
         self.scratch.kinds = kinds;
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some(h) = handle
+            && !self.tables_gone
+            && view_heap != 0
+            && self.table_lists_cache_eligible(plan, compute, view_heap)
+        {
+            if let Some(slot) = self
+                .table_lists_cache
+                .iter_mut()
+                .find(|c| c.compute == compute && c.plan_ptr == plan_ptr)
+            {
+                slot.list_id = list_id;
+                slot.heap = view_heap;
+                slot.tables_epoch = self.tables_epoch;
+                slot.counts = now_counts;
+                slot.handle = h;
+                slot.made.clear();
+                slot.made.extend_from_slice(&made[made_start..]);
+            } else {
+                if self.table_lists_cache.len() >= 8 {
+                    self.table_lists_cache.remove(0);
+                }
+                self.table_lists_cache.push(TableListsCache {
+                    compute,
+                    plan_ptr,
+                    list_id,
+                    heap: view_heap,
+                    tables_epoch: self.tables_epoch,
+                    counts: now_counts,
+                    handle: h,
+                    made: made[made_start..].to_vec(),
+                });
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
         }
         handle
+    }
+
+    fn table_lists_cache_eligible(
+        &self,
+        plan: &crate::pipeline::host::Plan,
+        compute: bool,
+        view_heap: usize,
+    ) -> bool {
+        let heap = crate::descriptor::heap(view_heap as This);
+        for table_plan in &plan.tables {
+            let slot = table_plan.slot;
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            if heap.index(table).is_none() {
+                return false;
+            }
+            if let Some(s) = self.table_slots[usize::from(compute)].get(usize::from(slot))
+                && s.table == table
+                && matches!(s.described, Described::Persistent(_))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// [`State::table_lists`], with the bind's vectors: the words of the
@@ -8571,6 +8702,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// gets its refresh step, which stands until the list's refreshes are
 /// emptied. Shaders' writes through a copy whose writes do not stay are
 /// declared at every use.
+#[inline]
 fn readable(
     list: &HostList,
     kind: ResourceType,
@@ -9737,5 +9869,27 @@ mod view_cut_and_root_zero_tests {
         assert_eq!(minimal_constant_span(&[1, 2, 3, 4], &[1, 9, 8, 4]), Ok(Some((1, 2))));
         assert_eq!(minimal_constant_span(&[1, 2, 3, 4], &[7, 2, 3, 8]), Ok(Some((0, 3))));
         assert_eq!(minimal_constant_span(&[1, 2], &[1, 2, 3]), Err(()));
+    }
+
+    #[test]
+    fn table_lists_cache_invalidates_on_epoch_counts_and_heap() {
+        let base = Counts { moved: 1, buffers: 2, textures: 3, objects: 4 };
+        let entry = TableListsCache {
+            compute: false,
+            plan_ptr: 0x1000,
+            list_id: 7,
+            heap: 0x2000,
+            tables_epoch: 10,
+            counts: base,
+            handle: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0xABCD },
+            made: vec![(0, 64)],
+        };
+        assert!(entry.matches(false, 0x1000, 7, 0x2000, 10, base));
+        assert!(!entry.matches(true, 0x1000, 7, 0x2000, 10, base));
+        assert!(!entry.matches(false, 0x1008, 7, 0x2000, 10, base));
+        assert!(!entry.matches(false, 0x1000, 8, 0x2000, 10, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0x2008, 10, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0x2000, 11, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0x2000, 10, Counts { moved: 2, ..base }));
     }
 }
