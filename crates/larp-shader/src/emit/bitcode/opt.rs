@@ -2149,6 +2149,8 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
+    // Float comparisons kept as guards rather than float literal patterns.
+    #[allow(clippy::redundant_guards)]
     fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
@@ -5846,11 +5848,7 @@ impl Module {
                         } else if let Some((x, y)) = single_mul(b_op) {
                             if let Some(kx) = self.f32_value(x).filter(|v| v.is_finite()) {
                                 Some((self.f32((-kx).to_bits()), y, a))
-                            } else if let Some(ky) = self.f32_value(y).filter(|v| v.is_finite()) {
-                                Some((x, self.f32((-ky).to_bits()), a))
-                            } else {
-                                None
-                            }
+                            } else { self.f32_value(y).filter(|v| v.is_finite()).map(|ky| (x, self.f32((-ky).to_bits()), a)) }
                         } else {
                             None
                         }
@@ -9915,7 +9913,7 @@ mod tests {
             count += 1;
         }
         assert!(count > 0, "no .cdxil files found in {dir}");
-        println!("Validated {count} real GTA 6 shaders with dxil.dll!");
+        println!("Validated {count} real title shaders with dxil.dll!");
     }
 }
 

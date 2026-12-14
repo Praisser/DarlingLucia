@@ -8,7 +8,7 @@
 //! reads nor consume writes produced by an earlier group's flight. Duplicate
 //! title lists use the original batch so they share their detached recording.
 //!
-//! `LARP_SEND_AS_PREPARED` defaults to live. Set it to `0` or `off` to disable
+//! `LARP_SEND_AS_PREPARED` defaults to off in RC1. Set it to `0` or `off` to disable
 //! splitting, or `report` to time proposed cuts in a single submission.
 //! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
 //! target a quarter, a quarter and a half of the batch's preparation weight.
@@ -56,7 +56,7 @@ fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "0" | "off" => OFF,
+            "" | "0" | "off" => OFF,
             "report" => REPORT,
             _ => LIVE,
         };
@@ -340,6 +340,17 @@ fn plan(lists: &[This]) -> Plan {
     plan_with(lists, min_weight())
 }
 
+fn gather_parts<T>(parts: impl ExactSizeIterator<Item = impl IntoIterator<Item = T>>) -> (Vec<T>, Vec<usize>) {
+    let mut flat = Vec::with_capacity(parts.len());
+    let mut counts = Vec::with_capacity(parts.len());
+    for group in parts {
+        let start = flat.len();
+        flat.extend(group);
+        counts.push(flat.len() - start);
+    }
+    (flat, counts)
+}
+
 fn plan_with(lists: &[This], threshold: u64) -> Plan {
     let n = lists.len();
     let mut seen = super::FastSet::<This>::default();
@@ -347,14 +358,17 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
+    // One flat scratch buffer per batch. Gather parts before taking the line lock.
+    let (hosts, counts) = gather_parts(lists.iter().copied().map(crate::list::host_lists_of));
     let sums: Vec<Summary> = {
+        let mut remaining = hosts.as_slice();
         let line = super::line();
         lists
             .iter()
-            .zip(&hosts)
-            .map(|(&list, hosts)| {
+            .zip(&counts)
+            .map(|(&list, &count)| {
+                let (hosts, rest) = remaining.split_at(count);
+                remaining = rest;
                 let mut summary = summary(hosts, Some((&line.written, &line.by_copy)));
                 // Keep setup syncs in the first group because they order the whole
                 // submission behind earlier work on the other queue.
@@ -500,7 +514,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let threshold = min_weight();
-    if quick_weight(lists, threshold) < threshold {
+    if crate::prep_meter::measure(crate::prep_meter::WEIGHT, || quick_weight(lists, threshold)) < threshold {
         add(SMALL, 1);
         return false;
     }
@@ -509,7 +523,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let planning = Instant::now();
-    let plan = plan_with(lists, threshold);
+    let plan = crate::prep_meter::measure(crate::prep_meter::PLAN, || plan_with(lists, threshold));
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let groups = plan.bounds.len() - 1;
     if groups == 1 {
@@ -762,6 +776,15 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_parts_preserve_empty_and_split_lists() {
+        let groups: [&[u32]; 5] = [&[], &[1, 2, 3], &[], &[4], &[]];
+        let (flat, counts) = gather_parts(groups.into_iter().map(|g| g.iter().copied()));
+        assert_eq!(flat, [1, 2, 3, 4]);
+        assert_eq!(counts, [0, 3, 0, 1, 0]);
+        assert_eq!(crate::list::host_lists_of(std::ptr::null()).count(), 0);
+    }
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {

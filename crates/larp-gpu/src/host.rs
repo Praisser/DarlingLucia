@@ -11170,7 +11170,7 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown);
+        let card = crate::prep_meter::measure(crate::prep_meter::CARD, || self.card_before(runs, flown));
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -11189,7 +11189,9 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        let touch = late.then(|| crate::prep_meter::measure(crate::prep_meter::TOUCH, || {
+            Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue]))
+        }));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);
@@ -14558,8 +14560,7 @@ impl Plots {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
-    #[cfg(feature = "diagnostics")]
-    copy_stats_frames: u64,
+    report_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
@@ -14578,8 +14579,7 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
-            #[cfg(feature = "diagnostics")]
-            copy_stats_frames: 0,
+            report_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
             presented: None,
@@ -14587,39 +14587,6 @@ impl Meter {
             caption: None,
             plots: Plots::new(),
         }
-    }
-
-    /// The line of the times between the title's presents since the last
-    /// such line, each taken where the present call returned: how even
-    /// the frames reach the screen, which the frame line's average does
-    /// not say. The title moves its world by the time its frame before took,
-    /// so what shows as uneven motion is the change from
-    /// one time to the next.
-    fn intervals_line(&mut self) {
-        let mut times = std::mem::take(&mut self.intervals);
-        if times.len() >= 2 {
-            let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
-            times.sort_unstable();
-            steps.sort_unstable();
-            let at = |sorted: &[u32], share: f64| {
-                f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
-            };
-            tracing::info!(
-                "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
-                times.len(),
-                at(&times, 0.0),
-                at(&times, 0.5),
-                at(&times, 0.95),
-                at(&times, 0.99),
-                at(&times, 1.0),
-                at(&steps, 0.5),
-                at(&steps, 0.95),
-                at(&steps, 1.0),
-            );
-        }
-        times.clear();
-        self.intervals = times;
     }
 
     /// Counts a presented frame.
@@ -14635,10 +14602,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.copy_stats_frames += 1;
-        }
+        self.report_frames += 1;
         self.plots.frame();
         crate::list::thin_frame(now);
         crate::overlay::perf::frame();
@@ -14814,9 +14778,11 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            let report_frames = std::mem::take(&mut self.report_frames);
             self.intervals_line();
-            crate::submitahead::line(frames);
-            sendprep::line(frames);
+            crate::prep_meter::report(report_frames);
+            crate::submitahead::line(report_frames as f64);
+            sendprep::line(report_frames as f64);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -14829,9 +14795,9 @@ impl Meter {
             );
             {
                 use crate::shadow::SMALL;
-                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / report_frames as f64);
                 let merge: [f64; 4] =
-                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / report_frames as f64);
                 tracing::debug!(
                     "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
                      PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
@@ -14865,11 +14831,11 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
-            crate::made::log(frames);
-            crate::allocators::log(frames);
+            crate::made::log(report_frames as f64);
+            crate::allocators::log(report_frames as f64);
             {
-                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / report_frames as f64);
+                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / report_frames as f64);
                 // The sweep is a diagnostics build's (`crate::draw`'s pass).
                 #[cfg(feature = "diagnostics")]
                 let sweep = {
@@ -14935,7 +14901,7 @@ impl Meter {
             }
             #[cfg(feature = "diagnostics")]
             {
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                crate::copystat::log(report_frames as f64);
                 let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for report in reports {
                     report();
@@ -15076,6 +15042,7 @@ impl Drop for SweepGuard<'_> {
 #[cfg(test)]
 mod sweep_guard_tests;
 
+mod intervals;
 pub(crate) mod sendprep;
 
 #[cfg(test)]

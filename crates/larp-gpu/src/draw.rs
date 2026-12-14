@@ -614,6 +614,9 @@ impl Asker {
 }
 
 /// Slots of a [`Memo`].
+use crate::prep_meter::wave5 as w5;
+use crate::prep_meter::wave6 as w6;
+use crate::prep_meter::{wave7 as w7, wave9 as w9};
 const MEMO_SLOTS: usize = 64;
 
 /// The host copies `crate::shadow::find` gave a list's draws, by (address,
@@ -649,10 +652,20 @@ impl Memo {
     /// found and kept.
     #[track_caller]
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        self.resolve(address, len, asker, std::sync::Arc::clone, std::convert::identity)
+    }
+
+    #[track_caller]
+    fn resolve<T>(
+        &mut self, address: u64, len: u64, asker: Asker,
+        hit: impl FnOnce(&std::sync::Arc<crate::shadow::Shadow>) -> T,
+        miss: impl FnOnce(std::sync::Arc<crate::shadow::Shadow>) -> T,
+    ) -> Option<T> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
         let _ = asker;
+        let _address = w5::span(w5::ADDRESS);
         // Bytes of the fed heap: its one copy, which every title buffer in
         // the heap answers with and no change replaces
         // (`crate::descriptor::host::fed_bytes`): no lookup, nothing kept.
@@ -673,21 +686,24 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            w5::hit(0);
+            return Some(hit(fed));
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
+            w6::event(12);
             self.clear();
             self.seq = seq;
             self.frame = frame;
         }
         if self.slots.is_empty() {
-            self.slots.resize_with(MEMO_SLOTS, || None);
+            self.slots.resize_with(if w5::options().lookup { 2 * MEMO_SLOTS } else { MEMO_SLOTS }, || None);
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
+        let i = (h >> (64 - self.slots.len().ilog2())) as usize;
+        let i = w6::probe(&self.slots, i, address, len, w6::options().memo);
         if let Some((a, l, shadow)) = &self.slots[i]
             && *a == address
             && *l == len
@@ -707,8 +723,9 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
+            w5::hit(1);
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(hit(shadow));
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -718,6 +735,7 @@ impl Memo {
             },
             1,
         );
+        w5::hit(2);
         let found = crate::shadow::find(address, len);
         if let Some(shadow) = &found {
             if self.slots[i].is_none() {
@@ -725,7 +743,7 @@ impl Memo {
             }
             self.slots[i] = Some((address, len, shadow.clone()));
         }
-        found
+        found.map(miss)
     }
 }
 
@@ -2398,6 +2416,11 @@ impl Sent {
         use crate::tablefill::{N, add};
         let had = self.at(compute, param);
         if had.kind == Arg::Constants as u8 {
+            if w6::options().roots && had.words.as_slice() == values {
+                w6::event(5);
+                add(N::RootConstantsSame, 1);
+                return;
+            }
             match minimal_constant_span(&had.words, values) {
                 Ok(None) => {
                     add(N::RootConstantsSame, 1);
@@ -2719,6 +2742,7 @@ impl State {
 
     /// Resolves the bound title pipeline once per draw so `make::ready()` runs at most once.
     fn resolve_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        let _pipe = w5::span(w5::PIPE);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return None;
         }
@@ -3415,13 +3439,16 @@ impl State {
             // Its geometry stage or zero-GS expansion would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
-        let p = self.quad_pipeline(p);
+        let p = { let _pipe = w5::span(w5::PIPE); self.quad_pipeline(p) };
         if !self.bind(list, p, false) {
             return false;
         }
+        let input_time = w5::span(w5::INPUT);
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
         }
+        drop(input_time);
+        let _target_time = w5::span(w5::TARGET);
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
         {
@@ -3467,7 +3494,9 @@ impl State {
             let mut whole = true;
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
             let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+            let limit = w5::vertex_limit(slots, w5::options().vertex);
+            if limit < 32 { w5::hit(3); }
+            for (slot, (view, &v)) in views[..limit].iter_mut().zip(&self.vertex).enumerate() {
                 if slots & 1 << slot == 0 {
                     continue;
                 }
@@ -3605,12 +3634,16 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let state_time = w5::span(w5::STATE);
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        let timing = crate::prep_meter::wave10::options();
+        if timing.active() && (!timing.passes || !crate::prep_meter::wave10::sample(crate::frame::current())) {
+            crate::cardzones::own(list, if compute { "w10 dispatch" } else { "w10 draws" });
+        } else if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
@@ -3646,7 +3679,9 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        drop(state_time);
         for stage in &p.stages {
+            let table_time = w5::span(w5::TABLE);
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -3707,6 +3742,8 @@ impl State {
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = t.stores;
+            drop(table_time);
+            let memory_time = w5::span(w5::MEMORY);
             // Title memory by address: what the shader finds it by.
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
@@ -3721,11 +3758,33 @@ impl State {
             } else {
                 None
             };
+            drop(memory_time);
+            let _root_time = w5::span(w5::ROOT);
             if let Some((param, dwords)) = stage.user_data {
+                let _user = w6::span(5);
+                let root_fast = w6::options().roots;
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
+                let reuse = w5::options().binding;
+                let mut last_table = None;
+                let mut constants9: Option<(u8, &[u32])> = None;
+                let words9 = w9::options().words;
                 for u in &t.host.user_data {
+                    if words9 && u.root == RootType::Constants {
+                        if let Some((slot, c)) = constants9 && slot == u.slot {
+                            values[u.index as usize] = c.get(u.dword as usize).copied().unwrap_or(0);
+                            w9::note(12);
+                            continue;
+                        }
+                        let roots = if compute { &self.compute } else { &self.graphics };
+                        if let Some(Root::Constants(c)) = roots.get(usize::from(u.slot)) {
+                            constants9 = Some((u.slot, c));
+                            values[u.index as usize] = c.get(u.dword as usize).copied().unwrap_or(0);
+                            w9::note(11);
+                            continue;
+                        }
+                    }
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
@@ -3738,11 +3797,19 @@ impl State {
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    // Only reuse offsets in this stage's immutable, freshly resolved list.
+                    let listed = if root_fast && u.root != RootType::Table {
+                        w6::event(6);
+                        None
+                    } else if root_fast && made.len() == 1 {
+                        (made[0].0 == u.slot).then_some(made[0].1)
+                    } else if reuse {
+                        (u.root == RootType::Table).then(|| w5::table_offset(&made, &mut last_table, u.slot)).flatten()
+                    } else {
+                        made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table).map(|m| m.1)
+                    };
                     values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
+                        Some(offset) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
@@ -3754,6 +3821,7 @@ impl State {
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+                let _views = w6::span(if srv { 7 } else { 6 });
                 for &(slot, param) in views {
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
@@ -4016,6 +4084,9 @@ impl State {
     /// first megabyte was never brought up to date - meshes without bodies,
     /// exploded triangles.)
     fn root_srv(&mut self, list: &HostList, address: u64, size: u64, biased: bool) -> Option<u64> {
+        let optimize = w7::options().srv;
+        let sampled = optimize && w7::sample(0);
+        let _total = w7::span(0, sampled);
         #[cfg(feature = "diagnostics")]
         let null = |why: u8| {
             crate::nullviews::path(crate::nullviews::PATH_ROOT);
@@ -4034,15 +4105,34 @@ impl State {
             };
             (gpu, offset)
         } else {
-            let Some(s) = self.memo.find(address, 1, Asker::RootSrv) else {
+            let mut lookup = w7::span(1, sampled);
+            let mut finish = |s: &std::sync::Arc<crate::shadow::Shadow>| {
+                drop(lookup.take());
+                {
+                    let _refresh = w7::span(2, sampled);
+                    refresh_root_srv(list, s, address, size, s.left(address));
+                }
+                let gpu = s.gpu(address);
+                let offset = if optimize {
+                    s.offset(address)
+                } else {
+                    // SAFETY: a live buffer.
+                    gpu - unsafe { s.buffer.GetGPUVirtualAddress() }
+                };
+                (gpu, offset)
+            };
+            let resolved = if w9::options().srv {
+                self.memo.resolve(address, 1, Asker::RootSrv, |s| { w9::note(9); Ok(finish(s)) }, Err)
+                    .map(|r| r.unwrap_or_else(|s| { w9::note(10); finish(&s) }))
+            } else {
+                self.memo.find(address, 1, Asker::RootSrv).as_ref().map(finish)
+            };
+            let Some(pair) = resolved else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            pair
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -4583,6 +4673,7 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        let dispatch_pipe = w5::span(w5::PIPE);
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4615,6 +4706,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        drop(dispatch_pipe);
         if self.sky_miss_left_out(p) {
             return;
         }
@@ -4636,6 +4728,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let record_time = w5::span(w5::RECORD);
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4653,8 +4746,10 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
+
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        drop(record_time);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -6431,6 +6526,7 @@ impl State {
         // The counts the lists stand under, before any record's slot is
         // loaded: a count that moves after this is found moved at the next
         // bind.
+        let epochs = w6::span(0);
         let now = {
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
@@ -6443,6 +6539,7 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        drop(epochs);
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -6454,6 +6551,7 @@ impl State {
         let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
+            let lookup = w6::span(1);
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
@@ -6519,9 +6617,16 @@ impl State {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
             };
+            drop(lookup);
+            let validation = w6::span(2);
             let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
-            let takes_slots = table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0);
+            // Plan::of grows slot_bits only to set a bit, and never clears one.
+            let takes_slots = table_plan.every_slot || if w6::options().tables {
+                !table_plan.slot_bits.is_empty()
+            } else {
+                table_plan.slot_bits.iter().any(|&w| w != 0)
+            };
             let standing_info = self.built_ref_opt(compute, at).and_then(|built| {
                 let stands = built.made
                     && built.part == part
@@ -6538,6 +6643,14 @@ impl State {
                                 .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
                             && picks.iter().all(|&k| !built.owes(k))));
                 if !stands {
+                    if w9::options().profile {
+                        w9::note(if !built.made { 2 }
+                            else if built.part != part || built.list != list_id || built.live != live_serial || built.heap != heap_key { 3 }
+                            else if built.writes != writes { 4 }
+                            else if built.lasts_mask & built.counts.dirty_mask(now) != 0 { 5 }
+                            else if !table_plan.half_dwords.is_empty() || reach as usize > built.words.len() { 6 }
+                            else { 7 });
+                    }
                     return None;
                 }
                 let needs_byte_views = takes_slots
@@ -6546,16 +6659,22 @@ impl State {
                         let slot_bit = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                         (table_plan.every_slot || slot_bit) && reads.has(u32::from(k))
                     });
-                Some((built.chunk, built.offset, built.words.len(), built.owed, needs_byte_views))
+                Some((built.chunk, built.offset, built.words.len(), built.owed, needs_byte_views, built.counts == now && built.found.is_empty()))
             });
-            let fast_hit = if let Some((b_chunk, b_offset, b_len, b_owed, needs_byte_views)) = standing_info {
+            let fast_hit = if let Some((b_chunk, b_offset, b_len, b_owed, needs_byte_views, clean)) = standing_info {
                 let cached_own = if needs_byte_views && single_table_stage {
                     let key = (b_chunk, b_offset, table_plan_ptr);
                     self.own_table_cache.get(&key).copied()
                 } else {
                     None
                 };
-                if !needs_byte_views {
+                if !needs_byte_views && clean && w9::options().reuse {
+                    w9::note(0);
+                    crate::tablefill::add(crate::tablefill::N::Found, 1);
+                    if b_owed == 0 { crate::tablefill::add(crate::tablefill::N::Skipped, 1); }
+                    starts.push(Placed { slot, source: Source::Table(at), len: b_len, chunk: b_chunk, offset: b_offset });
+                    true
+                } else if !needs_byte_views {
                     let built = self.built_mut(compute, at);
                     if built.counts != now {
                         if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
@@ -6597,6 +6716,11 @@ impl State {
             } else {
                 false
             };
+            drop(validation);
+            if fast_hit { w9::note(1); } else if standing_info.is_some() { w9::note(8); }
+            w6::event(if fast_hit { 0 } else { 1 });
+            if standing_info.is_none() { w6::event(2); }
+            let _build = (!fast_hit).then(|| w6::span(3));
             if !fast_hit {
             // Only lock the persistent table's rewrite guard when we actually
             // fall through to `stand()` / `view_entry()` and read table memory.
@@ -6729,6 +6853,16 @@ impl State {
                 self.own_table_cache.insert(key, (starts[0].chunk, starts[0].offset, starts[0].len));
             }
         }
+        // One already-validated list cannot need relocation. Preserve the
+        // diagnostics path and never retain a view across binds.
+        if !cfg!(feature = "diagnostics") && w6::options().tables && starts.len() == 1 {
+            let p = &starts[0];
+            if let Some(&view) = self.list_views.get(&(heap_key, p.chunk)) {
+                w6::event(3);
+                if !lone { made.push((p.slot, (p.offset * 8) as u32)); }
+                return Some(host.gpu_handle(view));
+            }
+        }
         // One chunk: that of the stage's own lists, written just now, else
         // that of the first table's list. Lists elsewhere are copied into
         // room taken for them together; if that room is in another chunk
@@ -6741,10 +6875,27 @@ impl State {
             if away == 0 {
                 break;
             }
+            let _copy = w6::span(4);
+            w6::event(4);
             let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
             let mut at = 0;
+            let batch = w9::options().copies && away <= 256
+                && w9::batch(away, starts.iter().filter(|p| p.chunk != target).count())
+                && starts.iter().all(|p| p.chunk == target || matches!(p.source, Source::Table(_)));
+            let base = words.len();
+            if batch {
+                for p in starts.iter().filter(|p| p.chunk != target) {
+                    if let Source::Table(table) = p.source {
+                        words.extend_from_slice(&self.built_ref(compute, table).words[..p.len]);
+                    }
+                }
+                // SAFETY: exactly away words in the newly allocated destination.
+                unsafe { std::ptr::copy_nonoverlapping(words[base..].as_ptr(), to, away) };
+                words.truncate(base);
+                w9::note(13);
+            } else { w9::note(14); }
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
-                {
+                if !batch {
                     let from: &[u32] = match p.source {
                         Source::Table(table) => &self.built_ref(compute, table).words,
                         Source::Own(start) => &words[start..start + p.len],
@@ -7246,6 +7397,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
+        let _copy = w6::span(4);
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
@@ -7781,6 +7933,7 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let _record = w5::span(w5::RECORD);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -8021,6 +8174,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            let _record = w5::span(w5::RECORD);
             // SAFETY: an open list with everything set.
             unsafe {
                 if expand_rects {

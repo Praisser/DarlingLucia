@@ -497,6 +497,20 @@ pub(crate) fn kept() -> bool {
     KEPT.load(Ordering::Acquire)
 }
 
+// Sorted input and left-first recursive splits emit nondecreasing starts.
+// Keep the union canonical without sorting the full prefix per singleton.
+fn cover(pages: &mut Vec<(usize, usize)>, first: usize, last: usize) {
+    if let Some(tail) = pages.last_mut() {
+        debug_assert!(first >= tail.0);
+        if first <= tail.1 {
+            tail.1 = tail.1.max(last);
+            return;
+        }
+    }
+    pages.push((first, last));
+}
+
+#[cfg(test)]
 fn merge_page_intervals(intervals: &mut Vec<(usize, usize)>) {
     if intervals.is_empty() {
         return;
@@ -612,12 +626,10 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
             && !ahead_contains(&covered, first, last)
             && ask_kernel(first, last, step_now)
         {
-            covered.push((first, last));
-            merge_page_intervals(&mut covered);
+            cover(&mut covered, first, last);
         }
         i = k;
     }
-    merge_page_intervals(&mut covered);
     covered
 }
 
@@ -670,7 +682,7 @@ pub(crate) fn ask_ahead_done() {
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
     ask_once_end();
-    let covered = ask_ahead_ranges(ranges, true);
+    let covered = crate::prep_meter::measure(crate::prep_meter::WATCH, || ask_ahead_ranges(ranges, true));
     let final_now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
     let mut ahead = AHEAD.write().unwrap_or_else(|e| e.into_inner());
     ahead.ranges = covered;
@@ -721,7 +733,7 @@ fn ask_run(pieces: &[(usize, usize)], step_now: u64, covered: &mut Vec<(usize, u
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if ask_kernel(first, last, step_now) {
-        covered.push((first, last));
+        cover(covered, first, last);
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
@@ -3308,6 +3320,22 @@ mod watch_tests {
             vec![(first, 12, 11, u16::MAX), (first + 1, 14, 13, u16::MAX)]
         );
         journal_clear_range(first, last);
+    }
+
+    #[test]
+    fn streaming_cover_matches_sorted_union_after_each_prefix() {
+        for seed in 1..=64usize {
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..256 {
+                let lo = (i / 2) * (seed % 13);
+                let hi = lo + 1 + (i * seed % 17);
+                cover(&mut actual, lo, hi);
+                expected.push((lo, hi));
+                merge_page_intervals(&mut expected);
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]

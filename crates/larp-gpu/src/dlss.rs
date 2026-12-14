@@ -1586,6 +1586,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let dispatch_id = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        if crate::prep_meter::wave10::options().dlss {
+            crate::cardzones::own(list, "w10 DLSS inputs");
+        }
         let color_res = input_resource(list, title_color).cloned();
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
@@ -1752,6 +1755,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.evaluated(dispatch_id, result);
             (result, sr_reset)
         };
+        if crate::prep_meter::wave10::options().dlss {
+            crate::cardzones::own(list, "w10 DLSS post");
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.

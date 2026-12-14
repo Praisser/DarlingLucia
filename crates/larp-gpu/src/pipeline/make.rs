@@ -174,6 +174,8 @@ impl Pending {
     }
 
     fn make_inner(&self) {
+        let _build8 = w8::span(0);
+        let _make = crate::prep_meter::wave6::pipeline(8);
         if self.made.get().is_some() {
             return;
         }
@@ -218,7 +220,7 @@ impl Pending {
             && unasked
             && !keep_quad
             && self.used.load(Ordering::Relaxed)
-            && can_keep_used_resident();
+            && can_keep_used_resident(&self.key);
         let warming = self.needs_blob_only(keep_quad || want_used_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -265,6 +267,7 @@ impl Pending {
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
         if passed_over {
             super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            w7::residency(4);
         }
         if skipped {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -284,6 +287,8 @@ impl Pending {
                 true
             } else if self.used.load(Ordering::Relaxed) && reserve_used_resident_slot() {
                 reserved_used = true;
+                w7::residency(5);
+                w8::mark(&self.key, "reserved");
                 true
             } else {
                 self.warmed.store(true, Ordering::Relaxed);
@@ -302,6 +307,8 @@ impl Pending {
             }
             let _ = self.made.set(made);
         } else {
+            w7::residency(6);
+            w8::mark(&self.key, "released");
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
@@ -533,6 +540,7 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 /// Graphics pipelines kept for the draws that asked for them, compute
 /// pipelines (all kept), and the graphics pipelines released as soon as
 /// made because nothing had asked ([`Pending::make`]).
+use crate::prep_meter::{wave7 as w7, wave8 as w8, wave11 as w11, wave12 as w12};
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static KEPT_USED_RESIDENT: AtomicU64 = AtomicU64::new(0);
@@ -732,14 +740,16 @@ fn can_keep_used_resident_with(
     !vram_low && kept < cap && available_ram.is_none_or(|avail| avail >= USED_MIN_AVAILABLE_RAM)
 }
 
-fn can_keep_used_resident() -> bool {
+fn can_keep_used_resident(key: &str) -> bool {
     ensure_drawn_guards_sampled();
-    can_keep_used_resident_with(
-        KEPT_USED_RESIDENT.load(Ordering::Relaxed),
-        used_resident_cap(),
-        crate::host::available_physical_ram(),
-        DRAWN_VRAM_LOW.load(Ordering::Relaxed),
-    )
+    let held = KEPT_USED_RESIDENT.load(Ordering::Relaxed);
+    let cap = used_resident_cap();
+    let ram = crate::host::available_physical_ram();
+    let vram = DRAWN_VRAM_LOW.load(Ordering::Relaxed);
+    let ok = can_keep_used_resident_with(held, cap, ram, vram);
+    w8::mark(key, if ok { "eligible" } else if vram { "vram" } else if held >= cap { "cap" } else { "ram" });
+    w7::residency(if ok { 0 } else if vram { 1 } else if held >= cap { 2 } else { 3 });
+    ok
 }
 
 fn reserve_used_resident_with(
@@ -1021,6 +1031,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     record_ask(p, frame);
     if p.made.get().is_none() {
+        let _pending = crate::prep_meter::wave6::pipeline(9);
+        let demand = w7::options().demand;
+        w8::mark(&p.key, "pending");
+        let _pending7 = w7::span(5, demand);
+        if demand {
+            w7::event(if p.warmed.load(Ordering::Relaxed) { 7 } else { 8 });
+        }
         let in_world_now = in_world();
         if quad_wait_skips(p.lasting(), p.base.is_some(), quad_variant_waits()) {
             // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
@@ -1044,7 +1061,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 wait_budgeted(p, frame, budget);
             }
             ReadyWait::SyncWaitFor => {
-                start(p, REQUESTED);
+                // Preserve queue fairness. A concurrent worker may have
+                // published the immutable result since the initial check.
+                if demand && let Some(done) = p.made.get() {
+                    w7::event(9);
+                    return done.as_ref();
+                }
+                let urgent = w12::options().urgent && in_world_now && p.asked.load(Ordering::Relaxed) == frame;
+                if urgent { w12::add(0, 1); }
+                start_at(p, REQUESTED, urgent);
                 if waits_for_all() || cull || screen_pass || (in_world_now && p.lasting()) {
                     wait_for(p, frame);
                 } else {
@@ -1188,6 +1213,11 @@ fn blocked_ms() -> f64 {
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
+    if w7::options().demand && p.made.get().is_some() {
+        w7::event(9);
+        return;
+    }
+    let _wait = crate::prep_meter::wave6::pipeline(10);
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -1209,11 +1239,16 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    let _blocking = w12::blocking();
     if claim(p) {
+        w12::add(10, 1);
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+        let _local = w7::span(6, w7::options().demand);
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let _wait8 = w8::span(2);
+        let _remote = w7::span(7, w7::options().demand);
         // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
         // its maker under the same lock): it runs below normal, this thread
         // does not, so it is raised for as long as it makes it.
@@ -1420,6 +1455,7 @@ fn bump(p: &Arc<Pending>) {
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
+    let _claim = w7::span(8, w7::options().locks);
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
@@ -1468,6 +1504,7 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// pipeline is waited for, not made here: one can take a driver many
 /// seconds, and a wait can end.
 fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+    let _wait = crate::prep_meter::wave6::pipeline(10);
     let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
@@ -1730,7 +1767,10 @@ fn listed() {
         AVAILABLE.notify_all();
     }
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
-        const LISTED_BATCH: usize = 1024;
+        let listed_batch = if w12::options().adaptive {
+            w12::batch_size(crate::host::available_physical_ram(), crate::host::commit_headroom())
+        } else { 1024 };
+        if w12::options().profile { tracing::info!(listed_batch, "wave12 warmup"); }
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
@@ -1746,8 +1786,10 @@ fn listed() {
         // compiling immediately), then previously-used graphics PSOs (in
         // `used-pipelines.txt`), then remaining warmup graphics PSOs.
         let mut used_graphics = Vec::new();
+        let opts = w8::options();
+        let mut segments = Vec::new();
         let mut other_graphics = Vec::new();
-        let mut batch = Vec::with_capacity(LISTED_BATCH);
+        let mut batch = Vec::with_capacity(listed_batch);
 
         let whole = super::created::visit_listed(&catalog.list_bytes, |listed| {
             if SHUTDOWN.load(Ordering::Acquire) {
@@ -1769,37 +1811,98 @@ fn listed() {
             let is_used = catalog.used.contains(&p_new.key) || super::created::is_seeded_used(&p_new.key);
             if is_compute {
                 batch.push((p_new, is_used, want_quad));
-                if batch.len() >= LISTED_BATCH {
+                if batch.len() >= listed_batch {
                     flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
                 }
             } else if is_used {
                 used_graphics.push((p_new, true, want_quad));
             } else {
                 other_graphics.push((p_new, false, want_quad));
+                if opts.batches && other_graphics.len() == listed_batch {
+                    segments.push(std::mem::replace(&mut other_graphics, Vec::with_capacity(listed_batch)));
+                }
             }
         });
         drop(states);
         drop(catalog.list_bytes);
+        let cfg11 = w11::options();
+        let bytes = catalog.shader_bytes.len();
         flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
 
-        for list in [&mut used_graphics, &mut other_graphics] {
-            for item in list.drain(..) {
-                if SHUTDOWN.load(Ordering::Acquire) {
-                    break;
-                }
-                batch.push(item);
-                if batch.len() >= LISTED_BATCH {
-                    flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
+        let cfg = w7::options();
+        let ram = crate::host::available_physical_ram();
+        let commit = crate::host::commit_headroom();
+        let release = cfg11.memory || opts.catalog || (cfg.release && w7::release_early(ram, commit));
+        let segment_count = segments.len();
+        let other = segment_count * listed_batch + other_graphics.len();
+        let prioritize = |used_graphics: &mut [(Pending, bool, bool)]| {
+            let mut repeated = 0usize;
+            let mut seeded = 0usize;
+            let demand = w11::history();
+            let mut matched = 0usize;
+            if cfg.early || opts.priority || cfg11.demand {
+                // Stable within each priority. Compute and demand queues are unchanged.
+                used_graphics.sort_by_cached_key(|(p, _, quad)| {
+                    let seed = super::created::is_seeded_used(&p.key);
+                    seeded += usize::from(seed);
+                    let local = catalog.used.contains(&p.key);
+                    repeated += usize::from(local && seed);
+                    let weight = w11::weight(&demand, &p.key);
+                    matched += usize::from(weight > 0);
+                    (std::cmp::Reverse(weight), w8::rank(seed, local, *quad, cfg.early, opts.priority))
+                });
+            }
+            if cfg11.profile {
+                tracing::info!(history = demand.len(), matched, early_free = cfg11.memory, bytes, "wave11 warmup");
+            }
+            drop(demand);
+            if cfg.residency {
+                tracing::info!(?ram, ?commit, seeded, used = used_graphics.len(), other,
+                    release, shader_bytes = bytes, "wave7 warmup");
+            }
+            if opts.catalog || opts.priority || opts.batches {
+                tracing::info!(repeated, release, segments = segment_count, "wave8 warmup");
+            }
+            if opts.keys {
+                for (p, _, _) in used_graphics.iter() {
+                    w8::mark(&p.key, if catalog.used.contains(&p.key) && super::created::is_seeded_used(&p.key) { "both" } else { "listed" });
                 }
             }
-            flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
+        };
+        if !cfg11.memory { prioritize(&mut used_graphics); }
+        let prepare_graphics = || {
+            if cfg11.memory { prioritize(&mut used_graphics); }
+            for mut list in std::iter::once(used_graphics).chain(segments).chain(std::iter::once(other_graphics)) {
+                if cfg11.memory && !list.is_empty() && list.len() <= listed_batch {
+                    flush_listed_batch(&mut list, &catalog.used, has_workers, &mut queued, &mut variants);
+                    continue;
+                }
+                for item in list.drain(..) {
+                    if SHUTDOWN.load(Ordering::Acquire) {
+                        break;
+                    }
+                    batch.push(item);
+                    if batch.len() >= listed_batch {
+                        flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
+                    }
+                }
+                flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants);
+            }
+        };
+        let mut enqueue = Some(prepare_graphics);
+        if !release && let Some(run) = enqueue.take() {
+            run();
         }
-
-        if super::blobs::dir().is_some() && !SHUTDOWN.load(Ordering::Acquire) {
-            let shader_hashes = stored.shader_hashes();
-            let shaders_whole = stored.whole();
-            drop(stored);
-            drop(catalog.shader_bytes);
+        // The pending jobs own their shader references. Free temporary
+        // catalog storage before queuing graphics under memory pressure.
+        let disk = (super::blobs::dir().is_some() && !SHUTDOWN.load(Ordering::Acquire))
+            .then(|| (stored.shader_hashes(), stored.whole()));
+        drop(stored);
+        drop(catalog.shader_bytes);
+        if let Some(run) = enqueue {
+            run();
+        }
+        if let Some((shader_hashes, shaders_whole)) = disk && !SHUTDOWN.load(Ordering::Acquire) {
             super::created::seed_disk(
                 disk_keys,
                 whole,
@@ -2332,6 +2435,7 @@ fn run_with_frame_budget(
 }
 
 fn wait(p: &Pending, frame: u64) {
+    let _wait = crate::prep_meter::wave6::pipeline(10);
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -2350,6 +2454,7 @@ fn wait(p: &Pending, frame: u64) {
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+    let _wait = crate::prep_meter::wave6::pipeline(11);
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {

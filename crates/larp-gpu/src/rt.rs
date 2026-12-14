@@ -2062,7 +2062,7 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// acceleration structure invalidates its contents). Else refused, counted, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
 /// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>, u64)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -2086,9 +2086,9 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some((block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)))),
+        Some((block, range, None)) => Some((block, None, range)),
+        Some((block, range, Some((sparse, at)))) => match sparse.span(at, need) {
+            Some(span) => Some((block, Some(Arc::new(span)), range)),
             None => refuse(None),
         },
     }
@@ -2536,6 +2536,8 @@ struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
+    // Exact destination extent at recording time, before deferred replay.
+    dest_bytes: u64,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2619,9 +2621,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
             None => (job.info.ResultDataMaxSizeInBytes, "a build"),
         };
-        let Some((block, span)) = placed(dest, need, what) else { continue };
+        let Some((block, span, range)) = placed(dest, need, what) else { continue };
         let Some(scratch) = title_scratch(dest, scratches[i], &scratches) else { continue };
         job.block = Some(block);
+        job.dest_bytes = range;
         job.span = span.map(|s| (s, need));
         job.scratch = Some(scratch);
         jobs.push(job);
@@ -2783,7 +2786,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((block, span, _)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
@@ -2967,6 +2970,7 @@ fn job_isolated(dest: u64, inputs: u64) -> Option<(Job, Vec<(Arc<crate::shadow::
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
         span: None,
+        dest_bytes: 0,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -3920,15 +3924,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 drop(old);
                 continue;
             };
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
+            // An update may have become a larger full build since recording.
+            // A sparse tile can still contain a smaller neighbouring allocation.
+            if job.block.is_some() {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
-                    C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                let span = job.span.as_ref().map(|s| s.1);
+                if !build_fits(writes, job.dest_bytes, span) {
+                    if C[C_LARGER].fetch_add(1, Ordering::Relaxed) < 8 {
+                        tracing::warn!(writes, range = job.dest_bytes, ?span, "RT build exceeds recorded destination");
+                    }
                     let old = gone(m, job.dest);
                     drop(m_guard);
                     drop(old);
@@ -4160,7 +4165,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
+            if crate::prep_meter::wave10::options().rt {
+                let top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                let update = desc.Inputs.Flags.0 as u32 & PERFORM_UPDATE != 0;
+                crate::cardzones::own(l, crate::prep_meter::wave10::structure(top, update));
+            }
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+        }
+        if crate::prep_meter::wave10::options().rt {
+            crate::cardzones::own(l, "layer: ray-tracing structure builds");
         }
         let mut post_uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(9);
         let mut seen_uav: Vec<*mut std::ffi::c_void> = Vec::with_capacity(9);
@@ -6235,5 +6248,24 @@ mod triangles_tests {
             effective_build_flags(true, 0xFF00 | PREFER_FAST_BUILD),
             PREFER_FAST_BUILD
         );
+    }
+}
+
+fn build_fits(bytes: u64, allocation: u64, span: Option<u64>) -> bool {
+    allocation != 0 && bytes <= allocation && span.is_none_or(|limit| bytes <= limit)
+}
+
+#[cfg(test)]
+mod recorded_destination_tests {
+    use super::build_fits;
+    #[test]
+    fn exact_ranges_and_sparse_limits() {
+        assert!(build_fits(4096, 4096, None));
+        assert!(!build_fits(4097, 4096, None));
+        assert!(!build_fits(1, 0, None));
+        assert!(build_fits(2048, 4096, Some(2048)));
+        assert!(!build_fits(2049, 4096, Some(2048)));
+        assert!(build_fits(4096, 4096, Some(65536)));
+        assert!(!build_fits(8192, 4096, Some(65536)));
     }
 }
