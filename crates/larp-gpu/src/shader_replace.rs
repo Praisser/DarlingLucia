@@ -852,12 +852,12 @@ fn skip_nvidia_shadow_oom_for_version(version: u32, env_override: Option<&str>, 
     if structured {
         return false;
     }
-    if (61600..62100).contains(&version) {
+    if version >= 61600 {
         if warn {
             tracing::warn!(
                 hash = "191ecaed66eea3b1",
                 driver = format_args!("{}.{:02}", version / 100, version % 100),
-                "shader replacement skipped on NVIDIA 616.x driver to avoid compiler OOM (#249); falling back to translated shader (set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+                "shader replacement skipped on NVIDIA 616+ driver to avoid compiler OOM (#249); falling back to translated shader (set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
             );
         }
         return true;
@@ -1244,9 +1244,11 @@ mod tests {
         legacy[4] = 0xAA;
         assert!(!super::structured_shadow(&legacy));
 
-        // On 617.42 without env var: structured builds are NOT skipped; legacy builds ARE skipped.
+        // On 617.42 and 621.47 without env var: structured builds are NOT skipped; legacy builds ARE skipped.
         assert!(!super::skip_nvidia_shadow_oom_for_version(61742, None, true, false));
         assert!(super::skip_nvidia_shadow_oom_for_version(61742, None, false, false));
+        assert!(!super::skip_nvidia_shadow_oom_for_version(62147, None, true, false));
+        assert!(super::skip_nvidia_shadow_oom_for_version(62147, None, false, false));
         // Explicit env overrides still win.
         assert!(super::skip_nvidia_shadow_oom_for_version(61742, Some("0"), true, false));
         assert!(!super::skip_nvidia_shadow_oom_for_version(61742, Some("1"), false, false));

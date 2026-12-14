@@ -491,6 +491,8 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// Per-`State` cache for `memory::ready` keyed on `(list.id(), frame, memory_gen, addr_hash, const_hash)`.
+    memory_ready_cache: Option<crate::memory::ReadyCache>,
 }
 
 /// Cached GPU-expanded indirect argument buffer for zero-GS `TOPO(19)` draws.
@@ -1862,10 +1864,18 @@ struct HeapPass<'a> {
 impl<'a> HeapPass<'a> {
     fn begin(claimed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
         let stamp = frame.saturating_add(1);
-        if claimed.load(Ordering::Acquire) >= stamp {
+        let prev = claimed.load(Ordering::Acquire);
+        if prev >= stamp {
             return None;
         }
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // First pass (`prev == 0`): block so no worker ever binds an uninitialized `strides_gpu()`.
+        // Steady state (`prev > 0`): non-blocking `try_lock` so other workers skip `WaitOnAddress`
+        // and use the previous frame's valid `strides_gpu()` snapshot.
+        let guard = if prev == 0 {
+            lock.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            lock.try_lock().ok()?
+        };
         (claimed.load(Ordering::Acquire) < stamp).then_some(Self { claimed, stamp, _lock: guard })
     }
 
@@ -2500,6 +2510,7 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
+            memory_ready_cache,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2572,6 +2583,7 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *rect_indirect_cache = None;
+        *memory_ready_cache = None;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3356,7 +3368,7 @@ impl State {
                 _ => {}
             }
         }
-        let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
+        let ready = crate::memory::ready_cached(list, heap, &addresses, &constants, writes, &mut self.memory_ready_cache);
         self.scratch.addresses = addresses;
         self.scratch.constants = constants;
         ready
