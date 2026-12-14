@@ -152,12 +152,21 @@ fn asynchronous() -> bool {
     })
 }
 
-/// `LARP_DSP_THREADS` (default 2, clamped to 1..=8).
+fn default_threads_for_cpus(cpus: usize) -> usize {
+    if cpus <= 12 { 1 } else { 2 }
+}
+
+/// `LARP_DSP_THREADS` (default 1 on <=12T CPUs, 2 on >12T, clamped to 1..=8).
 fn threads() -> usize {
+    let default = default_threads_for_cpus(
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(12),
+    );
     std::env::var("LARP_DSP_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(2, |n| n.clamp(1, 8))
+        .map_or(default, |n| n.clamp(1, 8))
 }
 
 #[cfg(windows)]
@@ -972,6 +981,13 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_threads_scales_for_12t_cpus() {
+        assert_eq!(default_threads_for_cpus(6), 1);
+        assert_eq!(default_threads_for_cpus(12), 1);
+        assert_eq!(default_threads_for_cpus(16), 2);
+    }
 
     fn make_desc(kind: u32, frames: u32, channels: u32, ir: &[f32]) -> StreamDesc {
         StreamDesc {
