@@ -3027,6 +3027,17 @@ pub(crate) struct HostList {
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
+    /// True when `deferred.open_uses` may be non-empty, so `take_open_uses`
+    /// skips locking `deferred` on lists with zero open write-lock uses.
+    has_open_uses: std::sync::atomic::AtomicBool,
+    /// Lock-free mirror of `Deferred::ends_at_write`.
+    has_ends_at_write: std::sync::atomic::AtomicBool,
+    /// True when `card_reads` may be non-empty.
+    has_card_reads: std::sync::atomic::AtomicBool,
+    /// True when `card_declared` may be non-empty.
+    has_card_declared: std::sync::atomic::AtomicBool,
+    /// True when `card_closed` may be non-empty.
+    has_card_closed: std::sync::atomic::AtomicBool,
     /// True after a buffer/global barrier was recorded on the list, so
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
@@ -5410,15 +5421,21 @@ impl Touch {
                     t.held.insert(key);
                 }
             }
-            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+            if list.has_card_declared.load(Ordering::Acquire) {
+                for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                }
             }
-            for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
-                add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+            if list.has_card_closed.load(Ordering::Acquire) {
+                for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                    add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+                }
             }
-            for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.steps, shadow, from, end);
+            if list.has_card_reads.load(Ordering::Acquire) {
+                for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.steps, shadow, from, end);
+                }
             }
         }
         // The layer's own: a texture taken to a copy layout and back.
@@ -5430,7 +5447,9 @@ impl Touch {
             t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
         }
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
-            *ranges = crate::shadow::joined(std::mem::take(ranges));
+            if ranges.len() > 1 {
+                *ranges = crate::shadow::joined(std::mem::take(ranges));
+            }
         }
         t
     }
@@ -7618,6 +7637,11 @@ impl Host {
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
+                has_open_uses: std::sync::atomic::AtomicBool::new(false),
+                has_ends_at_write: std::sync::atomic::AtomicBool::new(false),
+                has_card_reads: std::sync::atomic::AtomicBool::new(false),
+                has_card_declared: std::sync::atomic::AtomicBool::new(false),
+                has_card_closed: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
@@ -7821,83 +7845,106 @@ impl Host {
         } else {
             Vec::new()
         };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
-        if total > 0 {
-            if !pieces.is_empty() {
-                crate::sparse::send(self);
-                self.copies_behind_tiles();
+        if pieces.is_empty() && owned_all.is_empty() && heap.as_ref().is_none_or(|(q, _)| q.is_empty()) {
+            return;
+        }
+        thread_local! {
+            static SEND_SCRATCH: std::cell::RefCell<(
+                Vec<crate::shadow::OwnedSend>,
+                Vec<crate::shadow::OwnedSend>,
+                Vec<ID3D12Resource>,
+                Vec<std::sync::Arc<crate::shadow::Shadow>>,
+            )> = std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        }
+        let owned = SEND_SCRATCH.with(|cell| {
+            let (owned, up, retired_up, retired_shadows) = &mut *cell.borrow_mut();
+            owned.clear();
+            up.clear();
+            retired_up.clear();
+            retired_shadows.clear();
+            for send in owned_all {
+                if send.copy.readback().is_some() {
+                    owned.push(send);
+                } else {
+                    up.push(send);
+                }
             }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
-                    class: c.class,
-                    to: &c.to,
-                    from: &c.from,
-                    offset: c.offset,
-                    at: c.at,
-                    len: c.len,
-                });
-            }
-            for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
-            }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
+            let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+            if total > 0 {
+                if !pieces.is_empty() {
+                    crate::sparse::send(self);
+                    self.copies_behind_tiles();
+                }
+                let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+                for c in &pieces {
                     copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
                     });
                 }
-            }
-            self.copy_send_refs(number, &copies);
-            drop(copies);
-            if !pieces.is_empty() {
-                crate::pieces::sent(&pieces);
-            }
-            let mut retired_bytes: usize = pieces
-                .iter()
-                .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
-            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-            let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
-                Vec::with_capacity(up.len());
-            for send in up {
-                if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                    retired_up.push(send.upload);
+                for send in &*up {
+                    copies.push(CopyRef {
+                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: send.offset,
+                        at: 0,
+                        len: send.len,
+                    });
                 }
-                retired_shadows.push(send.copy);
-            }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
-                    if q.arena.is_none() {
-                        retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                if let Some((ref queued, ref buffer)) = heap {
+                    for q in queued {
+                        copies.push(CopyRef {
+                            class: CopyClass::Heap,
+                            to: buffer,
+                            from: &q.buffer,
+                            offset: q.offset,
+                            at: q.at,
+                            len: q.len,
+                        });
                     }
                 }
+                self.copy_send_refs(number, &copies);
+                drop(copies);
+                if !pieces.is_empty() {
+                    crate::pieces::sent(&pieces);
+                }
+                let mut retired_bytes: usize = pieces
+                    .iter()
+                    .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+                for send in up.drain(..) {
+                    if send.own_buffer() {
+                        retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                        retired_up.push(send.upload);
+                    }
+                    retired_shadows.push(send.copy);
+                }
+                if let Some((queued, _buffer)) = heap {
+                    for q in queued {
+                        if q.arena.is_none() {
+                            retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                            retired_up.push(q.buffer);
+                        }
+                    }
+                }
+                if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+                    retire_release(
+                        retired_bytes,
+                        (pieces, std::mem::take(retired_up), std::mem::take(retired_shadows)),
+                    );
+                }
             }
-            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
-            }
-        }
+            std::mem::take(owned)
+        });
         if owned.is_empty() {
             return;
         }
@@ -8118,7 +8165,7 @@ impl Host {
                         run: &mut [usize],
                         local: &mut [u64; 2 * COPY_CLASSES]| unsafe {
             if opt {
-                if run.len() > 2 {
+                if run.len() > 1 {
                     run.sort_unstable_by_key(|&i| {
                         let c = &copies[i];
                         (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
@@ -11908,6 +11955,11 @@ impl HostList {
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.has_away.store(false, Ordering::Relaxed);
+        self.has_open_uses.store(false, Ordering::Relaxed);
+        self.has_ends_at_write.store(false, Ordering::Relaxed);
+        self.has_card_reads.store(false, Ordering::Relaxed);
+        self.has_card_declared.store(false, Ordering::Relaxed);
+        self.has_card_closed.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
@@ -12550,6 +12602,7 @@ impl HostList {
                 address as usize,
                 (address + len) as usize,
             ));
+            self.has_card_reads.store(true, Ordering::Release);
             Some((buffer.clone(), at))
         }
     }
@@ -12582,6 +12635,7 @@ impl HostList {
             dest.writing(dst, len);
         }
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).push((dest.clone(), dst, len));
+        self.has_card_declared.store(true, Ordering::Release);
         CARD_COPIES.with(|c| {
             c.borrow_mut().push(CardCopy {
                 src: source.clone(),
@@ -12787,12 +12841,14 @@ impl HostList {
     /// (`crate::list`'s cut there): its submission signals the host queue's
     /// fence behind it, and the write counts from that signal.
     pub(crate) fn end_at_write(&self) {
+        self.has_ends_at_write.store(true, Ordering::Release);
         self.deferred().ends_at_write = true;
     }
 
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
+    #[inline]
     pub(crate) fn ends_at_write(&self) -> bool {
-        self.deferred().ends_at_write
+        self.has_ends_at_write.load(Ordering::Acquire)
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -13078,6 +13134,7 @@ impl HostList {
             return false;
         }
         d.open_uses.push(object.clone());
+        self.has_open_uses.store(true, Ordering::Release);
         drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
@@ -13095,7 +13152,12 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
-        std::mem::take(&mut self.deferred().open_uses)
+        if !self.has_open_uses.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut d = self.deferred();
+        self.has_open_uses.store(false, Ordering::Release);
+        std::mem::take(&mut d.open_uses)
     }
 
     /// What the list's refreshes are at: its number and how often
@@ -13262,8 +13324,12 @@ impl HostList {
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if self.has_card_declared.swap(false, Ordering::AcqRel) {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_card_closed.swap(false, Ordering::AcqRel) {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         if !had_deferred {
             return false;
         }
@@ -13387,6 +13453,7 @@ impl HostList {
                                         b - a,
                                         source.clone(),
                                     ));
+                                    self.has_card_closed.store(true, Ordering::Release);
                                     CARD_COPIES.with(|c| {
                                         c.borrow_mut().push(CardCopy {
                                             src: source.clone(),
@@ -16849,4 +16916,24 @@ fn merge_ask_spans(ranges: &mut Vec<(usize, usize)>) {
         }
     }
     ranges.truncate(write + 1);
+}
+
+#[cfg(test)]
+mod host_submit_fast_tests {
+    use super::*;
+
+    #[test]
+    fn merge_ask_spans_coalesces_overlapping_and_adjacent() {
+        let mut spans = vec![(30, 40), (10, 20), (20, 25), (15, 22)];
+        merge_ask_spans(&mut spans);
+        assert_eq!(spans, vec![(10, 25), (30, 40)]);
+    }
+
+    #[test]
+    fn copy_runs_core_keeps_and_clusters_adjacent_copies() {
+        let copies = [(1usize, 0u64, 64u64), (1, 64, 64), (2, 0, 128)];
+        let runs = copy_runs_core(copies.len(), |i| copies[i]);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0], vec![0, 1, 2]);
+    }
 }

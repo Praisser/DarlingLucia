@@ -1335,8 +1335,10 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
-/// Maps `s` at `at`.
-fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+/// Maps `s` at `at`, returning any replaced structure so the caller can drop it
+/// after releasing `MAP` lock.
+#[must_use]
+fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
@@ -1344,6 +1346,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
+    old
 }
 
 /// Takes the structure mapped at `at` out.
@@ -2890,7 +2893,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         keep_span(l, &from_span);
         keep_span(l, &span);
         l.note_rt_write();
-        put(
+        let _old = put(
             m,
             dest,
             Structure {
@@ -3913,10 +3916,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
-            let mut m = map();
-            let m = m.get_or_insert_with(BTreeMap::new);
+            let mut m_guard = map();
+            let m = m_guard.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
-                gone(m, job.dest);
+                let old = gone(m, job.dest);
+                drop(m_guard);
+                drop(old);
                 continue;
             };
             // An update may have become a larger full build since recording.
@@ -3929,7 +3934,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     if C[C_LARGER].fetch_add(1, Ordering::Relaxed) < 8 {
                         tracing::warn!(writes, range = job.dest_bytes, ?span, "RT build exceeds recorded destination");
                     }
-                    gone(m, job.dest);
+                    let old = gone(m, job.dest);
+                    drop(m_guard);
+                    drop(old);
                     continue;
                 }
             }
@@ -3939,7 +3946,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // than the title gave it)
                 Some((_, range)) if need > range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
+                    let old = gone(m, job.dest);
+                    drop(m_guard);
+                    drop(old);
                     continue;
                 }
                 Some((at, _)) => scratch_at.push((Ok(at), need)),
@@ -4014,7 +4023,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
-            put(
+            let old = put(
                 m,
                 job.dest,
                 Structure {
@@ -4036,6 +4045,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     geom_sig,
                 },
             );
+            drop(m_guard);
+            drop(old);
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
