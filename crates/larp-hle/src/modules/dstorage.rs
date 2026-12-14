@@ -686,18 +686,29 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// Keeps DirectStorage decompression workers at `THREAD_PRIORITY_NORMAL` (0)
-/// so Windows never starves animation/world/map decompression behind normal-
-/// priority game or layer threads on 6-core CPUs.
+/// Sets DirectStorage worker priority: `THREAD_PRIORITY_BELOW_NORMAL` on
+/// `<= 12` logical CPUs so background I/O & decompression never starve the
+/// title's main simulation thread, and `THREAD_PRIORITY_NORMAL` on larger CPUs.
+#[cfg(windows)]
+fn worker_priority_for_cpus(cpus: usize) -> i32 {
+    if cpus <= 12 {
+        windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+    } else {
+        windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
+    }
+}
+
 #[cfg(windows)]
 fn init_worker_priority() -> i32 {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL,
-    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(12);
+    let target = worker_priority_for_cpus(cpus);
     // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this thread.
     unsafe {
         let current = GetCurrentThread();
-        let _ = SetThreadPriority(current, THREAD_PRIORITY_NORMAL);
+        let _ = SetThreadPriority(current, target);
         GetThreadPriority(current)
     }
 }
@@ -2270,13 +2281,19 @@ mod queue_tests {
 
     #[cfg(windows)]
     #[test]
-    fn decompression_worker_runs_at_normal_priority() {
+    fn decompression_worker_priority_scales_for_12t_cpus() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        assert_eq!(worker_priority_for_cpus(6), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(worker_priority_for_cpus(12), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(worker_priority_for_cpus(16), THREAD_PRIORITY_NORMAL);
+        let cpus = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(12);
         let prio = std::thread::spawn(init_worker_priority)
             .join()
             .expect("worker priority probe thread panicked");
-        assert_eq!(
-            prio,
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
-        );
+        assert_eq!(prio, worker_priority_for_cpus(cpus));
     }
 }

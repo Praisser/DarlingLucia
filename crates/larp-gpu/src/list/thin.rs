@@ -191,6 +191,12 @@ pub(super) struct Front {
     /// Last object retained for this recording (avoids redundant atomics on
     /// repeated binds of the same PSO/heap).
     last_ref: usize,
+    /// Last pipeline bound on this recording (`begin` / `SET_PIPELINE`) so
+    /// consecutive identical `SetPipelineState` calls are skipped losslessly.
+    last_pipeline: usize,
+    /// Last primitive topology bound on this recording so consecutive identical
+    /// `IASetPrimitiveTopology` calls are skipped losslessly.
+    last_topology: Option<u32>,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -247,6 +253,8 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.last_pipeline = pipeline as usize;
+        self.last_topology = None;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -255,6 +263,27 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 {
+            if args.len() >= 2 && (args[0] == 0 || args[1] == 0) {
+                return;
+            }
+        } else if op == Plain::TOPOLOGY as u64 {
+            if let Some(&topo) = args.first() {
+                let topo = topo as u32;
+                if self.last_topology == Some(topo) {
+                    return;
+                }
+                self.last_topology = Some(topo);
+            }
+        } else if op == Plain::SET_PIPELINE as u64 {
+            if let Some(&pso) = args.first() {
+                let pso = pso as usize;
+                if self.last_pipeline == pso {
+                    return;
+                }
+                self.last_pipeline = pso;
+            }
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -2432,5 +2461,34 @@ mod upload_tests {
         assert!(closed, "CLOSE must replay at the end of the stream");
         assert_eq!(total_calls, 4, "RESET + compute_srv + dispatch_x + CLOSE must replay in order");
         front.thin.leave();
+    }
+
+    #[test]
+    fn front_filters_zero_count_draws_and_redundant_pipeline_topology() {
+        use super::thin::{Front, Plain};
+        let mut f = Front::default();
+        f.begin(0, std::ptr::null_mut());
+        let initial_words = f.words.len();
+        // Zero-count draws are dropped.
+        f.put(Plain::DRAW as u64, &[0, 1, 0, 0]);
+        f.put(Plain::DRAW as u64, &[3, 0, 0, 0]);
+        f.put(Plain::DRAW_INDEXED as u64, &[0, 1, 0, 0, 0]);
+        f.put(Plain::DRAW_INDEXED as u64, &[6, 0, 0, 0, 0]);
+        assert_eq!(f.words.len(), initial_words);
+
+        // Consecutive identical topology and pipeline calls are deduplicated.
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        let after_topo1 = f.words.len();
+        assert!(after_topo1 > initial_words);
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        assert_eq!(f.words.len(), after_topo1);
+        f.put(Plain::TOPOLOGY as u64, &[1]);
+        assert!(f.words.len() > after_topo1);
+
+        // Initial pipeline (null) is already bound by RESET, so binding null again is skipped.
+        let before_pso = f.words.len();
+        f.put(Plain::SET_PIPELINE as u64, &[0]);
+        assert_eq!(f.words.len(), before_pso);
+        f.leave();
     }
 }

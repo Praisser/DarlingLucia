@@ -2531,6 +2531,9 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
+        if vertices == 0 || instances == 0 {
+            return;
+        }
         super::count_draw();
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
@@ -2585,6 +2588,9 @@ mod state {
         first_instance: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
+        if indices == 0 || instances == 0 {
+            return;
+        }
         super::count_draw();
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)

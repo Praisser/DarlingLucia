@@ -1334,11 +1334,21 @@ struct Ahead<T> {
     stop_said: std::sync::atomic::AtomicBool,
 }
 
+fn mip_worker_below_normal_for_cpus(cpus: usize) -> bool {
+    cpus <= 12
+}
+
 impl<T: Send + 'static> Ahead<T> {
     fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
         let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
         let run = move || {
             larp_tracy::thread_name(name);
+            let cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(12);
+            if mip_worker_below_normal_for_cpus(cpus) {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this thread.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            }
             let mut panics = 0u64;
             while let Ok(thing) = from.recv() {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
@@ -3644,5 +3654,12 @@ mod max_tex_dim_tests {
         });
 
         release(handle);
+    }
+
+    #[test]
+    fn mip_worker_priority_demotes_on_12t_cpus() {
+        assert!(mip_worker_below_normal_for_cpus(6));
+        assert!(mip_worker_below_normal_for_cpus(12));
+        assert!(!mip_worker_below_normal_for_cpus(16));
     }
 }
