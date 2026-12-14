@@ -397,6 +397,21 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     }
     if g.skip_intro {
         cmd.env("LARP_SKIP_INTRO", "1");
+    } else {
+        cmd.env("LARP_SKIP_INTRO", "0");
+        cmd.env("LARP_SKIP_BINK", "0");
+    }
+    cmd.env(
+        "LARP_SKIP_PIPELINE_PREBUILD",
+        if g.skip_pipeline_prebuild { "1" } else { "0" },
+    );
+    for (k, v) in &settings.env_vars {
+        if crate::envvars::is_valid_larp_env_key(k) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
+                cmd.env(k, trimmed);
+            }
+        }
     }
     if g.hdr_output {
         cmd.env("LARP_HDR", "1");

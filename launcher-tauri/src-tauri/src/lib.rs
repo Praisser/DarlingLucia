@@ -1,4 +1,5 @@
 mod config;
+mod envvars;
 mod f10sync;
 mod hardware;
 mod portwatch;
@@ -36,8 +37,12 @@ pub fn run() {
             hardware::scan_hardware,
             config::load_settings,
             config::save_settings,
+            config::set_skip_pipeline_prebuild_flag,
             config::get_app_paths,
             config::import_backdrop,
+            envvars::read_user_env_vars,
+            envvars::set_user_env_var,
+            envvars::reset_user_env_vars,
             f10sync::load_f10_menu,
             f10sync::save_f10_menu,
             f10sync::get_f10_schema,

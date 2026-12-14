@@ -22,6 +22,10 @@ export const GraphicsView: React.FC<{
   rayTracing?: boolean;
   upscaler?: string;
   dlssRrInstalled?: boolean;
+  skipIntro?: boolean;
+  skipPipelinePrebuild?: boolean;
+  onToggleSkipIntro?: () => void;
+  onToggleSkipPipelinePrebuild?: () => void;
   onChangeF10: (key: string, val: string) => void;
   onApplyRecommended: () => void;
   onViewIni: () => void;
@@ -33,6 +37,10 @@ export const GraphicsView: React.FC<{
   rayTracing = false,
   upscaler = 'performance',
   dlssRrInstalled = false,
+  skipIntro = true,
+  skipPipelinePrebuild = false,
+  onToggleSkipIntro,
+  onToggleSkipPipelinePrebuild,
   onChangeF10,
   onApplyRecommended,
   onViewIni,
@@ -89,6 +97,44 @@ export const GraphicsView: React.FC<{
           </button>
         </div>
       </div>
+
+      {/* Startup & External Benchmark Options */}
+      {(onToggleSkipIntro || onToggleSkipPipelinePrebuild) && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 shrink-0">
+          {onToggleSkipIntro && (
+            <div className="acrylic-card rounded-xl px-4 py-2.5 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[12.5px] font-medium text-zinc-100">Skip Intro</div>
+                <div className="text-[10.5px] text-zinc-400">
+                  Off plays the intro Bink video; On skips straight to the menu.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onToggleSkipIntro}
+                className={`dl-switch shrink-0 ${skipIntro ? 'on' : ''}`}
+              />
+            </div>
+          )}
+          {onToggleSkipPipelinePrebuild && (
+            <div className="acrylic-card rounded-xl px-4 py-2.5 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[12.5px] font-medium text-zinc-100">
+                  Skip Pipeline Prebuild (External / Mirage Benchmark Safe)
+                </div>
+                <div className="text-[10.5px] text-zinc-400">
+                  Writes %LOCALAPPDATA%\DarlingLucia\skip_pipeline_prebuild.flag so direct larp.exe / Mirage launches trust warm blobs.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onToggleSkipPipelinePrebuild}
+                className={`dl-switch shrink-0 ${skipPipelinePrebuild ? 'on' : ''}`}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Category Pills & Search */}
       <div className="acrylic rounded-xl p-2.5 flex flex-col gap-2.5 shrink-0">

@@ -1755,7 +1755,44 @@ fn pending_from_listed<'a>(
     Ok((Pending::new_described(shaders, graphics, described), is_compute))
 }
 
+fn skip_pipeline_prebuild_flag_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|local| std::path::PathBuf::from(local).join("DarlingLucia").join("skip_pipeline_prebuild.flag"))
+}
+
+fn parse_skip_pipeline_prebuild(env_val: Option<&str>, flag_exists: bool) -> bool {
+    if let Some(raw) = env_val {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if matches!(trimmed.as_str(), "1" | "on" | "true" | "yes") {
+            return true;
+        }
+        if matches!(trimmed.as_str(), "0" | "off" | "false" | "no") {
+            return false;
+        }
+    }
+    flag_exists
+}
+
+fn skip_pipeline_prebuild_active() -> bool {
+    let env_val = std::env::var("LARP_SKIP_PIPELINE_PREBUILD").ok();
+    let flag_exists = skip_pipeline_prebuild_flag_path().is_some_and(|p| p.is_file());
+    parse_skip_pipeline_prebuild(env_val.as_deref(), flag_exists)
+}
+
 fn listed() {
+    if skip_pipeline_prebuild_active() {
+        super::manifest::load();
+        tracing::info!(
+            flag_path = ?skip_pipeline_prebuild_flag_path(),
+            "pipelines: skipping startup preload prebuild (skip_pipeline_prebuild.flag / Mirage external mode active); trusting warm blobs & on-demand PSO load"
+        );
+        LISTED_QUEUED.store(true, Ordering::Release);
+        HOLD.store(false, Ordering::Release);
+        AVAILABLE.notify_all();
+        crate::overlay::hide_top();
+        return;
+    }
     {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         if SHUTDOWN.load(Ordering::Acquire) {
@@ -4853,5 +4890,14 @@ mod skip_cap_tests {
         assert_eq!(parse_skip_cap(None, None, Some("sync")), None);
         assert_eq!(parse_skip_cap(None, None, Some("200")), None);
         assert_eq!(parse_skip_cap(None, Some(true), None), None);
+    }
+
+    #[test]
+    fn skip_pipeline_prebuild_honors_flag_and_env_override() {
+        assert!(!super::parse_skip_pipeline_prebuild(None, false));
+        assert!(super::parse_skip_pipeline_prebuild(None, true));
+        assert!(super::parse_skip_pipeline_prebuild(Some("1"), false));
+        assert!(!super::parse_skip_pipeline_prebuild(Some("0"), true));
+        assert!(!super::parse_skip_pipeline_prebuild(Some("off"), true));
     }
 }

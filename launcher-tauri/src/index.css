@@ -97,6 +97,22 @@
 .dl-select:focus { border-color: rgba(255, 179, 92, 0.6); }
 .dl-select option { background: #171022; color: #F4F2F7; }
 
+@keyframes dl-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.dl-boot-ring {
+  width: 34px;
+  height: 34px;
+  border-radius: 9999px;
+  border: 2.5px solid rgba(255, 255, 255, 0.1);
+  border-top-color: var(--coral, #ff5e62);
+  border-right-color: var(--amber, #ffb35c);
+  animation: dl-spin 0.8s linear infinite;
+}
+
 .dl-switch {
   width: 36px;
   height: 20px;

@@ -39,6 +39,7 @@ pub struct PreflightReport {
 use std::sync::Mutex;
 
 static CACHED_SIZES: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+static SIZES_SCANNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn cached_cache_sizes_mb(cache_dir: &Path) -> (u64, u64) {
     if let Ok(guard) = CACHED_SIZES.lock() {
@@ -46,12 +47,18 @@ fn cached_cache_sizes_mb(cache_dir: &Path) -> (u64, u64) {
             return pair;
         }
     }
-    let pipe = dir_size_bytes(&cache_dir.join("pipelines")) / (1024 * 1024);
-    let dstorage = dir_size_bytes(&cache_dir.join("dstorage")) / (1024 * 1024);
-    if let Ok(mut guard) = CACHED_SIZES.lock() {
-        *guard = Some((pipe, dstorage));
+    if !SIZES_SCANNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let dir = cache_dir.to_path_buf();
+        std::thread::spawn(move || {
+            let pipe = dir_size_bytes(&dir.join("pipelines")) / (1024 * 1024);
+            let dstorage = dir_size_bytes(&dir.join("dstorage")) / (1024 * 1024);
+            if let Ok(mut guard) = CACHED_SIZES.lock() {
+                *guard = Some((pipe, dstorage));
+            }
+            SIZES_SCANNING.store(false, std::sync::atomic::Ordering::Release);
+        });
     }
-    (pipe, dstorage)
+    (0, 0)
 }
 
 fn invalidate_cache_sizes() {

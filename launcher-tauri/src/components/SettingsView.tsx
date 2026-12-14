@@ -31,7 +31,9 @@ function cmpVersion(a?: string | null, b?: string | null): number {
   return 0;
 }
 
-export type SettingsSubTab = 'APPEARANCE' | 'DEVICE' | 'STORAGE' | 'PATHS' | 'LOGS';
+import { MANAGED_ENV_VARS } from '../lib/envVars';
+
+export type SettingsSubTab = 'APPEARANCE' | 'DEVICE' | 'STORAGE' | 'PATHS' | 'ENV_VARS' | 'LOGS';
 
 function fmtBytes(bytes: number): string {
   if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
@@ -54,6 +56,8 @@ export const SettingsView: React.FC<{
   onUpdateMenu: (patch: Partial<F10MenuConfig>) => void;
   onOpenUacModal: () => void;
   onRefreshHardwareAndPreflight: () => void;
+  onChangeEnvVar: (key: string, val: string) => void;
+  onResetEnvVars: () => void;
   onToast: (m: string) => void;
 }> = ({
   subtab,
@@ -70,6 +74,8 @@ export const SettingsView: React.FC<{
   onUpdateMenu,
   onOpenUacModal,
   onRefreshHardwareAndPreflight,
+  onChangeEnvVar,
+  onResetEnvVars,
   onToast,
 }) => {
   const [storage, setStorage] = useState<StorageStats | null>(null);
@@ -231,6 +237,7 @@ export const SettingsView: React.FC<{
     ['DEVICE', 'Device & Shaders'],
     ['STORAGE', 'Storage & Cache'],
     ['PATHS', 'Paths & Builds'],
+    ['ENV_VARS', 'Environment Variables'],
     ['LOGS', 'PortWatch 4K'],
   ];
 
@@ -957,6 +964,91 @@ export const SettingsView: React.FC<{
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+        )}
+
+        {subtab === 'ENV_VARS' && (
+          <div className="space-y-4">
+            <div className="acrylic-card rounded-2xl p-5 flex items-center justify-between gap-4 flex-wrap">
+              <div>
+                <div className="text-sm font-semibold text-white">Permanent Environment Variables (HKCU\Environment)</div>
+                <div className="text-xs text-zinc-400 mt-0.5">
+                  Auto-saves immediately to both <span className="font-mono-num text-zinc-300">launcher-settings.json</span> and Windows User Environment Variables. Selecting Default removes the variable.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onResetEnvVars}
+                className="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs font-medium text-rose-200 transition"
+              >
+                Reset All to Default
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              {MANAGED_ENV_VARS.map((spec) => {
+                const cur = settings.envVars?.[spec.key] ?? 'default';
+                return (
+                  <div
+                    key={spec.key}
+                    className="acrylic-card rounded-xl px-4 py-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-[12.5px] font-medium text-zinc-100 truncate">{spec.label}</span>
+                        <span className="text-[10px] font-mono-num text-zinc-400 truncate">{spec.key}</span>
+                      </div>
+                      <div className="text-[10.5px] text-zinc-400 mt-0.5 leading-snug">{spec.description}</div>
+                    </div>
+
+                    <div className="shrink-0">
+                      {spec.kind === 'bool' ? (
+                        <div className="inline-flex rounded-lg bg-[#0B0712]/80 border border-white/[0.08] p-0.5 text-[11px]">
+                          {(
+                            [
+                              ['default', 'Default'],
+                              ['1', 'On (1)'],
+                              ['0', 'Off (0)'],
+                            ] as const
+                          ).map(([v, lbl]) => {
+                            const active = cur === v || (v === 'default' && !cur);
+                            return (
+                              <button
+                                key={v}
+                                type="button"
+                                onClick={() => onChangeEnvVar(spec.key, v)}
+                                className={`px-2 py-1 rounded-md transition ${
+                                  active
+                                    ? 'bg-[#2DD4BF]/20 text-[#2DD4BF] border border-[#2DD4BF]/35'
+                                    : 'text-zinc-400 hover:text-white border border-transparent'
+                                }`}
+                              >
+                                {lbl}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <select
+                          value={cur}
+                          onChange={(e) => onChangeEnvVar(spec.key, e.target.value)}
+                          className="dl-select min-w-[120px]"
+                        >
+                          <option value="default">
+                            {spec.recommended ? `Default (Rec: ${spec.recommended})` : 'Default'}
+                          </option>
+                          {(spec.choices ?? []).map((ch) => (
+                            <option key={ch} value={ch}>
+                              {ch}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

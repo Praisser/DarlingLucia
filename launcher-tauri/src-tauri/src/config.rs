@@ -29,6 +29,8 @@ pub struct GraphicsConfig {
     pub nvapi_cvv: bool,
     #[serde(default)]
     pub dlss_ray_reconstruction: bool,
+    #[serde(default)]
+    pub skip_pipeline_prebuild: bool,
 }
 
 impl Default for GraphicsConfig {
@@ -55,6 +57,7 @@ impl Default for GraphicsConfig {
             hdr_output: false,
             nvapi_cvv: false,
             dlss_ray_reconstruction: false,
+            skip_pipeline_prebuild: false,
         }
     }
 }
@@ -136,6 +139,8 @@ pub struct LauncherSettings {
     pub appearance: AppearanceConfig,
     #[serde(default)]
     pub f10_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
 }
 
 /// The only folder the launcher window may read files from (the asset
@@ -255,6 +260,7 @@ impl Default for LauncherSettings {
             graphics: GraphicsConfig::default(),
             appearance: AppearanceConfig::default(),
             f10_overrides: BTreeMap::new(),
+            env_vars: BTreeMap::new(),
         }
     }
 }
@@ -360,12 +366,36 @@ pub fn load_settings() -> LauncherSettings {
     LauncherSettings::default()
 }
 
+pub fn skip_pipeline_prebuild_flag_path() -> PathBuf {
+    data_root().join("skip_pipeline_prebuild.flag")
+}
+
+pub fn sync_skip_pipeline_prebuild_flag(enabled: bool) -> Result<(), String> {
+    let flag = skip_pipeline_prebuild_flag_path();
+    if enabled {
+        if let Some(parent) = flag.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&flag, b"1\n").map_err(|e| e.to_string())
+    } else if flag.exists() {
+        fs::remove_file(&flag).map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn set_skip_pipeline_prebuild_flag(enabled: bool) -> Result<(), String> {
+    sync_skip_pipeline_prebuild_flag(enabled)
+}
+
 #[tauri::command]
 pub fn save_settings(settings: LauncherSettings) -> Result<(), String> {
     let path = settings_file();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    sync_skip_pipeline_prebuild_flag(settings.graphics.skip_pipeline_prebuild)?;
     let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     fs::write(path, json).map_err(|e| e.to_string())
 }

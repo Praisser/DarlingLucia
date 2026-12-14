@@ -36,6 +36,7 @@ export interface GraphicsConfig {
   hdrOutput: boolean;
   nvapiCvv?: boolean;
   dlssRayReconstruction?: boolean;
+  skipPipelinePrebuild?: boolean;
 }
 
 export interface AppearanceConfig {
@@ -80,6 +81,7 @@ export interface LauncherSettings {
   graphics: GraphicsConfig;
   appearance: AppearanceConfig;
   f10Overrides: Record<string, string>;
+  envVars?: Record<string, string>;
 }
 
 export interface ModEntry {

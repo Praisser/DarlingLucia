@@ -25,6 +25,7 @@ import { SettingsView, type SettingsSubTab } from './components/SettingsView';
 import { Terminal } from './components/Terminal';
 import { TelemetryCharts } from './components/TelemetryCharts';
 import { autoProfile } from './lib/autoProfile';
+import { MANAGED_ENV_KEYS } from './lib/envVars';
 
 const DEFAULT_F10_MENU: F10MenuConfig = {
   language: 'default',
@@ -137,7 +138,15 @@ export default function App() {
       .then((s) => {
         setSettings(s);
         setF10Values(s.f10Overrides ?? {});
-        refreshHardwareAndPreflight(s.runtimeExe, s.gameDir);
+        // Hydrate hardware, preflight, shader check & HKCU\Environment asynchronously after first paint
+        window.setTimeout(() => {
+          refreshHardwareAndPreflight(s.runtimeExe, s.gameDir);
+        }, 60);
+        invoke<Record<string, string>>('read_user_env_vars', { keys: MANAGED_ENV_KEYS })
+          .then((hkcu) => {
+            setSettings((prev) => (prev ? { ...prev, envVars: { ...(prev.envVars ?? {}), ...hkcu } } : prev));
+          })
+          .catch(() => {});
       })
       .catch(() => {});
     invoke<F10MenuConfig>('load_f10_menu').then(setF10Menu).catch(() => {});
@@ -146,7 +155,6 @@ export default function App() {
       if (Object.keys(vals).length > 0) setF10Values(vals);
     }).catch(() => {});
     invoke<AppPaths>('get_app_paths').then(setPaths).catch(() => {});
-    invoke<boolean>('check_shaders_warm').then(setShadersWarm).catch(() => {});
 
     // Async update check after immediate first paint
     const updTimer = window.setTimeout(() => {
@@ -490,7 +498,12 @@ export default function App() {
   );
 
   if (!settings) {
-    return <div className="h-screen w-screen bg-[#100B18] flex items-center justify-center text-xs text-zinc-400">Loading DarlingLucia...</div>;
+    return (
+      <div className="h-screen w-screen bg-[#100B18] flex flex-col items-center justify-center gap-3 text-xs text-zinc-300">
+        <div className="dl-boot-ring" />
+        <div className="tracking-wide text-zinc-400">Loading DarlingLucia...</div>
+      </div>
+    );
   }
 
   return (
@@ -659,6 +672,20 @@ export default function App() {
               rayTracing={settings.graphics.rayTracing}
               upscaler={settings.graphics.upscaler}
               dlssRrInstalled={preflight?.dlssRrInstalled}
+              skipIntro={settings.graphics.skipIntro}
+              skipPipelinePrebuild={settings.graphics.skipPipelinePrebuild ?? false}
+              onToggleSkipIntro={() => {
+                setSettings((prev) =>
+                  prev ? { ...prev, graphics: { ...prev.graphics, skipIntro: !prev.graphics.skipIntro } } : prev,
+                );
+              }}
+              onToggleSkipPipelinePrebuild={() => {
+                const next = !(settings.graphics.skipPipelinePrebuild ?? false);
+                setSettings((prev) =>
+                  prev ? { ...prev, graphics: { ...prev.graphics, skipPipelinePrebuild: next } } : prev,
+                );
+                invoke('set_skip_pipeline_prebuild_flag', { enabled: next }).catch((e) => showToast(String(e)));
+              }}
               onChangeF10={(k, v) => {
                 // `default` is kept (not deleted) so the save drops the line from
                 // settings.ini; a deleted key let the old ini line come back on load.
@@ -763,6 +790,28 @@ export default function App() {
               onRefreshHardwareAndPreflight={() =>
                 refreshHardwareAndPreflight(settings.runtimeExe, settings.gameDir)
               }
+              onChangeEnvVar={(key, val) => {
+                setSettings((prev) => {
+                  if (!prev) return prev;
+                  const next = { ...(prev.envVars ?? {}) };
+                  if (val === 'default' || val === '') {
+                    delete next[key];
+                  } else {
+                    next[key] = val;
+                  }
+                  return { ...prev, envVars: next };
+                });
+                invoke('set_user_env_var', {
+                  key,
+                  value: val === 'default' ? null : val,
+                }).catch((e) => showToast(String(e)));
+              }}
+              onResetEnvVars={() => {
+                setSettings((prev) => (prev ? { ...prev, envVars: {} } : prev));
+                invoke('reset_user_env_vars', { keys: MANAGED_ENV_KEYS })
+                  .then(() => showToast('Reset all managed LARP_* variables to Default'))
+                  .catch((e) => showToast(String(e)));
+              }}
               onToast={showToast}
             />
           )}
