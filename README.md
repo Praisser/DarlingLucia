@@ -23,18 +23,19 @@
 
 ---
 
-## What's New in v2.4.5
+## What's New in v2.4.9
 
-- **Launcher overhaul**
-  - **Hardware Auto profile:** reads your VRAM (8 / 12 / 16 / 24 / 32 GB) and RAM (16 / 24 / 32 / 64 GB) and picks resolution, upscaler, stream budget, lighting quality, LOD, grass and workers to match. An RTX 3070 Laptop (8 GB) with 16 GB RAM is the baseline; bigger machines get more. Change anything and it becomes **Custom**.
-  - **Readiness checks** on the Play page: runtime, title folder, D3D12, DLSS / FSR, NVIDIA shader heap, memory tuning, stream budget, commit (RAM + page file), disk and shader cache, with an "x/y ready" summary.
-  - **Console & Logs tab:** live game console with filters, search, copy and follow, plus run telemetry charts and one-click log zip (Ctrl+` jumps to it).
-  - **Resizes cleanly** from 820×580 up; no freezes when switching Settings tabs.
-  - **Paths & Builds** checks GitHub for the latest release on open and updates in place.
-  - **PortWatch 4K:** 4K readiness checks, switch Windows to 3840×2160 and back, a PresentMon recorder with countdown, and an "Open captures folder" button.
-  - **Stream budget "auto"** now follows the game's own VRAM-based formula instead of a fixed 4096 MB.
-- **Cleaner RT-off lighting:** no frosted doors, windows, beds or glass objects indoors, at every render size (DLSS Performance included); no red specks on foliage at night.
-- **Sturdier memory and streaming:** the streaming floor scales with your VRAM, pooled heaps retry after brief memory pressure, and water keeps its CPU targets when a readback fails.
+- **Faster frames (v2.4.6 → v2.4.9)**
+  - **New GPU submission pipeline** (v2.4.6): about 20–30% more FPS on the baseline laptop than v2.4.4, with fewer and shorter hitches.
+  - **Replacement shaders and a shader optimizer** (v2.4.8): busy city scenes about 2–3 FPS faster again, and the CPU's work per frame nearly halved. The shader cache rebuilds once after updating to v2.4.8.
+  - **Smarter scheduling, binding and pipeline warmup** (v2.4.9). No cache reset.
+- **Ray tracing on for every card** in the Auto profile.
+- **DualShock 4 / DualSense support** out of the box: the installer includes `SDL3.dll`.
+- **DLSS Ray Reconstruction:** **Setup DLSS** now installs its DLL too.
+- **Launcher fixes:** each install runs its own game (a test folder and the main install no longer swap builds), a warning when the stream budget is far below what your card holds, and no stale version label.
+
+> [!IMPORTANT]
+> **From v2.4.6 on, DarlingLucia needs a CPU with AVX2** (Intel 4th gen Core / Haswell or newer, AMD Ryzen or newer). On older CPUs, stay on v2.4.5.
 
 ---
 
@@ -44,17 +45,17 @@ Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM)
 
 | | Before | DarlingLucia | Change |
 |---|---|---|---|
-| FPS, median (v2.1 vs v2.0.3) | 22.6 | **22.8** | steady |
-| p99 frame time | 100.4 ms | **89.7 ms** | **−11 %** (fewer hitches) |
-| CPU frame preparation | ~9.0 ms | **7.2 ms** | **−20 %** |
-| Low spec preset vs previous defaults | 20.5 FPS | **22.6 FPS** | **+10 %** |
+| FPS, busy city (v2.4.8 vs v2.4.4, 1080p DLSS) | 16.2 | **21.7** | **+34 %** |
+| FPS, medium scenes (v2.4.8 vs v2.4.6) | 20.1 | **23.0** | **+14 %** |
+| CPU frame preparation (v2.4.8 vs v2.4.6) | 7.6 ms | **4.2 ms** | **−45 %** |
+| p99 frame time (v2.4.8 vs v2.4.4) | 125–175 ms | **98 ms** | **fewer hitches** |
 | Committed memory (built-in allocator tuning) | 15.10 GiB | **14.12 GiB** | **−1 GiB** |
 
 - **Fewer stalls:** thousands of tiny GPU uploads a frame are merged into a few (larp #936), and the D3D12MA texture packer, 32 MiB card heaps on <9 GiB GPUs and wave-batched mip barriers cut descriptor and memory churn.
 - **Fits in 16 GB:** the allocator returns memory sooner, the stream budget stays inside your VRAM so nothing spills into system RAM, and the launcher warns when RAM + page file is too small.
-- **Crash fixes:** descriptor, fence and heap-span fixes against `0x887A0005` (device removed) and the RT-on hard freeze; 86 embedded HLSL replacement shaders.
+- **Crash fixes:** descriptor, fence and heap-span fixes against `0x887A0005` (device removed) and the RT-on hard freeze; 113 embedded HLSL replacement shaders.
 
-> On this laptop the game itself and the GPU queue set the frame-rate ceiling, so most of the gain shows up as smoother frames and lower memory rather than a higher average. Faster CPUs and bigger GPUs gain more. Numbers vary about ±2 FPS between sessions; compare runs from one sitting.
+> Numbers vary about ±2 FPS between sessions and with the route, cache state and laptop power limits; compare runs from one sitting. v2.4.6 and later need a CPU with AVX2.
 
 ---
 
@@ -69,10 +70,15 @@ Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM)
 
 ## Credits & License
 
-Licensed under **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)). Third-party MIT notices (`D3D12MA`, `mimalloc`) are in [`NOTICE`](NOTICE).
+Licensed under **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)). Third-party license notices are in [`NOTICE`](NOTICE).
 
-Built on the open-source work of:
-- **Core foundation:** [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS) (`v2.1.1-rc.6` / `rc.7` / selective `rc.8`; selective `v2.1.2-rc.2`/`rc.4`, `rc.5`, `rc.6`, `rc.7`) and [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp)
-- **Upstream fixes & features:** [`larpcity/larp`](https://github.com/larpcity/larp) (SSR 4×4 fix, RT/descriptor/fence/heap-span/mip-barrier fixes, world LOD hold `#1937` with addresses from `ToLIManl/VIctory-Hydra`, dry audio reverb `#2023`, `WaitOnAddress` `#4477`, published heap spans `#4178` + `#4726`, DirectStorage realtime priority `#4014`, `nv-profile` path query `#4313`, and RAM reduction `#3895`/`#4097`/`#3183`/`#3987`/`#3896`)
-- **Additional upstream fixes:** `skuza-oss/vodka` (4K Series S UI pool sizing; v0.5.x smooth mouse, compile RAM guard, 8 GB DLSS-G fix, stability fixes and live world sliders — see NOTICE §40) and `krighz` (`Larper_krighz`)
-- **Community forks & lineage:** [`Marvisak/VIctory`](https://github.com/Marvisak/VIctory), `fxceless/victory-fork`, `DexNom/VIctory`, `Belobug/VIctory-Belobug-AMD`, [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd), [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop), [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3), and upstream community contributors.
+Thanks to everyone whose open-source work this builds on:
+- [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS)
+- [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp)
+- [`larpcity/larp`](https://github.com/larpcity/larp)
+- `skuza-oss/vodka`
+- `krighz` (`Larper_krighz`)
+- `ToLIManl/VIctory-Hydra`
+- [`Marvisak/VIctory`](https://github.com/Marvisak/VIctory), `fxceless/victory-fork`, `DexNom/VIctory`, `Belobug/VIctory-Belobug-AMD`, [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd), [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop), [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3)
+- [SDL](https://github.com/libsdl-org/SDL), [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) and [mimalloc](https://github.com/microsoft/mimalloc)
+- and all upstream community contributors.
