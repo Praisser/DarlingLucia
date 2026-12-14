@@ -2306,44 +2306,65 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         list.keep(&fb.empty);
     }
     // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
-        .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
-        .unwrap_or_default();
-    let stale: Vec<u64> = entries
-        .iter()
-        .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
-        .map(|&(h, _)| h)
-        .collect();
-    let unmade: Vec<u64> = {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>, Vec<u64>)> = const {
+            std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()))
+        };
+    }
+    let (stale, unmade, titles) = SCRATCH.with(|cell| {
+        let (stale, unmade, titles) = &mut *cell.borrow_mut();
+        stale.clear();
+        unmade.clear();
+        titles.clear();
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
+        for (&h, &(t, _)) in &s.by_handle {
+            if crate::descriptor::structure_view_at(h) != Some(t) {
+                stale.push(h);
+            }
+        }
+        for &h in stale.iter() {
+            if let Some((_, Some(old))) = s.by_handle.remove(&h) {
                 crate::host::retire(old);
             }
         }
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
-    };
-    for handle in unmade {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
-    }
-    let mut titles: Vec<u64> = Vec::new();
-    let mut shown = 0usize;
-    if let Some(s) = heap_slots().as_ref() {
-        for (title, now) in s.by_handle.values() {
+        for (&h, (title, now)) in &s.by_handle {
             if let Some(now) = now {
-                shown += 1;
                 list.keep(&now.resource);
                 keep_span(list, &now.span);
                 if let Some(holds) = &now.holds {
                     keep_holds(list, holds);
                 }
+            } else {
+                unmade.push(h);
             }
             if !titles.contains(title) {
                 titles.push(*title);
             }
         }
+        (std::mem::take(stale), std::mem::take(unmade), std::mem::take(titles))
+    });
+    let had_unmade = !unmade.is_empty();
+    for handle in unmade {
+        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+    }
+    let mut shown = 0usize;
+    if had_unmade {
+        if let Some(s) = heap_slots().as_ref() {
+            for (title, now) in s.by_handle.values() {
+                if let Some(now) = now {
+                    shown += 1;
+                    list.keep(&now.resource);
+                    keep_span(list, &now.span);
+                    if let Some(holds) = &now.holds {
+                        keep_holds(list, holds);
+                    }
+                }
+                let _ = title;
+            }
+        }
+    } else {
+        shown = titles.len();
     }
     if let Some(m) = map_read().as_ref() {
         for title in &titles {
@@ -2356,6 +2377,11 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             }
         }
     }
+    SCRATCH.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.0 = stale;
+        c.2 = titles;
+    });
     if shown == 0 {
         H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2405,6 +2431,15 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    thread_local! {
+        static SEEN_LOCAL: std::cell::RefCell<crate::host::FastSet<String>> = Default::default();
+    }
+    if SEEN_LOCAL.with(|s| s.borrow().contains(hash)) {
+        return;
+    }
+    SEEN_LOCAL.with(|s| {
+        s.borrow_mut().insert(hash.to_owned());
+    });
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -2419,7 +2454,13 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+    thread_local! {
+        static SEEN_LOCAL: std::cell::RefCell<crate::host::FastSet<String>> = Default::default();
+    }
+    if !SEEN_LOCAL.with(|s| s.borrow().contains(hash)) {
+        SEEN_LOCAL.with(|s| {
+            s.borrow_mut().insert(hash.to_owned());
+        });
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
