@@ -7859,7 +7859,7 @@ impl Host {
                 Vec<crate::shadow::OwnedSend>,
                 Vec<ID3D12Resource>,
                 Vec<std::sync::Arc<crate::shadow::Shadow>>,
-            )> = std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+            )> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
         }
         let owned = SEND_SCRATCH.with(|cell| {
             let (owned, up, retired_up, retired_shadows) = &mut *cell.borrow_mut();
