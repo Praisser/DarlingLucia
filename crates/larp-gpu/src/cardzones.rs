@@ -86,6 +86,18 @@
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
 
+use crate::prep_meter::wave10 as w10;
+fn collecting() -> bool { times() || w10::options().active() }
+
+pub(crate) struct Segment<'a>(&'a HostList);
+impl Drop for Segment<'_> {
+    fn drop(&mut self) { own(self.0, "w10 other"); }
+}
+pub(crate) fn segment<'a>(list: &'a HostList, name: &'static str, enabled: bool) -> Option<Segment<'a>> {
+    if !enabled || !w10::sample(crate::frame::current()) { return None; }
+    own(list, name);
+    Some(Segment(list))
+}
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -121,19 +133,19 @@ pub(crate) fn times() -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::ON || collecting()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    collecting()
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if times() { 4095 } else { 255 }
+    if w10::options().active() { 1023 } else if times() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -147,7 +159,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if times() {
+    if collecting() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -302,7 +314,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = collecting() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -345,7 +357,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
-    let probed = times() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
+    let probed = collecting() && PROBES.fetch_add(1, Ordering::Relaxed) % PROBE_EVERY == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -423,7 +435,7 @@ fn return_spare(layers: Vec<Layer>) {
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(times() || larp_tracy::connected()) {
+    if !on() || !(collecting() || larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -458,7 +470,7 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
             close_on(list, &layer.zones);
             // (A send ahead goes to its queue right after its close.)
             if layer.ahead
-                && times()
+                && collecting()
                 && let Some(host) = crate::host::host()
             {
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
@@ -482,7 +494,7 @@ static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
-    if times() {
+    if collecting() {
         WAITS[queue].fetch_or(what, Ordering::Relaxed);
     }
 }
@@ -532,7 +544,7 @@ thread_local! {
 /// `queue`: noted at the first of them, for the time between lists
 /// ([`between`]). With the sums on only.
 pub(crate) fn sending(host: &crate::host::Host, queue: usize) {
-    if !times() {
+    if !collecting() {
         return;
     }
     if SENT.get().submission == 0 {
@@ -660,7 +672,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
-    if times() {
+    if collecting() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
@@ -859,7 +871,7 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// summed over all pipelines by the program of their last stage, the
 /// heaviest thirty.
 pub(crate) fn report() {
-    if !times() {
+    if !collecting() {
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
@@ -881,6 +893,21 @@ pub(crate) fn report() {
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
+        let opts = w10::options();
+        if opts.active() {
+            let mut ticks = [0u64; 19];
+            let mut stretches = [0u64; 19];
+            for (name, data) in &sums {
+                let i = w10::group(name);
+                ticks[i] += data.ticks;
+                stretches[i] += data.stretches;
+            }
+            let gaps_ticks = if opts.queues {
+                [gaps.all.ticks, gaps.inside.ticks, gaps.unsent.ticks, gaps.sent.ticks, gaps.unknown.ticks]
+            } else { [0; 5] };
+            let behind = if opts.queues { gaps.sent_behind.each_ref().map(|v| v.ticks) } else { [0; 8] };
+            tracing::info!(queue, hz, frames = frames as u64, ?ticks, ?stretches, ?gaps_ticks, ?behind, "wave10 queue");
+        }
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
             if let Some(programs) = name.strip_prefix(DRAWS) {
@@ -934,6 +961,9 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if w10::options().active() {
+        tracing::info!(frames = frames as u64, full = FULL.load(Ordering::Relaxed), "wave10 end");
+    }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -953,9 +983,11 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
-    crate::framewaits::report(frames);
-    crate::tablefill::report(frames);
-    crate::descriptor::stage::ways::report(frames);
+    if times() {
+        crate::framewaits::report(frames);
+        crate::tablefill::report(frames);
+        crate::descriptor::stage::ways::report(frames);
+    }
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
@@ -972,10 +1004,12 @@ const DRAWS: &str = "draws: ";
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.
 pub(crate) fn pipeline(p: &crate::pipeline::host::HostPipeline) -> Cow<'static, str> {
+    let cfg = w10::options();
     Cow::Borrowed(p.card_name.get_or_init(|| {
         let programs: Vec<Cow<'static, str>> = p.stages.iter().map(|s| program(s.shader.stage, &s.shader.hash)).collect();
         let text = match (p.compute, programs.is_empty()) {
             (true, true) => "dispatches".to_owned(),
+            (true, false) if cfg.active() => format!("w10 compute {}", programs.join(" + ")),
             (true, false) => programs.join(" + "),
             (false, true) => "draws".to_owned(),
             (false, false) => format!("{DRAWS}{}", programs.join(" + ")),
@@ -1002,7 +1036,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             .collect()
     });
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) if collecting() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
     }
