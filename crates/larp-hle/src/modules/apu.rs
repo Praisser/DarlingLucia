@@ -247,12 +247,21 @@ fn asynchronous() -> bool {
     })
 }
 
-/// `LARP_APU_THREADS` (default 4, clamped to 1..=16).
+fn default_threads_for_cpus(cpus: usize) -> usize {
+    if cpus <= 12 { 2 } else { 4 }
+}
+
+/// `LARP_APU_THREADS` (default 2 on <=12T CPUs, 4 on >12T, clamped to 1..=16).
 fn threads() -> usize {
+    let default = default_threads_for_cpus(
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(12),
+    );
     std::env::var("LARP_APU_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(4, |n| n.clamp(1, 16))
+        .map_or(default, |n| n.clamp(1, 16))
 }
 
 /// Bounded worker thread pool with deterministic per-stream sharding and
@@ -1121,6 +1130,13 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use opus_pure::{Application, OpusEncoder};
+
+    #[test]
+    fn default_threads_scales_for_12t_cpus() {
+        assert_eq!(default_threads_for_cpus(6), 2);
+        assert_eq!(default_threads_for_cpus(12), 2);
+        assert_eq!(default_threads_for_cpus(16), 4);
+    }
 
     fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {

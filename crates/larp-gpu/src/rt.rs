@@ -1335,8 +1335,10 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
-/// Maps `s` at `at`.
-fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+/// Maps `s` at `at`, returning any replaced structure so the caller can drop it
+/// after releasing `MAP` lock.
+#[must_use]
+fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
@@ -1344,6 +1346,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
+    old
 }
 
 /// Takes the structure mapped at `at` out.
@@ -2306,44 +2309,65 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         list.keep(&fb.empty);
     }
     // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
-        .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
-        .unwrap_or_default();
-    let stale: Vec<u64> = entries
-        .iter()
-        .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
-        .map(|&(h, _)| h)
-        .collect();
-    let unmade: Vec<u64> = {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>, Vec<u64>)> = const {
+            std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()))
+        };
+    }
+    let (stale, unmade, titles) = SCRATCH.with(|cell| {
+        let (stale, unmade, titles) = &mut *cell.borrow_mut();
+        stale.clear();
+        unmade.clear();
+        titles.clear();
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
+        for (&h, &(t, _)) in &s.by_handle {
+            if crate::descriptor::structure_view_at(h) != Some(t) {
+                stale.push(h);
+            }
+        }
+        for &h in stale.iter() {
+            if let Some((_, Some(old))) = s.by_handle.remove(&h) {
                 crate::host::retire(old);
             }
         }
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
-    };
-    for handle in unmade {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
-    }
-    let mut titles: Vec<u64> = Vec::new();
-    let mut shown = 0usize;
-    if let Some(s) = heap_slots().as_ref() {
-        for (title, now) in s.by_handle.values() {
+        for (&h, (title, now)) in &s.by_handle {
             if let Some(now) = now {
-                shown += 1;
                 list.keep(&now.resource);
                 keep_span(list, &now.span);
                 if let Some(holds) = &now.holds {
                     keep_holds(list, holds);
                 }
+            } else {
+                unmade.push(h);
             }
             if !titles.contains(title) {
                 titles.push(*title);
             }
         }
+        (std::mem::take(stale), std::mem::take(unmade), std::mem::take(titles))
+    });
+    let had_unmade = !unmade.is_empty();
+    for handle in unmade {
+        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+    }
+    let mut shown = 0usize;
+    if had_unmade {
+        if let Some(s) = heap_slots().as_ref() {
+            for (title, now) in s.by_handle.values() {
+                if let Some(now) = now {
+                    shown += 1;
+                    list.keep(&now.resource);
+                    keep_span(list, &now.span);
+                    if let Some(holds) = &now.holds {
+                        keep_holds(list, holds);
+                    }
+                }
+                let _ = title;
+            }
+        }
+    } else {
+        shown = titles.len();
     }
     if let Some(m) = map_read().as_ref() {
         for title in &titles {
@@ -2356,6 +2380,11 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             }
         }
     }
+    SCRATCH.with(|cell| {
+        let mut c = cell.borrow_mut();
+        c.0 = stale;
+        c.2 = titles;
+    });
     if shown == 0 {
         H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -2405,6 +2434,15 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    thread_local! {
+        static SEEN_LOCAL: std::cell::RefCell<crate::host::FastSet<String>> = Default::default();
+    }
+    if SEEN_LOCAL.with(|s| s.borrow().contains(hash)) {
+        return;
+    }
+    SEEN_LOCAL.with(|s| {
+        s.borrow_mut().insert(hash.to_owned());
+    });
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -2419,7 +2457,13 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+    thread_local! {
+        static SEEN_LOCAL: std::cell::RefCell<crate::host::FastSet<String>> = Default::default();
+    }
+    if !SEEN_LOCAL.with(|s| s.borrow().contains(hash)) {
+        SEEN_LOCAL.with(|s| {
+            s.borrow_mut().insert(hash.to_owned());
+        });
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -2849,7 +2893,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         keep_span(l, &from_span);
         keep_span(l, &span);
         l.note_rt_write();
-        put(
+        let _old = put(
             m,
             dest,
             Structure {
@@ -3872,10 +3916,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
-            let mut m = map();
-            let m = m.get_or_insert_with(BTreeMap::new);
+            let mut m_guard = map();
+            let m = m_guard.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
-                gone(m, job.dest);
+                let old = gone(m, job.dest);
+                drop(m_guard);
+                drop(old);
                 continue;
             };
             // An update may have become a larger full build since recording.
@@ -3888,7 +3934,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     if C[C_LARGER].fetch_add(1, Ordering::Relaxed) < 8 {
                         tracing::warn!(writes, range = job.dest_bytes, ?span, "RT build exceeds recorded destination");
                     }
-                    gone(m, job.dest);
+                    let old = gone(m, job.dest);
+                    drop(m_guard);
+                    drop(old);
                     continue;
                 }
             }
@@ -3898,7 +3946,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // than the title gave it)
                 Some((_, range)) if need > range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
+                    let old = gone(m, job.dest);
+                    drop(m_guard);
+                    drop(old);
                     continue;
                 }
                 Some((at, _)) => scratch_at.push((Ok(at), need)),
@@ -3973,7 +4023,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
-            put(
+            let old = put(
                 m,
                 job.dest,
                 Structure {
@@ -3995,6 +4045,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     geom_sig,
                 },
             );
+            drop(m_guard);
+            drop(old);
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,

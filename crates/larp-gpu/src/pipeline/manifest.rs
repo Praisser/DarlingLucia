@@ -441,13 +441,15 @@ fn to_hex(bytes: &[u8; 16]) -> String {
     })
 }
 
+const PIPELINE_FORMAT_VERSION: &[u8] = b"pipeline-format-v1";
+
 /// What a blob's name follows from, beyond the title pipeline's key.
 #[derive(Clone)]
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
+    /// Hash of shader translator sources, package version, and pipeline format
+    /// (stable across CPU-only `Cache: NONE` rebuilds).
     exe: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
     /// and the package version are in [`Parts::exe`].
@@ -495,15 +497,14 @@ impl Parts {
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
+/// This run's identity, derived from shader translator sources, pipeline format,
+/// driver, replacements, modules, and translation settings (stable across CPU-only
+/// `Cache: NONE` rebuilds).
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
+    // The release stamp, not the crates' version (0.1.0 in every build): every
+    // release can change how pipelines are described in this crate, which the
+    // translator's sources do not cover, so each release starts a fresh manifest.
+    let exe = pipeline_code_hash(larp_shader::sources(), RELEASE_STAMP);
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
@@ -575,11 +576,20 @@ fn translation_settings() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
+/// The runtime's version file (`DL_VERSION`), bumped with every release.
+const RELEASE_STAMP: &str = include_str!("../../../../apps/larp/src/version.rs");
+
+fn pipeline_code_hash(sources: &[&str], pkg_version: &str) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+    hash.update(PIPELINE_FORMAT_VERSION);
+    hash.update(&(pkg_version.len() as u64).to_le_bytes());
+    hash.update(pkg_version.as_bytes());
+    hash.update(&(sources.len() as u64).to_le_bytes());
+    for source in sources {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    *hash.finalize().as_bytes()
 }
 
 /// The loaded module `name`: its path, size and modification time, or that
@@ -683,6 +693,16 @@ mod tests {
             flip(&mut p);
             assert!(seen.insert(p.identity()), "{name} did not change the identity");
         }
+    }
+
+    #[test]
+    fn pipeline_code_hash_is_stable_across_cpu_only_changes_and_sensitive_to_sources() {
+        let a = pipeline_code_hash(&["fn a() {}", "fn b() {}"], "0.1.0");
+        let b = pipeline_code_hash(&["fn a() {}", "fn b() {}"], "0.1.0");
+        assert_eq!(a, b);
+        assert_ne!(a, pipeline_code_hash(&["fn a() {}", "fn c() {}"], "0.1.0"));
+        assert_ne!(a, pipeline_code_hash(&["fn a() {}", "fn b() {}"], "0.1.1"));
+        assert!(RELEASE_STAMP.contains("DL_VERSION"), "the release stamp is the runtime's version file");
     }
 
     #[test]

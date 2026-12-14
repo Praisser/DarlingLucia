@@ -2266,9 +2266,15 @@ fn progress() {
                                 crate::overlay::hide_top();
                             }
                             preload_done(made);
+                            if let Some(Err(e)) = super::manifest::flush() {
+                                tracing::warn!(error = %e, "pipeline warm manifest: flush after preload failed");
+                            }
                             break;
                         }
                         release_hold();
+                        if let Some(Err(e)) = super::manifest::flush() {
+                            tracing::warn!(error = %e, "pipeline warm manifest: flush after warmup failed");
+                        }
                         let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                         // The `_s` times are thread-seconds summed over every
                         // thread since the start, as in the "host pipelines: all
@@ -2315,9 +2321,15 @@ fn progress() {
                                 crate::overlay::hide_top();
                             }
                             preload_done(made);
+                            if let Some(Err(e)) = super::manifest::flush() {
+                                tracing::warn!(error = %e, "pipeline warm manifest: flush after preload failed");
+                            }
                             break;
                         }
                         release_hold();
+                        if let Some(Err(e)) = super::manifest::flush() {
+                            tracing::warn!(error = %e, "pipeline warm manifest: flush after warmup failed");
+                        }
                         tracing::warn!(
                             made,
                             waiting,
@@ -2797,7 +2809,11 @@ fn worker_counts(logical: usize, total_phys_bytes: Option<u64>, explicit: Option
 /// 6-core/12-thread CPUs from bottlenecking on 1 async PSO worker while avoiding
 /// core saturation or driver device-lock contention.
 fn in_world_worker_cap(logical: usize) -> usize {
-    (logical / 6).clamp(1, 3)
+    if logical <= 12 {
+        1
+    } else {
+        (logical / 6).clamp(1, 3)
+    }
 }
 
 fn worker_count() -> (usize, usize, usize) {
@@ -3437,7 +3453,8 @@ mod tests {
         assert_eq!(in_world_worker_cap(4), 1);
         assert_eq!(in_world_worker_cap(8), 1);
         assert_eq!(in_world_worker_cap(11), 1);
-        assert_eq!(in_world_worker_cap(12), 2);
+        assert_eq!(in_world_worker_cap(12), 1);
+        assert_eq!(in_world_worker_cap(14), 2);
         assert_eq!(in_world_worker_cap(16), 2);
         assert_eq!(in_world_worker_cap(18), 3);
         assert_eq!(in_world_worker_cap(32), 3);
