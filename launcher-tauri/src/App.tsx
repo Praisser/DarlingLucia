@@ -473,16 +473,23 @@ export default function App() {
 
   const handlePlayOrStop = useCallback(async () => {
     if (isGameRunning) {
-      await stopGame()
+      await stopGame().catch((err) => {
+        pushToast('error', 'Stop Failed', String(err))
+      })
       setIsGameRunning(false)
       return
     }
-    setLaunchStage('Syncing display profile & verifying files...')
-    await new Promise((r) => setTimeout(r, 520))
-    await launchGame(settings, f10Values)
-    setLaunchStage(null)
-    setIsGameRunning(true)
-  }, [f10Values, isGameRunning, settings])
+    setLaunchStage('Syncing display profile & launching...')
+    try {
+      await launchGame(settings, f10Values)
+      setIsGameRunning(true)
+    } catch (err) {
+      pushToast('error', 'Launch Failed', String(err))
+      setIsGameRunning(false)
+    } finally {
+      setLaunchStage(null)
+    }
+  }, [f10Values, isGameRunning, pushToast, settings])
 
   const handleWarmShaders = useCallback(async () => {
     setIsWarmingShaders(true)

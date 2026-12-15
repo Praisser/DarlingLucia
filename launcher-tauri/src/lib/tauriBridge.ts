@@ -39,7 +39,7 @@ import type {
   UpscalerQuickId,
 } from '@/types/launcher'
 
-export const LAUNCHER_APP_VERSION = '2.4.14'
+export const LAUNCHER_APP_VERSION = '2.4.15'
 
 const LS_UI_PREFS_KEY = 'dl_launcher_ui_prefs_v2412'
 
@@ -139,8 +139,8 @@ interface BackendPreflightReport {
   fsrInstalled: boolean
   mfgInstalled: boolean
   sdl3Installed: boolean
-  pipelineCacheMb: number
-  dstorageCacheMb: number
+  pipelineCacheMb: number | null
+  dstorageCacheMb: number | null
   savesDir: string
   logsDir: string
   mods: Array<{ file: string; sizeKb: number; enabled: boolean }>
@@ -1200,8 +1200,12 @@ export async function runPreflight(
       id: 'shader-cache',
       label: 'Shader cache',
       detail: warm
-        ? `Warm (${Math.round(pf.pipelineCacheMb)} MB pipelines)`
-        : `Cold (${Math.round(pf.pipelineCacheMb)} MB — recommend pre-warming)`,
+        ? pf.pipelineCacheMb != null
+          ? `Warm (${Math.round(pf.pipelineCacheMb)} MB pipelines)`
+          : 'Warm (pipelines ready)'
+        : pf.pipelineCacheMb != null
+          ? `Cold (${Math.round(pf.pipelineCacheMb)} MB — recommend pre-warming)`
+          : 'Cold — recommend pre-warming',
       status: warm ? 'pass' : 'warn',
       actionLabel: warm ? undefined : 'Warm now',
       actionId: 'warm-shaders',
@@ -1213,7 +1217,7 @@ export async function runPreflight(
     sdks,
     mods,
     shadersWarm: warm,
-    shaderCacheMb: Math.round(pf.pipelineCacheMb),
+    shaderCacheMb: Math.round(pf.pipelineCacheMb ?? 0),
     runtimeLocked: pf.defenderLocked,
     sha256State: cachedSha256State,
     sha256Short: cachedSha256Hash ? `${cachedSha256Hash.slice(0, 12)}...${cachedSha256Hash.slice(-8)}` : '',
@@ -1300,7 +1304,7 @@ export async function launchGame(
     const backendSettings =
       cachedBackendSettings ?? (await invoke<BackendLauncherSettings>('load_settings'))
     backendSettings.f10Overrides = { ...f10 }
-    await invoke('launch_game', { settings: backendSettings })
+    await invoke('launch_game', { settings: backendSettings, preloadOnly: false })
     await invoke('trim_working_set').catch(() => {})
     return { pid: 0 }
   }
@@ -1317,15 +1321,15 @@ export async function runRuntimeTool(
   tool: 'get-d3d12' | 'get-dlss' | 'get-fsr' | 'get-mfg' | 'warm-shaders' | 'zip-logs',
 ): Promise<string> {
   if (isTauriRuntime()) {
+    if (tool === 'warm-shaders') {
+      const backendSettings =
+        cachedBackendSettings ?? (await invoke<BackendLauncherSettings>('load_settings'))
+      await invoke('launch_game', { settings: backendSettings, preloadOnly: true })
+      return 'Shader pre-warm started'
+    }
     const runtimeExe =
       cachedBackendSettings?.runtimeExe || cachedBackendPaths?.bundledRuntime || ''
-    const gameDir = cachedBackendSettings?.gameDir || ''
-    const args: string[] =
-      tool === 'warm-shaders'
-        ? ['prewarm', gameDir]
-        : tool === 'zip-logs'
-          ? ['logs']
-          : [tool]
+    const args: string[] = tool === 'zip-logs' ? ['logs'] : [tool]
     const code = await invoke<number>('run_runtime_tool', { runtimeExe, args })
     return code === 0 ? `${tool} completed successfully` : `${tool} exited with code ${code}`
   }
