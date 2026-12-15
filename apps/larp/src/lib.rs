@@ -10,6 +10,7 @@ mod copyback;
 mod deps;
 mod heap_events;
 mod hooks;
+mod rage_opt;
 mod host_name;
 mod inspect;
 mod mips;

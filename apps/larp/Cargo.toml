@@ -28,6 +28,7 @@ larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 # Only for the diagnostics build's counting allocator (`GLOBAL`).
 larp-gpu.workspace = true
+iced-x86.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true

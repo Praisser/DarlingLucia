@@ -43,6 +43,8 @@ mod ownedslab;
 pub mod heapfeed;
 pub mod heapahead;
 pub mod detile_gpu;
+pub mod pagetable;
+pub mod w4;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;

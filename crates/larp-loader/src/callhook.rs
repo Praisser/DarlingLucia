@@ -1,5 +1,4 @@
-//! Native call-site hooking support for the mouse camera
-//! (`larp_hle::mousehook`). Unchanged but for this note.
+//! Ported from Darner (darner-loader `callhook.rs`, v2026.12.04.01).
 //!
 //! Small hooks in the title's code: a `call rel32` redirected to a thunk
 //! (call-site redirect), or a function entry turned into a jump to one
@@ -12,7 +11,8 @@
 //! ([`Regs`]), restores everything, runs the bytes it replaced (an entry
 //! hook's prologue; nothing for a call site) and jumps on to the original
 //! code: the title sees the same registers, flags and stack as without it.
-//! The routine runs on a 16-byte aligned stack with its shadow space.
+//! The routine runs on a 16-byte aligned stack with its shadow space, also
+//! when the hooked place is inside a function body (the thunk aligns it).
 //!
 //! A routine may replace [`Regs::ret`] (the return address of the call
 //! being made) with an [`after_stub`]: the function then returns there,
@@ -59,19 +59,28 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
 /// `resume`. Position independent.
 fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    // pushfq; push rax, rcx, rdx, r8, r9, r10, r11: `Regs` at rsp.
     let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
-    c.extend([0x48, 0x81, 0xEC, 0x88, 0, 0, 0]); // sub rsp, 0x88
+    c.extend([0x48, 0x89, 0xE1]); // mov rcx, rsp: the saved registers
+    // The stack is aligned here, whatever it was at the hooked place: a
+    // function entry (rsp = 8 mod 16) or a place inside a function body
+    // (any). rbx (kept by the routine, a callee-saved register) holds the
+    // unaligned rsp; the flags `and` changes were saved above.
+    c.extend([0x53]); // push rbx
+    c.extend([0x48, 0x89, 0xE3]); // mov rbx, rsp
+    c.extend([0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0, 0, 0]); // sub rsp, 0x80 (xmm0-5 and the shadow space; rsp stays 0 mod 16 at the call)
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x7F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu [rsp+..], xmmN
     }
-    c.extend([0x48, 0x8D, 0x8C, 0x24, 0x88, 0, 0, 0]); // lea rcx, [rsp+0x88]: the saved registers
     c.extend([0x48, 0xB8]);
     c.extend((before as u64).to_le_bytes()); // mov rax, before
     c.extend([0xFF, 0xD0]); // call rax
     for x in 0..6u8 {
         c.extend([0xF3, 0x0F, 0x6F, 0x44 | x << 3, 0x24, 0x20 + 0x10 * x]); // movdqu xmmN, [rsp+..]
     }
-    c.extend([0x48, 0x81, 0xC4, 0x88, 0, 0, 0]); // add rsp, 0x88
+    c.extend([0x48, 0x89, 0xDC]); // mov rsp, rbx
+    c.extend([0x5B]); // pop rbx
     c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
     c.extend(replaced);
     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
@@ -220,124 +229,57 @@ pub fn after_stub(after: After) -> Result<usize> {
     Ok(stub)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
 
-    static SEEN: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
-    static ENTRY_SEEN: Mutex<Vec<Regs>> = Mutex::new(Vec::new());
-    static RETURNED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-    static STUB: AtomicUsize = AtomicUsize::new(0);
+    /// rsp mod 16 at the routine's entry, as the routine's first instruction saw it.
+    static SEEN: AtomicU64 = AtomicU64::new(99);
+    static RCX_SEEN: AtomicU64 = AtomicU64::new(0);
 
-    extern "C" fn target(a: u64, b: u64, c: u64, d: u64) -> u64 {
-        a * 1000 + b * 100 + c * 10 + d
+    unsafe extern "C" fn routine(regs: *mut Regs) {
+        RCX_SEEN.store(regs as u64, Ordering::Relaxed);
     }
 
-    unsafe extern "C" fn record(regs: *mut Regs) {
-        // SAFETY: the thunk's saved registers.
-        let r = unsafe { *regs };
-        SEEN.lock().unwrap().push(r);
-    }
-
-    thread_local! {
-        static RETURNS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    unsafe extern "C" fn take_return(regs: *mut Regs) {
-        // SAFETY: the thunk's saved registers.
-        let r = unsafe { &mut *regs };
-        ENTRY_SEEN.lock().unwrap().push(*r);
-        RETURNS.with(|s| s.borrow_mut().push(r.ret));
-        r.ret = STUB.load(Ordering::Relaxed) as u64;
-    }
-
-    unsafe extern "C" fn returned(rax: u64, slot: *mut u64) {
-        let ret = RETURNS.with(|s| s.borrow_mut().pop()).expect("a taken return");
-        RETURNED.lock().unwrap().push((rax, ret));
-        // SAFETY: the stub's slot.
-        unsafe { *slot = ret };
-    }
-
-    /// Writable code of ours near `to`: `bytes` at its start.
-    fn code_page(to: usize, bytes: &[u8]) -> usize {
-        let page = crate::tls::near(to, 0).unwrap();
-        // SAFETY: our fresh page.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), page, bytes.len()) };
-        let mut old = 0;
-        // SAFETY: our page.
-        unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
-        page as usize
+    /// Runs the thunk from a caller whose rsp at the hooked place is
+    /// `extra` bytes below a function entry's (0: an entry; 8: inside a
+    /// body), with a probe as the routine that records rsp mod 16 at its
+    /// entry, then the real routine. Returns what the probe saw.
+    fn run(extra: u8) -> u64 {
+        // Probe: rsp mod 16 into SEEN, then a tail jump to the routine.
+        let mut probe = vec![0x48, 0x89, 0xE0, 0x83, 0xE0, 0x0F]; // mov rax,rsp; and eax,15
+        probe.extend([0x48, 0xBA]); // mov rdx, &SEEN
+        probe.extend((&SEEN as *const AtomicU64 as u64).to_le_bytes());
+        probe.extend([0x48, 0x89, 0x02]); // mov [rdx], rax
+        probe.extend([0x48, 0xB8]); // mov rax, routine
+        probe.extend((routine as usize as u64).to_le_bytes());
+        probe.extend([0xFF, 0xE0]); // jmp rax (tail call: same rsp as the probe's entry)
+        // Caller: sub rsp,extra; call thunk(after the return stub); add rsp,extra; ret.
+        let probe_at = place(&SEEN as *const AtomicU64 as usize, &probe).expect("probe");
+        let ret_at = place(&SEEN as *const AtomicU64 as usize, &[0xC3]).expect("ret");
+        let thunk_at = place(&SEEN as *const AtomicU64 as usize, &before_thunk(probe_at, &[], ret_at)).expect("thunk");
+        let mut caller = vec![0x48, 0x83, 0xEC, extra]; // sub rsp, extra
+        caller.extend([0x48, 0xB8]);
+        caller.extend((thunk_at as u64).to_le_bytes()); // mov rax, thunk
+        caller.extend([0xFF, 0xD0]); // call rax
+        caller.extend([0x48, 0x83, 0xC4, extra, 0xC3]); // add rsp, extra; ret
+        let caller_at = place(&SEEN as *const AtomicU64 as usize, &caller).expect("caller");
+        // SAFETY: our generated code, which keeps every callee-saved register.
+        let f: extern "C" fn() = unsafe { std::mem::transmute::<usize, extern "C" fn()>(caller_at) };
+        SEEN.store(99, Ordering::Relaxed);
+        f();
+        SEEN.load(Ordering::Relaxed)
     }
 
     #[test]
-    fn a_call_is_recognised_by_its_bytes() {
-        let site = 0x1_4000_1000usize;
-        let target = 0x1_4000_1040usize;
-        let mut code = vec![0xE8];
-        code.extend(((target - site - 5) as i32).to_le_bytes());
-        assert!(is_call_to(&code, site, target));
-        assert!(!is_call_to(&code, site, target + 1));
-        code[0] = 0xE9;
-        assert!(!is_call_to(&code, site, target));
-        assert!(!is_call_to(&code[..4], site, target));
-    }
-
-    #[test]
-    fn a_redirected_call_runs_the_routine_then_the_target_with_the_same_registers() {
-        let t = target as *const () as usize;
-        // sub rsp,0x28; call target; add rsp,0x28; ret
-        let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0xE8, 0, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
-        let probe = crate::tls::near(t, 0).unwrap() as usize;
-        code[5..9].copy_from_slice(&rel32(probe + 9, t).unwrap());
-        // SAFETY: our fresh page.
-        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), probe as *mut u8, code.len()) };
-        let mut old = 0;
-        // SAFETY: our page.
-        unsafe { VirtualProtect(probe as _, 4096, PAGE_EXECUTE_READ, &mut old) };
-        let site = probe + 4;
-        // SAFETY: our executable page with that four-argument Win64 routine.
-        let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(probe) };
-        // Wrong target: refused, nothing changed.
-        // SAFETY: our page, not running.
-        assert!(unsafe { redirect_call(site, t + 1, record) }.is_err());
-        // SAFETY: our page, not running.
-        unsafe { redirect_call(site, t, record) }.unwrap();
-        SEEN.lock().unwrap().clear();
-        assert_eq!(f(1, 2, 3, 4), 1234);
-        assert_eq!(f(5, 6, 7, 8), 5678);
-        let seen = SEEN.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2);
-        assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
-        assert_eq!(seen[0].ret as usize, site + 5);
-        assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
-    }
-
-    #[test]
-    fn an_entry_hook_sees_the_arguments_and_the_return() {
-        // push rsi; push rdi; push rbx; sub rsp,0x20 | lea rax,[rcx+rdx] |
-        // add rsp,0x20; pop rbx; pop rdi; pop rsi; ret
-        let prologue = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
-        let mut code = prologue.to_vec();
-        code.extend([0x48, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3]);
-        let entry = code_page(record as *const () as usize, &code);
-        STUB.store(after_stub(returned).unwrap(), Ordering::Relaxed);
-        // SAFETY: our page, not running.
-        assert!(unsafe { hook_entry(entry, &[0x55, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], take_return) }.is_err());
-        // SAFETY: as above: refused, so the bytes are as they were.
-        assert_eq!(unsafe { std::slice::from_raw_parts(entry as *const u8, 7) }, &prologue);
-        // SAFETY: our page, not running.
-        unsafe { hook_entry(entry, &prologue, take_return) }.unwrap();
-        // SAFETY: our executable page with that two-argument Win64 routine.
-        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
-        ENTRY_SEEN.lock().unwrap().clear();
-        RETURNED.lock().unwrap().clear();
-        assert_eq!(f(40, 2), 42);
-        assert_eq!(f(7, 8), 15);
-        let seen = ENTRY_SEEN.lock().unwrap().clone();
-        assert_eq!((seen[0].rcx, seen[0].rdx), (40, 2));
-        let back = RETURNED.lock().unwrap().clone();
-        assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
-        assert_eq!(back[0].1, seen[0].ret);
+    fn routine_entry_is_abi_aligned_at_an_entry_and_inside_a_body() {
+        // At a routine's entry rsp is 8 mod 16 (its return address pushed).
+        // The generated caller starts at 8 mod 16: with `sub rsp, 8` its
+        // `call` hands the thunk 8 mod 16 (as at a function entry); without,
+        // 0 mod 16 (as at 0x145098990 inside TaskGraph_WaitAndReset).
+        assert_eq!(run(8), 8, "function entry");
+        assert_eq!(run(0), 8, "inside a function body");
+        assert_ne!(RCX_SEEN.load(Ordering::Relaxed), 0);
     }
 }

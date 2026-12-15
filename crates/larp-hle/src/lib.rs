@@ -11,6 +11,8 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+pub mod joinwake;
+
 /// Asserts a struct's size and field offsets against the Xbox console ABI.
 #[cfg(test)]
 macro_rules! assert_layout {

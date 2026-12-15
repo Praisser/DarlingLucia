@@ -82,7 +82,7 @@ static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new
 
 fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>) -> usize {
     match figures {
-        Some((f, _)) if f.over_budget() => 1,
+        Some((f, _)) if f.used > f.budget => 1,
         Some((f, _)) if f.budget != 0 && f.used > f.target() => {
             if tight { 1 } else { 2 }
         }
@@ -98,8 +98,8 @@ fn arena_limit_for(tight: bool, figures: Option<(crate::cardmem::Figures, u64)>)
 }
 
 fn current_arena_limit() -> usize {
-    let tight = crate::cardmem::tight_budget();
-    let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
+    let tight = false;
+    let figures: Option<(crate::cardmem::Figures, u64)> = None;
     arena_limit_for(tight, figures)
 }
 
@@ -191,7 +191,7 @@ fn output_buffer_in<T: Clone>(
 /// when VRAM is over budget). Called periodically off the hot streaming path.
 pub(crate) fn trim_idle() {
     let figures = crate::cardmem::figures();
-    let over_budget = figures.is_some_and(|f| f.over_budget());
+    let over_budget = figures.is_some_and(|f| f.used > f.budget);
     let limit = current_arena_limit();
     let keep = if over_budget { 0 } else { 1 };
     let dropped = trim_idle_in(&SCRATCH, crate::host::now_ms(), limit, keep, SCRATCH_IDLE_MS);
@@ -276,7 +276,7 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
 /// here is an internal FXC `cs_5_1` helper, not a title pipeline).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::enabled_by_default("LARP_GPU_DETILE"))
+    *ON.get_or_init(|| !std::env::var_os("LARP_GPU_DETILE").is_some_and(|v| v == "0"))
 }
 
 /// The source upload and scratch output must live until the mip send finishes.
@@ -402,8 +402,8 @@ fn schedule_wave<'a, O, D: 'a>(
     let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
     if batch && ops.len() > 1 {
-        let mut arenas = smallvec::SmallVec::<[&D; SCRATCH_ARENAS_MAX]>::new();
-        let mut spans = smallvec::SmallVec::<[(usize, u64, u64); 16]>::new();
+        let mut arenas = Vec::<&D>::new();
+        let mut spans = Vec::<(usize, u64, u64)>::new();
         for d in ops.iter().filter_map(&detile) {
             let span = region(d);
             if !arenas.iter().any(|a| region(a).0 == span.0) {
@@ -486,7 +486,7 @@ unsafe fn record_wave_with<'a, O>(
         |d| (d.output.as_raw() as usize, d.footprint.Offset, d.output_end),
         |command| match command {
             Command::Transition(arenas, before, after) => {
-                let barriers: smallvec::SmallVec<[_; SCRATCH_ARENAS_MAX]> = arenas
+                let barriers: Vec<_> = arenas
                     .iter()
                     .map(|d| crate::host::transition(&d.output, before, after))
                     .collect();
@@ -704,7 +704,7 @@ mod tests {
     fn scratch_pool_trims_idle_arenas_and_respects_vram_pressure() {
         use crate::cardmem::Figures;
         let f = Figures { budget: 7 << 30, system: 8 << 30, used: 4 << 30 };
-        let threshold = crate::cardmem::compaction_threshold_for(f, true);
+        let threshold = f.target().saturating_sub(1 << 20);
         assert_eq!(arena_limit_for(false, Some((f, threshold))), SCRATCH_ARENAS_MAX);
         assert_eq!(arena_limit_for(true, Some((f, threshold))), SCRATCH_ARENAS_TIGHT);
         assert_eq!(arena_limit_for(true, Some((Figures { used: threshold + 1, ..f }, threshold))), 2);

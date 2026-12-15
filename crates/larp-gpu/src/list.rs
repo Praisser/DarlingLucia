@@ -269,6 +269,10 @@ pub(crate) struct Detached {
 }
 
 impl Detached {
+    pub(crate) fn own(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: None, _state: None }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -344,7 +348,7 @@ fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list(compute: bool) -> Option<crate::host::HostList> {
+pub(crate) fn spare_list(compute: bool) -> Option<crate::host::HostList> {
     idle_list(compute).or_else(|| {
         crate::host::host().and_then(|h| {
             let mut list = h.new_closed_list_for(compute).ok()?;
@@ -3077,7 +3081,7 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
-mod thin;
+pub(crate) mod thin;
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).
