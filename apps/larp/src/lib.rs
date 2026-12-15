@@ -448,6 +448,27 @@ fn execute_run(opts: RunOptions<'_>) -> Result<()> {
 }
 
 pub fn run_cli() -> Result<()> {
+    larp_hle::modules::d3d12x::shader_replace::set_neon_variants([
+        include_bytes!(concat!(env!("OUT_DIR"), "/water1.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water2.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water3.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water4.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water5.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water6.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water7.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water8.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water9.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water10.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water11.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water12.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water13.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water14.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/water15.dxil")),
+    ], [
+        include_bytes!(concat!(env!("OUT_DIR"), "/gi1.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/gi2.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/gi3.dxil")),
+    ]);
     larp_hle::modules::d3d12x::shader_replace::set_embedded(
         embedded_shaders::EMBEDDED_SHADER_REPLACE,
     );

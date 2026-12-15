@@ -50,7 +50,7 @@ pub(crate) fn report(report_frames: u64) {
     }
 }
 pub(crate) fn sample(frame: u64) -> bool {
-    frame % 8 == 3
+    if crate::neon::options()[0] { frame % 32 == 3 || crate::neon::active() } else { frame % 8 == 3 }
 }
 pub(crate) fn structure(top: bool, update: bool) -> &'static str {
     match (top, update) {

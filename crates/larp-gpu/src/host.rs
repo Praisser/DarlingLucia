@@ -4677,6 +4677,7 @@ struct Deferred {
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
+    neon_frames: Vec<crate::neon::Frame>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
@@ -4745,6 +4746,7 @@ impl Deferred {
             && self.kept.is_empty()
             && self.copies_held.is_empty()
             && self.held.is_empty()
+            && self.neon_frames.is_empty()
             && self.textures.is_empty()
             && self.writes.is_empty()
             && self.backs.is_empty()
@@ -4765,6 +4767,7 @@ impl Deferred {
             kept_ids,
             copies_held,
             held,
+            neon_frames,
             refreshed,
             textures,
             writes,
@@ -4792,6 +4795,7 @@ impl Deferred {
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
+        neon_frames.clear();
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
@@ -7382,7 +7386,11 @@ fn read_backs(list: &HostList) {
     // what they held at its submission.
     #[cfg(feature = "diagnostics")]
     list.deferred().heap_constants.compare();
-    let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
+    let (texture_backs, frames) = {
+        let mut d = list.deferred();
+        (std::mem::take(&mut d.texture_backs), std::mem::take(&mut d.neon_frames))
+    };
+    crate::neon::landed(frames);
     if !texture_backs.is_empty() {
         crate::copyback::ran(texture_backs);
     }
@@ -13237,6 +13245,10 @@ impl HostList {
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
     pub(crate) fn first(&self, id: usize) -> bool {
         self.deferred().kept_ids.insert(id)
+    }
+
+    pub(crate) fn defer_neon(&self, frame: crate::neon::Frame) {
+        self.deferred().neon_frames.push(frame);
     }
 
     /// Keeps `thing` until the list is reset (after it has run, or without

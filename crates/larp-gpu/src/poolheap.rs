@@ -189,7 +189,7 @@ pub(crate) fn refused() {
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
     // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -675,6 +675,19 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query on a live object; no data is asked for, only its size.
+    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
+    held(&asked, size)
+}
+fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
+    size != 0 && asked.as_ref().map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
 }
 
 #[cfg(test)]

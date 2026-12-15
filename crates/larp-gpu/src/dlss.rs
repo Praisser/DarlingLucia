@@ -1582,7 +1582,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_color, title_depth, title_vectors) = (color, depth, vectors);
+    let (title_color, title_depth, title_vectors, title_out) = (color, depth, vectors, out);
     let dispatch_id = ctx.dispatches.fetch_add(1, Relaxed) + 1;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
@@ -1730,6 +1730,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
+        let capture = crate::neon::inspect(dispatch_id, [title_color,title_depth,title_vectors,title_out],
+            render, upscale, ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+            jitter != safe_jitter || scale != safe_scale || pre_exposure != safe_pre_exposure || frame_ms != safe_frame_ms);
+        if let Some(id) = capture {
+            crate::neon::guides(list,id,title_depth,title_vectors);
+            if crate::shader_replace::neon()[9] { crate::neon::record(list, title_color, id, false, render); }
+        }
         let sr_reset = reset || crate::rr::switching(false);
         let (result, sr_reset) = {
             let _held = lock();
@@ -1766,6 +1773,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(sr_reset), Relaxed);
             code = FFX_OK;
+            if let Some(id) = capture {
+                if crate::shader_replace::neon()[9] { crate::neon::record(list, title_out, id, true, upscale); }
+            }
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.

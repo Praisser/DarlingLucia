@@ -2786,7 +2786,12 @@ impl State {
                 quad_count(QuadN::Partial, 1);
             }
         }
-        match crate::pipeline::quad_pipeline(self.pipeline as This) {
+        let variant = crate::pipeline::quad_pipeline(self.pipeline as This);
+        if let Some(ps) = p.stages.last().filter(|s| s.shader.stage == "pixel") {
+            crate::shader_replace::masked_draw(&ps.shader.hash, variant.is_some_and(|v|
+                v.rects == p.rects && v.mesh == p.mesh && v.stages.iter().any(|s| s.quad)));
+        }
+        match variant {
             // (the same geometry stage, or none, as the draw was checked for)
             Some(v) if v.rects == p.rects && v.mesh == p.mesh => {
                 #[cfg(feature = "diagnostics")]
@@ -4728,6 +4733,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        let n3 = if crate::neon::active() { Some(self.neon_before(list,p,true)) } else { None };
         let record_time = w5::span(w5::RECORD);
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
@@ -4750,6 +4756,7 @@ impl State {
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
         drop(record_time);
+        if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -4886,6 +4893,31 @@ impl State {
             View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
             _ => None,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn neon_before(&self,list:&HostList,p:&HostPipeline,screen:bool)->[Option<crate::neon::Probe>;2] {
+        let Some(stage)=p.stages.last() else{return [None,None]};
+        let hash=stage.shader.hash.as_str();
+        let check=if hash==crate::neon::GI && crate::neon::options()[3] {
+            crate::neon::gi_guides(list,&self.probe_view_words(true,1,0,76,2),
+                [(1,8),(0,520),(1,128),(1,40)].map(|(s,d)|self.resolve_table_resource(true,s,d)))
+        }else{None};
+        let mut writes=if p.compute{Vec::new()}else{self.targets.to_vec()};
+        let mut reads=Vec::new();
+        if p.compute || screen {
+            for st in &p.stages {
+                for u in &st.plan.table_used {
+                    if !matches!(u.kind,ResourceType::Srv|ResourceType::Uav){continue;}
+                    if let Some(r)=self.resolve_table_resource(p.compute,u.slot,u.table_offset_dwords)
+                        && r!=0 && crate::resource::buffer_bytes(r as This).is_none(){
+                        if u.kind==ResourceType::Uav {writes.push(r)} else{reads.push(r)}
+                    }
+                }
+            }
+        }
+        [crate::neon::probe(list,hash,writes,reads,screen),check]
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
@@ -6246,8 +6278,10 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    let n3 = if crate::neon::active() { p.map(|p| self.neon_before(list,p,false)) } else { None };
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -7933,6 +7967,7 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let n3 = if crate::neon::active() { p.map(|p| self.neon_before(list,p,count<=6 && instances==1)) } else { None };
             let _record = w5::span(w5::RECORD);
             // SAFETY: an open list with everything set.
             unsafe {
@@ -7942,6 +7977,7 @@ impl State {
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
+            if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8174,6 +8210,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            let n3 = if crate::neon::active() { p.map(|p| self.neon_before(list,p,indices<=6 && instances==1)) } else { None };
             let _record = w5::span(w5::RECORD);
             // SAFETY: an open list with everything set.
             unsafe {
@@ -8189,6 +8226,7 @@ impl State {
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance);
                 }
             };
+            if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8514,6 +8552,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        let n3 = if crate::neon::active() { Some(self.neon_before(list,p,kind==DISPATCH)) } else { None };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -8536,6 +8575,7 @@ impl State {
                 )
             }
         };
+        if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
