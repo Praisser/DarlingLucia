@@ -4064,31 +4064,41 @@ pub(crate) fn take() -> Option<Drained> {
         filled_watch();
     }
     let (pending, mirrors, unbind, remakes) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
+        enum TakeStep<T> {
+            Unread(Vec<Arc<Late>>),
+            Empty,
+            Ready(T),
         }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
+        let step = with_queue(|q| {
+            let is_unread = |p: &Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+            if q.uploads.iter().any(is_unread) {
+                return TakeStep::Unread(
+                    q.uploads
+                        .iter()
+                        .filter(|p| is_unread(p))
+                        .map(|p| p.late.clone())
+                        .collect(),
+                );
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
-                return Some(None);
+                return TakeStep::Empty;
             }
             q.bytes = 0;
-            Some(Some((
+            TakeStep::Ready((
                 std::mem::take(&mut q.uploads),
                 std::mem::take(&mut q.mirrors),
                 std::mem::take(&mut q.unbind),
                 std::mem::take(&mut q.remakes),
-            )))
+            ))
         });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
+        match step {
+            TakeStep::Unread(unread) => {
+                for late in &unread {
+                    read_late(late, true);
+                }
+            }
+            TakeStep::Empty => return Default::default(),
+            TakeStep::Ready(taken) => break taken,
         }
     };
     add(DRAINS, 1);

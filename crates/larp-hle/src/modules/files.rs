@@ -644,6 +644,14 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         // The CRT's own checks and answer (EINVAL, or nothing to read).
         return read(buffer, size, count, stream);
     }
+    if !larp_gpu::has_guarded_in_range(buffer as usize, total) {
+        larp_gpu::kernel_write_begins(buffer as usize, total);
+        let done = read(buffer, size, count, stream);
+        if done > 0 {
+            larp_gpu::kernel_wrote(buffer as usize, done.saturating_mul(size));
+        }
+        return done;
+    }
     const CHUNK: usize = 1 << 20;
     thread_local! {
         static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };

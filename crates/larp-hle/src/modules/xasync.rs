@@ -228,6 +228,8 @@ impl Pool {
     }
 
     fn work(&self, mut fresh: bool) {
+        const MIN_IDLE: usize = 2;
+        const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         let mut state = lock(&self.state);
         if fresh {
             state.spawning -= 1;
@@ -237,8 +239,15 @@ impl Pool {
         loop {
             while state.tasks.is_empty() {
                 state.idle += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                let (next_state, wait) = self
+                    .ready
+                    .wait_timeout(state, IDLE_TIMEOUT)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next_state;
                 state.idle -= 1;
+                if wait.timed_out() && state.tasks.is_empty() && state.idle >= MIN_IDLE {
+                    return;
+                }
             }
             let task = state.tasks.pop_front();
             drop(state);

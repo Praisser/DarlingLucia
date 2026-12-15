@@ -1,4 +1,4 @@
-//! `LARP_SUBMIT_AHEAD` (default ON; `=0`/`off` disables): offloads the title's queue
+//! `LARP_SUBMIT_AHEAD` (default OFF; `=1`/`on` enables): offloads the title's queue
 //! submissions and subsequent queue `Signal`/`Wait` calls onto a dedicated layer
 //! thread (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are

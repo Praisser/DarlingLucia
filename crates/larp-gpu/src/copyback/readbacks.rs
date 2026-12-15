@@ -71,9 +71,11 @@ pub(crate) struct Readback {
     /// Odd while the layer writes its title memory (a landing); moved by
     /// every landing and every upload.
     seq: AtomicU64,
-    /// The hash of its title memory as the layer last left it (a landing)
+    /// Hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
+    /// True after a write-mode lock (`!read`) until the next [`closing`].
+    write_pending: AtomicBool,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -236,6 +238,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
+        write_pending: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -561,6 +564,7 @@ pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
 /// the newest copy landed, and is counted by what that is; nothing waits.
 pub(crate) fn locked(rb: &Readback, read: bool) {
     if !read {
+        rb.write_pending.store(true, Relaxed);
         add(WRITE_LOCKS, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -608,6 +612,10 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
+    if !rb.write_pending.swap(false, Relaxed) {
+        add(CLOSE_UNCHANGED, 1);
+        return;
+    }
     let seq = rb.seq.load(Relaxed);
     let now = if seq % 2 == 0 { title_hash(rb) } else { None };
     let Some(now) = now.filter(|_| rb.seq.load(Relaxed) == seq) else {

@@ -1714,6 +1714,26 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
 /// Draws recorded on the host GPU since the last frame line.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
+#[inline]
+fn note_drawn() {
+    thread_local! {
+        static LOCAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let n = LOCAL.with(|c| {
+        let next = c.get() + 1;
+        if next >= 64 {
+            c.set(0);
+            next
+        } else {
+            c.set(next);
+            0
+        }
+    });
+    if n != 0 {
+        DRAWN.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
@@ -6288,7 +6308,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    note_drawn();
                     true
                 }
                 Err(_) => false,
@@ -7984,7 +8004,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            note_drawn();
         }
         self.queried_with(list, ran, p);
         if !ran {
@@ -8233,7 +8253,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            note_drawn();
         }
         self.queried_with(list, ran, p);
         if !ran {
@@ -8586,7 +8606,7 @@ impl State {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             self.observe_rr_dispatch(p);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            note_drawn();
         }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && ambient_indirect_eligible(

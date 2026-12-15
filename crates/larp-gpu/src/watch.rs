@@ -1606,6 +1606,25 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// as a view became write-watched memory without the runtime telling us, it
 /// is guarded instead of watched: writes by the title's threads still fault
 /// and are noted, and the kernel's are opened by [`kernel_write_begins`].
+/// Whether `[at, at + len)` overlaps any guarded, view, protected, or absent
+/// block tracked by `watch` (used by `fread` to skip `BESIDE` staging on
+/// ordinary heap/stack buffers).
+pub fn has_guarded_in_range(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let first = at / BLOCK;
+    let last = at.saturating_add(len - 1) / BLOCK + 1;
+    if light_refresh() && PUBLISHED.all(first, last) {
+        return true;
+    }
+    let g = guards_read();
+    g.is_covered(first, last)
+        || g.views.range(first..last).next().is_some()
+        || g.protected.range(first..last).next().is_some()
+        || g.absent.range(first..last).next().is_some()
+}
+
 fn known_view(at: usize) -> bool {
     let block = at / BLOCK;
     if light_refresh() && PUBLISHED.all(block, block + 1) {

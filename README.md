@@ -64,7 +64,7 @@ Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM)
 ## Documentation
 
 - [AI Agent & Contributor Guide](AGENTS.md)
-- [Environment Variables](docs/environment-variables.md)
+- [Environment Variables](docs/environment-variables.md) (`LARP_PRELOAD=1` preloads game archives into OS page cache during startup)
 - [Controls & Input](docs/controls-and-input.md)
 - [Troubleshooting & Crashes](docs/troubleshooting-and-crashes.md)
 

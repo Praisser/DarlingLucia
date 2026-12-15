@@ -1418,18 +1418,18 @@ pub extern "system" fn XMemMapPhysicalPages(
     let empty = pages.is_null();
     // Validate reservation/clusters and check whether already shown or what
     // remapping range must be waited for, under `physical`.
-    enum MapPlan {
+    enum MapPlan<'a> {
         Invalid,
         AlreadyShown(usize),
         Proceed {
             len: usize,
             clustered: bool,
             protect: u32,
-            expanded: Option<Vec<usize>>,
+            expanded: Option<std::borrow::Cow<'a, [usize]>>,
             range: (usize, usize),
         },
     }
-    let inspect = |physical: &Physical| -> MapPlan {
+    let inspect = |physical: &Physical| -> MapPlan<'_> {
         let reservation = physical.reservation(base);
         let clustered = reservation.is_some_and(|(_, r)| r.clustered);
         let page_size = if clustered { CLUSTER_SIZE } else { PAGE };
@@ -1456,9 +1456,9 @@ pub extern "system" fn XMemMapPhysicalPages(
                     };
                     out.extend(cluster);
                 }
-                Some(out)
+                Some(std::borrow::Cow::Owned(out))
             } else {
-                Some(raw.to_vec())
+                Some(std::borrow::Cow::Borrowed(raw))
             }
         };
         if let Some(wanted) = expanded.as_deref().filter(|p| !p.is_empty())

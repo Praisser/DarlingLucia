@@ -191,6 +191,8 @@ pub(super) struct Front {
     /// Last object retained for this recording (avoids redundant atomics on
     /// repeated binds of the same PSO/heap).
     last_ref: usize,
+    last_pso: Option<This>,
+    last_topology: Option<u32>,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -233,6 +235,8 @@ impl Front {
         }
         self.words.clear();
         self.last_ref = 0;
+        self.last_pso = None;
+        self.last_topology = None;
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -247,6 +251,8 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.last_pso = (!pipeline.is_null()).then_some(pipeline);
+        self.last_topology = None;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -1495,8 +1501,30 @@ macro_rules! plain {
         enum Plain { $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
+            let op = Plain::$op as u64;
+            if op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 {
+                let mut words = [$(Word::word($a)),*];
+                if words.len() >= 2 && (words[0] == 0 || words[1] == 0) {
+                    return;
+                }
+                let _ = &mut words;
+            } else if op == Plain::SET_PIPELINE as u64 {
+                let words = [$(Word::word($a)),*];
+                let pso = words[0] as This;
+                if f.last_pso == Some(pso) {
+                    return;
+                }
+                f.last_pso = Some(pso);
+            } else if op == Plain::TOPOLOGY as u64 {
+                let words = [$(Word::word($a)),*];
+                let topo = words[0] as u32;
+                if f.last_topology == Some(topo) {
+                    return;
+                }
+                f.last_topology = Some(topo);
+            }
             $(Word::retain($a, f);)*
-            f.put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            f.put(op, &[$(Word::word($a)),*]);
         })*
         /// Whether `op` was one of them; made on `list`.
         #[inline]

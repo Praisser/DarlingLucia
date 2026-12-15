@@ -1064,8 +1064,17 @@ impl Hub {
                 .spawn(move || {
                     larp_tracy::thread_name("gameinput: poll");
                     super::placement::title_thread();
+                    let mut next = std::time::Instant::now() + POLL;
                     loop {
-                        std::thread::sleep(POLL);
+                        let now = std::time::Instant::now();
+                        if next > now {
+                            std::thread::sleep(next - now);
+                        }
+                        next += POLL;
+                        let after = std::time::Instant::now();
+                        if next < after {
+                            next = after + POLL;
+                        }
                         if larp_loader::is_exiting() || larp_gpu::pipeline::exiting() {
                             break;
                         }
@@ -1079,8 +1088,17 @@ impl Hub {
                 .name("gameinput: rumble".into())
                 .spawn(move || {
                     larp_tracy::thread_name("gameinput: rumble");
+                    let mut next = std::time::Instant::now() + POLL;
                     loop {
-                        std::thread::sleep(POLL);
+                        let now = std::time::Instant::now();
+                        if next > now {
+                            std::thread::sleep(next - now);
+                        }
+                        next += POLL;
+                        let after = std::time::Instant::now();
+                        if next < after {
+                            next = after + POLL;
+                        }
                         if larp_loader::is_exiting() || larp_gpu::pipeline::exiting() {
                             break;
                         }

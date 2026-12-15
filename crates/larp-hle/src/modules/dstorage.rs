@@ -686,18 +686,25 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// Keeps DirectStorage decompression workers at `THREAD_PRIORITY_NORMAL` (0)
-/// so Windows never starves animation/world/map decompression behind normal-
-/// priority game or layer threads on 6-core CPUs.
+/// Sets DirectStorage decompression workers to `THREAD_PRIORITY_BELOW_NORMAL`
+/// on <=12-thread CPUs (so 5 workers do not preempt `Host::submit` or title
+/// simulation) and `THREAD_PRIORITY_NORMAL` on wider CPUs.
 #[cfg(windows)]
 fn init_worker_priority() -> i32 {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        THREAD_PRIORITY_NORMAL,
+    };
+    let narrow = std::thread::available_parallelism().is_ok_and(|n| n.get() <= 12);
+    let target = if narrow {
+        THREAD_PRIORITY_BELOW_NORMAL
+    } else {
+        THREAD_PRIORITY_NORMAL
     };
     // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this thread.
     unsafe {
         let current = GetCurrentThread();
-        let _ = SetThreadPriority(current, THREAD_PRIORITY_NORMAL);
+        let _ = SetThreadPriority(current, target);
         GetThreadPriority(current)
     }
 }
@@ -2270,13 +2277,16 @@ mod queue_tests {
 
     #[cfg(windows)]
     #[test]
-    fn decompression_worker_runs_at_normal_priority() {
+    fn decompression_worker_runs_at_expected_priority() {
         let prio = std::thread::spawn(init_worker_priority)
             .join()
             .expect("worker priority probe thread panicked");
-        assert_eq!(
-            prio,
+        let narrow = std::thread::available_parallelism().is_ok_and(|n| n.get() <= 12);
+        let expected = if narrow {
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+        } else {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
-        );
+        };
+        assert_eq!(prio, expected);
     }
 }

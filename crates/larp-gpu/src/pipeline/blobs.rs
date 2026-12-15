@@ -130,41 +130,69 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn scan_known_on_disk(dir: &Path) -> HashSet<[u8; 16]> {
-    let mut known = HashSet::new();
     let Ok(subdirs) = std::fs::read_dir(dir) else {
-        return known;
+        return HashSet::new();
     };
-    for subdir in subdirs.flatten() {
-        let prefix_os = subdir.file_name();
-        let Some(prefix) = prefix_os.to_str() else {
-            continue;
-        };
-        if !is_lower_hex(prefix, 2) || !subdir.file_type().is_ok_and(|ft| ft.is_dir()) {
-            continue;
-        }
-        let Ok(files) = std::fs::read_dir(subdir.path()) else {
-            continue;
-        };
-        for file in files.flatten() {
-            let rest_os = file.file_name();
-            let Some(rest) = rest_os.to_str() else {
-                continue;
-            };
-            if !is_lower_hex(rest, 30) {
-                continue;
+    let buckets: Vec<([u8; 2], std::path::PathBuf)> = subdirs
+        .flatten()
+        .filter_map(|subdir| {
+            let prefix_os = subdir.file_name();
+            let prefix = prefix_os.to_str()?;
+            if !is_lower_hex(prefix, 2) || !subdir.file_type().is_ok_and(|ft| ft.is_dir()) {
+                return None;
             }
-            if !file.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
-                continue;
-            }
-            let mut full = [0u8; 32];
-            full[..2].copy_from_slice(prefix.as_bytes());
-            full[2..].copy_from_slice(rest.as_bytes());
-            let full_str = std::str::from_utf8(&full).unwrap_or("");
-            if let Some(key) = parse_hex_key_16(full_str) {
-                known.insert(key);
-            }
-        }
+            let b = prefix.as_bytes();
+            Some(([b[0], b[1]], subdir.path()))
+        })
+        .collect();
+    if buckets.is_empty() {
+        return HashSet::new();
     }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 8))
+        .min(buckets.len());
+    let chunk_len = buckets.len().div_ceil(workers);
+    let mut known = HashSet::new();
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in buckets.chunks(chunk_len) {
+            handles.push(s.spawn(move || {
+                let mut local = HashSet::new();
+                for (prefix, path) in chunk {
+                    let Ok(files) = std::fs::read_dir(path) else {
+                        continue;
+                    };
+                    for file in files.flatten() {
+                        let rest_os = file.file_name();
+                        let Some(rest) = rest_os.to_str() else {
+                            continue;
+                        };
+                        if !is_lower_hex(rest, 30)
+                            || !file
+                                .metadata()
+                                .is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+                        {
+                            continue;
+                        }
+                        let mut full = [0u8; 32];
+                        full[..2].copy_from_slice(prefix);
+                        full[2..].copy_from_slice(rest.as_bytes());
+                        if let Ok(full_str) = std::str::from_utf8(&full)
+                            && let Some(key) = parse_hex_key_16(full_str)
+                        {
+                            local.insert(key);
+                        }
+                    }
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(local) = h.join() {
+                known.extend(local);
+            }
+        }
+    });
     known
 }
 

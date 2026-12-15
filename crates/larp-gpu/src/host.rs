@@ -3088,6 +3088,9 @@ pub(crate) struct HostList {
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
+    /// Hash of the most recently recorded pipeline name (avoids relocking
+    /// `pipelines` on repeated binds of the same PSO).
+    last_pipeline_hash: std::sync::atomic::AtomicU64,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -7665,6 +7668,7 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
+                last_pipeline_hash: std::sync::atomic::AtomicU64::new(0),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -11975,6 +11979,7 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.last_pipeline_hash.store(0, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).reuse();
@@ -12514,6 +12519,15 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in name.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let h = h.max(1);
+        if self.last_pipeline_hash.swap(h, Ordering::Relaxed) == h {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -15092,9 +15106,11 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
-            .iter()
-            .filter_map(|plane| {
+        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = if over.is_empty() {
+            Vec::new()
+        } else {
+            let mut out = Vec::with_capacity(over.len());
+            for plane in over {
                 // SAFETY: a live resource.
                 let of = unsafe { plane.texture.GetDesc() };
                 let Some(viewed) = swap_format(of.Format) else {
@@ -15102,11 +15118,12 @@ impl Host {
                     if !ONCE.swap(true, Ordering::Relaxed) {
                         tracing::warn!(format = of.Format.0, "present: a plane of this format is not shown (said once)");
                     }
-                    return None;
+                    continue;
                 };
-                Some((&**plane, viewed, of.Width as u32, of.Height))
-            })
-            .collect();
+                out.push((&**plane, viewed, of.Width as u32, of.Height));
+            }
+            out
+        };
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {

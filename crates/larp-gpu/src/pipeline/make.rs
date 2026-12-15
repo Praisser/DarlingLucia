@@ -692,20 +692,33 @@ fn parse_drawn_pipeline_limit(value: Option<&str>) -> Result<Option<u64>, String
     v.parse::<u64>().map(Some).map_err(|_| v.to_owned())
 }
 
+fn default_used_resident_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        const TWENTY_GIB: u64 = 20 * 1024 * 1024 * 1024;
+        if crate::host::total_physical_ram().is_some_and(|bytes| bytes >= TWENTY_GIB) {
+            8192
+        } else {
+            USED_RESIDENT_CAP
+        }
+    })
+}
+
 fn used_resident_cap() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| {
+        let default = default_used_resident_cap();
         let raw = std::env::var("LARP_DRAWN_PIPELINE_LIMIT").ok();
         match parse_drawn_pipeline_limit(raw.as_deref()) {
             Ok(Some(limit)) => limit,
-            Ok(None) => USED_RESIDENT_CAP,
+            Ok(None) => default,
             Err(bad) => {
                 tracing::warn!(
                     value = %bad,
-                    default = USED_RESIDENT_CAP,
+                    default,
                     "pipelines: LARP_DRAWN_PIPELINE_LIMIT is not a count; using default cap"
                 );
-                USED_RESIDENT_CAP
+                default
             }
         }
     })

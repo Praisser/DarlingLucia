@@ -235,20 +235,27 @@ fn prune_sharded_hex_dir(
             if seen.is_multiple_of(256) && stop() {
                 return stats;
             }
+            if seen.is_multiple_of(1024) {
+                std::thread::yield_now();
+            }
+            if !file.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             let name_os = file.file_name();
             let Some(name) = name_os.to_str() else {
                 continue;
             };
+            let is_tmp = name.starts_with(".tmp") || name.ends_with(".tmp");
+            if !is_tmp && !is_lower_hex(name, expected_rest_len) {
+                continue;
+            }
             let Ok(meta) = file.metadata() else {
                 continue;
             };
-            if !meta.is_file() {
-                continue;
-            }
             // Fail safe: unreadable mtime is treated as brand new (never deleted).
             let mtime = meta.modified().unwrap_or(now);
             let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
-            if name.starts_with(".tmp") || name.ends_with(".tmp") {
+            if is_tmp {
                 if age >= tmp_age && std::fs::remove_file(file.path()).is_ok() {
                     stats.removed_files += 1;
                     stats.freed_bytes += meta.len();
