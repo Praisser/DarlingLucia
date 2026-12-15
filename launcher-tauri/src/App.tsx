@@ -252,6 +252,9 @@ export default function App() {
   const [f10Values, setF10Values] = useState<Record<string, string>>({});
   const [hardware, setHardware] = useState<HostHardware | null>(null);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const preflightRequest = useRef(0);
+  const [envReady, setEnvReady] = useState(false);
+  const envWriteQueue = useRef(Promise.resolve());
   const [paths, setPaths] = useState<AppPaths | null>(null);
 
   const [isRunning, setIsRunning] = useState(false);
@@ -295,55 +298,6 @@ export default function App() {
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(''), 2600);
   }, []);
-export default function App() {
-  const [version, setVersion] = useState('');
-  const [tab, setTab] = useState<NavTab>('PLAY');
-  const [settingsSub, setSettingsSub] = useState<SettingsSubTab>('APPEARANCE');
-  const [settings, setSettings] = useState<LauncherSettings | null>(null);
-  const [f10Menu, setF10Menu] = useState<F10MenuConfig>(DEFAULT_F10_MENU);
-  const [f10Schema, setF10Schema] = useState<F10SchemaItem[]>([]);
-  const [f10Values, setF10Values] = useState<Record<string, string>>({});
-  const [hardware, setHardware] = useState<HostHardware | null>(null);
-  const [preflight, setPreflight] = useState<PreflightReport | null>(null);
-  const [paths, setPaths] = useState<AppPaths | null>(null);
-
-  const [isRunning, setIsRunning] = useState(false);
-  const [elapsedSecs, setElapsedSecs] = useState(0);
-  const [pausedByUser, setPausedByUser] = useState(false);
-  const [nvBannerDismissed, setNvBannerDismissed] = useState(false);
-  const [draggingMedia, setDraggingMedia] = useState(false);
-  const [shadersWarm, setShadersWarm] = useState(false);
-  const [shaStatus, setShaStatus] = useState<'idle' | 'verified' | 'mismatch'>('idle');
-  const [updateRel, setUpdateRel] = useState<ReleaseInfo | null>(null);
-  const [updatingSelf, setUpdatingSelf] = useState(false);
-
-  const [uacOpen, setUacOpen] = useState(false);
-  const [uacMb, setUacMb] = useState<1024 | 2048>(2048);
-  const [uacBusy, setUacBusy] = useState(false);
-  const [uacLog, setUacLog] = useState<string[]>([]);
-
-  const [iniOpen, setIniOpen] = useState(false);
-  const [toast, setToast] = useState('');
-  const [liveLogs, setLiveLogs] = useState<LogEntry[]>([]);
-  const [busyTool, setBusyTool] = useState<string | null>(null);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key === '`') {
-        e.preventDefault();
-        setTab((t) => (t === 'CONSOLE' ? 'PLAY' : 'CONSOLE'));
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-  const pushLog = useCallback((lvl: string, msg: string) => {
-    const ts = new Date().toTimeString().slice(0, 8);
-    setLiveLogs((prev) => [...prev.slice(-999), { ts, lvl, msg }]);
-  }, []);
-  const [tip, setTip] = useState<{ data: HelpTipData; left: number; top: number } | null>(null);
-  const toastTimer = useRef<number | null>(null);
-
-  const showT
   const refreshHardwareAndPreflight = useCallback((rt?: string, gd?: string) => {
     invoke<HostHardware>('scan_hardware', { runtimeExe: rt ?? null, checkDir: gd ?? null })
       .then((hw) => {
@@ -352,22 +306,75 @@ export default function App() {
       })
       .catch(() => {});
     if (rt !== undefined && gd !== undefined) {
+      const request = ++preflightRequest.current;
       invoke<PreflightReport>('run_preflight', { runtimeExe: rt, gameDir: gd })
-        .then(setPreflight)
+        .then(async (report) => {
+          if (preflightRequest.current !== request) return;
+          setPreflight(report);
+          if (report.pipelineCacheMb !== null) return;
+          // Only refresh sizes so polling never repeats the other preflight probes.
+          for (let attempt = 0; attempt < 120; attempt++) {
+            await new Promise((resolve) => window.setTimeout(resolve, 1000));
+            if (preflightRequest.current !== request) return;
+            const sizes = await invoke<[number, number] | null>('read_cache_sizes');
+            if (preflightRequest.current !== request) return;
+            if (sizes) {
+              const [pipelineCacheMb, dstorageCacheMb] = sizes;
+              setPreflight({ ...report, pipelineCacheMb, dstorageCacheMb });
+              return;
+            }
+          }
+        })
         .catch(() => {});
     }
     invoke<boolean>('check_shaders_warm').then(setShadersWarm).catch(() => {});
   }, []);
 
+  const queueEnvWrite = (
+    keys: string[],
+    write: () => Promise<unknown>,
+    values: Record<string, string>,
+    successMessage?: string,
+  ) => {
+    const applyValues = (actual: Record<string, string>) => {
+      setSettings((prev) => {
+        if (!prev) return prev;
+        const envVars = { ...prev.envVars };
+        for (const key of keys) {
+          if (actual[key] === undefined) delete envVars[key];
+          else envVars[key] = actual[key];
+        }
+        return { ...prev, envVars };
+      });
+    };
+    envWriteQueue.current = envWriteQueue.current.then(async () => {
+      try {
+        await write();
+        applyValues(values);
+        if (successMessage) showToast(successMessage);
+      } catch (e) {
+        try {
+          applyValues(await invoke<Record<string, string>>('read_user_env_vars', { keys }));
+          showToast(String(e));
+        } catch (readError) {
+          showToast(`${e}; could not read the current user environment: ${readError}`);
+        }
+      }
+    });
+  };
+
   // Startup load from real Tauri backend
   useEffect(() => {
+    let active = true;
+    let preflightTimer: number | undefined;
     const appVersion = getVersion();
     appVersion.then(setVersion).catch(() => showToast('Could not read launcher version'));
-Promise.all([
+    Promise.all([
       invoke<LauncherSettings>('load_settings'),
       invoke<Record<string, string>>('load_f10_all').catch(() => ({} as Record<string, string>)),
     ])
       .then(([s, diskF10]) => {
+        if (!active) return;
         const mergedF10: Record<string, string> = { ...(s.f10Overrides ?? {}), ...diskF10 };
         if (!('frame_rate' in mergedF10) && s.graphics.frameCap && s.graphics.frameCap !== '0') {
           mergedF10.frame_rate = s.graphics.frameCap;
@@ -382,17 +389,21 @@ Promise.all([
         setF10Values(mergedF10);
 
         // Hydrate hardware, preflight, shader check & HKCU\Environment asynchronously after first paint
-        window.setTimeout(() => {
+        preflightTimer = window.setTimeout(() => {
           refreshHardwareAndPreflight(s.runtimeExe, s.gameDir);
         }, 60);
 
         invoke<Record<string, string>>('read_user_env_vars', { keys: MANAGED_ENV_KEYS })
           .then((hkcu) => {
+            if (!active) return;
             setSettings((prev) => (prev ? { ...prev, envVars: { ...(prev.envVars ?? {}), ...hkcu } } : prev));
           })
-          .catch(() => {});
-      })
-      .catch(() => {});
+          .catch((e) => {
+            if (active) showToast(`Could not read user environment: ${e}`);
+          })
+          .finally(() => {
+            if (active) setEnvReady(true);
+          });
       })
       .catch(() => {});
     invoke<F10MenuConfig>('load_f10_menu').then(setF10Menu).catch(() => {});
@@ -418,6 +429,9 @@ Promise.all([
       invoke('trim_working_set').catch(() => {});
     }, 1800);
     return () => {
+      active = false;
+      preflightRequest.current++;
+      window.clearTimeout(preflightTimer);
       window.clearTimeout(trimTimer);
       window.clearTimeout(updTimer);
     };
@@ -1032,28 +1046,21 @@ Promise.all([
               onRefreshHardwareAndPreflight={() =>
                 refreshHardwareAndPreflight(settings.runtimeExe, settings.gameDir)
               }
+              envReady={envReady}
               onChangeEnvVar={(key, val) => {
-                setSettings((prev) => {
-                  if (!prev) return prev;
-                  const next = { ...(prev.envVars ?? {}) };
-                  if (val === 'default' || val === '') {
-                    delete next[key];
-                  } else {
-                    next[key] = val;
-                  }
-                  return { ...prev, envVars: next };
-                });
-                invoke('set_user_env_var', {
-                  key,
-                  value: val === 'default' ? null : val,
-                }).catch((e) => showToast(String(e)));
+                const value = val === 'default' || val === '' ? null : val;
+                queueEnvWrite(
+                  [key],
+                  () => invoke('set_user_env_var', { key, value }),
+                  value === null ? {} : { [key]: value },
+                );
               }}
-              onResetEnvVars={() => {
-                setSettings((prev) => (prev ? { ...prev, envVars: {} } : prev));
-                invoke('reset_user_env_vars', { keys: MANAGED_ENV_KEYS })
-                  .then(() => showToast('Reset all managed LARP_* variables to Default'))
-                  .catch((e) => showToast(String(e)));
-              }}
+              onResetEnvVars={() => queueEnvWrite(
+                MANAGED_ENV_KEYS,
+                () => invoke('reset_user_env_vars', { keys: MANAGED_ENV_KEYS }),
+                {},
+                'Reset all managed LARP_* variables to Default',
+              )}
               onToast={showToast}
             />
           )}

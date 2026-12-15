@@ -53,8 +53,9 @@ fn broadcast_environment_change() {
 }
 
 #[cfg(windows)]
-fn read_hkcu_env_sync(keys: &[String]) -> BTreeMap<String, String> {
+fn read_hkcu_env_sync(keys: &[String]) -> Result<BTreeMap<String, String>, String> {
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
         REG_EXPAND_SZ, REG_VALUE_TYPE,
@@ -63,66 +64,76 @@ fn read_hkcu_env_sync(keys: &[String]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let subkey = to_wide("Environment");
     let mut hkey = HKEY::default();
-    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey) }
-        .is_err()
-    {
-        return out;
+    let opened = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey) };
+    if opened == ERROR_FILE_NOT_FOUND {
+        return Ok(out);
     }
+    opened.ok().map_err(|e| format!("Failed to read HKCU\\Environment: {e}"))?;
 
-    for k in keys {
-        if !is_valid_larp_env_key(k) {
-            continue;
-        }
-        let name = to_wide(k);
-        let mut kind = REG_VALUE_TYPE::default();
-        let mut bytes_len: u32 = 0;
-        let ok_len = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(name.as_ptr()),
-                None,
-                Some(&mut kind),
-                None,
-                Some(&mut bytes_len),
-            )
-        };
-        if ok_len.is_err() || bytes_len == 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
-            continue;
-        }
-        let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2) + 1];
-        let mut actual = (buf.len() * 2) as u32;
-        if unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(name.as_ptr()),
-                None,
-                Some(&mut kind),
-                Some(buf.as_mut_ptr().cast()),
-                Some(&mut actual),
-            )
-        }
-        .is_ok()
-        {
-            let units = (actual as usize) / 2;
-            let trimmed = buf[..units.min(buf.len())]
-                .split(|&c| c == 0)
-                .next()
-                .unwrap_or(&[]);
-            let val = String::from_utf16_lossy(trimmed).trim().to_string();
-            if !val.is_empty() {
-                out.insert(k.clone(), val);
+    let result = (|| {
+        for k in keys {
+            if !is_valid_larp_env_key(k) {
+                continue;
+            }
+            let name = to_wide(k);
+            let mut kind = REG_VALUE_TYPE::default();
+            let mut bytes_len: u32 = 0;
+            let ok_len = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    PCWSTR(name.as_ptr()),
+                    None,
+                    Some(&mut kind),
+                    None,
+                    Some(&mut bytes_len),
+                )
+            };
+            if ok_len == ERROR_FILE_NOT_FOUND {
+                continue;
+            }
+            ok_len.ok().map_err(|e| format!("Failed to read {k}: {e}"))?;
+            if bytes_len == 0 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
+                continue;
+            }
+            let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2) + 1];
+            let mut actual = (buf.len() * 2) as u32;
+            let read = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    PCWSTR(name.as_ptr()),
+                    None,
+                    Some(&mut kind),
+                    Some(buf.as_mut_ptr().cast()),
+                    Some(&mut actual),
+                )
+            };
+            if read == ERROR_FILE_NOT_FOUND {
+                continue;
+            }
+            read.ok().map_err(|e| format!("Failed to read {k}: {e}"))?;
+            if kind == REG_SZ || kind == REG_EXPAND_SZ {
+                let units = (actual as usize) / 2;
+                let trimmed = buf[..units.min(buf.len())]
+                    .split(|&c| c == 0)
+                    .next()
+                    .unwrap_or(&[]);
+                let val = String::from_utf16_lossy(trimmed).trim().to_string();
+                if !val.is_empty() {
+                    out.insert(k.clone(), val);
+                }
             }
         }
-    }
+        Ok(out)
+    })();
 
     unsafe {
         let _ = RegCloseKey(hkey);
     }
-    out
+    result
 }
 
 #[cfg(not(windows))]
-fn read_hkcu_env_sync(keys: &[String]) -> BTreeMap<String, String> {
+fn read_hkcu_env_sync(keys: &[String]) -> Result<BTreeMap<String, String>, String> {
     let mut out = BTreeMap::new();
     for k in keys {
         if let Ok(v) = std::env::var(k) {
@@ -131,7 +142,7 @@ fn read_hkcu_env_sync(keys: &[String]) -> BTreeMap<String, String> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(windows)]
@@ -206,10 +217,10 @@ fn apply_hkcu_env_batch(ops: &[(String, EnvAction)]) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn read_user_env_vars(keys: Vec<String>) -> BTreeMap<String, String> {
+pub async fn read_user_env_vars(keys: Vec<String>) -> Result<BTreeMap<String, String>, String> {
     tauri::async_runtime::spawn_blocking(move || read_hkcu_env_sync(&keys))
         .await
-        .unwrap_or_default()
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

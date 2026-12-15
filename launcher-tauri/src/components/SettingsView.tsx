@@ -56,6 +56,7 @@ export const SettingsView: React.FC<{
   onUpdateMenu: (patch: Partial<F10MenuConfig>) => void;
   onOpenUacModal: () => void;
   onRefreshHardwareAndPreflight: () => void;
+  envReady: boolean;
   onChangeEnvVar: (key: string, val: string) => void;
   onResetEnvVars: () => void;
   onToast: (m: string) => void;
@@ -74,6 +75,7 @@ export const SettingsView: React.FC<{
   onUpdateMenu,
   onOpenUacModal,
   onRefreshHardwareAndPreflight,
+  envReady,
   onChangeEnvVar,
   onResetEnvVars,
   onToast,
@@ -706,9 +708,12 @@ export const SettingsView: React.FC<{
                               invoke<number>('clean_pipeline_cache')
                                 .then((mb) => {
                                   onToast(`Cleared ${mb} MB from pipeline cache`);
-                                  loadStorage();
                                 })
                                 .catch((e) => onToast(String(e)))
+                                .finally(() => {
+                                  loadStorage();
+                                  onRefreshHardwareAndPreflight();
+                                })
                             }
                             className="px-2.5 py-1 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] text-zinc-100"
                           >
@@ -969,12 +974,12 @@ export const SettingsView: React.FC<{
         )}
 
         {subtab === 'ENV_VARS' && (
-          <div className="space-y-4">
+          <fieldset disabled={!envReady} className="space-y-4">
             <div className="acrylic-card rounded-2xl p-5 flex items-center justify-between gap-4 flex-wrap">
               <div>
                 <div className="text-sm font-semibold text-white">Permanent Environment Variables (HKCU\Environment)</div>
                 <div className="text-xs text-zinc-400 mt-0.5">
-                  Auto-saves immediately to both <span className="font-mono-num text-zinc-300">launcher-settings.json</span> and Windows User Environment Variables. Selecting Default removes the variable.
+                  {envReady ? <>Auto-saves immediately to both <span className="font-mono-num text-zinc-300">launcher-settings.json</span> and Windows User Environment Variables. Selecting Default removes the variable.</> : 'Reading user environment…'}
                 </div>
               </div>
               <button
@@ -1050,7 +1055,7 @@ export const SettingsView: React.FC<{
                 );
               })}
             </div>
-          </div>
+          </fieldset>
         )}
 
         {subtab === 'LOGS' && (() => {

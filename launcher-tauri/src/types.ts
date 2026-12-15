@@ -102,8 +102,8 @@ export interface PreflightReport {
   fsrInstalled: boolean;
   mfgInstalled: boolean;
   sdl3Installed: boolean;
-  pipelineCacheMb: number;
-  dstorageCacheMb: number;
+  pipelineCacheMb: number | null;
+  dstorageCacheMb: number | null;
   savesDir: string;
   logsDir: string;
   mods: ModEntry[];

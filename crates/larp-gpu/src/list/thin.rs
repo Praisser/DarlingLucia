@@ -191,9 +191,8 @@ pub(super) struct Front {
     /// Last object retained for this recording (avoids redundant atomics on
     /// repeated binds of the same PSO/heap).
     last_ref: usize,
-    /// Last pipeline bound on this recording (`begin` / `SET_PIPELINE`) so
-    /// consecutive identical `SetPipelineState` calls are skipped losslessly.
-    last_pipeline: usize,
+    /// Last pipeline bound while its sample mask is still in effect.
+    last_pipeline: Option<usize>,
     /// Last primitive topology bound on this recording so consecutive identical
     /// `IASetPrimitiveTopology` calls are skipped losslessly.
     last_topology: Option<u32>,
@@ -253,7 +252,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
-        self.last_pipeline = pipeline as usize;
+        self.last_pipeline = Some(pipeline as usize);
         self.last_topology = None;
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
@@ -279,11 +278,14 @@ impl Front {
         } else if op == Plain::SET_PIPELINE as u64 {
             if let Some(&pso) = args.first() {
                 let pso = pso as usize;
-                if self.last_pipeline == pso {
+                if self.last_pipeline == Some(pso) {
                     return;
                 }
-                self.last_pipeline = pso;
+                self.last_pipeline = Some(pso);
             }
+        } else if op == Plain::QUAD_MASK as u64 {
+            // Even a bind of the same pipeline restores its sample mask.
+            self.last_pipeline = None;
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -2489,6 +2491,15 @@ mod upload_tests {
         let before_pso = f.words.len();
         f.put(Plain::SET_PIPELINE as u64, &[0]);
         assert_eq!(f.words.len(), before_pso);
+
+        // After an override, rebinding the same pipeline must reach replay once.
+        f.put(Plain::QUAD_MASK as u64, &[0]);
+        f.put(Plain::SET_PIPELINE as u64, &[0]);
+        f.put(Plain::SET_PIPELINE as u64, &[0]);
+        assert_eq!(
+            &f.words[before_pso..],
+            &[Plain::QUAD_MASK as u64 | (1 << 16), 0, Plain::SET_PIPELINE as u64 | (1 << 16), 0],
+        );
         f.leave();
     }
 }

@@ -179,15 +179,19 @@ export function buildChecks(args: {
     }
   }
 
+  const cacheMb = pf.pipelineCacheMb;
+  const warm = args.shadersWarm || (cacheMb ?? 0) > 0;
   out.push({
     id: 'cache',
     label: 'Shader cache',
-    detail: args.shadersWarm || pf.pipelineCacheMb > 0
-      ? `Warm${pf.pipelineCacheMb > 0 ? ` · ${pf.pipelineCacheMb} MB of pipelines` : ''}`
-      : 'Cold: the first start builds shaders, later starts are fast',
-    state: args.shadersWarm || pf.pipelineCacheMb > 0 ? 'ok' : 'warn',
+    detail: cacheMb === null
+      ? `${warm ? 'Warm · ' : ''}Measuring pipeline cache…`
+      : warm
+        ? `Warm · ${cacheMb} MB of pipelines`
+        : `Cold · ${cacheMb} MB of pipelines: the first start builds shaders, later starts are fast`,
+    state: warm ? 'ok' : 'warn',
     action:
-      args.shadersWarm || pf.pipelineCacheMb > 0 || args.isRunning ? undefined : { label: 'Warm now', run: args.onWarm },
+      warm || args.isRunning ? undefined : { label: 'Warm now', run: args.onWarm },
   });
   return out;
 }

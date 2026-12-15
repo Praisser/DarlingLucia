@@ -55,6 +55,7 @@ pub fn run() {
             telemetry::read_raw_log,
             uac::apply_nv_shader_heap,
             preflight::run_preflight,
+            preflight::read_cache_sizes,
             preflight::toggle_mod,
             preflight::clean_pipeline_cache,
             preflight::uninstall_sdk,

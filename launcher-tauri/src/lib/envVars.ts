@@ -106,7 +106,7 @@ export const MANAGED_ENV_VARS: ManagedEnvVarSpec[] = [
     label: 'Sub-Renderer Workers',
     description: 'Title sub-renderer worker count (5 avoids oversubscription on 6C/12T).',
     kind: 'select',
-    choices: ['2', '4', '5', '6'],
+    choices: ['5', '6'],
     recommended: '5',
   },
   {

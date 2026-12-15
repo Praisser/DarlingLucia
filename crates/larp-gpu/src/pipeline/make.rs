@@ -1781,7 +1781,7 @@ fn skip_pipeline_prebuild_active() -> bool {
 }
 
 fn listed() {
-    if skip_pipeline_prebuild_active() {
+    if !preload_active() && skip_pipeline_prebuild_active() {
         super::manifest::load();
         tracing::info!(
             flag_path = ?skip_pipeline_prebuild_flag_path(),
