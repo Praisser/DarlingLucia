@@ -44,6 +44,79 @@
 std::arch::global_asm!(
     ".section .text,\"xr\"",
     ".p2align 4",
+    ".globl larp_read_in_place_small",
+    ".def larp_read_in_place_small; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_small",
+    "larp_read_in_place_small:",
+    ".seh_endprologue",
+    ".globl larp_read_in_place_small_start",
+    "larp_read_in_place_small_start:",
+    "cmp r8, 64",
+    "jb 2f",
+    "1:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + 32]",
+    "movdqu xmm3, xmmword ptr [rdx + 48]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + 32], xmm2",
+    "movdqu xmmword ptr [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "cmp r8, 64",
+    "jae 1b",
+    "2:",
+    "cmp r8, 16",
+    "jb 4f",
+    "3:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "cmp r8, 16",
+    "jae 3b",
+    "4:",
+    "test r8, r8",
+    "jz 8f",
+    "test r8, 8",
+    "jz 5f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "5:",
+    "test r8, 4",
+    "jz 6f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "6:",
+    "test r8, 2",
+    "jz 7f",
+    "movzx eax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "7:",
+    "test r8, 1",
+    "jz 8f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "8:",
+    ".globl larp_read_in_place_small_end",
+    "larp_read_in_place_small_end:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_small_fault",
+    "larp_read_in_place_small_fault:",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+    ".p2align 4",
     ".globl larp_read_in_place",
     ".def larp_read_in_place; .scl 2; .type 32; .endef",
     ".seh_proc larp_read_in_place",
@@ -125,13 +198,26 @@ std::arch::global_asm!(
     ".seh_endproc",
 );
 
+/// Up to 1 KiB, the SSE2 leaf routine avoids `rep movsb` startup and
+/// callee-saved register push/pop overhead across alignments; above 1 KiB,
+/// AVX2 (or `rep movsq`/`movsb`) handles bulk transfers.
+#[cfg(target_arch = "x86_64")]
+const SMALL_COPY_MAX: usize = 1024;
+
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
+    /// Leaf SSE2 forward copy for `<= SMALL_COPY_MAX` bytes; 0 if done, 1 if
+    /// a page faulted (part of `dst` may be written). `src` and `dst` must not
+    /// overlap (forward copy, not `memmove`-safe).
+    fn larp_read_in_place_small(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
-    /// faulted (part of `dst` may be written).
+    /// faulted (part of `dst` may be written). `src` and `dst` must not overlap.
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction range `[at, end)`, and where a fault in it goes on.
+    /// The copy instruction ranges `[start/at, end)`, and where a fault in them goes on.
+    static larp_read_in_place_small_start: u8;
+    static larp_read_in_place_small_end: u8;
+    static larp_read_in_place_small_fault: u8;
     static larp_read_in_place_at: u8;
     static larp_read_in_place_end: u8;
     static larp_read_in_place_fault: u8;
@@ -140,13 +226,23 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_fault: u8;
 }
 
+/// Copies `len` bytes forward from `src` to `dst` under the VEH backstop.
+///
+/// # Safety
+/// `dst` must be writable for `len` bytes, `[src, src + len)` and
+/// `[dst, dst + len)` must not overlap (not `memmove`-safe), and [`install`]
+/// must have registered the vectored handler.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    if len <= SMALL_COPY_MAX {
+        // SAFETY: caller guarantees `dst` is writable, non-overlapping, and VEH is installed.
+        return unsafe { larp_read_in_place_small(dst, src, len) };
+    }
     static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let avx2 = *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"));
-    // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
-    if avx2 && len >= 64 {
+    // SAFETY: caller guarantees `dst` is writable for `len` bytes, non-overlapping, and VEH is installed.
+    if avx2 {
         unsafe { larp_read_in_place_avx2(dst, src, len) }
     } else {
         unsafe { larp_read_in_place(dst, src, len) }
@@ -170,6 +266,12 @@ fn install() {
             }
             let context = &mut *(*info).ContextRecord;
             let rip = context.Rip as usize;
+            let small_start = std::ptr::addr_of!(larp_read_in_place_small_start) as usize;
+            let small_end = std::ptr::addr_of!(larp_read_in_place_small_end) as usize;
+            if rip >= small_start && rip < small_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_small_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             let at = std::ptr::addr_of!(larp_read_in_place_at) as usize;
             let end = std::ptr::addr_of!(larp_read_in_place_end) as usize;
             let avx2_at = std::ptr::addr_of!(larp_read_in_place_avx2_at) as usize;
@@ -233,14 +335,17 @@ pub(crate) mod how {
     pub(crate) const HEAPS: u8 = 7;
     /// No read of title memory (nothing to copy, or a diagnostics copy
     /// mode).
+    #[cfg(feature = "diagnostics")]
     pub(crate) const NONE: u8 = 8;
     #[cfg(feature = "diagnostics")]
     pub(crate) const N: usize = 9;
 }
 
 /// Outside a step.
+#[cfg(feature = "diagnostics")]
 const NOT_STEP: u8 = u8::MAX;
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// In a copy or fill step: [`how::NONE`] until its first read says how
     /// it went; [`NOT_STEP`] outside one.
@@ -260,25 +365,33 @@ impl Step {
 }
 
 impl Drop for Step {
+    #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
         STEP.with(|s| s.set(NOT_STEP));
     }
 }
 
 /// Reads of title memory on this thread are a copy or fill step's until
 /// what it returns is dropped.
+#[inline]
 pub(crate) fn step() -> Step {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| s.set(how::NONE));
     Step(())
 }
 
 /// Notes how a read went, if it is a step's first.
+#[inline]
 pub(crate) fn step_read(how: u8) {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| {
         if s.get() == how::NONE {
             s.set(how);
         }
     });
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
 }
 
 /// Diagnostics: copy and fill steps since the last line, by producer
@@ -432,7 +545,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { larp_read_in_place(dst, src, len) } == 0,
+            || unsafe { read_in_place(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -442,5 +555,61 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_sse2_matches_bytes_across_lengths_and_alignments() {
+        install();
+        let src: Vec<u8> = (0..1200u32).map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8).collect();
+        for &src_off in &[0usize, 1, 7, 15, 16] {
+            for &dst_off in &[0usize, 3, 8, 16] {
+                for &len in &[0usize, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 63, 64, 65, 255, 512, 1023, 1024, 1025] {
+                    let mut dst = vec![0xCCu8; dst_off + len + 16];
+                    // SAFETY: non-overlapping valid buffers, VEH installed.
+                    let rc = unsafe { read_in_place(dst[dst_off..].as_mut_ptr(), src[src_off..].as_ptr(), len) };
+                    assert_eq!(rc, 0, "src_off={src_off} dst_off={dst_off} len={len}");
+                    assert_eq!(
+                        &dst[dst_off..dst_off + len],
+                        &src[src_off..src_off + len],
+                        "mismatch src_off={src_off} dst_off={dst_off} len={len}"
+                    );
+                    assert!(dst[..dst_off].iter().all(|&b| b == 0xCC));
+                    assert!(dst[dst_off + len..].iter().all(|&b| b == 0xCC));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_and_large_paths_recover_from_page_faults() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualProtect,
+        };
+        install();
+        // SAFETY: reserve 2 pages, commit first as RW and second as NOACCESS.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let mut old = 0u32;
+        // SAFETY: `base + 4096` is the second committed page.
+        assert_ne!(unsafe { VirtualProtect((base as *mut u8).add(4096).cast(), 4096, PAGE_NOACCESS, &mut old) }, 0);
+        let mut dst = vec![0u8; SMALL_COPY_MAX + 128];
+        for &tail in &[1usize, 7, 15, 63, 64] {
+            // SAFETY: crosses from readable page into PAGE_NOACCESS.
+            let src = unsafe { (base as *const u8).add(4096 - tail) };
+            assert_ne!(unsafe { larp_read_in_place_small(dst.as_mut_ptr(), src, tail + 16) }, 0);
+            assert!(!copy_known(src, dst.as_mut_ptr(), tail + 16));
+        }
+        // Large (>SMALL_COPY_MAX) path recovery.
+        // SAFETY: crosses from readable page into PAGE_NOACCESS.
+        let src_large = unsafe { (base as *const u8).add(4096 - 64) };
+        assert!(!copy_known(src_large, dst.as_mut_ptr(), SMALL_COPY_MAX + 64));
+        // SAFETY: matches VirtualAlloc above.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 }
