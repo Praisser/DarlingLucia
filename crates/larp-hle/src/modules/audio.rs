@@ -2568,23 +2568,19 @@ mod tests {
         submit(ADVANCE_XMA_READ, &[1, u32::MAX]);
         assert_eq!(observed_context(1).field(9, 0, 5), 2);
 
-        // Refill the other input without disabling the voice. The next
-        // block must take a fresh snapshot, notice the new valid bit and
-        // packet count, and clear the old input-exhaustion flags.
-        {
-            let state = xma();
-            let _ring = lock(&state.slots[1].ring);
-            context.set(6, input_apu);
-            context.set_field(1, 0, 12, 2);
-            context.set_field(0, 21, 1, 1);
-        }
-        // Step one block (without lead-ahead exhausting the entire 64 ms input
-        // buffer immediately) so we observe input 1 active and the old exhaustion
-        // flags cleared before the background decoder can consume input 1 completely.
+        // Refill the other input without disabling the voice. Hold `voice` across
+        // the refill and single `step` so the background decoder thread cannot
+        // consume the refilled 64 ms buffer before we inspect the cleared flags.
         {
             let state = xma();
             let ctx = state.context(1).unwrap();
             let mut v = lock(&state.slots[1].voice);
+            {
+                let _ring = lock(&state.slots[1].ring);
+                context.set(6, input_apu);
+                context.set_field(1, 0, 12, 2);
+                context.set_field(0, 21, 1, 1);
+            }
             step(ctx, v.as_mut().unwrap(), &state.slots[1].ring, 0);
             assert!(v.as_ref().unwrap().trace.produced > 26 * SAMPLES_PER_BLOCK);
             let words = {
