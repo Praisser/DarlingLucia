@@ -39,7 +39,7 @@ import type {
   UpscalerQuickId,
 } from '@/types/launcher'
 
-export const LAUNCHER_APP_VERSION = '2.4.13'
+export const LAUNCHER_APP_VERSION = '2.4.14'
 
 const LS_UI_PREFS_KEY = 'dl_launcher_ui_prefs_v2412'
 
@@ -586,10 +586,15 @@ function mapBackendSettingsToUi(
       ? convertFileSrc(ap.customMediaPath)
       : ap.customMediaPath || null
 
-  const activeVer =
-    uiPrefs.activeBuildVersion ||
-    cachedBuilds.find((b) => b.exePath.toLowerCase() === s.runtimeExe.toLowerCase())?.tag ||
-    `v${LAUNCHER_APP_VERSION}`
+  const runtimeLower = (s.runtimeExe || '').toLowerCase()
+  const bundledLower = (paths?.bundledRuntime || '').toLowerCase()
+  const isBundled = !runtimeLower || (bundledLower && runtimeLower === bundledLower)
+  const matchedBuild = cachedBuilds.find(
+    (b) => b.exePath.toLowerCase() === runtimeLower,
+  )
+  const activeVer = isBundled
+    ? `v${LAUNCHER_APP_VERSION}`
+    : matchedBuild?.tag || `v${LAUNCHER_APP_VERSION}`
 
   return {
     activeBuildVersion: activeVer,
@@ -1049,6 +1054,14 @@ export async function runPreflight(
     invoke<BackendPreflightReport>('run_preflight', { runtimeExe, gameDir }),
     invoke<boolean>('check_shaders_warm').catch(() => false),
   ])
+
+  if (pf.runtimeExists && runtimeExe && cachedSha256State === 'idle') {
+    const hash = await invoke<string>('sha256_runtime', { path: runtimeExe }).catch(() => '')
+    if (hash) {
+      cachedSha256Hash = hash
+      cachedSha256State = 'verified'
+    }
+  }
 
   const hw = cachedHardware ?? (await scanHardware())
   if (pf.dlssRrInstalled !== undefined) {
@@ -1619,8 +1632,9 @@ export async function verifyOrCacheSha256(): Promise<{
   if (isTauriRuntime()) {
     const exePath =
       cachedBackendSettings?.runtimeExe || cachedBackendPaths?.bundledRuntime || ''
-    const tag = loadUiPrefs().activeBuildVersion || `v${LAUNCHER_APP_VERSION}`
+    const tag = `v${LAUNCHER_APP_VERSION}`
     const hash = await invoke<string>('verify_or_cache_sha256', { tag, exePath })
+      .catch(() => invoke<string>('sha256_runtime', { path: exePath }))
     cachedSha256Hash = hash
     cachedSha256State = 'verified'
     emitLog('INFO', 'SHA256', `Verified ${tag}: ${hash.slice(0, 16)}...`)
