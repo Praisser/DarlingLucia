@@ -3672,4 +3672,38 @@ mod dedup_tests {
             (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_COMPUTE_SHADER_RESOURCE)
         );
     }
+
+    #[test]
+    fn disjoint_blas_range_overlap_checks_correctly() {
+        assert!(!super::va_ranges_overlap(&[(0x1000, 0x2000)], &[(0x2000, 0x3000)]));
+        assert!(super::va_ranges_overlap(&[(0x1000, 0x2001)], &[(0x2000, 0x3000)]));
+        assert!(!super::va_ranges_overlap(&[(0x1000, 0x1000)], &[(0x1000, 0x2000)]));
+    }
+}
+
+/// Whether `LARP_RT_DISJOINT_BLAS` is enabled (default ON; `0`/`off`/`false`/`no` disables).
+pub(crate) fn disjoint_blas_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_DISJOINT_BLAS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Whether any `[lo, hi)` interval in `a` overlaps any interval in `b`.
+pub(crate) fn va_ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    for &(alo, ahi) in a {
+        if alo >= ahi {
+            continue;
+        }
+        for &(blo, bhi) in b {
+            if blo >= bhi {
+                continue;
+            }
+            if alo < bhi && blo < ahi {
+                return true;
+            }
+        }
+    }
+    false
 }

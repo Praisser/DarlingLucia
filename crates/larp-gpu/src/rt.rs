@@ -95,6 +95,9 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+mod opt;
+mod scratch;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1406,6 +1409,9 @@ pub(crate) fn prune_live() {
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
+    if let Some(live) = opt::live_lean() {
+        return live;
+    }
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     #[allow(clippy::type_complexity)]
     let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>, Option<Arc<Span>>)>) = {
@@ -2495,6 +2501,9 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
+    if let Some(v) = opt::windowed(at) {
+        return Some(v);
+    }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
@@ -3123,9 +3132,12 @@ fn size_job(ready: &Ready, job: &mut Job) {
         job.info = info;
     } else {
         let inputs = host_inputs(false, key.0, job.count, &job.geometries, 0);
+    if !opt::prebuild_known(&inputs, &job.geometries, &mut job.info) {
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
-        let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        opt::prebuild_asked(&job.info);
+    }
+    let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
         let map = cache.get_or_insert_with(crate::host::FastMap::default);
         if map.len() >= 4096 {
             map.clear();
@@ -3194,6 +3206,7 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
+    let _window = opt::window(at, 24);
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
         (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
     else {
@@ -3236,6 +3249,7 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    let _window = opt::window(g, 56);
     let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
     let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
     if r(g)? != 0 {
@@ -3348,8 +3362,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        if !opt::prebuild_known(&inputs, &geometries, &mut info) {
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            opt::prebuild_asked(&info);
+        }
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3647,7 +3664,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         .sum();
     let out = (decoded > 0).then(|| buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")).flatten();
     let mut passes = false;
-    let mut written: Vec<ID3D12Resource> = Vec::new();
+    let mut kept = scratch::take();
+    let mut written: Vec<ID3D12Resource> = std::mem::take(&mut kept.written);
     if decoded > 0 && out.is_none() {
         // No buffer: the structures with indices or quantised positions to decode in it get none.
         jobs.retain(|j| {
@@ -3726,7 +3744,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     written.extend(out.into_iter().chain(kept_out));
     // Top levels: hoist `live()` upload, pipeline bind, and targeted UAV barriers once per batch.
-    let mut tables: Vec<Option<(ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)>> = vec![None; jobs.len()];
+    let mut tables: Vec<scratch::Table> = std::mem::take(&mut kept.tables);
+    tables.resize(jobs.len(), None);
     let mut tlas_barrier_done = false;
     let mut tlas_bound = false;
     let mut seen_arrays: Vec<u64> = Vec::new();
@@ -3815,13 +3834,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
     }
     // The builds.
-    let mut descs = Vec::new();
+    let mut descs: Vec<scratch::Desc> = std::mem::take(&mut kept.descs);
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<(Result<u64, u64>, u64)> = Vec::new();
+    let mut scratch_at: Vec<scratch::BuildMem> = std::mem::take(&mut kept.scratch_at);
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
-    let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
+    let mut writes: Vec<(usize, Arc<Range>)> = std::mem::take(&mut kept.writes);
     // A qword of the call's post-build buffer for each structure given its compacted size
     // ([`takes_size`]; one taken by a structure skipped below stays unused).
     let sized = {
@@ -3843,7 +3862,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
-    let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let mut tops: Vec<scratch::Top> = std::mem::take(&mut kept.tops);
     {
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = tables[k].as_ref();
@@ -4205,6 +4224,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         if fallback_global || post_uavs.is_empty() {
             l4.ResourceBarrier(&[uav_barrier()]);
+        } else if crate::barriers::disjoint_blas_on()
+            && descs.iter().all(|(_, k, _)| !jobs[*k].top)
+            && post.is_none()
+            && writes.is_empty()
+        {
+            // Pure-BLAS batch with no post-build copy/size writes: emit the single coalesced
+            // per-resource UAV barrier slice across all distinct BLAS destination blocks.
+            l4.ResourceBarrier(&post_uavs);
         } else {
             l4.ResourceBarrier(&post_uavs);
         }
@@ -4218,6 +4245,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     l.note_rt_write();
     drop(jobs);
+    kept.give(written, tables, Vec::new(), descs, scratch_at, writes, tops, Vec::new());
     passes
 }
 
