@@ -2066,11 +2066,11 @@ pub(crate) fn before_resize() {
 }
 
 /// Whether the steps between shown pictures start when the card has made
-/// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
-/// title's present, as before.
+/// the first generated one (`LARP_FG_PACE_MADE=1`; off by default so FSR/XeSS FG
+/// never stalls behind GPU completion) or at the title's present.
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(false, |v| v.trim() == "1"))
 }
 
 /// The thread that shows the pictures that wait, each at its time.

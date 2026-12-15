@@ -417,8 +417,10 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: CNN preset defaulted on pre-Ada NVIDIA GPUs.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`.
 const PRESET_E: u32 = 5;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: Transformer v1 preset defaulted on pre-Ada NVIDIA GPUs (#6611).
+const PRESET_K: u32 = 11;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: Transformer v2 preset defaulted on Ada+ NVIDIA GPUs.
 const PRESET_M: u32 = 13;
 
@@ -750,10 +752,10 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
 }
 
 const fn default_preset(pre_ada_nvidia: bool) -> u32 {
-    if pre_ada_nvidia { PRESET_E } else { PRESET_M }
+    if pre_ada_nvidia { PRESET_K } else { PRESET_M }
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else E on Turing/Ampere and M on Ada+.
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K on Turing/Ampere and M on Ada+.
 fn resolve_preset(value: Option<&str>, pre_ada_nvidia: bool) -> u32 {
     let fallback = default_preset(pre_ada_nvidia);
     let Some(v) = value.map(str::trim) else {
@@ -1888,7 +1890,7 @@ fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT, DITTO, DLSS, FSR, OWN, PRESET_E, PRESET_M, parse_rr_flag, resolve_preset,
+        DEFAULT, DITTO, DLSS, FSR, OWN, PRESET_E, PRESET_K, PRESET_M, parse_rr_flag, resolve_preset,
         resolve_upscaler, rr_active_gate, sanitize_jitter, sanitize_mv_scale, sanitize_scalars,
     };
 
@@ -1924,10 +1926,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_preset_defaults_pre_ada_nvidia_to_e_and_honors_explicit_overrides() {
-        assert_eq!(resolve_preset(None, true), PRESET_E);
+    fn resolve_preset_defaults_pre_ada_nvidia_to_k_and_honors_explicit_overrides() {
+        assert_eq!(resolve_preset(None, true), PRESET_K);
         assert_eq!(resolve_preset(None, false), PRESET_M);
-        assert_eq!(resolve_preset(Some("invalid"), true), PRESET_E);
+        assert_eq!(resolve_preset(Some("invalid"), true), PRESET_K);
         assert_eq!(resolve_preset(Some("invalid"), false), PRESET_M);
         assert_eq!(resolve_preset(Some("M"), true), PRESET_M);
         assert_eq!(resolve_preset(Some(" e "), false), PRESET_E);

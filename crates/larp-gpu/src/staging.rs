@@ -86,6 +86,8 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    /// Opt-in write-only `GPU_UPLOAD` heap (falls back to normal `UPLOAD`).
+    gpu_upload: bool,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -97,7 +99,11 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, made, gpu_upload: false }
+    }
+
+    pub(crate) const fn new_gpu_upload(name: &'static str, made: fn(bool, u64)) -> Staging {
+        Staging { arenas: Vec::new(), current: None, name, made, gpu_upload: true }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -105,8 +111,8 @@ impl Staging {
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
-        let (name, made) = (self.name, self.made);
-        let want = |own| Want { len, own, name, made };
+        let (name, made, gpu_upload) = (self.name, self.made, self.gpu_upload);
+        let want = |own| Want { len, own, name, made, gpu_upload };
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
@@ -287,6 +293,7 @@ pub(crate) struct Want {
     own: bool,
     name: &'static str,
     made: fn(bool, u64),
+    gpu_upload: bool,
 }
 
 impl Want {
@@ -295,7 +302,12 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let (buffer, data) = if self.gpu_upload {
+            host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes)
+                .or_else(|| host.upload_buffer(crate::hostmem::Pool::Upload, bytes))?
+        } else {
+            host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?
+        };
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -339,7 +351,7 @@ mod tests {
     #[ignore = "requires D3D12 upload buffers"]
     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
         let mut staging = Staging::new("test upload", |_, _| {});
-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {}, gpu_upload: false }.make().unwrap();
         let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
         for _ in 1..ARENA / ARENA_PIECE_MOST {
             let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();

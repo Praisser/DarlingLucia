@@ -76,7 +76,7 @@ struct Heap {
     sizes: [u32; 2],
 }
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
+static HEAP: RwLock<Heap> = RwLock::new(Heap {
     blocks: BTreeMap::new(),
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
@@ -152,7 +152,7 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = lock(&HEAP);
+    let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     let fit = Layout::from_size_align(size.max(1), align.max(16))
         .ok()
         .and_then(|layout| {
@@ -182,7 +182,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
 }
 
 fn heap_free(ptr: *mut u8) {
-    let mut heap = lock(&HEAP);
+    let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
         return;
     };
@@ -203,7 +203,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     if cached == 0 {
         return E_INVALIDARG;
     }
-    let mut heap = lock(&HEAP);
+    let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     if heap.created {
         return ALREADY_ALLOCATED;
     }
@@ -220,7 +220,7 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
+    let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
     match heap.blocks.range(..=ptr).next_back() {
         Some((&start, block)) if ptr < start + block.size.max(1) => {
             block.apu + (ptr - start) as u32
@@ -231,7 +231,7 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
+    let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     (apu < start.saturating_add(block.size.max(1) as u32))
@@ -245,7 +245,11 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
+    let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
+    heap_bytes_in(&heap, apu, len)
+}
+
+fn heap_bytes_in<'a>(heap: &Heap, apu: u32, len: usize) -> Option<&'a mut [u8]> {
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
     heap_range_fits(heap.blocks[&host].size, offset, len)
@@ -309,7 +313,7 @@ pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> 
     if state.is_null() {
         return E_INVALIDARG;
     }
-    let heap = lock(&HEAP);
+    let heap = HEAP.read().unwrap_or_else(|e| e.into_inner());
     if !heap.created {
         return NOT_ALLOCATED;
     }
@@ -993,7 +997,7 @@ impl Xma {
                 && let Some(voice) = &mut *voice
             {
                 let mut words = context.snapshot(&taken);
-                while let Some(write) = fill_block(&words, voice) {
+                while let Some(write) = fill_block(&words, voice, Writer::Mixer) {
                     words.set_field(0, 27, 5, write);
                     if !publish_locked(context, size, write) {
                         words.set_field(1, 31, 1, 0);
@@ -1126,18 +1130,24 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, lead_ms: u32) 
             empty_steps = 0;
         }
     }
-    let Some(write) = fill_block(&decoding.words, voice) else {
+    let Some(write) = fill_block(&decoding.words, voice, Writer::Decoder) else {
         return busy;
     };
     publish(context, size, write, ring);
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writer {
+    Mixer,
+    Decoder,
+}
+
 /// Copies the next block of decoded PCM to the ring's write block: a whole
 /// one, or the padded tail of an ended input. Returns the next write block on
 /// success, or `None` when the ring is full or there is nothing ready to write.
 /// The caller holds `slot.voice`.
-fn fill_block(words: &ContextWords, voice: &mut Voice) -> Option<u32> {
+fn fill_block(words: &ContextWords, voice: &mut Voice, writer: Writer) -> Option<u32> {
     let size = words.field(0, 22, 5);
     if size == 0
         || words.field(1, 31, 1) == 0
@@ -1149,9 +1159,13 @@ fn fill_block(words: &ContextWords, voice: &mut Voice) -> Option<u32> {
     // Keep our out-of-range ring-offset fix. Only the decoder (or `advance_read`
     // while holding both locks) moves this write position; samples are ready
     // before publishing.
+    let heap = match writer {
+        Writer::Mixer => HEAP.try_read().ok()?,
+        Writer::Decoder => HEAP.read().unwrap_or_else(|e| e.into_inner()),
+    };
     let write = words.field(0, 27, 5) % size;
     let address = words.get(7) as usize + write as usize * BLOCK_BYTES;
-    let out = heap_bytes(address as u32, BLOCK_BYTES)?;
+    let out = heap_bytes_in(&heap, address as u32, BLOCK_BYTES)?;
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
     let (s0, s1) = voice.pcm.as_slices();
     let n0 = take.min(s0.len());
@@ -2025,7 +2039,8 @@ mod tests {
         assert_eq!(ApuAlloc(&mut c, &mut apu_c, 0x800, 0x800, 1), S_OK);
         // The freed range is free again, whichever part `c` took.
         assert!(
-            lock(&HEAP)
+            HEAP.read()
+                .unwrap_or_else(|e| e.into_inner())
                 .free
                 .iter()
                 .any(|(&s, &e)| s <= apu_a + 0x800 && apu_a + 0x1000 <= e)
@@ -2898,7 +2913,7 @@ mod tests {
         let mut cw = context.snapshot(&lock(&ring));
         let mut voice = test_voice(4 * SAMPLES_PER_BLOCK + 50);
         let mut blocks = 0;
-        while let Some(write) = fill_block(&cw, &mut voice) {
+        while let Some(write) = fill_block(&cw, &mut voice, Writer::Decoder) {
             cw.set_field(0, 27, 5, write);
             if !publish_locked(context, 4, write) {
                 cw.set_field(1, 31, 1, 0);
@@ -2913,9 +2928,9 @@ mod tests {
         context.set_field(9, 0, 5, 0);
         context.set_field(1, 31, 1, 1);
         let cw = context.snapshot(&lock(&ring));
-        assert_eq!(fill_block(&cw, &mut voice), None);
+        assert_eq!(fill_block(&cw, &mut voice, Writer::Mixer), None);
         voice.ended = true;
-        let write = fill_block(&cw, &mut voice).expect("the padded tail");
+        let write = fill_block(&cw, &mut voice, Writer::Decoder).expect("the padded tail");
         publish(context, 4, write, &ring);
         assert_eq!((write, context.field(1, 31, 1), voice.pcm.len()), (3, 1, 0));
         ApuFree(output);
