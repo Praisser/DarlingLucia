@@ -1,6 +1,7 @@
 ﻿//! Ahead-of-frame view-heap buffer pass (`LARP_HEAP_AHEAD`, ported from bandaid/jaxe;
-//! default ON, set `LARP_HEAP_AHEAD=0`/`off` to run inline inside the first list,
-//! or `LARP_HEAP_AHEAD=order` to run inline on a separate ordered host list).
+//! default OFF; set `LARP_HEAP_AHEAD=1` to enable on high-core-count CPUs,
+//! `LARP_HEAP_AHEAD=0`/`off` to force inline, or `LARP_HEAP_AHEAD=order` to run
+//! inline on a separate ordered host list).
 //!
 //! Moves the once-per-frame 8–11 ms view-heap buffer refresh pass
 //! (`crate::draw::State::heap_buffers_pass`) off the title's recording threads onto
@@ -59,30 +60,29 @@ fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Off,
     Ahead,
     Order,
 }
 
+fn parse_mode(asked: Option<&str>) -> Mode {
+    match asked.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("0") | Some("off") | Some("false") | Some("no") => Mode::Off,
+        Some("order") => Mode::Order,
+        Some("1") | Some("on") | Some("true") | Some("yes") => Mode::Ahead,
+        Some(other) => {
+            tracing::warn!("heap ahead: unknown LARP_HEAP_AHEAD={other}; using off");
+            Mode::Off
+        }
+    }
+}
+
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let asked = match std::env::var("LARP_HEAP_AHEAD")
-            .ok()
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("0") | Some("off") | Some("false") | Some("no") => Mode::Off,
-            Some("order") => Mode::Order,
-            None | Some("") | Some("1") | Some("on") | Some("true") | Some("yes") => Mode::Ahead,
-            Some(other) => {
-                tracing::warn!("heap ahead: unknown LARP_HEAP_AHEAD={other}; using on");
-                Mode::Ahead
-            }
-        };
+        let asked = parse_mode(std::env::var("LARP_HEAP_AHEAD").ok().as_deref());
         match asked {
             Mode::Off => Mode::Off,
             Mode::Order => {
@@ -355,4 +355,22 @@ pub(crate) fn report(frames: f64) {
         v[SERVED] / frames,
         v[INSIDE] / frames,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, parse_mode};
+
+    #[test]
+    fn heap_ahead_defaults_off_and_opts_in_with_one() {
+        assert_eq!(parse_mode(None), Mode::Off);
+        assert_eq!(parse_mode(Some("")), Mode::Off);
+        assert_eq!(parse_mode(Some("0")), Mode::Off);
+        assert_eq!(parse_mode(Some("off")), Mode::Off);
+        assert_eq!(parse_mode(Some("1")), Mode::Ahead);
+        assert_eq!(parse_mode(Some("on")), Mode::Ahead);
+        assert_eq!(parse_mode(Some("true")), Mode::Ahead);
+        assert_eq!(parse_mode(Some("order")), Mode::Order);
+        assert_eq!(parse_mode(Some("unknown")), Mode::Off);
+    }
 }

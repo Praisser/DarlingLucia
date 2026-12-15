@@ -809,23 +809,18 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn default_threads_for_cpus(cpus: usize) -> usize {
-    // On <= 12T (e.g. 6C/12T i5-12400F), 4 translators + 5 subrender workers
-    // avoids core oversubscription while keeping GPU utilization high.
-    if cpus <= 12 { 4 } else { (cpus / 2).clamp(2, 8) }
+pub(crate) fn default_thin_threads(logical_cpus: usize) -> usize {
+    (logical_cpus / 3).clamp(2, 8)
 }
 
 fn threads() -> usize {
-    let requested = std::env::var("LARP_THIN_THREADS");
-    if matches!(requested, Err(std::env::VarError::NotPresent)) { return 8; }
-    if let Ok(raw) = requested
+    if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
         && let Ok(n) = raw.trim().parse::<usize>()
         && n >= 1
     {
         return n.min(MOST_THREADS);
     }
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    default_threads_for_cpus(cpus)
+    default_thin_threads(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(6))
 }
 
 fn start() {
@@ -2408,9 +2403,15 @@ mod upload_tests {
 
     #[test]
     fn defer_flag_defaults_on_and_respects_zero_off() {
-        use super::{default_threads_for_cpus, parse_defer_flag};
-        assert_eq!(default_threads_for_cpus(12), 4);
-        assert_eq!(default_threads_for_cpus(16), 8);
+        use super::{default_thin_threads, parse_defer_flag};
+        assert_eq!(default_thin_threads(4), 2);
+        assert_eq!(default_thin_threads(6), 2);
+        assert_eq!(default_thin_threads(8), 2);
+        assert_eq!(default_thin_threads(12), 4);
+        assert_eq!(default_thin_threads(16), 5);
+        assert_eq!(default_thin_threads(20), 6);
+        assert_eq!(default_thin_threads(24), 8);
+        assert_eq!(default_thin_threads(32), 8);
         assert_eq!(parse_defer_flag(None), (true, false));
         assert_eq!(parse_defer_flag(Some("1")), (true, false));
         assert_eq!(parse_defer_flag(Some("auto")), (true, true));
