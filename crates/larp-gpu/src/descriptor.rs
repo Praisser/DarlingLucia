@@ -1200,18 +1200,31 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Spin iterations before yielding or parking under burst descriptor write
+/// contention (`larpcity/larp#1419`, VODKA `4d323f0`): avoids burning SMT
+/// sibling cores on `<= 16T` CPUs when a writer is preempted.
+const READ_RECORD_YIELD: u32 = 64;
+const READ_RECORD_SPINS: u32 = 128;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
+#[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    read_striped(handle, || read_words::<N>(handle))
+}
+
+#[inline]
+fn read_striped<const N: usize>(handle: u64, mut read: impl FnMut() -> [u32; N]) -> [u32; N] {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
+    let mut spins: u32 = 0;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before.is_multiple_of(STRIPE_DONE) {
-            let words = read_words::<N>(handle);
+            let words = read();
             // The words are read before the stripe is read again.
             fence(Ordering::Acquire);
             if stripe.load(Ordering::Relaxed) == before {
@@ -1222,11 +1235,34 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 return words;
             }
         }
+        spins = spins.saturating_add(1);
         #[cfg(feature = "diagnostics")]
         {
             again = true;
         }
-        std::hint::spin_loop();
+        if spins == READ_RECORD_YIELD || spins >= READ_RECORD_SPINS {
+            std::thread::yield_now();
+            if spins >= READ_RECORD_SPINS {
+                spins = 0;
+            }
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod read_record_tests {
+    use super::*;
+
+    #[test]
+    fn read_record_spin_budget_yields_and_reads_consistently() {
+        assert_eq!(READ_RECORD_YIELD, 64);
+        assert_eq!(READ_RECORD_SPINS, 128);
+        let slot = [VIEW_TAG, 42, 7, 1, 2, 3, 4, 5];
+        let handle = slot.as_ptr() as u64;
+        let out = read_striped::<8>(handle, || slot);
+        assert_eq!(out, slot);
     }
 }
 
