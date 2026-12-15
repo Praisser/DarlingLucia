@@ -49,6 +49,7 @@ pub mod w4;
 mod passes;
 pub mod pager;
 pub(crate) mod pagetable;
+pub(crate) mod state_shadow;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;

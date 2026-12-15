@@ -3140,6 +3140,7 @@ pub(crate) struct HostList {
     /// Intra-frame stage-table delta cache `(stage_table_hash, memory_gen, barrier_epoch)`,
     /// reset on `HostList::reset` / `HostList::clear`.
     stage_delta: Mutex<(u64, u64, u64)>,
+    pub(crate) state_shadow: Mutex<crate::state_shadow::StateShadow>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -7688,6 +7689,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 barrier_epoch: std::sync::atomic::AtomicU64::new(0),
                 stage_delta: Mutex::new((0, 0, 0)),
+                state_shadow: Mutex::new(crate::state_shadow::StateShadow::new()),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -11929,6 +11931,7 @@ impl HostList {
         let started = std::time::Instant::now();
         self._alive.used();
         *self.stage_delta.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0);
+        self.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).reset();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
@@ -11996,6 +11999,7 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         *self.stage_delta.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0);
+        self.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).reset();
         {
             let mut deferred = self.deferred();
             deferred.clear();

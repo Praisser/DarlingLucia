@@ -2418,8 +2418,20 @@ impl Sent {
                 (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
                 (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
                 (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
-                (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+                (Arg::Table, false) => {
+                    if !crate::state_shadow::shadow_enabled()
+                        || list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).set_root_table(false, param, value)
+                    {
+                        l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value });
+                    }
+                }
+                (Arg::Table, true) => {
+                    if !crate::state_shadow::shadow_enabled()
+                        || list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).set_root_table(true, param, value)
+                    {
+                        l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value });
+                    }
+                }
                 (Arg::Constants, _) => unreachable!("constants are set whole (Sent::constants)"),
             }
         }
@@ -2851,7 +2863,15 @@ impl State {
                 }
             }
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+            let raw = [
+                heaps[0].as_ref().map_or(0, |h| h.as_raw() as usize),
+                heaps[1].as_ref().map_or(0, |h| h.as_raw() as usize),
+            ];
+            if !crate::state_shadow::shadow_enabled()
+                || list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).set_heaps(raw)
+            {
+                unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+            }
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -2881,6 +2901,7 @@ impl State {
             let host_heap = heap.host()?;
             list.keep(&host_heap.heap);
             // SAFETY: an open list and a live shader-visible view heap.
+            list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate_heaps_and_tables();
             unsafe { list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]) };
             // Mark bound heaps dirty so the next draw/dispatch restores `self.heaps`.
             self.host_heaps = [usize::MAX; 2];
@@ -3553,7 +3574,18 @@ impl State {
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
                 if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                    let mut keys = [(0u64, 0u32, 0u32); 32];
+                    let check = count <= 32 && crate::state_shadow::shadow_enabled();
+                    if check {
+                        for (dst, v) in keys[..count].iter_mut().zip(&views[..count]) {
+                            *dst = (v.BufferLocation, v.SizeInBytes, v.StrideInBytes);
+                        }
+                    }
+                    if !check
+                        || list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).set_vbvs(0, &keys[..count])
+                    {
+                        l.IASetVertexBuffers(0, Some(&views[..count]));
+                    }
                 }
             }
             if whole {
@@ -3581,7 +3613,15 @@ impl State {
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if !crate::state_shadow::shadow_enabled()
+                || list
+                    .state_shadow
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_ibv(view.BufferLocation, view.SizeInBytes, view.Format.0 as u32)
+            {
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
@@ -3684,12 +3724,16 @@ impl State {
         self.sync_heaps(list);
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
-            // SAFETY: an open list and a live root signature.
-            unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
+            if !crate::state_shadow::shadow_enabled()
+                || list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).set_root_sig(compute, root)
+            {
+                // SAFETY: an open list and a live root signature.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootSignature(&p.root);
+                    } else {
+                        l.SetGraphicsRootSignature(&p.root);
+                    }
                 }
             }
             self.host_roots[usize::from(compute)] = root;
@@ -9337,21 +9381,56 @@ impl CastUse {
 
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
+    if crate::state_shadow::shadow_enabled() {
+        let bits: Vec<[u32; 6]> = viewports
+            .iter()
+            .map(|v| {
+                [
+                    v.TopLeftX.to_bits(),
+                    v.TopLeftY.to_bits(),
+                    v.Width.to_bits(),
+                    v.Height.to_bits(),
+                    v.MinDepth.to_bits(),
+                    v.MaxDepth.to_bits(),
+                ]
+            })
+            .collect();
+        if !list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).set_viewports(&bits) {
+            return;
+        }
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    if crate::state_shadow::shadow_enabled() {
+        let vals: Vec<[i32; 4]> = rects.iter().map(|r| [r.left, r.top, r.right, r.bottom]).collect();
+        if !list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).set_scissors(&vals) {
+            return;
+        }
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
+    if crate::state_shadow::shadow_enabled() {
+        let bits = factor.map(|f| f.map(f32::to_bits));
+        if !list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).set_blend_factor(bits) {
+            return;
+        }
+    }
     // SAFETY: an open list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+    if crate::state_shadow::shadow_enabled()
+        && !list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).set_stencil_ref(reference)
+    {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.

@@ -839,6 +839,26 @@ fn start() {
                         if let Some(r) = pick(&mut ready, &mut streak, cfg.priority) {
                             break (r, ready.len() + 1);
                         }
+                        let spin_us = {
+                            static SPIN: OnceLock<u64> = OnceLock::new();
+                            *SPIN.get_or_init(|| {
+                                std::env::var("LARP_THIN_SPIN_US")
+                                    .ok()
+                                    .and_then(|v| v.trim().parse::<u64>().ok())
+                                    .unwrap_or(30)
+                            })
+                        };
+                        if spin_us > 0 && TRANSLATORS_ACTIVE.load(Relaxed) > 0 {
+                            drop(ready);
+                            let until = std::time::Instant::now() + std::time::Duration::from_micros(spin_us);
+                            while std::time::Instant::now() < until {
+                                std::hint::spin_loop();
+                            }
+                            ready = READY.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(r) = pick(&mut ready, &mut streak, cfg.priority) {
+                                break (r, ready.len() + 1);
+                            }
+                        }
                         let idle = if cfg.profile { Some(std::time::Instant::now()) } else { meter::stamp() };
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                         if let Some(t) = idle { idle_ns += t.elapsed().as_nanos() as u64; }
