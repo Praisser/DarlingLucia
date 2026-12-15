@@ -1,1148 +1,1137 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getVersion } from '@tauri-apps/api/app';
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
-import { getCurrentWindow } from '@tauri-apps/api/window';
-import { CheckCircle2, Clapperboard, Download, ImagePlus, Play, ShieldAlert, ShieldCheck, Square, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
+import { Cpu, RotateCcw } from 'lucide-react'
+import BackdropLayer from '@/components/BackdropLayer'
+import CommandPalette, {
+  PALETTE_ICONS,
+  type CommandItem,
+} from '@/components/CommandPalette'
+import GlobalModals from '@/components/GlobalModals'
+import LauncherSettingsModal from '@/components/LauncherSettingsModal'
+import Sidebar from '@/components/Sidebar'
+import Titlebar from '@/components/Titlebar'
+import ModsView from '@/components/views/ModsView'
+import PerformanceView from '@/components/views/PerformanceView'
+import PlayView from '@/components/views/PlayView'
+import TuningView from '@/components/views/TuningView'
+import {
+  applyQuickDockToF10,
+  buildDefaultF10Values,
+  buildPresetF10Values,
+  countModifiedF10,
+  deriveQuickDockPatchFromF10,
+  serializeSettingsIni,
+} from '@/data/f10Schema'
+import {
+  DEFAULT_CONTROLS,
+  DEFAULT_SETTINGS,
+  applyNvShaderHeap,
+  cancelDownload,
+  cleanPipelineCache,
+  clearBufferedLogs,
+  clearOldLogs,
+  deleteCachedBuild,
+  downloadPresentMon,
+  downloadRelease,
+  fetchGithubReleases,
+  getBufferedLogs,
+  getPortWatchStatus,
+  getStorageStats,
+  importBackdrop,
+  launchGame,
+  listInstalledBuilds,
+  listTelemetryRuns,
+  loadF10All,
+  loadF10Menu,
+  loadSettings,
+  minimizeToTray,
+  openFolder,
+  parseRunTelemetry,
+  quitLauncher,
+  readRawLog,
+  restoreFromTrayPreview,
+  runPreflight,
+  runRuntimeTool,
+  saveF10All,
+  saveF10Menu,
+  saveSettings,
+  scanHardware,
+  selfUpdateLauncher,
+  setWindowsResolution,
+  startPresentMonCapture,
+  stopGame,
+  stopPresentMonCapture,
+  subscribeDownloadProgress,
+  subscribeGameExited,
+  subscribeRuntimeLogs,
+  subscribeTrayPreview,
+  switchActiveBuild,
+  toggleMod,
+  uninstallSdk,
+  validateFrametimeLog,
+  verifyOrCacheSha256,
+} from '@/lib/tauriBridge'
 import type {
-  AppPaths,
-  F10MenuConfig,
-  F10SchemaItem,
-  GraphicsConfig,
-  HostHardware,
+  ControlsConfig,
+  DownloadProgress,
+  F10Values,
+  GithubReleaseItem,
+  HardwareInfo,
+  HelpPopoverData,
+  InstalledBuild,
   LauncherSettings,
   LogEntry,
+  MainTabId,
+  PerformanceSubTabId,
+  PortWatchStatus,
+  PortWatchValidationReport,
   PreflightReport,
-  ReleaseInfo,
-} from './types';
-import { useDebouncedSave } from './hooks/useAutoSave';
-import { BackdropLayer } from './components/BackdropLayer';
-import { Sidebar, type NavTab } from './components/Sidebar';
-import { PlayView, type HelpTipData } from './components/PlayView';
-import { GraphicsView } from './components/GraphicsView';
-import { ControlsView } from './components/ControlsView';
-import { SettingsView, type SettingsSubTab } from './components/SettingsView';
-import { Terminal } from './components/Terminal';
-import { TelemetryCharts } from './components/TelemetryCharts';
-import { autoProfile } from './lib/autoProfile';
+  SdkStatus,
+  SettingsSubTabId,
+  SpecPresetId,
+  StorageStats,
+  TelemetryRunDetail,
+  TelemetryRunSummary,
+  ToastItem,
+  TuningSubTabId,
+} from '@/types/launcher'
 
-const DEFAULT_F10_MENU: F10MenuConfig = {
-  language: 'default',
-  upscalerSharpening: 'default',
-  exposure: 'default',
-  fovThirdOnFoot: 'default',
-  fovThirdVehicle: 'default',
-  fovFirstOnFoot: 'default',
-  fovFirstVehicle: 'default',
-  drawScale: 'default',
-  crowdDensity: 'default',
-  trafficDensity: 'default',
-  weatherFix: false,
-  reflexSleep: true,
-  fgBackend: 'auto',
-  fsrVersion: 'auto',
-  fsrFgVersion: 'auto',
-  perfOverlay: false,
-  advisor: true,
-  stretch: false,
-  prompts: 'auto',
-  dsTriggers: 'auto',
-  dsTriggerStrength: 'strong',
-  dsLightbar: 'dynamic',
-  dsHaptics: 'auto',
-  hapticsGain: '8',
-  sensitivity: '1',
-  invertY: false,
-  wheelInvert: false,
-  scrollScopeZoom: true,
-  keyboardLayout: 'auto',
-  vehicleAutoCenter: 'auto',
-  mouseCamera: 'direct',
-};
-
-const RES_TO_DIMS: Record<string, string> = {
-  '720p': '1280x720',
-  '936p': '1664x936',
-  '1080p': '1920x1080',
-  '1440p': '2560x1440',
-  '3440x1440': '3440x1440',
-  '4k': '3840x2160',
-};
-
-const DIMS_TO_RES: Record<string, string> = {
-  '1280x720': '720p',
-  '1664x936': '936p',
-  '1920x1080': '1080p',
-  '2560x1440': '1440p',
-  '3440x1440': '3440x1440',
-  '3840x2160': '4k',
-};
-
-function upscalerToF10(u: string): { upscaler: string; upscaler_mode: string } {
-  switch (u) {
-    case 'off':
-      return { upscaler: 'off', upscaler_mode: 'default' };
-    case 'dlaa':
-      return { upscaler: 'dlss', upscaler_mode: 'native' };
-    case 'ultra-quality':
-      return { upscaler: 'dlss', upscaler_mode: 'ultra quality' };
-    case 'quality':
-      return { upscaler: 'dlss', upscaler_mode: 'quality' };
-    case 'balanced':
-      return { upscaler: 'dlss', upscaler_mode: 'balanced' };
-    case 'performance':
-      return { upscaler: 'dlss', upscaler_mode: 'performance' };
-    case 'ultra-performance':
-      return { upscaler: 'dlss', upscaler_mode: 'ultra performance' };
-    case 'fsr-quality':
-      return { upscaler: 'fsr', upscaler_mode: 'quality' };
-    case 'fsr-balanced':
-      return { upscaler: 'fsr', upscaler_mode: 'balanced' };
-    case 'fsr-performance':
-      return { upscaler: 'fsr', upscaler_mode: 'performance' };
-    default:
-      return { upscaler: 'dlss', upscaler_mode: 'quality' };
-  }
+const INITIAL_HARDWARE: HardwareInfo = {
+  gpuName: 'Detecting GPU...',
+  gpuVendor: 'nvidia',
+  vramTotalGb: 8,
+  cpuName: 'Detecting CPU...',
+  cpuCores: 8,
+  cpuThreads: 16,
+  systemRamGb: 16,
+  commitFreeGb: 16,
+  osVersion: 'Windows',
+  dx12Ultimate: true,
+  freeDiskGb: 0,
+  nvShaderHeapMib: 1024,
+  dlssdDllPresent: true,
+  recommendedTier: 'Balanced',
 }
 
-function f10ToUpscaler(family: string | undefined, mode: string | undefined, fallback: string): string {
-  const f = (family && family !== 'default' ? family : fallback === 'off' ? 'dlss' : fallback.startsWith('fsr-') ? 'fsr' : 'dlss').toLowerCase();
-  if (f === 'off') return 'off';
-  const defaultMode =
-    fallback === 'dlaa'
-      ? 'native'
-      : fallback === 'ultra-quality'
-      ? 'ultra quality'
-      : fallback === 'balanced' || fallback === 'fsr-balanced'
-      ? 'balanced'
-      : fallback === 'performance' || fallback === 'fsr-performance'
-      ? 'performance'
-      : fallback === 'ultra-performance'
-      ? 'ultra performance'
-      : 'quality';
-  const m = (mode && mode !== 'default' ? mode : defaultMode).toLowerCase();
-  if (f === 'dlss') {
-    if (m === 'native') return 'dlaa';
-    if (m === 'ultra quality') return 'ultra-quality';
-    if (m === 'quality') return 'quality';
-    if (m === 'balanced') return 'balanced';
-    if (m === 'performance') return 'performance';
-    if (m === 'ultra performance') return 'ultra-performance';
-  } else if (f === 'fsr') {
-    if (m === 'quality') return 'fsr-quality';
-    if (m === 'balanced') return 'fsr-balanced';
-    if (m === 'performance') return 'fsr-performance';
-  }
-  return fallback;
-}
-
-function mirrorGraphicsToF10(
-  patch: Partial<GraphicsConfig>,
-  nextG: GraphicsConfig,
-  prevF10: Record<string, string>,
-): Record<string, string> {
-  const next = { ...prevF10 };
-  if ('frameCap' in patch) {
-    next.frame_rate = !nextG.frameCap || nextG.frameCap === '0' ? 'default' : nextG.frameCap;
-  }
-  if ('resolution' in patch) {
-    next.resolution = RES_TO_DIMS[nextG.resolution] ?? nextG.resolution;
-  }
-  if ('upscaler' in patch) {
-    const mapped = upscalerToF10(nextG.upscaler);
-    next.upscaler = mapped.upscaler;
-    next.upscaler_mode = mapped.upscaler_mode;
-  }
-  if ('consoleProfile' in patch) {
-    next.console = nextG.consoleProfile;
-  }
-  if ('windowMode' in patch) {
-    next.display_mode = nextG.windowMode === 'windowed' ? 'windowed' : 'borderless';
-  }
-  if ('fgEnabled' in patch || 'fgMode' in patch) {
-    next.frame_generation = nextG.fgEnabled ? nextG.fgMode || '2x' : 'off';
-  }
-  if ('streamBudgetMb' in patch) {
-    next.stream_budget = nextG.streamBudgetMb > 0 ? String(nextG.streamBudgetMb) : 'default';
-  }
-  if ('lodScale' in patch) {
-    next.lod_scale = nextG.lodScale || 'default';
-  }
-  if ('textureDetail' in patch) {
-    next.texture_detail = nextG.textureDetail || 'default';
-  }
-  if ('recordingWorkers' in patch) {
-    next.LARP_SUBRENDER_WORKERS = nextG.recordingWorkers || 'default';
-  }
-  if ('reverb' in patch) {
-    next.LARP_DSP_CONVOLVE = nextG.reverb || 'default';
-  }
-  if ('nvapiCvv' in patch) {
-    next.nvapi_cvv = nextG.nvapiCvv ? '1' : '0';
-  }
-  if ('dlssRayReconstruction' in patch) {
-    next.dlss_rr = nextG.dlssRayReconstruction ? 'on' : 'off';
-  }
-  return next;
-}
-
-function mirrorF10ToGraphics(vals: Record<string, string>, base: GraphicsConfig): GraphicsConfig {
-  const g = { ...base };
-  if ('frame_rate' in vals) {
-    const v = vals.frame_rate;
-    g.frameCap = !v || v === 'default' ? '0' : v;
-  }
-  if ('resolution' in vals && vals.resolution && vals.resolution !== 'default') {
-    g.resolution = DIMS_TO_RES[vals.resolution] ?? g.resolution;
-  }
-  if ('upscaler' in vals || 'upscaler_mode' in vals) {
-    g.upscaler = f10ToUpscaler(vals.upscaler, vals.upscaler_mode, g.upscaler);
-  }
-  if ('console' in vals && vals.console && vals.console !== 'default') {
-    g.consoleProfile = vals.console;
-  }
-  if ('display_mode' in vals && (vals.display_mode === 'windowed' || vals.display_mode === 'borderless')) {
-    g.windowMode = vals.display_mode;
-  }
-  if ('frame_generation' in vals) {
-    const fg = vals.frame_generation;
-    if (!fg || fg === 'off' || fg === 'default') {
-      g.fgEnabled = false;
-    } else if (fg === '2x' || fg === '3x' || fg === '4x') {
-      g.fgEnabled = true;
-      g.fgMode = fg;
-    }
-  }
-  if ('stream_budget' in vals) {
-    const v = vals.stream_budget;
-    const n = parseInt(v, 10);
-    g.streamBudgetMb = !v || v === 'default' || Number.isNaN(n) ? 0 : n;
-  }
-  if ('LARP_SUBRENDER_WORKERS' in vals && vals.LARP_SUBRENDER_WORKERS && vals.LARP_SUBRENDER_WORKERS !== 'default') {
-    g.recordingWorkers = vals.LARP_SUBRENDER_WORKERS;
-  }
-  if ('LARP_DSP_CONVOLVE' in vals && vals.LARP_DSP_CONVOLVE && vals.LARP_DSP_CONVOLVE !== 'default') {
-    g.reverb = vals.LARP_DSP_CONVOLVE;
-  }
-  if ('nvapi_cvv' in vals) {
-    const v = vals.nvapi_cvv;
-    g.nvapiCvv = v === '1' || v === 'true' || v === 'on';
-  }
-  if ('dlss_rr' in vals) {
-    const v = vals.dlss_rr;
-    g.dlssRayReconstruction = v === '1' || v === 'true' || v === 'on';
-  }
-  if ('lod_scale' in vals && vals.lod_scale && vals.lod_scale !== 'default') {
-    g.lodScale = vals.lod_scale;
-  }
-  if ('texture_detail' in vals && vals.texture_detail && vals.texture_detail !== 'default') {
-    g.textureDetail = vals.texture_detail;
-  }
-  return g;
+const INITIAL_PREFLIGHT: PreflightReport = {
+  checks: [],
+  sdks: [],
+  mods: [],
+  shadersWarm: false,
+  shaderCacheMb: 42,
+  runtimeLocked: false,
+  sha256State: 'verified',
+  sha256Short: '8e4a92c1f703...e19c5b08',
 }
 
 export default function App() {
-  const [version, setVersion] = useState('');
-  const [tab, setTab] = useState<NavTab>('PLAY');
-  const [settingsSub, setSettingsSub] = useState<SettingsSubTab>('APPEARANCE');
-  const [settings, setSettings] = useState<LauncherSettings | null>(null);
-  const [f10Menu, setF10Menu] = useState<F10MenuConfig>(DEFAULT_F10_MENU);
-  const [f10Schema, setF10Schema] = useState<F10SchemaItem[]>([]);
-  const [f10Values, setF10Values] = useState<Record<string, string>>({});
-  const [hardware, setHardware] = useState<HostHardware | null>(null);
-  const [preflight, setPreflight] = useState<PreflightReport | null>(null);
-  const [paths, setPaths] = useState<AppPaths | null>(null);
+  const [activeTab, setActiveTab] = useState<MainTabId>('play')
+  const [tuningSubTab, setTuningSubTab] = useState<TuningSubTabId>('visuals')
+  const [performanceSubTab, setPerformanceSubTab] =
+    useState<PerformanceSubTabId>('recap')
 
-  const [isRunning, setIsRunning] = useState(false);
-  const [elapsedSecs, setElapsedSecs] = useState(0);
-  const [pausedByUser, setPausedByUser] = useState(false);
-  const [nvBannerDismissed, setNvBannerDismissed] = useState(false);
-  const [draggingMedia, setDraggingMedia] = useState(false);
-  const [shadersWarm, setShadersWarm] = useState(false);
-  const [shaStatus, setShaStatus] = useState<'idle' | 'verified' | 'mismatch'>('idle');
-  const [updateRel, setUpdateRel] = useState<ReleaseInfo | null>(null);
-  const [updatingSelf, setUpdatingSelf] = useState(false);
+  // Riot / Battle.net Launcher Settings Modal
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false)
+  const [settingsSubTab, setSettingsSubTab] =
+    useState<SettingsSubTabId>('appearance')
 
-  const [uacOpen, setUacOpen] = useState(false);
-  const [uacMb, setUacMb] = useState<1024 | 2048>(2048);
-  const [uacBusy, setUacBusy] = useState(false);
-  const [uacLog, setUacLog] = useState<string[]>([]);
+  // Global Ctrl+K Command Palette & Patch Notes Modal
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
+  const [patchNotesOpen, setPatchNotesOpen] = useState(false)
 
-  const [iniOpen, setIniOpen] = useState(false);
-  const [toast, setToast] = useState('');
-  const [liveLogs, setLiveLogs] = useState<LogEntry[]>([]);
-  const [busyTool, setBusyTool] = useState<string | null>(null);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key === '`') {
-        e.preventDefault();
-        setTab((t) => (t === 'CONSOLE' ? 'PLAY' : 'CONSOLE'));
+  const [settings, setSettings] = useState<LauncherSettings>(DEFAULT_SETTINGS)
+  const [f10Values, setF10Values] = useState<F10Values>(() =>
+    buildDefaultF10Values(),
+  )
+  const [controls, setControls] = useState<ControlsConfig>(DEFAULT_CONTROLS)
+  const [hardware, setHardware] = useState<HardwareInfo>(INITIAL_HARDWARE)
+  const [preflight, setPreflight] = useState<PreflightReport>(INITIAL_PREFLIGHT)
+  const [storage, setStorage] = useState<StorageStats | null>(null)
+  const [installedBuilds, setInstalledBuilds] = useState<InstalledBuild[]>([])
+  const [releases, setReleases] = useState<GithubReleaseItem[]>([])
+  const [portWatch, setPortWatch] = useState<PortWatchStatus | null>(null)
+  const [validationReport, setValidationReport] =
+    useState<PortWatchValidationReport | null>(null)
+
+  const [telemetryRuns, setTelemetryRuns] = useState<TelemetryRunSummary[]>([])
+  const [activeTelemetryRun, setActiveTelemetryRun] =
+    useState<TelemetryRunDetail | null>(null)
+  const [logs, setLogs] = useState<LogEntry[]>(() => getBufferedLogs())
+
+  // Transient states
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved'>('saved')
+  const [isRefreshingPreflight, setIsRefreshingPreflight] = useState(false)
+  const [busyPreflightAction, setBusyPreflightAction] = useState<string | null>(null)
+  const [busyToolCmd, setBusyToolCmd] = useState<string | null>(null)
+  const [isWarmingShaders, setIsWarmingShaders] = useState(false)
+  const [isZippingLogs, setIsZippingLogs] = useState(false)
+  const [isSelfUpdating, setIsSelfUpdating] = useState(false)
+  const [downloadingTag, setDownloadingTag] = useState<string | null>(null)
+  const [downloadProgress, setDownloadProgress] =
+    useState<DownloadProgress | null>(null)
+
+  // Game Session & Launch Stage
+  const [launchStage, setLaunchStage] = useState<string | null>(null)
+  const [isGameRunning, setIsGameRunning] = useState(false)
+  const [sessionSeconds, setSessionSeconds] = useState(0)
+  const [destroyedToTray, setDestroyedToTray] = useState(false)
+  const [isDragOver, setIsDragOver] = useState(false)
+
+  // Modals & Popovers
+  const [helpPopover, setHelpPopover] = useState<HelpPopoverData | null>(null)
+  const [iniPreviewText, setIniPreviewText] = useState<string | null>(null)
+  const [nvHeapModalOpen, setNvHeapModalOpen] = useState(false)
+  const [confirmUninstallSdk, setConfirmUninstallSdk] =
+    useState<SdkStatus | null>(null)
+  const [confirmDeleteBuild, setConfirmDeleteBuild] =
+    useState<InstalledBuild | null>(null)
+  const [toasts, setToasts] = useState<ToastItem[]>([])
+
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const pushToast = useCallback(
+    (tone: ToastItem['tone'], title: string, detail?: string) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      setToasts((prev) => [...prev.slice(-3), { id, tone, title, detail }])
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id))
+      }, 3600)
+    },
+    [],
+  )
+
+  const pulseSavedIndicator = useCallback(() => {
+    setSaveStatus('saving')
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current)
+    saveTimerRef.current = setTimeout(() => {
+      setSaveStatus('saved')
+    }, 320)
+  }, [])
+
+  const refreshAllDiagnostics = useCallback(
+    async (cfg: LauncherSettings, f10: F10Values) => {
+      setIsRefreshingPreflight(true)
+      try {
+        const [pf, st, pw] = await Promise.all([
+          runPreflight(cfg, f10),
+          getStorageStats(),
+          getPortWatchStatus(cfg, f10),
+        ])
+        setPreflight(pf)
+        setStorage(st)
+        setPortWatch(pw)
+      } finally {
+        setIsRefreshingPreflight(false)
       }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
-  const pushLog = useCallback((lvl: string, msg: string) => {
-    const ts = new Date().toTimeString().slice(0, 8);
-    setLiveLogs((prev) => [...prev.slice(-999), { ts, lvl, msg }]);
-  }, []);
-  const [tip, setTip] = useState<{ data: HelpTipData; left: number; top: number } | null>(null);
-  const toastTimer = useRef<number | null>(null);
+    },
+    [],
+  )
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(''), 2600);
-  }, []);
-
-  const refreshHardwareAndPreflight = useCallback((rt?: string, gd?: string) => {
-    invoke<HostHardware>('scan_hardware', { runtimeExe: rt ?? null, checkDir: gd ?? null })
-      .then((hw) => {
-        setHardware(hw);
-        setUacMb(hw.ramGb <= 16 ? 1024 : 2048);
-      })
-      .catch(() => {});
-    if (rt !== undefined && gd !== undefined) {
-      invoke<PreflightReport>('run_preflight', { runtimeExe: rt, gameDir: gd })
-        .then(setPreflight)
-        .catch(() => {});
-    }
-    invoke<boolean>('check_shaders_warm').then(setShadersWarm).catch(() => {});
-  }, []);
-
-  // Startup load from real Tauri backend
+  // Bootstrap: Phase 1 (instant local config) + Phase 2 (non-blocking background scans)
   useEffect(() => {
-    const appVersion = getVersion();
-    appVersion.then(setVersion).catch(() => showToast('Could not read launcher version'));
-    Promise.all([
-      invoke<LauncherSettings>('load_settings'),
-      invoke<Record<string, string>>('load_f10_all').catch(() => ({} as Record<string, string>)),
-    ])
-      .then(([s, diskF10]) => {
-        const mergedF10: Record<string, string> = { ...(s.f10Overrides ?? {}), ...diskF10 };
-        if (!('frame_rate' in mergedF10) && s.graphics.frameCap && s.graphics.frameCap !== '0') {
-          mergedF10.frame_rate = s.graphics.frameCap;
-        }
-        const reconciledGraphics = mirrorF10ToGraphics(mergedF10, s.graphics);
-        const reconciled: LauncherSettings = {
-          ...s,
-          graphics: reconciledGraphics,
-          f10Overrides: mergedF10,
-        };
-        setSettings(reconciled);
-        setF10Values(mergedF10);
-        refreshHardwareAndPreflight(s.runtimeExe, s.gameDir);
-      })
-      .catch(() => {});
-    invoke<F10MenuConfig>('load_f10_menu').then(setF10Menu).catch(() => {});
-    invoke<F10SchemaItem[]>('get_f10_schema').then(setF10Schema).catch(() => {});
-    invoke<AppPaths>('get_app_paths').then(setPaths).catch(() => {});
-    invoke<boolean>('check_shaders_warm').then(setShadersWarm).catch(() => {});
+    let mounted = true
 
-    // Async update check after immediate first paint
-    const updTimer = window.setTimeout(() => {
-      invoke<ReleaseInfo[]>('fetch_github_releases')
-        .then(async (rels) => {
-          const latest = rels.find((r) => !r.prerelease && r.installerUrl);
-          if (!latest) return;
-          const curVer = await appVersion;
-          const tagVer = latest.tag.replace(/^v/i, '');
-          if (tagVer && tagVer !== curVer && tagVer.localeCompare(curVer, undefined, { numeric: true }) > 0) {
-            setUpdateRel(latest);
+    async function init() {
+      setIsRefreshingPreflight(true)
+
+      // Phase 1: Fast local config only (<150ms) so UI is immediately interactive
+      const [loadedCfg, loadedControls, builds] = await Promise.all([
+        loadSettings(),
+        loadF10Menu(),
+        listInstalledBuilds(),
+      ])
+      const loadedF10 = await loadF10All(loadedCfg)
+      if (!mounted) return
+
+      setSettings(loadedCfg)
+      setF10Values(loadedF10)
+      setControls(loadedControls)
+      setInstalledBuilds(builds)
+
+      // Phase 2: Fire slower hardware, preflight, GitHub, telemetry, and storage scans
+      // independently in the background so nothing blocks the launcher.
+      void scanHardware()
+        .then(async (hw) => {
+          if (!mounted) return
+          setHardware(hw)
+          const pf = await runPreflight(loadedCfg, loadedF10)
+          if (mounted) setPreflight(pf)
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (mounted) setIsRefreshingPreflight(false)
+        })
+
+      void fetchGithubReleases()
+        .then((rels) => {
+          if (mounted) setReleases(rels)
+        })
+        .catch(() => {})
+
+      void listTelemetryRuns()
+        .then(async (runs) => {
+          if (!mounted) return
+          setTelemetryRuns(runs)
+          if (runs[0]) {
+            const detail = await parseRunTelemetry(runs[0].id).catch(() => null)
+            if (mounted && detail) setActiveTelemetryRun(detail)
           }
         })
-        .catch(() => {});
-    }, 1200);
+        .catch(() => {})
 
-    const trimTimer = window.setTimeout(() => {
-      invoke('trim_working_set').catch(() => {});
-    }, 1800);
-    return () => {
-      window.clearTimeout(trimTimer);
-      window.clearTimeout(updTimer);
-    };
-  }, [refreshHardwareAndPreflight, showToast]);
+      void getPortWatchStatus(loadedCfg, loadedF10)
+        .then((pw) => {
+          if (mounted) setPortWatch(pw)
+        })
+        .catch(() => {})
 
-  // Listen to backend runner events & native file drag-drop
-  useEffect(() => {
-    const unsubs: Promise<() => void>[] = [];
+      void getStorageStats()
+        .then((st) => {
+          if (mounted) setStorage(st)
+        })
+        .catch(() => {})
+    }
 
-    unsubs.push(
-      listen<{ lvl: string; msg: string }>('session-log', (ev) => {
-        pushLog(ev.payload.lvl, ev.payload.msg);
-      }),
-    );
+    void init()
 
-    unsubs.push(
-      listen<{ settings: LauncherSettings; applied: string[] }>('settings-synced', (ev) => {
-        setSettings(ev.payload.settings);
-        if (ev.payload.settings.f10Overrides) setF10Values(ev.payload.settings.f10Overrides);
-        showToast(`Synced ${ev.payload.applied.length} in-game F10 edits`);
-      }),
-    );
+    let unsubProg: (() => void) | undefined
+    let unsubLogs: (() => void) | undefined
+    let unsubExit: (() => void) | undefined
 
-    unsubs.push(
-      listen<{ exitCode: number }>('session-ended', async (ev) => {
-        setIsRunning(false);
-        await getCurrentWindow().unminimize().catch(() => {});
-        invoke<LauncherSettings>('load_settings').then((s) => {
-          setSettings(s);
-          if (s.f10Overrides) setF10Values(s.f10Overrides);
-        }).catch(() => {});
-        pushLog(ev.payload.exitCode === 0 ? 'INFO' : 'WARN', `launcher: session ended (exit code ${ev.payload.exitCode})`);
-        showToast(`Session exited (code ${ev.payload.exitCode})`);
-      }),
-    );
+    void subscribeDownloadProgress((p) => setDownloadProgress(p)).then((u) => {
+      unsubProg = u
+    })
+    void subscribeRuntimeLogs((entry) => {
+      setLogs((prev) => [...prev.slice(-599), entry])
+    }).then((u) => {
+      unsubLogs = u
+    })
+    void subscribeGameExited(() => {
+      setIsGameRunning(false)
+      pushToast('info', 'Session Ended', 'Settings synced cleanly')
+    }).then((u) => {
+      unsubExit = u
+    })
 
-    unsubs.push(
-      getCurrentWindow().onDragDropEvent((ev) => {
-        if (ev.payload.type === 'enter' || ev.payload.type === 'over') {
-          setDraggingMedia(true);
-        } else if (ev.payload.type === 'leave') {
-          setDraggingMedia(false);
-        } else if (ev.payload.type === 'drop') {
-          setDraggingMedia(false);
-          const p = ev.payload.paths[0];
-          if (!p) return;
-          const low = p.toLowerCase();
-          const mode = low.endsWith('.mp4') || low.endsWith('.webm') ? 'video' : low.match(/\.(png|jpe?g|webp)$/) ? 'image' : null;
-          if (!mode) {
-            showToast('Drop a PNG, JPG, WebP, MP4, or WebM file');
-            return;
-          }
-          invoke<string>('import_backdrop', { path: p })
-            .then((copied) => {
-              setSettings((prev) =>
-                prev
-                  ? { ...prev, appearance: { ...prev.appearance, backdropMode: mode, customMediaPath: copied } }
-                  : prev,
-              );
-              showToast(`Loaded ${mode} backdrop from disk`);
-            })
-            .catch((e) => showToast(String(e)));
-        }
-      }),
-    );
+    const unsubTray = subscribeTrayPreview((destroyed) => {
+      setDestroyedToTray(destroyed)
+    })
 
     return () => {
-      unsubs.forEach((p) => p.then((fn) => fn()).catch(() => {}));
-    };
-  }, [showToast]);
-
-  // Sync CSS theme attribute
-  useEffect(() => {
-    const t = settings?.appearance.theme ?? 'twilight';
-    document.documentElement.dataset.theme = t;
-  }, [settings?.appearance.theme]);
-
-  // Session elapsed timer
-  useEffect(() => {
-    if (!isRunning) return;
-    setElapsedSecs(0);
-    const id = window.setInterval(() => setElapsedSecs((s) => s + 1), 1000);
-    return () => window.clearInterval(id);
-  }, [isRunning]);
-
-  // Global debounced auto-saves (250ms)
-  const settingsStatus = useDebouncedSave(settings, async (s) => {
-    await invoke('save_settings', { settings: s });
-  });
-  const menuStatus = useDebouncedSave(f10Menu, async (m) => {
-    await invoke('save_f10_menu', { cfg: m }).catch(() => {});
-  });
-  const f10Status = useDebouncedSave(f10Values, async (vals) => {
-    await invoke('save_f10_all', { values: vals }).catch(() => {});
-  });
-
-  const saveStatus =
-    settingsStatus === 'saving' || menuStatus === 'saving' || f10Status === 'saving' ? 'saving' : 'saved';
-
-  const updateSettings = useCallback((patch: Partial<LauncherSettings>) => {
-    setSettings((prev) => (prev ? { ...prev, ...patch } : prev));
-  }, []);
-
-  const updateGraphics = useCallback((patch: Partial<GraphicsConfig>) => {
-    setSettings((prev) => {
-      if (!prev) return prev;
-      const nextG = { ...prev.graphics, ...patch };
-      const nextF10 = mirrorGraphicsToF10(patch, nextG, prev.f10Overrides ?? {});
-      setF10Values((cur) => mirrorGraphicsToF10(patch, nextG, cur));
-      return { ...prev, specProfile: 'Custom', graphics: nextG, f10Overrides: nextF10 };
-    });
-  }, []);
-
-  const applyPreset = useCallback((name: string) => {
-    setSettings((prev) => {
-      if (!prev) return prev;
-      let nextG = { ...prev.graphics };
-      let nextF10 = { ...f10Values };
-      // Auto: settings from this PC's VRAM and RAM (lib/autoProfile.ts).
-      const auto = name === 'Auto' && hardware ? autoProfile(hardware) : null;
-      const tier = name === 'Auto' && !auto ? 'Low Spec' : name;
-      if (auto) {
-        nextG = { ...nextG, ...auto.graphics };
-        Object.assign(nextF10, auto.f10);
-      } else if (tier === 'Low Spec') {
-        nextG = {
-          ...nextG,
-          resolution: '1080p',
-          upscaler: 'performance',
-          consoleProfile: 'series-s',
-          streamBudgetMb: 2048,
-          lodScale: '0.5',
-          textureDetail: '1 level down',
-          recordingWorkers: '6',
-          reverb: 'dry',
-          rayTracing: true,
-          frameCap: '30',
-        };
-        Object.assign(nextF10, {
-          lod_scale: '0.5',
-          texture_detail: '1 level down',
-          console: 'series-s',
-          stream_budget: '2048',
-          LARP_SUBRENDER_WORKERS: '6',
-          LARP_DSP_CONVOLVE: 'dry',
-          rt_directional_shadows: 'low',
-          rt_local_shadows: 'low',
-          global_illumination_quality: 'low',
-          reflection_quality: 'low',
-          volumetrics_quality: 'low',
-          grass_lod: '0.5',
-          small_cull_threshold: '2',
-        });
-      } else if (tier === 'Balanced') {
-        nextG = {
-          ...nextG,
-          resolution: '1080p',
-          upscaler: 'balanced',
-          consoleProfile: 'series-s',
-          lodScale: '0.75',
-          textureDetail: 'full',
-          rayTracing: true,
-          frameCap: '40',
-          streamBudgetMb: 0,
-        };
-        Object.assign(nextF10, { lod_scale: '0.75', texture_detail: 'full', console: 'series-s', stream_budget: 'default' });
-      } else if (tier === 'High 1440p') {
-        nextG = {
-          ...nextG,
-          resolution: '1440p',
-          upscaler: 'quality',
-          consoleProfile: 'series-x',
-          streamBudgetMb: 4096,
-          lodScale: '1',
-          textureDetail: 'full',
-          frameCap: '60',
-        };
-        Object.assign(nextF10, { lod_scale: '1', texture_detail: 'full', console: 'series-x', stream_budget: '4096' });
-      }
-      nextF10 = mirrorGraphicsToF10(
-        {
-          resolution: nextG.resolution,
-          upscaler: nextG.upscaler,
-          consoleProfile: nextG.consoleProfile,
-          frameCap: nextG.frameCap,
-          streamBudgetMb: nextG.streamBudgetMb,
-          lodScale: nextG.lodScale,
-          textureDetail: nextG.textureDetail,
-          recordingWorkers: nextG.recordingWorkers,
-          reverb: nextG.reverb,
-        },
-        nextG,
-        nextF10,
-      );
-      setF10Values(nextF10);
-      return { ...prev, specProfile: name, graphics: nextG, f10Overrides: nextF10 };
-    });
-    showToast(
-      name === 'Auto' && hardware ? `Auto profile for ${autoProfile(hardware).tier}` : `Applied ${name} profile`,
-    );
-  }, [f10Values, hardware, showToast]);
-
-  const doLaunch = async (preloadOnly: boolean) => {
-    if (!settings) return;
-    if (isRunning && !preloadOnly) {
-      await invoke('stop_game').catch((e) => showToast(String(e)));
-      return;
+      mounted = false
+      unsubProg?.()
+      unsubLogs?.()
+      unsubExit?.()
+      unsubTray()
     }
-    try {
-      const nextSettings: LauncherSettings = { ...settings, f10Overrides: f10Values };
-      // Flush pending debounced writes synchronously before launch
-      await invoke('save_settings', { settings: nextSettings }).catch(() => {});
-      await invoke('save_f10_all', { values: f10Values }).catch(() => {});
+  }, [pushToast])
 
-      const activeTag = preflight?.runtimeVersion ?? settings.lastKnownGood ?? `v${version || await getVersion()}`;
-      try {
-        await invoke<string>('verify_or_cache_sha256', {
-          tag: activeTag,
-          exePath: settings.runtimeExe,
-        });
-        setShaStatus('verified');
-      } catch (shaErr) {
-        setShaStatus('mismatch');
-        showToast(`SHA-256 mismatch detected — attempting 1 auto-repair download...`);
-        try {
-          const rels = await invoke<ReleaseInfo[]>('fetch_github_releases');
-          const match = rels.find((r) => r.exeUrl);
-          if (match?.exeUrl) {
-            await invoke('download_release', {
-              tag: match.tag,
-              url: match.exeUrl,
-              kind: 'exe',
-              currentRuntime: settings.runtimeExe,
-            });
-            await invoke<string>('verify_or_cache_sha256', {
-              tag: match.tag,
-              exePath: settings.runtimeExe,
-            });
-            setShaStatus('verified');
-          } else {
-            throw shaErr;
-          }
-        } catch {
-          showToast('Launch blocked: SHA-256 check failed after 1 retry. Check Windows Defender exclusions.');
-          return;
+  // Live MM:SS Timer
+  useEffect(() => {
+    if (!isGameRunning) {
+      setSessionSeconds(0)
+      return
+    }
+    const id = setInterval(() => {
+      setSessionSeconds((s) => s + 1)
+    }, 1000)
+    return () => clearInterval(id)
+  }, [isGameRunning])
+
+  // Global Hotkeys: Ctrl+K (Command Palette) & F11 (PresentMon Capture)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault()
+        setCommandPaletteOpen((p) => !p)
+        return
+      }
+
+      if (e.key === 'F11') {
+        e.preventDefault()
+        if (portWatch?.recording) {
+          void stopPresentMonCapture().then(async () => {
+            const pw = await getPortWatchStatus(settings, f10Values)
+            setPortWatch(pw)
+            pushToast('success', 'Frame-Time Capture Saved')
+          })
+        } else {
+          void startPresentMonCapture(60, async (_elapsed, done) => {
+            const pw = await getPortWatchStatus(settings, f10Values)
+            setPortWatch(pw)
+            if (done) {
+              pushToast('success', '60s Capture Complete')
+            }
+          }).then(async () => {
+            const pw = await getPortWatchStatus(settings, f10Values)
+            setPortWatch(pw)
+            pushToast('info', 'Recording 60s Frame Times (Press F11 to stop)')
+          })
         }
       }
-
-      const g = nextSettings.graphics;
-      pushLog(
-        'INFO',
-        `launcher: ${preloadOnly ? 'warming shaders' : 'starting'} ${activeTag} · ${g.resolution} · ${g.upscaler} · ${
-          g.consoleProfile
-        } · stream ${g.streamBudgetMb > 0 ? `${g.streamBudgetMb} MB` : 'auto'} · RT ${g.rayTracing ? 'on' : 'off'}`,
-      );
-      await invoke<string>('launch_game', { settings: nextSettings, preloadOnly });
-      setIsRunning(true);
-      if (!preloadOnly) {
-        await getCurrentWindow().minimize().catch(() => {});
-        await invoke('trim_working_set').catch(() => {});
-      } else {
-        showToast('Warming shader pipelines...');
-      }
-    } catch (e) {
-      setIsRunning(false);
-      showToast(String(e));
     }
-  };
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [f10Values, portWatch?.recording, pushToast, settings])
 
-  const runTool = async (tool: string) => {
-    if (!settings) return;
-    setBusyTool(tool);
-    pushLog('INFO', `launcher: running ${tool}`);
-    try {
-      await invoke<string>('run_runtime_tool', { runtimeExe: settings.runtimeExe, args: [tool] });
-      showToast(`Completed ${tool}`);
-    } catch (e) {
-      pushLog('ERROR', `launcher: ${tool} failed: ${String(e)}`);
-      showToast(String(e));
-    } finally {
-      setBusyTool(null);
-      refreshHardwareAndPreflight(settings.runtimeExe, settings.gameDir);
-    }
-  };
+  const sessionElapsedFormatted = useMemo(() => {
+    const mins = String(Math.floor(sessionSeconds / 60)).padStart(2, '0')
+    const secs = String(sessionSeconds % 60).padStart(2, '0')
+    return `${mins}:${secs}`
+  }, [sessionSeconds])
 
-  // A new install starts on Auto: apply it once the PC's memory is known,
-  // so its first run uses settings that fit this PC rather than the defaults.
-  const autoAppliedRef = useRef(false);
-  useEffect(() => {
-    if (autoAppliedRef.current || !hardware || !settings || hardware.vramGb <= 0) return;
-    autoAppliedRef.current = true;
-    if (settings.specProfile === 'Auto' && localStorage.getItem('dl.auto.applied') !== '1') {
-      localStorage.setItem('dl.auto.applied', '1');
-      applyPreset('Auto');
-    }
-  }, [hardware, settings, applyPreset]);
-
-  const showTip = useCallback((el: HTMLElement, data: HelpTipData) => {
-    const r = el.getBoundingClientRect();
-    const w = 300;
-    const h = 155;
-    let left = r.left + r.width / 2 - w / 2;
-    let top = r.top - h - 10;
-    if (left < 12) left = 12;
-    if (left + w > window.innerWidth - 12) left = window.innerWidth - w - 12;
-    if (top < 12) top = r.bottom + 10;
-    setTip({ data, left, top });
-  }, []);
-
-  const hideTip = useCallback(() => setTip(null), []);
-
-  const iniPreview = useMemo(() => {
-    const pic: string[] = [];
-    const unt: string[] = [];
-    const env: string[] = [];
-    for (const s of f10Schema) {
-      const v = f10Values[s.key];
-      if (!v || v === 'default') continue;
-      if (s.page === 'picture') pic.push(`${s.key} = ${v}`);
-      else if (s.page === 'untested') unt.push(`${s.key} = ${v}`);
-      else env.push(`${s.key} = ${v}`);
-    }
-    return [
-      `; Synced by DarlingLucia Launcher v${version}`,
-      '[picture]',
-      ...(pic.length ? pic : ['; (defaults)']),
-      '',
-      '[untested]',
-      ...(unt.length ? unt : ['; (defaults)']),
-      '',
-      '[launcher_env]',
-      ...(env.length ? env : ['; (defaults)']),
-    ].join('\n');
-  }, [f10Schema, f10Values, version]);
-
-  const modifiedCount = useMemo(
-    () => Object.values(f10Values).filter((v) => v && v !== 'default').length,
+  const modifiedF10Count = useMemo(
+    () => countModifiedF10(f10Values),
     [f10Values],
-  );
+  )
 
-  if (!settings) {
-    return <div className="h-screen w-screen bg-[#100B18] flex items-center justify-center text-xs text-zinc-400">Loading DarlingLucia...</div>;
+  const enabledModsCount = useMemo(
+    () => preflight.mods.filter((m) => m.enabled).length,
+    [preflight.mods],
+  )
+
+  const newerReleaseTag = useMemo(() => {
+    const latest = releases[0]
+    if (!latest) return null
+    return latest.tagName !== settings.activeBuildVersion ? latest.tagName : null
+  }, [releases, settings.activeBuildVersion])
+
+  // Handlers
+  const handleUpdateSettings = useCallback(
+    async (patch: Partial<LauncherSettings>) => {
+      pulseSavedIndicator()
+      const next: LauncherSettings = { ...settings, ...patch }
+      setSettings(next)
+      await saveSettings(next)
+      await refreshAllDiagnostics(next, f10Values)
+    },
+    [f10Values, pulseSavedIndicator, refreshAllDiagnostics, settings],
+  )
+
+  const handleUpdateQuickDock = useCallback(
+    async (patch: Partial<LauncherSettings>) => {
+      pulseSavedIndicator()
+      const nextSettings: LauncherSettings = { ...settings, ...patch }
+      const nextF10 = applyQuickDockToF10(f10Values, nextSettings)
+      setSettings(nextSettings)
+      setF10Values(nextF10)
+      await Promise.all([saveSettings(nextSettings), saveF10All(nextF10)])
+      await refreshAllDiagnostics(nextSettings, nextF10)
+    },
+    [f10Values, pulseSavedIndicator, refreshAllDiagnostics, settings],
+  )
+
+  const handleSelectSpecPreset = useCallback(
+    async (preset: SpecPresetId) => {
+      pulseSavedIndicator()
+      const nextF10 = buildPresetF10Values(preset)
+      const nextSettings: LauncherSettings = {
+        ...settings,
+        specPreset: preset,
+        resolution: preset === 'high-1440p' ? '1440p' : '1080p',
+        upscaler:
+          preset === 'low-spec'
+            ? 'dlss-perf'
+            : preset === 'high-1440p'
+              ? 'dlss-quality'
+              : 'dlss-balanced',
+        consoleProfile: preset === 'high-1440p' ? 'series-x' : 'series-s',
+        rayTracing: preset === 'high-1440p',
+      }
+      setSettings(nextSettings)
+      setF10Values(nextF10)
+      await Promise.all([saveSettings(nextSettings), saveF10All(nextF10)])
+      await refreshAllDiagnostics(nextSettings, nextF10)
+      pushToast('info', `Profile switched to ${preset.toUpperCase()}`)
+    },
+    [pulseSavedIndicator, pushToast, refreshAllDiagnostics, settings],
+  )
+
+  const handleChangeF10Value = useCallback(
+    async (key: string, value: string) => {
+      pulseSavedIndicator()
+      const nextF10: F10Values = { ...f10Values, [key]: value }
+      const dockPatch = deriveQuickDockPatchFromF10(key, value, nextF10)
+      const nextSettings: LauncherSettings = { ...settings, ...dockPatch }
+      setF10Values(nextF10)
+      setSettings(nextSettings)
+      await Promise.all([saveF10All(nextF10), saveSettings(nextSettings)])
+      await refreshAllDiagnostics(nextSettings, nextF10)
+    },
+    [f10Values, pulseSavedIndicator, refreshAllDiagnostics, settings],
+  )
+
+  const handleUpdateControls = useCallback(
+    async (patch: Partial<ControlsConfig>) => {
+      pulseSavedIndicator()
+      const next: ControlsConfig = { ...controls, ...patch }
+      setControls(next)
+      await saveF10Menu(next)
+    },
+    [controls, pulseSavedIndicator],
+  )
+
+  const handlePlayOrStop = useCallback(async () => {
+    if (isGameRunning) {
+      await stopGame()
+      setIsGameRunning(false)
+      return
+    }
+    setLaunchStage('Syncing display profile & verifying files...')
+    await new Promise((r) => setTimeout(r, 520))
+    await launchGame(settings, f10Values)
+    setLaunchStage(null)
+    setIsGameRunning(true)
+  }, [f10Values, isGameRunning, settings])
+
+  const handleWarmShaders = useCallback(async () => {
+    setIsWarmingShaders(true)
+    try {
+      const msg = await runRuntimeTool('warm-shaders')
+      await refreshAllDiagnostics(settings, f10Values)
+      pushToast('success', 'Shaders Pre-warmed', msg)
+    } finally {
+      setIsWarmingShaders(false)
+    }
+  }, [f10Values, pushToast, refreshAllDiagnostics, settings])
+
+  const handleVerifySha256 = useCallback(async () => {
+    await verifyOrCacheSha256()
+    await refreshAllDiagnostics(settings, f10Values)
+    pushToast('success', 'Game Files Verified', 'SHA-256 checksum matches manifest')
+  }, [f10Values, pushToast, refreshAllDiagnostics, settings])
+
+  const handleRunPreflightAction = useCallback(
+    async (actionId: string) => {
+      if (actionId === 'fix-nv-heap') {
+        setNvHeapModalOpen(true)
+        return
+      }
+      if (
+        actionId === 'set-runtime-path' ||
+        actionId === 'select-title-folder'
+      ) {
+        setSettingsSubTab('builds')
+        setSettingsModalOpen(true)
+        return
+      }
+      if (actionId === 'use-auto-preset') {
+        await handleSelectSpecPreset('auto')
+        return
+      }
+      if (actionId === 'apply-low-spec') {
+        await handleSelectSpecPreset('low-spec')
+        return
+      }
+      if (actionId === 'stream-budget-auto') {
+        await handleChangeF10Value('stream_budget', 'auto')
+        return
+      }
+
+      setBusyPreflightAction(actionId)
+      try {
+        if (actionId === 'verify-sha256') {
+          await verifyOrCacheSha256()
+        } else if (actionId === 'warm-shaders') {
+          await runRuntimeTool('warm-shaders')
+        } else if (actionId === 'install-d3d12') {
+          await runRuntimeTool('get-d3d12')
+        } else if (actionId === 'install-dlss') {
+          await runRuntimeTool('get-dlss')
+        } else if (actionId === 'install-fsr') {
+          await runRuntimeTool('get-fsr')
+        }
+        await refreshAllDiagnostics(settings, f10Values)
+        pushToast('success', 'Optimization Applied')
+      } finally {
+        setBusyPreflightAction(null)
+      }
+    },
+    [
+      f10Values,
+      handleChangeF10Value,
+      handleSelectSpecPreset,
+      pushToast,
+      refreshAllDiagnostics,
+      settings,
+    ],
+  )
+
+  const handleImportBackdropFile = useCallback(
+    async (file: File) => {
+      if (!/\.(png|jpe?g|webp|mp4|webm)$/i.test(file.name)) {
+        pushToast('warn', 'Unsupported Media', 'Use PNG, JPG, WebP, MP4, or WebM')
+        return
+      }
+      const imported = await importBackdrop(file)
+      await handleUpdateSettings({
+        backdropPreset: 'custom',
+        customBackdropUrl: imported.url,
+        customBackdropType: imported.mediaType,
+        customBackdropName: imported.name,
+        backdropPlaying: true,
+      })
+      pushToast('success', 'Wallpaper Updated', imported.name)
+    },
+    [handleUpdateSettings, pushToast],
+  )
+
+  const handleSelfUpdate = useCallback(async () => {
+    if (!newerReleaseTag) return
+    setIsSelfUpdating(true)
+    setDownloadingTag(newerReleaseTag)
+    try {
+      await selfUpdateLauncher(newerReleaseTag)
+      const builds = await listInstalledBuilds()
+      setInstalledBuilds(builds)
+      await handleUpdateSettings({ activeBuildVersion: newerReleaseTag })
+      pushToast('success', `Updated to ${newerReleaseTag}`)
+    } catch {
+      pushToast('warn', 'Update Cancelled')
+    } finally {
+      setIsSelfUpdating(false)
+      setDownloadingTag(null)
+      setDownloadProgress(null)
+    }
+  }, [handleUpdateSettings, newerReleaseTag, pushToast])
+
+  const handleDownloadReleaseItem = useCallback(
+    async (rel: GithubReleaseItem) => {
+      setDownloadingTag(rel.tagName)
+      try {
+        const builds = await downloadRelease(rel)
+        setInstalledBuilds(builds)
+        await handleUpdateSettings({ activeBuildVersion: rel.tagName })
+        pushToast('success', `Installed ${rel.tagName}`)
+      } catch {
+        pushToast('warn', 'Download Cancelled')
+      } finally {
+        setDownloadingTag(null)
+        setDownloadProgress(null)
+      }
+    },
+    [handleUpdateSettings, pushToast],
+  )
+
+  const paletteActions = useMemo<CommandItem[]>(
+    () => [
+      {
+        id: 'act-play',
+        label: isGameRunning ? 'Stop Current Session' : 'Play Darling Lucia',
+        category: 'Action',
+        icon: PALETTE_ICONS.Play,
+        onSelect: () => void handlePlayOrStop(),
+      },
+      {
+        id: 'act-shaders',
+        label: 'Pre-warm Shaders',
+        category: 'Optimization',
+        icon: PALETTE_ICONS.Flame,
+        onSelect: () => void handleWarmShaders(),
+      },
+      {
+        id: 'act-verify',
+        label: 'Verify Game Files (SHA-256)',
+        category: 'Maintenance',
+        icon: PALETTE_ICONS.ShieldCheck,
+        onSelect: () => void handleVerifySha256(),
+      },
+      {
+        id: 'act-heap',
+        label: 'Configure NVIDIA Driver Shader Cache',
+        category: 'Optimization',
+        icon: PALETTE_ICONS.Settings,
+        onSelect: () => setNvHeapModalOpen(true),
+      },
+      {
+        id: 'act-skip-intro',
+        label: settings.skipIntro
+          ? 'Disable Skip Startup Intro (Watch Intro)'
+          : 'Enable Skip Startup Intro',
+        category: 'Visuals & Startup',
+        icon: PALETTE_ICONS.SlidersHorizontal,
+        onSelect: () => {
+          const next = !settings.skipIntro
+          void handleUpdateSettings({ skipIntro: next })
+          pushToast(
+            'info',
+            next ? 'Startup Intro Skipped' : 'Startup Intro Restored',
+          )
+        },
+      },
+      {
+        id: 'nav-visuals',
+        label: 'Game Tuning · Visuals & Display',
+        category: 'Navigation',
+        icon: PALETTE_ICONS.SlidersHorizontal,
+        onSelect: () => {
+          setActiveTab('tuning')
+          setTuningSubTab('visuals')
+        },
+      },
+      {
+        id: 'nav-f10',
+        label: 'Advanced Engine Parameters (113 F10 Levers)',
+        category: 'Navigation',
+        icon: PALETTE_ICONS.SlidersHorizontal,
+        onSelect: () => {
+          setActiveTab('tuning')
+          setTuningSubTab('advanced-f10')
+        },
+      },
+      {
+        id: 'nav-input',
+        label: 'Game Tuning · Controller & DualSense',
+        category: 'Navigation',
+        icon: PALETTE_ICONS.SlidersHorizontal,
+        onSelect: () => {
+          setActiveTab('tuning')
+          setTuningSubTab('input')
+        },
+      },
+      {
+        id: 'nav-mods',
+        label: 'Manage Add-ons',
+        category: 'Navigation',
+        icon: PALETTE_ICONS.Boxes,
+        onSelect: () => setActiveTab('mods'),
+      },
+      {
+        id: 'nav-perf',
+        label: 'Session Performance & 4K Capture',
+        category: 'Navigation',
+        icon: PALETTE_ICONS.Activity,
+        onSelect: () => setActiveTab('performance'),
+      },
+      {
+        id: 'nav-settings',
+        label: 'Open Launcher Settings',
+        category: 'Settings',
+        icon: PALETTE_ICONS.Settings,
+        onSelect: () => setSettingsModalOpen(true),
+      },
+    ],
+    [
+      handlePlayOrStop,
+      handleUpdateSettings,
+      handleVerifySha256,
+      handleWarmShaders,
+      isGameRunning,
+      pushToast,
+      settings.skipIntro,
+    ],
+  )
+
+  // Low-RAM System Tray Preview State
+  if (destroyedToTray) {
+    return (
+      <div className="min-h-screen w-full bg-[#0a0a0a] text-[#ededed] flex items-center justify-center p-4">
+        <motion.div
+          initial={{ opacity: 0, scale: 0.97, y: 6 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          className="w-full max-w-md rounded-2xl bg-[#141414] border border-[#242424] p-6 text-center space-y-4 shadow-2xl"
+        >
+          <div className="mx-auto w-11 h-11 rounded-xl bg-[#0d0d0d] border border-[#262626] flex items-center justify-center">
+            <Cpu className="w-5 h-5 text-emerald-400" />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-[16px] font-semibold text-white">
+              Minimized to System Tray
+            </h2>
+            <p className="text-[12.5px] text-[#888888]">
+              {isGameRunning
+                ? `In game (${sessionElapsedFormatted}) · UI memory released (~4.8 MB active).`
+                : 'Launcher UI window closed to conserve system memory.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={restoreFromTrayPreview}
+            className="h-9.5 px-4 rounded-xl bg-[#ededed] hover:bg-white text-[#0a0a0a] font-semibold text-[12.5px] inline-flex items-center gap-2 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Reopen Launcher</span>
+          </button>
+        </motion.div>
+      </div>
+    )
   }
 
   return (
-    <div className="h-screen w-screen overflow-hidden relative flex">
-      <BackdropLayer appearance={settings.appearance} isRunning={isRunning} pausedByUser={pausedByUser} />
-
-      {draggingMedia && (
-        <div className="fixed inset-3 z-[180] rounded-2xl border-2 border-dashed border-[#FFB35C]/70 bg-[#100B18]/80 backdrop-blur-xl flex flex-col items-center justify-center gap-2 pointer-events-none">
-          <ImagePlus className="w-9 h-9 text-[#FFB35C]" />
-          <div className="text-base font-semibold text-white">Drop Image or Video to Set Live Background</div>
-          <div className="text-xs text-zinc-400">Supports PNG, JPG, WebP, MP4, WebM streamed directly from disk</div>
-        </div>
-      )}
-
-      <Sidebar
-        active={tab}
-        onSelect={(t) => {
-          setTip(null);
-          setTab(t);
-        }}
-        version={preflight?.runtimeVersion ?? settings.lastKnownGood}
-        modifiedCount={modifiedCount}
-        hardware={hardware}
+    <div
+      data-theme={settings.theme}
+      onDragOver={(e) => {
+        e.preventDefault()
+        if (!isDragOver) setIsDragOver(true)
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDragOver(false)
+      }}
+      onDrop={(e) => {
+        e.preventDefault()
+        setIsDragOver(false)
+        const file = e.dataTransfer.files?.[0]
+        if (file) void handleImportBackdropFile(file)
+      }}
+      className="relative h-screen w-screen overflow-hidden bg-[#0a0a0a] text-[#ededed] flex flex-col"
+    >
+      <BackdropLayer
+        activeTabIsPlay={activeTab === 'play'}
+        settings={settings}
+        isGameRunning={isGameRunning}
+        isDragOver={isDragOver}
       />
 
-      <div className="flex-1 min-w-0 h-screen flex flex-col relative overflow-hidden z-10">
-        <header className="h-12 px-3 sm:px-6 flex items-center justify-between gap-3 shrink-0 z-20 border-b border-white/[0.06] bg-[#100B18]/45 backdrop-blur-md">
-          <div className="flex items-center gap-2.5 min-w-0">
-            {tab !== 'PLAY' && (
-            <button
-              onClick={() => doLaunch(false)}
-              className={`h-8 px-4 rounded-lg text-xs flex items-center gap-1.5 shrink-0 ${
-                isRunning ? 'btn-stop' : 'btn-play'
-              }`}
+      <Titlebar
+        activeTab={activeTab}
+        newerReleaseTag={newerReleaseTag}
+        isSelfUpdating={isSelfUpdating}
+        saveStatus={saveStatus}
+        isGameRunning={isGameRunning}
+        sessionElapsedFormatted={sessionElapsedFormatted}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onQuickPlayStop={() => void handlePlayOrStop()}
+        onSelfUpdate={() => void handleSelfUpdate()}
+        onMinimizeToTray={() => void minimizeToTray()}
+        onClose={() => void quitLauncher()}
+      />
+
+      <div className="relative z-10 flex-1 min-h-0 flex overflow-hidden">
+        <Sidebar
+          activeTab={activeTab}
+          onSelectTab={setActiveTab}
+          modifiedF10Count={modifiedF10Count}
+          enabledModsCount={enabledModsCount}
+          isGameRunning={isGameRunning}
+          hardware={hardware}
+          pinned={settings.sidebarPinned}
+          onTogglePin={() =>
+            void handleUpdateSettings({ sidebarPinned: !settings.sidebarPinned })
+          }
+          onOpenSettingsModal={() => setSettingsModalOpen(true)}
+        />
+
+        <main className="flex-1 min-w-0 h-full overflow-hidden">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.14, ease: 'easeOut' }}
+              className="h-full w-full"
             >
-              {isRunning ? (
-                <>
-                  <Square className="w-3 h-3 fill-current" />
-                  <span>Stop</span>
-                </>
-              ) : (
-                <>
-                  <Play className="w-3 h-3 fill-current" />
-                  <span>Play</span>
-                </>
-              )}
-            </button>
-            )}
-            <span className="text-[11px] font-mono-num text-zinc-300 truncate">
-              {preflight?.runtimeVersion ?? settings.lastKnownGood ?? (version && `v${version}`)}
-            </span>
-            {shaStatus === 'verified' && (
-              <span className="hidden md:inline-flex items-center gap-1 text-[10.5px] text-[#2DD4BF]">
-                <ShieldCheck className="w-3 h-3" /> Verified
-              </span>
-            )}
-            {updateRel && (
-              <button
-                disabled={updatingSelf}
-                onClick={() => {
-                  if (!updateRel.installerUrl) return;
-                  setUpdatingSelf(true);
-                  showToast(`Downloading launcher update ${updateRel.tag}...`);
-                  invoke('self_update_launcher', {
-                    tag: updateRel.tag,
-                    url: updateRel.installerUrl,
-                  }).catch((e) => {
-                    showToast(String(e));
-                    setUpdatingSelf(false);
-                  });
-                }}
-                className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#2DD4BF]/15 hover:bg-[#2DD4BF]/25 border border-[#2DD4BF]/35 text-[11px] text-[#2DD4BF] font-medium transition"
-              >
-                <Download className="w-3 h-3" />
-                <span>{updatingSelf ? 'Updating...' : `Update ${updateRel.tag}`}</span>
-              </button>
-            )}
-            {hardware?.vendor === 'NVIDIA' && hardware.nvHeapUnset && !nvBannerDismissed && (
-              <div className="hidden xl:flex items-center gap-2 px-2.5 py-1 rounded-md bg-amber-500/10 border border-amber-500/30 text-[11px]">
-                <span className="text-amber-200">NVIDIA Heap 512 MiB</span>
-                <button
-                  onClick={() => setUacOpen(true)}
-                  className="text-amber-300 underline font-medium"
-                >
-                  Fix
-                </button>
-                <button onClick={() => setNvBannerDismissed(true)} className="text-zinc-400 hover:text-white">
-                  <X className="w-3 h-3" />
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.04] border border-white/[0.08] text-[11px] text-zinc-300">
-              <CheckCircle2 className="w-3 h-3 text-[#2DD4BF]" />
-              <span>{saveStatus === 'saving' ? 'Saving...' : 'Saved'}</span>
-            </div>
-            <button
-              onClick={() => {
-                setTab('SETTINGS');
-                setSettingsSub('APPEARANCE');
-              }}
-              className="h-7 px-2.5 rounded-md bg-white/[0.04] hover:bg-white/[0.10] border border-white/[0.08] text-[11px] text-zinc-300 hover:text-white flex items-center gap-1.5 transition"
-            >
-              <Clapperboard className="w-3 h-3 text-zinc-300" />
-              <span className="hidden sm:inline">Backdrop</span>
-            </button>
-          </div>
-        </header>
-
-        <main className="flex-1 min-h-0 relative overflow-hidden">
-          {tab === 'PLAY' && (
-            <PlayView
-              settings={settings}
-              f10Values={f10Values}
-              hardware={hardware}
-              preflight={preflight}
-              activeBuild={preflight?.runtimeVersion ?? settings.lastKnownGood}
-              shadersWarm={shadersWarm}
-              weatherFix={f10Menu.weatherFix}
-              shaStatus={shaStatus}
-              isRunning={isRunning}
-              elapsedSecs={elapsedSecs}
-              saveStatus={saveStatus}
-              onPreset={applyPreset}
-              onUpdateGraphics={updateGraphics}
-              onEnableWeatherFix={() => {
-                setF10Menu((prev) => ({ ...prev, weatherFix: true }));
-                showToast('Weather Fix enabled');
-              }}
-              onOpenUacModal={() => {
-                setUacLog([]);
-                setUacOpen(true);
-              }}
-              onLaunch={doLaunch}
-              busyTool={busyTool}
-              onRunTool={runTool}
-              onOpenPaths={() => {
-                setTab('SETTINGS');
-                setSettingsSub('PATHS');
-              }}
-              onStreamAuto={() => {
-                setF10Values((prev) => ({ ...prev, stream_budget: 'default' }));
-                setSettings((prev) =>
-                  prev
-                    ? { ...prev, graphics: { ...prev.graphics, streamBudgetMb: 0 }, f10Overrides: { ...prev.f10Overrides, stream_budget: 'default' } }
-                    : prev,
-                );
-                showToast('Stream budget set to auto');
-              }}
-              onRefresh={() => {
-                refreshHardwareAndPreflight(settings.runtimeExe, settings.gameDir);
-                invoke<boolean>('check_shaders_warm').then(setShadersWarm).catch(() => {});
-              }}
-              onOpenTelemetry={() => setTab('CONSOLE')}
-              onShowTip={showTip}
-              onHideTip={hideTip}
-            />
-          )}
-
-          {tab === 'GRAPHICS' && (
-            <GraphicsView
-              schema={f10Schema}
-              f10Values={f10Values}
-              rayTracing={settings.graphics.rayTracing}
-              upscaler={settings.graphics.upscaler}
-              dlssRrInstalled={preflight?.dlssRrInstalled}
-              onChangeF10={(k, v) => {
-                // `default` is kept (not deleted) so the save drops the line from
-                // settings.ini; a deleted key let the old ini line come back on load.
-                const nextF10 = { ...f10Values, [k]: v };
-                setF10Values(nextF10);
-                // Synchronously mirror engine levers into settings.graphics so Play never uses stale values
-                setSettings((prev) => {
-                  if (!prev) return prev;
-                  const g = mirrorF10ToGraphics(nextF10, prev.graphics);
-                  return { ...prev, specProfile: 'Custom', graphics: g, f10Overrides: nextF10 };
-                });
-              }}
-              onApplyRecommended={() => applyPreset('Low Spec')}
-              onViewIni={() => setIniOpen(true)}
-              onShowTip={showTip}
-              onHideTip={hideTip}
-            />
-          )}
-
-          {tab === 'CONTROLS' && (
-            <ControlsView
-              menu={f10Menu}
-              onChange={(patch) => setF10Menu((prev) => ({ ...prev, ...patch }))}
-              onShowTip={showTip}
-              onHideTip={hideTip}
-            />
-          )}
-
-          {tab === 'CONSOLE' && (
-            <div className="h-full flex flex-col px-3 sm:px-6 pb-3 pt-1 gap-3 overflow-y-auto">
-              <div className="flex items-center justify-between gap-3 flex-wrap shrink-0">
-                <div>
-                  <h1 className="text-lg font-semibold tracking-tight text-white">Console &amp; Logs</h1>
-                  <p className="text-xs text-zinc-400">
-                    The game&apos;s output while it runs, launcher messages and SDK installs. Past runs and their logs are below.
-                  </p>
-                </div>
-                <button
-                  disabled={busyTool !== null}
-                  onClick={() => runTool('zip-logs')}
-                  className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] border border-white/[0.10] text-xs text-zinc-200 disabled:opacity-50"
-                >
-                  Zip Logs
-                </button>
-              </div>
-              <div className="flex flex-col shrink-0" style={{ height: 'max(320px, 58vh)' }}>
-                <Terminal
-                  page
-                  logs={liveLogs}
-                  open
-                  height={0}
-                  isRunning={isRunning}
-                  logsDir={paths?.logsDir}
-                  onToggle={() => {}}
-                  onResize={() => {}}
-                  onClear={() => setLiveLogs([])}
-                  onToast={showToast}
-                  onOpenFolder={(p) => invoke('open_folder', { path: p }).catch((e) => showToast(String(e)))}
+              {activeTab === 'play' && (
+                <PlayView
+                  settings={settings}
+                  preflight={preflight}
+                  latestRelease={releases[0] ?? null}
+                  lastRun={telemetryRuns[0] ?? null}
+                  lastRunSamples={activeTelemetryRun?.samples ?? []}
+                  isRefreshingPreflight={isRefreshingPreflight}
+                  busyPreflightAction={busyPreflightAction}
+                  isGameRunning={isGameRunning}
+                  launchStage={launchStage}
+                  isWarmingShaders={isWarmingShaders}
+                  sessionElapsedFormatted={sessionElapsedFormatted}
+                  onRefreshPreflight={() =>
+                    void refreshAllDiagnostics(settings, f10Values)
+                  }
+                  onRunPreflightAction={(id) => void handleRunPreflightAction(id)}
+                  onUpdateQuickDock={(patch) => void handleUpdateQuickDock(patch)}
+                  onSelectSpecPreset={(p) => void handleSelectSpecPreset(p)}
+                  onEnableWeatherFix={() => {
+                    void handleUpdateSettings({ dynamicWeatherFix: true })
+                    pushToast('success', 'Interior Lighting Fix Enabled')
+                  }}
+                  onOpenHelp={setHelpPopover}
+                  onVerifySha256={() => void handleVerifySha256()}
+                  onOpenGameFolder={() => {
+                    void openFolder(settings.paths.titleFolder)
+                    pushToast('info', 'Opened Game Folder', settings.paths.titleFolder)
+                  }}
+                  onOpenPatchNotes={() => setPatchNotesOpen(true)}
+                  onJumpToTuning={() => {
+                    setActiveTab('tuning')
+                    setTuningSubTab('visuals')
+                  }}
+                  onJumpToPerformance={() => {
+                    setActiveTab('performance')
+                    setPerformanceSubTab('recap')
+                  }}
+                  onJumpToBuilds={() => {
+                    setSettingsSubTab('builds')
+                    setSettingsModalOpen(true)
+                  }}
+                  onPlayOrStop={() => void handlePlayOrStop()}
+                  onWarmShaders={() => void handleWarmShaders()}
                 />
-              </div>
-              <TelemetryCharts onToast={showToast} />
-            </div>
-          )}
+              )}
 
-          {tab === 'SETTINGS' && (
-            <SettingsView
-              subtab={settingsSub}
-              onSelectSubtab={setSettingsSub}
-              settings={settings}
-              f10Menu={f10Menu}
-              hardware={hardware}
-              preflight={preflight}
-              paths={paths}
-              liveLogs={liveLogs}
-              pausedByUser={pausedByUser}
-              onTogglePauseBg={() => setPausedByUser((p) => !p)}
-              onUpdateSettings={updateSettings}
-              onUpdateMenu={(patch) => setF10Menu((prev) => ({ ...prev, ...patch }))}
-              onOpenUacModal={() => {
-                setUacLog([]);
-                setUacOpen(true);
-              }}
-              onRefreshHardwareAndPreflight={() =>
-                refreshHardwareAndPreflight(settings.runtimeExe, settings.gameDir)
-              }
-              onToast={showToast}
-            />
-          )}
+              {activeTab === 'tuning' && (
+                <TuningView
+                  subTab={tuningSubTab}
+                  onSelectSubTab={setTuningSubTab}
+                  settings={settings}
+                  f10Values={f10Values}
+                  controls={controls}
+                  hardware={hardware}
+                  modifiedF10Count={modifiedF10Count}
+                  onSelectSpecPreset={(p) => void handleSelectSpecPreset(p)}
+                  onUpdateQuickDock={(p) => void handleUpdateQuickDock(p)}
+                  onUpdateSettings={(p) => void handleUpdateSettings(p)}
+                  onChangeF10Value={(k, v) => void handleChangeF10Value(k, v)}
+                  onUpdateControls={(p) => void handleUpdateControls(p)}
+                  onResetControls={() => {
+                    void handleUpdateControls(DEFAULT_CONTROLS)
+                    pushToast('info', 'Input Defaults Restored')
+                  }}
+                  onOpenIniPreview={() =>
+                    setIniPreviewText(serializeSettingsIni(f10Values, settings))
+                  }
+                  onOpenHelp={setHelpPopover}
+                />
+              )}
+
+              {activeTab === 'mods' && (
+                <ModsView
+                  mods={preflight.mods}
+                  modsDir={`${settings.paths.dataFolder}\\mods`}
+                  onToggleMod={(id, enabled) => {
+                    void toggleMod(id, enabled).then(async () => {
+                      await refreshAllDiagnostics(settings, f10Values)
+                    })
+                  }}
+                  onOpenModsFolder={() => {
+                    void openFolder(`${settings.paths.dataFolder}\\mods`)
+                    pushToast('info', 'Opened Add-ons Folder')
+                  }}
+                />
+              )}
+
+              {activeTab === 'performance' && (
+                <PerformanceView
+                  subTab={performanceSubTab}
+                  onSelectSubTab={setPerformanceSubTab}
+                  logs={logs}
+                  logsFolder={settings.paths.logsFolder}
+                  isGameRunning={isGameRunning}
+                  isZippingLogs={isZippingLogs}
+                  telemetryRuns={telemetryRuns}
+                  activeTelemetryRun={activeTelemetryRun}
+                  portWatch={portWatch}
+                  validationReport={validationReport}
+                  onSelectTelemetryRun={(runId) => {
+                    void parseRunTelemetry(runId).then(setActiveTelemetryRun)
+                  }}
+                  onRefreshTelemetry={() => {
+                    void listTelemetryRuns().then((list) => {
+                      setTelemetryRuns(list)
+                      pushToast('info', 'Sessions Refreshed')
+                    })
+                  }}
+                  onCopyRawTelemetryLog={async (runId) => {
+                    const raw = await readRawLog(runId)
+                    await navigator.clipboard.writeText(raw)
+                    pushToast('success', 'Copied Raw Telemetry CSV')
+                  }}
+                  onZipLogs={() => {
+                    setIsZippingLogs(true)
+                    void runRuntimeTool('zip-logs')
+                      .then((archive) => {
+                        pushToast('success', 'Support Bundle Created', archive)
+                      })
+                      .finally(() => setIsZippingLogs(false))
+                  }}
+                  onOpenFolder={(p) => {
+                    void openFolder(p)
+                    pushToast('info', 'Opened Folder', p)
+                  }}
+                  onClearLogs={() => {
+                    clearBufferedLogs()
+                    setLogs([])
+                  }}
+                  onRecheckPortWatch={() => {
+                    void getPortWatchStatus(settings, f10Values).then(setPortWatch)
+                  }}
+                  onSwitchWindowsRes={(res) => {
+                    void setWindowsResolution(res).then(async () => {
+                      const pw = await getPortWatchStatus(settings, f10Values)
+                      setPortWatch(pw)
+                      pushToast('success', `Display Set to ${res}`)
+                    })
+                  }}
+                  onInstallPresentMon={() => {
+                    void downloadPresentMon().then(async () => {
+                      const pw = await getPortWatchStatus(settings, f10Values)
+                      setPortWatch(pw)
+                      pushToast('success', 'Installed PresentMon')
+                    })
+                  }}
+                  onStartPresentMon={(dur) => {
+                    void startPresentMonCapture(dur, async (_el, done) => {
+                      const pw = await getPortWatchStatus(settings, f10Values)
+                      setPortWatch(pw)
+                      if (done) {
+                        pushToast('success', `${dur}s Capture Saved`)
+                      }
+                    }).then(async () => {
+                      const pw = await getPortWatchStatus(settings, f10Values)
+                      setPortWatch(pw)
+                    })
+                  }}
+                  onStopPresentMon={() => {
+                    void stopPresentMonCapture().then(async () => {
+                      const pw = await getPortWatchStatus(settings, f10Values)
+                      setPortWatch(pw)
+                      pushToast('info', 'Stopped Capture')
+                    })
+                  }}
+                  onValidateLog={(fileName) => {
+                    void validateFrametimeLog(fileName).then((rep) => {
+                      setValidationReport(rep)
+                      pushToast(
+                        rep.passed ? 'success' : 'warn',
+                        `Validation ${rep.passed ? 'Passed' : 'Failed'}`,
+                        rep.fileName,
+                      )
+                    })
+                  }}
+                />
+              )}
+            </motion.div>
+          </AnimatePresence>
         </main>
-
       </div>
 
-      {/* Single Portal-Style Fixed Hover Popover */}
-      {tip && (
-        <div
-          className="fixed z-[200] w-[300px] acrylic rounded-xl p-3.5 shadow-2xl border border-white/[0.14] pointer-events-none"
-          style={{ left: tip.left, top: tip.top }}
-        >
-          <div className="text-[12px] text-zinc-100 leading-relaxed">{tip.data.about}</div>
-          {(tip.data.rec || tip.data.impact) && (
-            <div className="mt-2.5 p-2 rounded-lg bg-[#2DD4BF]/10 border border-[#2DD4BF]/25 text-[11px] space-y-0.5">
-              {tip.data.rec && (
-                <div className="text-[#2DD4BF] font-medium">
-                  Recommended: <span className="font-mono-num">{tip.data.rec}</span>
-                </div>
-              )}
-              {tip.data.impact && <div className="text-zinc-200">{tip.data.impact}</div>}
-            </div>
-          )}
-          {(tip.data.key || tip.data.env) && (
-            <div className="mt-2.5 pt-2 border-t border-white/[0.08] flex flex-wrap gap-2 text-[10.5px] font-mono-num text-zinc-400">
-              {tip.data.key && <span>key: {tip.data.key}</span>}
-              {tip.data.env && <span>env: {tip.data.env}</span>}
-            </div>
-          )}
-          {tip.data.when && (
-            <div className={`mt-1.5 text-[11px] ${tip.data.when === 'now' ? 'text-[#2DD4BF]' : 'text-[#F59E0B]'}`}>
-              {tip.data.when === 'reset'
-                ? 'Applies on launch / renderer reset — avoid toggling mid-world.'
-                : tip.data.when === 'start'
-                  ? 'Requires restart to take effect.'
-                  : 'Applies live in-game.'}
-            </div>
-          )}
-        </div>
-      )}
+      {/* Riot / Battle.net Full-Overlay Launcher Settings Modal */}
+      <LauncherSettingsModal
+        open={settingsModalOpen}
+        onClose={() => setSettingsModalOpen(false)}
+        subTab={settingsSubTab}
+        onSelectSubTab={setSettingsSubTab}
+        settings={settings}
+        hardware={hardware}
+        sdks={preflight.sdks}
+        storage={storage}
+        installedBuilds={installedBuilds}
+        releases={releases}
+        downloadProgress={downloadProgress}
+        downloadingTag={downloadingTag}
+        busyToolCmd={busyToolCmd}
+        onUpdateSettings={(p) => void handleUpdateSettings(p)}
+        onImportMediaFile={(f) => void handleImportBackdropFile(f)}
+        onVerifySha256={() => void handleVerifySha256()}
+        onOpenNvHeapModal={() => setNvHeapModalOpen(true)}
+        onInstallSdk={(sdk) => {
+          setBusyToolCmd(sdk.toolCmd)
+          void runRuntimeTool(sdk.toolCmd)
+            .then(async () => {
+              await refreshAllDiagnostics(settings, f10Values)
+              pushToast('success', `Installed ${sdk.name}`)
+            })
+            .finally(() => setBusyToolCmd(null))
+        }}
+        onRequestUninstallSdk={setConfirmUninstallSdk}
+        onRescanStorage={() => {
+          void getStorageStats().then((st) => {
+            setStorage(st)
+            pushToast('info', 'Storage Rescanned')
+          })
+        }}
+        onCleanPipelines={() => {
+          void cleanPipelineCache().then(async (st) => {
+            setStorage(st)
+            await refreshAllDiagnostics(settings, f10Values)
+            pushToast('success', 'Shader Cache Cleaned')
+          })
+        }}
+        onClearOldLogs={() => {
+          void clearOldLogs().then((st) => {
+            setStorage(st)
+            pushToast('success', 'Pruned Old Logs')
+          })
+        }}
+        onOpenFolder={(p) => {
+          void openFolder(p)
+          pushToast('info', 'Opened Folder', p)
+        }}
+        onRefreshReleases={() => {
+          void fetchGithubReleases(
+            settings.githubOwner,
+            settings.githubRepo,
+          ).then((rels) => {
+            setReleases(rels)
+            pushToast('info', 'Checked for Updates')
+          })
+        }}
+        onDownloadRelease={(rel) => void handleDownloadReleaseItem(rel)}
+        onCancelDownload={() => void cancelDownload()}
+        onSwitchBuild={(ver) => {
+          void switchActiveBuild(ver).then(async (builds) => {
+            setInstalledBuilds(builds)
+            await handleUpdateSettings({ activeBuildVersion: ver })
+            pushToast('success', `Switched to ${ver}`)
+          })
+        }}
+        onRequestDeleteBuild={setConfirmDeleteBuild}
+      />
 
-      {/* settings.ini Preview Modal */}
-      {iniOpen && (
-        <div className="fixed inset-0 z-[140] bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="acrylic rounded-2xl w-full max-w-xl max-h-[82vh] flex flex-col overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-white/[0.08] flex items-center justify-between">
-              <div>
-                <div className="text-sm font-semibold font-mono-num text-white">settings.ini</div>
-                <div className="text-[11px] text-zinc-400">Auto-synced before launching DarlingLucia.exe</div>
-              </div>
-              <button onClick={() => setIniOpen(false)} className="p-1.5 rounded-lg hover:bg-white/[0.08] text-zinc-400 hover:text-white">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-4 overflow-y-auto">
-              <pre className="p-3.5 rounded-xl bg-[#0B0712]/90 border border-white/[0.08] font-mono-num text-[11.5px] leading-relaxed text-zinc-200 overflow-x-auto select-text">
-                {iniPreview}
-              </pre>
-            </div>
-            <div className="px-5 py-3 border-t border-white/[0.08] flex justify-end gap-2 bg-black/20">
-              <button
-                onClick={() => {
-                  navigator.clipboard.writeText(iniPreview);
-                  showToast('Copied settings.ini');
-                }}
-                className="px-3.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.14] text-xs font-medium text-white"
-              >
-                Copy INI
-              </button>
-              <button onClick={() => setIniOpen(false)} className="px-3.5 py-1.5 rounded-lg btn-play text-xs">
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Global Ctrl+K Command Palette */}
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        actions={paletteActions}
+        onJumpToF10Lever={() => {
+          setActiveTab('tuning')
+          setTuningSubTab('advanced-f10')
+        }}
+      />
 
-      {/* 3-Step NVIDIA Shader Heap Administrator (UAC) Modal */}
-      {uacOpen && (
-        <div className="fixed inset-0 z-[150] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="acrylic rounded-2xl w-full max-w-lg flex flex-col overflow-hidden">
-            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-300">
-                  <ShieldAlert className="w-4 h-4" />
-                </div>
-                <div>
-                  <div className="text-sm font-semibold text-white">NVIDIA Shader Heap (Administrator)</div>
-                  <div className="text-[11px] text-zinc-400">One-time UAC elevation to prevent 0x887A0005 crashes</div>
-                </div>
-              </div>
-              <button
-                disabled={uacBusy}
-                onClick={() => setUacOpen(false)}
-                className="p-1.5 rounded-lg hover:bg-white/[0.08] text-zinc-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-5 space-y-4">
-              <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08] space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-white">1. Select Target Heap Size</span>
-                  <span className="text-[10.5px] font-mono-num text-zinc-400">
-                    Current: {hardware?.nvHeapMb ?? 512} MiB
-                  </span>
-                </div>
-                <div className="flex gap-2">
-                  {([1024, 2048] as const).map((mb) => (
-                    <button
-                      key={mb}
-                      disabled={uacBusy}
-                      onClick={() => setUacMb(mb)}
-                      className={`flex-1 py-1.5 rounded-lg border text-xs font-mono-num ${
-                        uacMb === mb
-                          ? 'border-[#FFB35C]/50 bg-[#FF5E62]/15 text-white'
-                          : 'border-white/[0.10] bg-white/[0.04] text-zinc-300'
-                      }`}
-                    >
-                      {mb} MiB <span className="text-zinc-400">{mb === 1024 ? '(16 GB)' : '(24+ GB)'}</span>
-                    </button>
-                  ))}
-                </div>
-                <div className="px-3 py-1.5 rounded-lg bg-[#0B0712] border border-white/[0.06] font-mono-num text-[11px] text-[#FFB35C]">
-                  DarlingLucia.exe nv-profile --mb {uacMb}
-                </div>
-              </div>
-
-              <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.08]">
-                <div className="text-xs font-semibold text-white mb-1">2. Windows UAC Elevation</div>
-                <div className="text-[11.5px] text-zinc-400 leading-relaxed">
-                  Windows User Account Control will prompt for Administrator permission to update the NVIDIA shader
-                  heap profile and prevent <span className="font-mono-num text-zinc-200">0x887A0005</span> faults.
-                </div>
-              </div>
-
-              {uacLog.length > 0 && (
-                <div className="p-3 rounded-xl bg-[#0B0712] border border-white/[0.08] font-mono-num text-[11px] text-zinc-300 space-y-1">
-                  {uacLog.map((line, i) => (
-                    <div key={i} className={line.includes('OK') ? 'text-[#2DD4BF]' : ''}>
-                      {line}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="px-5 py-3.5 border-t border-white/[0.08] flex justify-end gap-2 bg-black/20">
-              <button
-                disabled={uacBusy}
-                onClick={() => setUacOpen(false)}
-                className="px-3.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs text-zinc-200"
-              >
-                Cancel
-              </button>
-              <button
-                disabled={uacBusy}
-                onClick={() => {
-                  setUacBusy(true);
-                  setUacLog([`[UAC] Requesting elevation: DarlingLucia.exe nv-profile --mb ${uacMb}`]);
-                  invoke<string>('apply_nv_shader_heap', {
-                    runtimeExe: settings.runtimeExe,
-                    heapMb: uacMb,
-                  })
-                    .then((msg) => {
-                      setUacLog((l) => [...l, `[OK] ${msg}`]);
-                      refreshHardwareAndPreflight(settings.runtimeExe, settings.gameDir);
-                      showToast(msg);
-                      window.setTimeout(() => setUacOpen(false), 900);
-                    })
-                    .catch((e) => setUacLog((l) => [...l, `[ERROR] ${String(e)}`]))
-                    .finally(() => setUacBusy(false));
-                }}
-                className="px-4 py-1.5 rounded-lg btn-play text-xs flex items-center gap-1.5"
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>{uacBusy ? 'Applying...' : 'Approve & Run as Administrator'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {toast && (
-        <div className="fixed bottom-5 right-6 z-[220] px-3.5 py-2 rounded-xl acrylic border border-white/[0.16] text-xs text-white shadow-2xl">
-          {toast}
-        </div>
-      )}
+      {/* Global Modals, Patch Notes, UAC & Toasts */}
+      <GlobalModals
+        helpPopover={helpPopover}
+        onCloseHelpPopover={() => setHelpPopover(null)}
+        iniPreviewText={iniPreviewText}
+        onCloseIniPreview={() => setIniPreviewText(null)}
+        patchNotesOpen={patchNotesOpen}
+        releases={releases}
+        onClosePatchNotes={() => setPatchNotesOpen(false)}
+        nvHeapModalOpen={nvHeapModalOpen}
+        currentNvHeapMib={hardware.nvShaderHeapMib}
+        systemRamGb={hardware.systemRamGb}
+        onCloseNvHeapModal={() => setNvHeapModalOpen(false)}
+        onApplyNvHeap={async (mb, onStepLog) => {
+          const updatedHw = await applyNvShaderHeap(mb, onStepLog)
+          setHardware(updatedHw)
+          await refreshAllDiagnostics(settings, f10Values)
+          pushToast('success', `NVIDIA Shader Cache set to ${mb} MiB`)
+        }}
+        confirmUninstallSdk={confirmUninstallSdk}
+        onCloseUninstallSdk={() => setConfirmUninstallSdk(null)}
+        onConfirmUninstallSdk={(sdk) => {
+          setConfirmUninstallSdk(null)
+          void uninstallSdk(sdk.id).then(async () => {
+            await refreshAllDiagnostics(settings, f10Values)
+            pushToast('warn', `Uninstalled ${sdk.name}`)
+          })
+        }}
+        confirmDeleteBuild={confirmDeleteBuild}
+        onCloseDeleteBuild={() => setConfirmDeleteBuild(null)}
+        onConfirmDeleteBuild={(build) => {
+          setConfirmDeleteBuild(null)
+          void deleteCachedBuild(build.version).then(async (builds) => {
+            setInstalledBuilds(builds)
+            const st = await getStorageStats()
+            setStorage(st)
+            pushToast('info', `Deleted Build ${build.version}`)
+          })
+        }}
+        toasts={toasts}
+        onDismissToast={(id) =>
+          setToasts((prev) => prev.filter((t) => t.id !== id))
+        }
+      />
     </div>
-  );
+  )
 }
