@@ -1064,7 +1064,19 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
+    let mut frame_rate_over_30 = false;
+    let mut sync_interval_written = false;
+    let mut sync_interval_target = None;
     for o in &mut s.opts {
+        if o.def.key == "sync_interval" {
+            sync_interval_target = Some(o.def.target);
+            sync_interval_written = o.written().is_some();
+        }
+        if o.def.key == "frame_rate" {
+            let cap = o.written().map(|v| v.round() as u32);
+            frame_rate_over_30 = cap.is_some_and(|fps| fps > 30);
+            larp_gpu::frame::apply_live_fps(cap);
+        }
         if o.def.key == "lod_scale" {
             lod_want(o.written());
         }
@@ -1098,6 +1110,23 @@ pub unsafe fn applying(block: *mut u8) {
                     println!(
                         "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
                     );
+                }
+            }
+        }
+    }
+    // Issue #14: On Xbox Series profiles the title's default `video.vSync` (sync_interval,
+    // +0x664) is 2 (half-refresh 30 FPS). When the user raises frame_rate above 30 without
+    // explicitly pinning sync_interval, drop sync_interval to 1 so the title does not
+    // quantize frames to 33.3 ms (30 FPS) / 66.7 ms (15 FPS base with 2x FG).
+    if frame_rate_over_30 && !sync_interval_written {
+        if let Some(target) = sync_interval_target {
+            // SAFETY: caller's writable settings block; target offset is verified in the table.
+            let was = unsafe { get(block, target) };
+            if was.is_some_and(|w| w > 1.0) {
+                // SAFETY: as above.
+                unsafe { put(block, target, 1.0) };
+                if first {
+                    ours.push(format!("sync_interval 1 (the title's {})", was.unwrap_or(2.0) as u32));
                 }
             }
         }
@@ -1188,11 +1217,16 @@ pub unsafe fn asking(manager: usize) {
     };
     let mut given = Vec::new();
     let mut redraw_scale = false;
+    let mut live_frame_rate = None;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
+        if o.def.key == "frame_rate" {
+            // Default restores title pacing, even when the block contains a numeric cap.
+            live_frame_rate = Some(o.written().map(|v| v.round() as u32));
+        }
         if o.def.target == Target::DrawScale {
             redraw_scale = true;
             given.push(format!("draw_scale={}", pick.map_or("default", |i| o.def.choices[i].text)));
@@ -1217,6 +1251,9 @@ pub unsafe fn asking(manager: usize) {
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);
+    if let Some(fps) = live_frame_rate {
+        larp_gpu::frame::apply_live_fps(fps);
+    }
     if given.is_empty() {
         return;
     }

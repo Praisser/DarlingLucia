@@ -418,8 +418,23 @@ Sums group_sums(bool act, float3 s, float3 t)
 }
 
 // ---- what every lane of a copy computes before the march, without the other lanes (0x194-0x1f64) ----
+#ifndef NEON_DEPTH
+#define NEON_DEPTH 0
+#endif
+#ifndef NEON_COMPOSITE
+#define NEON_COMPOSITE 0
+#endif
+#ifndef NEON_EDGE
+#define NEON_EDGE 0
+#endif
+#ifndef NEON_FINITE
+#define NEON_FINITE 0
+#endif
 struct Setup
 {
+#if NEON_EDGE
+    float coverage;
+#endif
     uint px, py;
     float u, v;
     float o19, o20;                  // the two depths the transmittance's output tests (0x57f4)
@@ -491,12 +506,26 @@ Setup setup(uint lx, uint ly, uint3 gid)
     bool front = m18 > m19;                                       // 0x1b8: B+0x160 lies in front of B+0x100
     float4 g = front ? g160 : g100;                               // 0x1d8-0x1f0
 
+#if NEON_EDGE
+    // Count the union of both water layers. Use the same dry test as main.
+    // Full coverage leaves the original march and its outputs unchanged.
+    float4 wet = max(float4(g160 != 0.0f), float4(g100 != 0.0f));
+    k.coverage = dot(wet, float4(0.25f, 0.25f, 0.25f, 0.25f));
+#endif
     // 0x200-0x274: the least of the four depths (0 taken as 1) and its texel's offset.
     P float c19 = g.x != 0.0f ? g.x : 1.0f;
     P float c20 = g.y != 0.0f ? g.y : 1.0f;
     P float cz = g.z != 0.0f ? g.z : 1.0f;
     P float cw = g.w != 0.0f ? g.w : 1.0f;
     P float d21 = fmin_c(fmin_c(fmin_c(c19, c20), cz), cw);     // 0x220, 0x22c
+#if NEON_DEPTH
+    // E: inverted depth. Keep the original far representative on smooth
+    // surfaces. Across a split prefer the near wet texel for depth AND UV.
+    float nearWet = max(m18, m19);
+    float denom = 1.0f + raw_f(b40, 0xcu) - nearWet;
+    if (nearWet > 0.0f && denom > 0.0f && nearWet - d21 > 0.05f * denom)
+        d21 = nearWet;
+#endif
     bool e0 = c19 == d21, e1 = c20 == d21, e2 = cz == d21, e3 = cw == d21;   // 0x230, 0x234, 0x248, 0x260
     P float o19 = e0 ? -0.5f : 0.0f;                              // 0x23c
     P float o20 = (e1 || e0) ? 0.5f : 0.0f;                       // 0x244, 0x24c
@@ -520,6 +549,14 @@ Setup setup(uint lx, uint ly, uint3 gid)
         d20 = fmin_c(fmin_c(fmin_c(a, b), c), d);                 // 0x320, 0x328
     }
 
+#if NEON_COMPOSITE
+    // H: when the rear layer wins, only composite the overlapping front
+    // sample at its chosen UV. An unrelated foreground tap leaks across edges.
+    if (!front && m18 > 0.0f) {
+        float paired = e3 ? g160.w : (e2 ? g160.z : (e1 ? g160.y : g160.x));
+        d20 = paired > 0.0f && paired <= d21 ? paired : 0.0f;
+    }
+#endif
     // 0x338-0x560: the distances, the ray, the dither.
     float4 b28 = float4(raw_f(b40, 0x28u), raw_f(b40, 0x2cu), raw_f(b40, 0x30u), raw_f(b40, 0x34u));
     Texture2D<float4> te0 = ResourceDescriptorHeap[sB_e0];
@@ -2598,10 +2635,33 @@ void run_copy(bool inc, uint lx, uint ly)
         RWTexture2D<float4> o1c0 = ResourceDescriptorHeap[sB_1c0];
         RWTexture2D<float4> o220 = ResourceDescriptorHeap[sB_220];
         bool none = 0.0f == fmax_c(K.o19, K.o20);                 // 0x57f4, 0x5808
+#if !NEON_EDGE && !NEON_FINITE
         o260[uint2(K.px, K.py)] = float4(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z), 0.0f);   // 0x585c
         o240[uint2(K.px, K.py)] = float4(none ? 0.0f : T.x, none ? 0.0f : T.y, none ? 0.0f : T.z, 1.0f);   // 0x5864
         o1c0[uint2(K.px, K.py)] = float4(D, 0.0f, 0.0f, 0.0f);    // 0x586c
         o220[uint2(K.px, K.py)] = float4(lmul(a120_4, F.x), lmul(a120_4, F.y), lmul(a120_4, F.z), 0.0f);   // 0x5874
+#else
+        float3 scatter = float3(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z));
+        float3 transmission = none ? float3(0,0,0) : T;
+        float3 farLight = float3(lmul(a120_4, F.x), lmul(a120_4, F.y), lmul(a120_4, F.z));
+#if NEON_FINITE
+        // Bit tests survive fast math. Keep HDR values and neutralize a bad triplet together.
+        if (any((asuint(scatter) & 0x7fffffffu) >= 0x7f800000u)) scatter = 0;
+        if (any((asuint(transmission) & 0x7fffffffu) >= 0x7f800000u)) transmission = 1;
+        if (any((asuint(farLight) & 0x7fffffffu) >= 0x7f800000u)) farLight = 0;
+#endif
+#if NEON_EDGE
+        if (K.coverage < 1.0f) {
+            scatter *= K.coverage;
+            farLight *= K.coverage;
+            transmission = lerp(float3(1,1,1), transmission, K.coverage);
+        }
+#endif
+        o260[uint2(K.px, K.py)] = float4(scatter, 0.0f);   // 0x585c
+        o240[uint2(K.px, K.py)] = float4(transmission, 1.0f);   // 0x5864
+        o1c0[uint2(K.px, K.py)] = float4(D, 0.0f, 0.0f, 0.0f);    // 0x586c
+        o220[uint2(K.px, K.py)] = float4(farLight, 0.0f);   // 0x5874
+#endif
     }
 }
 

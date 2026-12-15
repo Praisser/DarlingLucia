@@ -327,17 +327,19 @@ export const PlayView: React.FC<{
             </select>
 
             <select
-              value={g.frameCap}
+              value={g.frameCap || '0'}
               onChange={(e) => onUpdateGraphics({ frameCap: e.target.value })}
               className="dl-select text-[11.5px] py-1 px-2"
               title="FPS Cap"
             >
               {[
+                ['0', 'Default'],
                 ['30', '30 FPS'],
                 ['40', '40 FPS'],
                 ['60', '60 FPS'],
                 ['90', '90 FPS'],
                 ['120', '120 FPS'],
+                ['144', '144 FPS'],
                 ['1000', 'Uncapped'],
               ].map(([v, l]) => (
                 <option key={v} value={v}>

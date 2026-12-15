@@ -61,6 +61,187 @@ const DEFAULT_F10_MENU: F10MenuConfig = {
   mouseCamera: 'direct',
 };
 
+const RES_TO_DIMS: Record<string, string> = {
+  '720p': '1280x720',
+  '936p': '1664x936',
+  '1080p': '1920x1080',
+  '1440p': '2560x1440',
+  '3440x1440': '3440x1440',
+  '4k': '3840x2160',
+};
+
+const DIMS_TO_RES: Record<string, string> = {
+  '1280x720': '720p',
+  '1664x936': '936p',
+  '1920x1080': '1080p',
+  '2560x1440': '1440p',
+  '3440x1440': '3440x1440',
+  '3840x2160': '4k',
+};
+
+function upscalerToF10(u: string): { upscaler: string; upscaler_mode: string } {
+  switch (u) {
+    case 'off':
+      return { upscaler: 'off', upscaler_mode: 'default' };
+    case 'dlaa':
+      return { upscaler: 'dlss', upscaler_mode: 'native' };
+    case 'ultra-quality':
+      return { upscaler: 'dlss', upscaler_mode: 'ultra quality' };
+    case 'quality':
+      return { upscaler: 'dlss', upscaler_mode: 'quality' };
+    case 'balanced':
+      return { upscaler: 'dlss', upscaler_mode: 'balanced' };
+    case 'performance':
+      return { upscaler: 'dlss', upscaler_mode: 'performance' };
+    case 'ultra-performance':
+      return { upscaler: 'dlss', upscaler_mode: 'ultra performance' };
+    case 'fsr-quality':
+      return { upscaler: 'fsr', upscaler_mode: 'quality' };
+    case 'fsr-balanced':
+      return { upscaler: 'fsr', upscaler_mode: 'balanced' };
+    case 'fsr-performance':
+      return { upscaler: 'fsr', upscaler_mode: 'performance' };
+    default:
+      return { upscaler: 'dlss', upscaler_mode: 'quality' };
+  }
+}
+
+function f10ToUpscaler(family: string | undefined, mode: string | undefined, fallback: string): string {
+  const f = (family && family !== 'default' ? family : fallback === 'off' ? 'dlss' : fallback.startsWith('fsr-') ? 'fsr' : 'dlss').toLowerCase();
+  if (f === 'off') return 'off';
+  const defaultMode =
+    fallback === 'dlaa'
+      ? 'native'
+      : fallback === 'ultra-quality'
+      ? 'ultra quality'
+      : fallback === 'balanced' || fallback === 'fsr-balanced'
+      ? 'balanced'
+      : fallback === 'performance' || fallback === 'fsr-performance'
+      ? 'performance'
+      : fallback === 'ultra-performance'
+      ? 'ultra performance'
+      : 'quality';
+  const m = (mode && mode !== 'default' ? mode : defaultMode).toLowerCase();
+  if (f === 'dlss') {
+    if (m === 'native') return 'dlaa';
+    if (m === 'ultra quality') return 'ultra-quality';
+    if (m === 'quality') return 'quality';
+    if (m === 'balanced') return 'balanced';
+    if (m === 'performance') return 'performance';
+    if (m === 'ultra performance') return 'ultra-performance';
+  } else if (f === 'fsr') {
+    if (m === 'quality') return 'fsr-quality';
+    if (m === 'balanced') return 'fsr-balanced';
+    if (m === 'performance') return 'fsr-performance';
+  }
+  return fallback;
+}
+
+function mirrorGraphicsToF10(
+  patch: Partial<GraphicsConfig>,
+  nextG: GraphicsConfig,
+  prevF10: Record<string, string>,
+): Record<string, string> {
+  const next = { ...prevF10 };
+  if ('frameCap' in patch) {
+    next.frame_rate = !nextG.frameCap || nextG.frameCap === '0' ? 'default' : nextG.frameCap;
+  }
+  if ('resolution' in patch) {
+    next.resolution = RES_TO_DIMS[nextG.resolution] ?? nextG.resolution;
+  }
+  if ('upscaler' in patch) {
+    const mapped = upscalerToF10(nextG.upscaler);
+    next.upscaler = mapped.upscaler;
+    next.upscaler_mode = mapped.upscaler_mode;
+  }
+  if ('consoleProfile' in patch) {
+    next.console = nextG.consoleProfile;
+  }
+  if ('windowMode' in patch) {
+    next.display_mode = nextG.windowMode === 'windowed' ? 'windowed' : 'borderless';
+  }
+  if ('fgEnabled' in patch || 'fgMode' in patch) {
+    next.frame_generation = nextG.fgEnabled ? nextG.fgMode || '2x' : 'off';
+  }
+  if ('streamBudgetMb' in patch) {
+    next.stream_budget = nextG.streamBudgetMb > 0 ? String(nextG.streamBudgetMb) : 'default';
+  }
+  if ('lodScale' in patch) {
+    next.lod_scale = nextG.lodScale || 'default';
+  }
+  if ('textureDetail' in patch) {
+    next.texture_detail = nextG.textureDetail || 'default';
+  }
+  if ('recordingWorkers' in patch) {
+    next.LARP_SUBRENDER_WORKERS = nextG.recordingWorkers || 'default';
+  }
+  if ('reverb' in patch) {
+    next.LARP_DSP_CONVOLVE = nextG.reverb || 'default';
+  }
+  if ('nvapiCvv' in patch) {
+    next.nvapi_cvv = nextG.nvapiCvv ? '1' : '0';
+  }
+  if ('dlssRayReconstruction' in patch) {
+    next.dlss_rr = nextG.dlssRayReconstruction ? 'on' : 'off';
+  }
+  return next;
+}
+
+function mirrorF10ToGraphics(vals: Record<string, string>, base: GraphicsConfig): GraphicsConfig {
+  const g = { ...base };
+  if ('frame_rate' in vals) {
+    const v = vals.frame_rate;
+    g.frameCap = !v || v === 'default' ? '0' : v;
+  }
+  if ('resolution' in vals && vals.resolution && vals.resolution !== 'default') {
+    g.resolution = DIMS_TO_RES[vals.resolution] ?? g.resolution;
+  }
+  if ('upscaler' in vals || 'upscaler_mode' in vals) {
+    g.upscaler = f10ToUpscaler(vals.upscaler, vals.upscaler_mode, g.upscaler);
+  }
+  if ('console' in vals && vals.console && vals.console !== 'default') {
+    g.consoleProfile = vals.console;
+  }
+  if ('display_mode' in vals && (vals.display_mode === 'windowed' || vals.display_mode === 'borderless')) {
+    g.windowMode = vals.display_mode;
+  }
+  if ('frame_generation' in vals) {
+    const fg = vals.frame_generation;
+    if (!fg || fg === 'off' || fg === 'default') {
+      g.fgEnabled = false;
+    } else if (fg === '2x' || fg === '3x' || fg === '4x') {
+      g.fgEnabled = true;
+      g.fgMode = fg;
+    }
+  }
+  if ('stream_budget' in vals) {
+    const v = vals.stream_budget;
+    const n = parseInt(v, 10);
+    g.streamBudgetMb = !v || v === 'default' || Number.isNaN(n) ? 0 : n;
+  }
+  if ('LARP_SUBRENDER_WORKERS' in vals && vals.LARP_SUBRENDER_WORKERS && vals.LARP_SUBRENDER_WORKERS !== 'default') {
+    g.recordingWorkers = vals.LARP_SUBRENDER_WORKERS;
+  }
+  if ('LARP_DSP_CONVOLVE' in vals && vals.LARP_DSP_CONVOLVE && vals.LARP_DSP_CONVOLVE !== 'default') {
+    g.reverb = vals.LARP_DSP_CONVOLVE;
+  }
+  if ('nvapi_cvv' in vals) {
+    const v = vals.nvapi_cvv;
+    g.nvapiCvv = v === '1' || v === 'true' || v === 'on';
+  }
+  if ('dlss_rr' in vals) {
+    const v = vals.dlss_rr;
+    g.dlssRayReconstruction = v === '1' || v === 'true' || v === 'on';
+  }
+  if ('lod_scale' in vals && vals.lod_scale && vals.lod_scale !== 'default') {
+    g.lodScale = vals.lod_scale;
+  }
+  if ('texture_detail' in vals && vals.texture_detail && vals.texture_detail !== 'default') {
+    g.textureDetail = vals.texture_detail;
+  }
+  return g;
+}
+
 export default function App() {
   const [version, setVersion] = useState('');
   const [tab, setTab] = useState<NavTab>('PLAY');
@@ -114,7 +295,55 @@ export default function App() {
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(''), 2600);
   }, []);
+export default function App() {
+  const [version, setVersion] = useState('');
+  const [tab, setTab] = useState<NavTab>('PLAY');
+  const [settingsSub, setSettingsSub] = useState<SettingsSubTab>('APPEARANCE');
+  const [settings, setSettings] = useState<LauncherSettings | null>(null);
+  const [f10Menu, setF10Menu] = useState<F10MenuConfig>(DEFAULT_F10_MENU);
+  const [f10Schema, setF10Schema] = useState<F10SchemaItem[]>([]);
+  const [f10Values, setF10Values] = useState<Record<string, string>>({});
+  const [hardware, setHardware] = useState<HostHardware | null>(null);
+  const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const [paths, setPaths] = useState<AppPaths | null>(null);
 
+  const [isRunning, setIsRunning] = useState(false);
+  const [elapsedSecs, setElapsedSecs] = useState(0);
+  const [pausedByUser, setPausedByUser] = useState(false);
+  const [nvBannerDismissed, setNvBannerDismissed] = useState(false);
+  const [draggingMedia, setDraggingMedia] = useState(false);
+  const [shadersWarm, setShadersWarm] = useState(false);
+  const [shaStatus, setShaStatus] = useState<'idle' | 'verified' | 'mismatch'>('idle');
+  const [updateRel, setUpdateRel] = useState<ReleaseInfo | null>(null);
+  const [updatingSelf, setUpdatingSelf] = useState(false);
+
+  const [uacOpen, setUacOpen] = useState(false);
+  const [uacMb, setUacMb] = useState<1024 | 2048>(2048);
+  const [uacBusy, setUacBusy] = useState(false);
+  const [uacLog, setUacLog] = useState<string[]>([]);
+
+  const [iniOpen, setIniOpen] = useState(false);
+  const [toast, setToast] = useState('');
+  const [liveLogs, setLiveLogs] = useState<LogEntry[]>([]);
+  const [busyTool, setBusyTool] = useState<string | null>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.key === '`') {
+        e.preventDefault();
+        setTab((t) => (t === 'CONSOLE' ? 'PLAY' : 'CONSOLE'));
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  const pushLog = useCallback((lvl: string, msg: string) => {
+    const ts = new Date().toTimeString().slice(0, 8);
+    setLiveLogs((prev) => [...prev.slice(-999), { ts, lvl, msg }]);
+  }, []);
+  const [tip, setTip] = useState<{ data: HelpTipData; left: number; top: number } | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  const showT
   const refreshHardwareAndPreflight = useCallback((rt?: string, gd?: string) => {
     invoke<HostHardware>('scan_hardware', { runtimeExe: rt ?? null, checkDir: gd ?? null })
       .then((hw) => {
@@ -134,14 +363,29 @@ export default function App() {
   useEffect(() => {
     const appVersion = getVersion();
     appVersion.then(setVersion).catch(() => showToast('Could not read launcher version'));
-    invoke<LauncherSettings>('load_settings')
-      .then((s) => {
-        setSettings(s);
-        setF10Values(s.f10Overrides ?? {});
+Promise.all([
+      invoke<LauncherSettings>('load_settings'),
+      invoke<Record<string, string>>('load_f10_all').catch(() => ({} as Record<string, string>)),
+    ])
+      .then(([s, diskF10]) => {
+        const mergedF10: Record<string, string> = { ...(s.f10Overrides ?? {}), ...diskF10 };
+        if (!('frame_rate' in mergedF10) && s.graphics.frameCap && s.graphics.frameCap !== '0') {
+          mergedF10.frame_rate = s.graphics.frameCap;
+        }
+        const reconciledGraphics = mirrorF10ToGraphics(mergedF10, s.graphics);
+        const reconciled: LauncherSettings = {
+          ...s,
+          graphics: reconciledGraphics,
+          f10Overrides: mergedF10,
+        };
+        setSettings(reconciled);
+        setF10Values(mergedF10);
+
         // Hydrate hardware, preflight, shader check & HKCU\Environment asynchronously after first paint
         window.setTimeout(() => {
           refreshHardwareAndPreflight(s.runtimeExe, s.gameDir);
         }, 60);
+
         invoke<Record<string, string>>('read_user_env_vars', { keys: MANAGED_ENV_KEYS })
           .then((hkcu) => {
             setSettings((prev) => (prev ? { ...prev, envVars: { ...(prev.envVars ?? {}), ...hkcu } } : prev));
@@ -149,11 +393,10 @@ export default function App() {
           .catch(() => {});
       })
       .catch(() => {});
+      })
+      .catch(() => {});
     invoke<F10MenuConfig>('load_f10_menu').then(setF10Menu).catch(() => {});
     invoke<F10SchemaItem[]>('get_f10_schema').then(setF10Schema).catch(() => {});
-    invoke<Record<string, string>>('load_f10_all').then((vals) => {
-      if (Object.keys(vals).length > 0) setF10Values(vals);
-    }).catch(() => {});
     invoke<AppPaths>('get_app_paths').then(setPaths).catch(() => {});
 
     // Async update check after immediate first paint
@@ -281,7 +524,10 @@ export default function App() {
   const updateGraphics = useCallback((patch: Partial<GraphicsConfig>) => {
     setSettings((prev) => {
       if (!prev) return prev;
-      return { ...prev, specProfile: 'Custom', graphics: { ...prev.graphics, ...patch } };
+      const nextG = { ...prev.graphics, ...patch };
+      const nextF10 = mirrorGraphicsToF10(patch, nextG, prev.f10Overrides ?? {});
+      setF10Values((cur) => mirrorGraphicsToF10(patch, nextG, cur));
+      return { ...prev, specProfile: 'Custom', graphics: nextG, f10Overrides: nextF10 };
     });
   }, []);
 
@@ -351,6 +597,21 @@ export default function App() {
         };
         Object.assign(nextF10, { lod_scale: '1', texture_detail: 'full', console: 'series-x', stream_budget: '4096' });
       }
+      nextF10 = mirrorGraphicsToF10(
+        {
+          resolution: nextG.resolution,
+          upscaler: nextG.upscaler,
+          consoleProfile: nextG.consoleProfile,
+          frameCap: nextG.frameCap,
+          streamBudgetMb: nextG.streamBudgetMb,
+          lodScale: nextG.lodScale,
+          textureDetail: nextG.textureDetail,
+          recordingWorkers: nextG.recordingWorkers,
+          reverb: nextG.reverb,
+        },
+        nextG,
+        nextF10,
+      );
       setF10Values(nextF10);
       return { ...prev, specProfile: name, graphics: nextG, f10Overrides: nextF10 };
     });
@@ -694,27 +955,8 @@ export default function App() {
                 // Synchronously mirror engine levers into settings.graphics so Play never uses stale values
                 setSettings((prev) => {
                   if (!prev) return prev;
-                  const g = { ...prev.graphics };
-                  const edited = { ...prev, specProfile: 'Custom' };
-                  if (k === 'console' && v !== 'default') g.consoleProfile = v;
-                  else if (k === 'stream_budget') {
-                    // Default = the game's own estimate from the card's memory (0).
-                    const n = parseInt(v, 10);
-                    g.streamBudgetMb = v === 'default' || Number.isNaN(n) ? 0 : n;
-                  } else if (k === 'LARP_SUBRENDER_WORKERS' && v !== 'default') {
-                    g.recordingWorkers = v;
-                  } else if (k === 'LARP_DSP_CONVOLVE' && v !== 'default') {
-                    g.reverb = v;
-                  } else if (k === 'nvapi_cvv') {
-                    g.nvapiCvv = v === '1' || v === 'true' || v === 'on';
-                  } else if (k === 'dlss_rr') {
-                    g.dlssRayReconstruction = v === '1' || v === 'true' || v === 'on';
-                  } else if (k === 'lod_scale' && v !== 'default') {
-                    g.lodScale = v;
-                  } else if (k === 'texture_detail' && v !== 'default') {
-                    g.textureDetail = v;
-                  }
-                  return { ...edited, graphics: g, f10Overrides: nextF10 };
+                  const g = mirrorF10ToGraphics(nextF10, prev.graphics);
+                  return { ...prev, specProfile: 'Custom', graphics: g, f10Overrides: nextF10 };
                 });
               }}
               onApplyRecommended={() => applyPreset('Low Spec')}

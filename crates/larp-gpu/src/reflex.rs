@@ -201,10 +201,26 @@ pub fn status() -> String {
 /// The calls while the mode is on. A change of what is asked for is given
 /// to the driver first.
 /// The mode asked for; at least on while Streamline generates frames,
-/// which needs Reflex.
+/// which needs Reflex. For raw NVAPI Reflex, activating `SetSleepMode` +
+/// latency markers while skipping `NvAPI_D3D_Sleep` (`LARP_REFLEX_SLEEP=0`)
+/// causes the NVIDIA driver to stall `Present()` at 30 Hz (Issue #14), so
+/// raw NVAPI Reflex stays off unless pre-tick sleep is enabled.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    let streamline_fg = crate::slfg::live() && crate::dlssfg::asked_count() != 0;
+    if streamline_fg {
+        return if wanted == Mode::Off as u8 { Mode::On as u8 } else { wanted };
+    }
+    if wanted != Mode::Off as u8 && !sleep_enabled() {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Relaxed) {
+            tracing::info!(
+                "Reflex: keeping NVAPI low latency off while LARP_REFLEX_SLEEP=0 (avoids 30 Hz driver Present stall; set LARP_REFLEX_SLEEP=1 to enable Reflex)"
+            );
+        }
+        return Mode::Off as u8;
+    }
+    wanted
 }
 
 fn api() -> Option<&'static Api> {
@@ -553,7 +569,12 @@ mod tests {
     fn reflex_sleep_live_toggle_updates_state() {
         set_sleep_enabled(false);
         assert!(!sleep_enabled());
+        assert_eq!(super::wanted_now(), super::Mode::Off as u8);
         set_sleep_enabled(true);
         assert!(sleep_enabled());
+        super::set(super::Mode::Boost);
+        assert_eq!(super::wanted_now(), super::Mode::Boost as u8);
+        set_sleep_enabled(false);
+        assert_eq!(super::wanted_now(), super::Mode::Off as u8);
     }
 }

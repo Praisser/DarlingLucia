@@ -196,6 +196,23 @@ fn replacements() {
     std::fs::create_dir_all(&embedded_dir)
         .unwrap_or_else(|e| panic!("{}: {e}", embedded_dir.display()));
 
+    // Keep the original DXIL available for the control configuration.
+    for (kind, file, defines) in [
+        ("water", "6871d6e4b3ac9a10", &["EDGE","FINITE","DEPTH","COMPOSITE"][..]),
+        ("gi", "34fb51b8a0312e82", &["SPEC","HISTORY"][..]),
+    ] {
+        let path = sources.join(format!("{file}.compute.hlsl")).to_string_lossy().replace('\\', "/");
+        for mask in 1usize..(1 << defines.len()) {
+            let wrapper = cargo_out.join(format!("{kind}{mask}.hlsl"));
+            let mut text = String::new();
+            for (i, key) in defines.iter().enumerate() {
+                writeln!(text, "#define NEON_{key} {}", (mask >> i) & 1).unwrap();
+            }
+            writeln!(text, "#include \"{path}\"").unwrap();
+            std::fs::write(&wrapper, text).unwrap();
+            compile(&dxc(), &wrapper, &cargo_out.join(format!("{kind}{mask}.dxil")), "cs_6_6").expect("neon variant");
+        }
+    }
     let mut embedded_files: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&sources) {
         let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();

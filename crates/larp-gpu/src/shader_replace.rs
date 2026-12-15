@@ -173,6 +173,63 @@ static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, S
     OnceLock::new();
 
 /// Compiled replacement shader files embedded in the binary at build time.
+static WATER_VARIANTS: OnceLock<[&'static [u8]; 15]> = OnceLock::new();
+static GI_VARIANTS: OnceLock<[&'static [u8]; 3]> = OnceLock::new();
+pub fn set_neon_variants(water: [&'static [u8]; 15], gi: [&'static [u8]; 3]) {
+    let _ = WATER_VARIANTS.set(water);
+    let _ = GI_VARIANTS.set(gi);
+}
+
+pub(crate) fn neon() -> [bool; 10] {
+    static FLAGS: OnceLock<[bool; 10]> = OnceLock::new();
+    *FLAGS.get_or_init(|| ["WORLD","WATER","FOLIAGE","FINITE","DEPTH","SPEC","HISTORY","COMPOSITE","VALIDATE","CAPTURE"]
+        .map(|key| std::env::var(format!("LARP_NEON_{key}")).is_ok_and(|v| v == "1")))
+}
+
+fn masked_group(hash: &str, flags: [bool; 10]) -> Option<usize> {
+    match hash {
+        "43e24028d4a1faef" if flags[0] => Some(0),
+        "64ea0f3428db6a24" | "6539386abadf88c7" if flags[2] => Some(1),
+        _ => None,
+    }
+}
+
+pub(crate) fn neon_mask(hash: &str) -> bool {
+    masked_group(hash, neon()).is_some()
+}
+
+pub(crate) fn masked_draw(hash: &str, variant: bool) {
+    static DRAWS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    if let Some(group) = masked_group(hash, neon()) {
+        let n = DRAWS[group * 2 + usize::from(variant)].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(group, hash, variant, draws=n, "neon: masked draw milestone");
+        }
+    }
+}
+
+fn water_index(flags: [bool; 10]) -> usize {
+    usize::from(flags[1]) + 2 * usize::from(flags[3]) + 4 * usize::from(flags[4]) + 8 * usize::from(flags[7])
+}
+
+fn gi_index(flags: [bool; 10]) -> usize {
+    usize::from(flags[5]) + 2 * usize::from(flags[6])
+}
+
+#[test]
+fn independent_neon_paths() {
+    for mask in 0..1024 {
+        let flags = [1,2,4,8,16,32,64,128,256,512].map(|bit| mask & bit != 0);
+        assert_eq!(masked_group("43e24028d4a1faef",flags),flags[0].then_some(0));
+        for h in ["64ea0f3428db6a24","6539386abadf88c7"] {
+            assert_eq!(masked_group(h,flags),flags[2].then_some(1));
+        }
+        assert_eq!(masked_group("unrelated",flags),None);
+        assert_eq!(water_index(flags), (mask & 2) / 2 + (mask & 8) / 4 + (mask & 16) / 4 + (mask & 128) / 16);
+        assert_eq!(gi_index(flags), (mask >> 5) & 3);
+    }
+}
+
 static EMBEDDED: OnceLock<&'static [(&'static str, &'static [u8])]> = OnceLock::new();
 
 /// Registers the build-time embedded `shader-replace` entries (`<filename>`, `<bytes>`).
@@ -204,6 +261,8 @@ pub(crate) fn identity() -> [u8; 32] {
         u8::from(switched_off()),
         u8::from(skip_nvidia_shadow_oom_now(false)),
     ]);
+    hash.update(&neon().map(u8::from));
+    if crate::neon::options()[4] { hash.update(b"neon3-original-gi"); }
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -412,7 +471,23 @@ fn read(dir: &Path) -> Result<HashMap<(ReplacementHash, &'static str), File>, St
 fn read_embedded(entries: &[(&'static str, &'static [u8])]) -> Result<HashMap<(ReplacementHash, &'static str), File>, String> {
     let mut wrapped: Vec<SourceEntry> = entries
         .iter()
-        .map(|&(name, bytes)| SourceEntry::Embedded { name, bytes })
+        .map(|&(name, mut bytes)| {
+            if name == "6871d6e4b3ac9a10.compute.dxil" {
+                let [world,water,foliage,finite,depth,spec,history,composite,validate,capture] = neon();
+                let index = water_index(neon());
+                if index > 0 {
+                    bytes = WATER_VARIANTS.get().expect("register water variants before open")[index - 1];
+                }
+                tracing::info!(world, water, foliage, finite, depth, spec, history, composite, validate, capture, index, "neon: embedded shader selection");
+            } else if name == "34fb51b8a0312e82.compute.dxil" {
+                let index = gi_index(neon());
+                if index > 0 {
+                    bytes = GI_VARIANTS.get().expect("register GI variants before open")[index - 1];
+                }
+                tracing::info!(index, "neon: GI variant");
+            }
+            SourceEntry::Embedded { name, bytes }
+        })
         .collect();
     wrapped.sort_by(|a, b| a.file_name().cmp(b.file_name()));
     assemble("embedded", wrapped)

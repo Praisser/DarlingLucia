@@ -539,7 +539,10 @@ impl Parts {
 /// driver, replacements, modules, and translation settings (stable across CPU-only
 /// `Cache: NONE` rebuilds).
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = pipeline_code_hash(larp_shader::sources(), env!("CARGO_PKG_VERSION"));
+    // The release stamp, not the crates' version (0.1.0 in every build): every
+    // release can change how pipelines are described in this crate, which the
+    // translator's sources do not cover, so each release starts a fresh manifest.
+    let exe = pipeline_code_hash(larp_shader::sources(), RELEASE_STAMP);
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
@@ -610,6 +613,9 @@ fn translation_settings() -> [u8; 32] {
     }
     *hash.finalize().as_bytes()
 }
+
+/// The runtime's version file (`DL_VERSION`), bumped with every release.
+const RELEASE_STAMP: &str = include_str!("../../../../apps/larp/src/version.rs");
 
 fn pipeline_code_hash(sources: &[&str], pkg_version: &str) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
@@ -734,6 +740,7 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, pipeline_code_hash(&["fn a() {}", "fn c() {}"], "0.1.0"));
         assert_ne!(a, pipeline_code_hash(&["fn a() {}", "fn b() {}"], "0.1.1"));
+        assert!(RELEASE_STAMP.contains("DL_VERSION"), "the release stamp is the runtime's version file");
     }
 
     #[test]

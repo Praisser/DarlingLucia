@@ -67,6 +67,7 @@ mod fsrfg;
 mod xefg;
 mod mvfg;
 pub mod capture;
+mod neon;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]

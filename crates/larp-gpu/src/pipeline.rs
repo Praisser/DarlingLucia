@@ -348,7 +348,9 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+                        let applied = if !without && self.stage=="compute" && self.hash==crate::neon::GI && crate::neon::options()[4] {
+                            tracing::info!(hash=%self.hash,"neon3: original GI translation"); None
+                        } else { crate::shader_replace::apply(&self.hash, self.stage, &mut t.host) };
                         t.replaced = applied.is_some();
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
@@ -428,14 +430,15 @@ impl Shader {
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
     /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
-    /// a program that does not translate, and for one whose code is a
-    /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// a program that does not translate, or a replacement outside the
+    /// opt-in list. For selected replacements only masked draws use the
+    /// original translation, with its own root layout and coverage test.
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
+                if self.stage != "pixel" || (self.translated()?.replaced
+                    && !crate::shader_replace::neon_mask(&self.hash)) {
                     if self.stage == "pixel" {
                         tracing::warn!(
                             hash = %self.hash,
@@ -452,6 +455,9 @@ impl Shader {
                 drop(zone);
                 match done {
                     Ok(mut t) => {
+                        if crate::shader_replace::neon_mask(&self.hash) {
+                            tracing::info!(hash=%self.hash, "neon: masked shader translated");
+                        }
                         let first = depth_first(container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
