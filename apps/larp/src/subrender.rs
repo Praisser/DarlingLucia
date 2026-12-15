@@ -619,25 +619,50 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `BUILT` (5) on <= 12T CPUs or `most`
-/// on wider CPUs.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-        if cpus <= 12 {
-            return None;
-        }
-        return (most > BUILT).then_some(most);
+/// Default recording-thread count when `LARP_SUBRENDER_WORKERS` is unset.
+///
+/// Scales with half the effective logical processors (`6` on 6C/12T, `7` on 14T,
+/// `8` on 8C/16T+): avoids oversubscribing 6 physical cores with 8 recording
+/// threads alongside deferred-list translators while keeping async-compute
+/// behavior unchanged unless the user explicitly asks for `5`.
+fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
+    if most <= BUILT {
+        return None;
+    }
+    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+}
+
+/// Parses `LARP_SUBRENDER_WORKERS` if set, otherwise returns [`default_workers`].
+fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usize) -> Option<usize> {
+    let Some(text) = asked else {
+        return default_workers(most, logical_frame_threads);
     };
     match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+        Ok(n) if n <= BUILT => {
+            if n < BUILT {
+                tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
+            }
             None
         }
+        Ok(n) if n > most => {
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
+            (most > BUILT).then_some(most)
+        }
+        Ok(n) => Some(n),
+        Err(_) => {
+            let fallback = default_workers(most, logical_frame_threads);
+            let shown = fallback.unwrap_or(BUILT);
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {shown}");
+            fallback
+        }
     }
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the host CPU.
+fn asked(most: usize) -> Option<usize> {
+    let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+    resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 
 /// Gives the title in the image at `base` the recording threads

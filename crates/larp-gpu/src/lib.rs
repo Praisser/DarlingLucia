@@ -41,6 +41,8 @@ pub(crate) mod doctor;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
+pub mod heapahead;
+pub mod detile_gpu;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;

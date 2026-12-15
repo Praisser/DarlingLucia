@@ -441,6 +441,8 @@ fn give_back(streams: Vec<Vec<u64>>) {
 }
 
 /// Recordings with words to translate, waiting for a thread.
+pub(crate) static TRANSLATORS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 static ARRIVALS: AtomicU64 = AtomicU64::new(0);
@@ -775,7 +777,7 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
+            const BACKS_MOST: usize = 48;
             let keep = {
                 let mut backs = held(&BACKS);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
