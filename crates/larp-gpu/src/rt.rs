@@ -2887,6 +2887,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             }
             l.hold(Box::new([f.clone(), r.clone()]));
             state.host_compute_lost();
+            l.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate_compute();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
@@ -3609,6 +3610,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
+            l.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate_compute();
         }
     });
     if done.is_none() {

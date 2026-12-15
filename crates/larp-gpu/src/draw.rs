@@ -3295,6 +3295,7 @@ impl State {
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).reset();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -4907,9 +4908,11 @@ impl State {
             && self.ambient(list, p, role)
         {
             self.host_compute_lost();
+            list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate_compute();
         }
         if self.sky_gather_zero(list, p) || self.gloss(list, p).is_some() {
             self.host_compute_lost();
+            list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate_compute();
         }
     }
 
@@ -8643,6 +8646,7 @@ impl State {
             if ran_compute || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate_compute();
             }
             (bounded, at, exec_kind, exec_stride)
         };
@@ -8740,9 +8744,11 @@ impl State {
             && self.ambient(list, p, role)
         {
             self.host_compute_lost();
+            list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate_compute();
         }
         if kind == DISPATCH && (self.sky_gather_zero(list, p) || self.gloss(list, p).is_some()) {
             self.host_compute_lost();
+            list.state_shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate_compute();
         }
         true
     }

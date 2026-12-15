@@ -79,21 +79,33 @@ impl StateShadow {
     }
 
     /// Records `SetDescriptorHeaps`. Returns `true` if the host call must be emitted.
-    /// Always clears both graphics and compute root descriptor table caches when heaps change.
+    /// Always clears both graphics and compute root signatures and root descriptor table caches when heaps change.
     pub(crate) fn set_heaps(&mut self, heaps: [usize; 2]) -> bool {
         if self.heaps == Some(heaps) {
             return false;
         }
         self.heaps = Some(heaps);
+        self.gfx_root_sig = 0;
+        self.cmp_root_sig = 0;
         self.gfx_tables = [None; MAX_ROOT_PARAMS];
         self.cmp_tables = [None; MAX_ROOT_PARAMS];
         true
     }
 
-    /// Invalidates cached root descriptor tables (e.g. when a foreign/internal pass changes heaps).
+    /// Invalidates cached heaps, root signatures, and root descriptor tables
+    /// (e.g. when a foreign/internal pass changes heaps).
     pub(crate) fn invalidate_heaps_and_tables(&mut self) {
         self.heaps = None;
+        self.gfx_root_sig = 0;
+        self.cmp_root_sig = 0;
         self.gfx_tables = [None; MAX_ROOT_PARAMS];
+        self.cmp_tables = [None; MAX_ROOT_PARAMS];
+    }
+
+    /// Invalidates compute root signature and compute root descriptor tables
+    /// (e.g. after an internal compute pass ran directly on `list.list`).
+    pub(crate) fn invalidate_compute(&mut self) {
+        self.cmp_root_sig = 0;
         self.cmp_tables = [None; MAX_ROOT_PARAMS];
     }
 
@@ -228,11 +240,21 @@ mod tests {
         assert!(s.set_root_table(false, 2, 0x2000));
         assert!(!s.set_root_table(true, 1, 0x4000));
 
-        // Changing descriptor heaps clears BOTH graphics and compute tables.
+        // Changing descriptor heaps clears BOTH root signatures and graphics/compute tables.
         assert!(s.set_heaps([0xAAA, 0]));
         assert!(!s.set_heaps([0xAAA, 0]));
+        assert!(s.set_root_sig(false, 0x101));
+        assert!(s.set_root_sig(true, 0x300));
         assert!(s.set_root_table(false, 2, 0x2000));
         assert!(s.set_root_table(true, 1, 0x4000));
+
+        // Invalidating compute clears only compute root sig and tables.
+        assert!(!s.set_root_table(false, 2, 0x2000));
+        assert!(!s.set_root_table(true, 1, 0x4000));
+        s.invalidate_compute();
+        assert!(s.set_root_sig(true, 0x300));
+        assert!(s.set_root_table(true, 1, 0x4000));
+        assert!(!s.set_root_table(false, 2, 0x2000));
 
         // Reset clears everything.
         s.reset();
