@@ -50,7 +50,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, audio/thread tuning, and this switch itself.
-const RUNTIME_ONLY: [&str; 48] = [
+const RUNTIME_ONLY: [&str; 47] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -95,8 +95,7 @@ const RUNTIME_ONLY: [&str; 48] = [
     "LARP_FAST_TANF",
     "LARP_GPU_DETILE",
     "LARP_RAGE_OPT",
-    "LARP_HOST_STATE_SHADOW",
-    "LARP_BARRIER_COALESCE",
+    "LARP_D3D12_DRED",
     "LARP_RT_RECORD_SCRATCH",
     "LARP_RT_DISJOINT_BLAS",
 ];
