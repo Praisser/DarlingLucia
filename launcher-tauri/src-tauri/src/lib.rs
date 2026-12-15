@@ -10,6 +10,18 @@ mod telemetry;
 mod uac;
 mod updater;
 
+#[tauri::command]
+fn minimize_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
+    let _ = window.minimize();
+    runner::trim_working_set();
+    Ok(())
+}
+
+#[tauri::command]
+fn quit_launcher(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
@@ -33,6 +45,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            minimize_to_tray,
+            quit_launcher,
             runner::trim_working_set,
             hardware::scan_hardware,
             config::load_settings,

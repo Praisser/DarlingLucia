@@ -1,0 +1,358 @@
+export type MainTabId = 'play' | 'tuning' | 'mods' | 'performance'
+
+export type TuningSubTabId = 'visuals' | 'advanced-f10' | 'input'
+
+export type PerformanceSubTabId = 'recap' | 'benchmark' | 'diagnostics'
+
+export type SettingsSubTabId =
+  | 'appearance'
+  | 'builds'
+  | 'device'
+  | 'storage'
+
+export type ThemePresetId = 'pitch-black' | 'twilight-plum' | 'coastal-teal'
+export type BackdropPresetId = 'studio-matte' | 'vice-twilight' | 'coastal-night' | 'custom'
+
+export type SpecPresetId = 'auto' | 'low-spec' | 'balanced' | 'high-1440p' | 'custom'
+export type ResolutionQuickId = '720p' | '936p' | '1080p' | '1440p' | '3440x1440' | '4k'
+export type UpscalerQuickId =
+  | 'dlss-perf'
+  | 'dlss-balanced'
+  | 'dlss-quality'
+  | 'dlaa'
+  | 'fsr3-perf'
+  | 'fsr3-balanced'
+  | 'fsr3-quality'
+  | 'off'
+export type ConsoleProfileId = 'series-s' | 'series-x'
+export type DisplayModeId = 'borderless' | 'windowed' | 'fullscreen'
+export type FpsCapQuickId = 0 | 30 | 40 | 60 | 90 | 120 | 144 | 1000
+
+export type DlssPresetLetter = 'K' | 'J' | 'E' | 'D' | 'C' | 'A'
+export type FgBackendId = 'auto' | 'dlss' | 'fsr' | 'mvfg'
+export type SdkId = 'd3d12' | 'dlss' | 'fsr' | 'mfg'
+
+export interface AppPaths {
+  titleFolder: string
+  runtimeExe: string
+  dataFolder: string
+  savesFolder: string
+  cacheFolder: string
+  logsFolder: string
+}
+
+export interface LauncherSettings {
+  // Active build & paths
+  activeBuildVersion: string
+  githubOwner: string
+  githubRepo: string
+  paths: AppPaths
+
+  // Quick Settings Dock (synced with F10)
+  specPreset: SpecPresetId
+  resolution: ResolutionQuickId
+  upscaler: UpscalerQuickId
+  consoleProfile: ConsoleProfileId
+  displayMode: DisplayModeId
+  fpsCap: FpsCapQuickId
+  rayTracing: boolean
+  skipIntro: boolean
+
+  // Appearance & Backdrop
+  theme: ThemePresetId
+  backdropPreset: BackdropPresetId
+  backdropPlaying: boolean
+  customBackdropUrl: string | null
+  customBackdropType: 'image' | 'video' | null
+  customBackdropName: string | null
+  backdropBlur: number // 0..24
+  backdropDim: number // 20..80
+  pauseMediaInGame: boolean
+  sidebarPinned: boolean
+  destroyWebviewOnLaunch: boolean
+
+  // Device & Low-Latency / Shader Controls
+  dynamicWeatherFix: boolean
+  nvidiaReflexSleep: boolean
+  nvapiCpuVisibleVram: boolean
+  dlssPreset: DlssPresetLetter
+  dlssRayReconstruction: boolean
+  fgBackend: FgBackendId
+}
+
+export interface HardwareInfo {
+  gpuName: string
+  gpuVendor: 'nvidia' | 'amd' | 'intel'
+  vramTotalGb: number
+  cpuName: string
+  cpuCores: number
+  cpuThreads: number
+  systemRamGb: number
+  commitFreeGb: number
+  osVersion: string
+  dx12Ultimate: boolean
+  freeDiskGb: number
+  nvShaderHeapMib: 512 | 1024 | 2048
+  dlssdDllPresent: boolean
+  recommendedTier: 'Low Spec' | 'Balanced' | 'High 1440p'
+}
+
+export type Sha256State = 'idle' | 'verifying' | 'verified' | 'mismatch'
+
+export type ReadinessStatus = 'pass' | 'warn' | 'fail'
+
+export interface ReadinessCheckItem {
+  id: string
+  label: string
+  detail: string
+  status: ReadinessStatus
+  actionLabel?: string
+  actionId?: string
+}
+
+export interface SdkStatus {
+  id: SdkId
+  name: string
+  toolCmd: 'get-d3d12' | 'get-dlss' | 'get-fsr' | 'get-mfg'
+  version: string
+  installed: boolean
+  sizeMb: number
+  description: string
+}
+
+export interface ModEntry {
+  id: string
+  name: string
+  version: string
+  author: string
+  category: 'ASI / DLL' | 'Script' | 'Asset Pack' | 'Shader Patch'
+  description: string
+  fileName: string
+  sizeMb: number
+  enabled: boolean
+}
+
+export interface PreflightReport {
+  checks: ReadinessCheckItem[]
+  sdks: SdkStatus[]
+  mods: ModEntry[]
+  shadersWarm: boolean
+  shaderCacheMb: number
+  runtimeLocked: boolean
+  sha256State: Sha256State
+  sha256Short: string
+}
+
+// --- F10 Graphics Schema (113 items) ---
+export type F10Group =
+  | 'Display & Picture'
+  | 'Upscaling & Frame Gen'
+  | 'Camera & FOV'
+  | 'World & LOD'
+  | 'Shadows & RT'
+  | 'Lighting & Volumetrics'
+  | 'Textures & Streaming'
+  | 'Water, Foliage & Adv.'
+
+export type F10FilterCategory = 'Recommended Levers' | 'All' | F10Group
+
+export type F10ApplyTiming = 'now' | 'reset' | 'start'
+export type F10ControlKind = 'toggle' | 'select' | 'slider'
+
+export interface F10Option {
+  value: string
+  label: string
+}
+
+export interface F10ItemSchema {
+  key: string
+  label: string
+  group: F10Group
+  kind: F10ControlKind
+  defaultValue: string
+  recommendedValue: string
+  recommended?: boolean
+  options?: F10Option[]
+  min?: number
+  max?: number
+  step?: number
+  unit?: string
+  applyTiming: F10ApplyTiming
+  perfImpact: 'Low' | 'Medium' | 'High' | 'Extreme'
+  iniSection: string
+  iniKey: string
+  envVar?: string
+  description: string
+  requiresDlssd?: boolean
+}
+
+export type F10Values = Record<string, string>
+
+// --- Controls & Input (controls.ini + menu_style.ini) ---
+export interface ControlsConfig {
+  // Mouse & Keyboard (7)
+  mouseSensitivity: number // 0.25 .. 3.0
+  keyboardLayout: 'Auto' | 'QWERTY' | 'AZERTY' | 'QWERTZ'
+  mouseCameraMode: 'Direct (1:1)' | 'Right-Stick'
+  vehicleAutoCenter: 'Auto (1.5s hold)' | 'On' | 'Off'
+  scrollWheelScopeZoom: boolean
+  invertMouseY: boolean
+  invertMouseWheel: boolean
+
+  // DualSense & Overlay (8)
+  buttonPrompts: 'Auto' | 'Keyboard & Mouse' | 'Xbox' | 'PlayStation'
+  adaptiveTriggers: 'Auto' | 'On' | 'Off'
+  triggerStrength: 'Strong' | 'Medium' | 'Weak' | 'Off'
+  lightbarMode: 'Dynamic' | 'Off' | 'Blue' | 'Red' | 'Amber' | 'Magenta' | 'White'
+  hapticsGainDb: number // 0 .. 14
+  performanceOverlayF3: boolean
+  startupAdvisor: boolean
+  stretchToFill: boolean
+}
+
+// --- Console, Logs & Telemetry ---
+export type LogLevel = 'INFO' | 'WARN' | 'ERROR'
+
+export interface LogEntry {
+  id: number
+  timestamp: string
+  level: LogLevel
+  scope: string
+  message: string
+}
+
+export interface TelemetryPoint {
+  sec: number
+  fps: number
+  onePercentLow: number
+  cpuPct: number
+  gpuPct: number
+  vramMb: number
+}
+
+export type BottleneckKind =
+  | 'GPU-Bound'
+  | 'CPU-Bound'
+  | 'Draw/CPU-Bound'
+  | 'Balanced'
+
+export interface TelemetryRunSummary {
+  id: string
+  label: string
+  startedAt: string
+  durationSec: number
+  buildVersion: string
+  resolution: string
+  upscaler: string
+  avgFps: number
+  onePercentLow: number
+  vramGb: number
+  cpuPct: number
+  gpuPct: number
+  cacheWarm: boolean
+  bottleneck: BottleneckKind
+}
+
+export interface TelemetryRunDetail extends TelemetryRunSummary {
+  samples: TelemetryPoint[]
+}
+
+// --- Storage, Builds & Releases ---
+export type StorageBucketId = 'cache' | 'logs' | 'builds' | 'saves' | 'mods'
+
+export interface StorageBucket {
+  id: StorageBucketId
+  label: string
+  path: string
+  bytes: number
+  fileCount: number
+}
+
+export interface StorageStats {
+  totalBytes: number
+  buckets: StorageBucket[]
+}
+
+export interface InstalledBuild {
+  version: string
+  installedAt: string
+  sizeBytes: number
+  path: string
+  sha256: string
+  active: boolean
+}
+
+export interface GithubReleaseItem {
+  id: number
+  tagName: string
+  name: string
+  publishedAt: string
+  sizeBytes: number
+  downloadUrl: string
+  notes: string
+  highlights?: string[]
+  isSelfUpdate?: boolean
+}
+
+export interface DownloadProgress {
+  tag: string
+  stage: 'downloading' | 'verifying' | 'extracting' | 'complete'
+  downloadedBytes: number
+  totalBytes: number
+  progressPct: number
+  speedMBps: number
+}
+
+// --- PortWatch 4K ---
+export interface PortWatchCheck {
+  id: string
+  label: string
+  detail: string
+  passed: boolean
+}
+
+export interface PortWatchStatus {
+  mode4kAvailable: boolean
+  desktopResolution: string
+  originalResolution: string
+  gameAt4k: boolean
+  qualityUpscaler: boolean
+  frameGenOff: boolean
+  presentMonInstalled: boolean
+  recording: boolean
+  recordingElapsedSec: number
+  recordingTargetSec: 60 | 120 | 180
+  capturesDir: string
+  checks: PortWatchCheck[]
+}
+
+export interface PortWatchValidationReport {
+  fileName: string
+  passed: boolean
+  sampleCount: number
+  durationSec: number
+  avgFps: number
+  onePercentLow: number
+  p99FrameTimeMs: number
+  droppedFrames: number
+  notes: string[]
+}
+
+// --- UI Overlays & Modals ---
+export interface HelpPopoverData {
+  title: string
+  description: string
+  recommended?: string
+  perfImpact?: string
+  iniKey?: string
+  envVar?: string
+  applyTiming?: F10ApplyTiming
+  anchorRect: { top: number; left: number; width: number; height: number }
+}
+
+export interface ToastItem {
+  id: string
+  tone: 'info' | 'success' | 'warn' | 'error'
+  title: string
+  detail?: string
+}

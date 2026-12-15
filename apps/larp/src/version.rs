@@ -1,1 +1,1 @@
-pub const DL_VERSION: &str = "2.4.12";
+pub const DL_VERSION: &str = "2.4.15";

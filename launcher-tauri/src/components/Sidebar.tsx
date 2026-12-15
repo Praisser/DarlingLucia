@@ -1,120 +1,196 @@
-import React, { useEffect, useState } from 'react';
-import { Play, SlidersHorizontal, Gamepad2, Settings, Pin, SquareTerminal } from 'lucide-react';
-import type { HostHardware } from '../types';
+import { motion } from 'framer-motion'
+import {
+  Activity,
+  Boxes,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Play,
+  Settings,
+  SlidersHorizontal,
+} from 'lucide-react'
+import type { HardwareInfo, MainTabId } from '@/types/launcher'
 
-export type NavTab = 'PLAY' | 'GRAPHICS' | 'CONTROLS' | 'CONSOLE' | 'SETTINGS';
+interface SidebarProps {
+  activeTab: MainTabId
+  onSelectTab: (tab: MainTabId) => void
+  modifiedF10Count: number
+  enabledModsCount: number
+  isGameRunning: boolean
+  hardware: HardwareInfo
+  pinned: boolean
+  onTogglePin: () => void
+  onOpenSettingsModal: () => void
+}
 
-const NAV_ITEMS: { id: NavTab; label: string; icon: React.FC<{ className?: string }> }[] = [
-  { id: 'PLAY', label: 'Play', icon: Play },
-  { id: 'GRAPHICS', label: 'Graphics', icon: SlidersHorizontal },
-  { id: 'CONTROLS', label: 'Controls', icon: Gamepad2 },
-  { id: 'CONSOLE', label: 'Console & Logs', icon: SquareTerminal },
-  { id: 'SETTINGS', label: 'Settings', icon: Settings },
-];
+interface NavEntry {
+  id: MainTabId
+  label: string
+  icon: typeof Play
+}
 
-export const Sidebar: React.FC<{
-  active: NavTab;
-  onSelect: (t: NavTab) => void;
-  version: string;
-  modifiedCount: number;
-  hardware: HostHardware | null;
-}> = ({ active, onSelect, version, modifiedCount, hardware }) => {
-  const [pinned, setPinned] = useState(false);
-  const [hovered, setHovered] = useState(false);
-  const [wide, setWide] = useState(() => window.innerWidth >= 1100);
-  useEffect(() => {
-    const onResize = () => setWide(window.innerWidth >= 1100);
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
-  // A pinned sidebar folds to icons on narrow windows so the page keeps its room.
-  const expanded = hovered || (pinned && wide);
+const NAV_ENTRIES: NavEntry[] = [
+  { id: 'play', label: 'Overview', icon: Play },
+  { id: 'tuning', label: 'Game Tuning', icon: SlidersHorizontal },
+  { id: 'mods', label: 'Add-ons', icon: Boxes },
+  { id: 'performance', label: 'Performance', icon: Activity },
+]
 
-  const nvOk = hardware && !hardware.nvHeapUnset;
-  const heapText = hardware?.vendor === 'NVIDIA'
-    ? (nvOk ? `Heap ${hardware.nvHeapMb ?? 1024} MiB` : `Heap ${hardware.nvHeapMb ?? 512} MiB`)
-    : (hardware?.vendor || 'DX12');
+export default function Sidebar({
+  activeTab,
+  onSelectTab,
+  modifiedF10Count,
+  enabledModsCount,
+  isGameRunning,
+  hardware,
+  pinned,
+  onTogglePin,
+  onOpenSettingsModal,
+}: SidebarProps) {
+  const expanded = pinned
+  const heapHealthy = hardware.nvShaderHeapMib >= 1024
+  const shortGpuName = hardware.gpuName
+    .replace(/^NVIDIA GeForce /i, '')
+    .replace(/^AMD Radeon /i, '')
 
   return (
     <aside
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      className="acrylic relative z-30 h-screen border-y-0 border-l-0 flex flex-col justify-between py-3.5 px-2.5 overflow-hidden transition-[width,min-width] duration-200 ease-out"
-      style={{ width: expanded ? 216 : 64, minWidth: expanded ? 216 : 64 }}
+      style={{ width: expanded ? 204 : 68 }}
+      className="relative z-20 shrink-0 h-full bg-[#0a0a0a] border-r border-[#1e1e1e] transition-[width] duration-200 ease-out flex flex-col justify-between p-3 overflow-hidden select-none"
     >
-      <div>
-        <div className="flex items-center gap-3 px-1.5 pb-3.5 mb-2.5 border-b border-white/[0.08]">
-          <div className="w-9 h-9 min-w-[36px] rounded-xl bg-gradient-to-br from-[#FF5E62] to-[#FFB35C] text-[#140B18] font-bold text-sm flex items-center justify-center tracking-tight">
-            DL
-          </div>
-          {expanded && (
-            <div className="overflow-hidden whitespace-nowrap">
-              <div className="text-sm font-semibold tracking-tight text-white leading-tight">DarlingLucia</div>
-              <div className="text-[11px] text-zinc-400 font-mono-num">{version}</div>
-            </div>
-          )}
+      {/* Top: Emblem + 4 Calm Consumer Navigation Destinations */}
+      <div className="space-y-6">
+        <div
+          className={`flex items-center px-0.5 ${
+            expanded ? 'justify-between' : 'flex-col gap-2.5'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => onSelectTab('play')}
+            title="Overview"
+            className="relative w-10 h-10 rounded-xl bg-[#141414] border border-[#242424] hover:border-[#363636] flex items-center justify-center shrink-0 font-display text-[13px] font-bold tracking-wider text-white transition-colors cursor-pointer"
+          >
+            <span>DL</span>
+            <span
+              style={{ backgroundColor: 'var(--dl-accent-dot)' }}
+              className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[#0a0a0a]"
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={onTogglePin}
+            title={expanded ? 'Collapse sidebar' : 'Expand sidebar'}
+            aria-label={expanded ? 'Collapse sidebar' : 'Expand sidebar'}
+            className="h-7 w-7 rounded-lg hover:bg-[#161616] flex items-center justify-center text-[#666666] hover:text-[#d4d4d4] transition-colors cursor-pointer shrink-0"
+          >
+            {expanded ? (
+              <PanelLeftClose className="w-4 h-4" />
+            ) : (
+              <PanelLeftOpen className="w-4 h-4" />
+            )}
+          </button>
         </div>
 
-        <nav className="flex flex-col gap-1.5">
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
-            const isActive = active === id;
+        <nav className="space-y-1.5" aria-label="Main Navigation">
+          {NAV_ENTRIES.map((item) => {
+            const Icon = item.icon
+            const active = activeTab === item.id
+
+            let badgeText: string | null = null
+            if (item.id === 'tuning' && modifiedF10Count > 0) {
+              badgeText = String(modifiedF10Count)
+            } else if (item.id === 'mods' && enabledModsCount > 0) {
+              badgeText = String(enabledModsCount)
+            }
+
             return (
               <button
-                key={id}
-                onClick={() => onSelect(id)}
-                className={`relative h-10 w-full rounded-xl border px-2.5 flex items-center gap-3 transition-colors ${
-                  isActive
-                    ? 'bg-[#FF5E62]/15 border-[#FFB35C]/30 text-white'
-                    : 'border-transparent text-zinc-300 hover:text-white hover:bg-white/[0.06]'
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                title={!expanded ? item.label : undefined}
+                onClick={() => onSelectTab(item.id)}
+                className={`relative w-full h-10 rounded-xl flex items-center gap-3 px-3 transition-colors cursor-pointer ${
+                  active
+                    ? 'text-white'
+                    : 'text-[#888888] hover:text-[#e5e5e5] hover:bg-[#121212]'
                 }`}
               >
-                {isActive && (
-                  <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r bg-gradient-to-b from-[#FF5E62] to-[#FFB35C]" />
+                {active && (
+                  <motion.div
+                    layoutId="dl-sidebar-active-pill"
+                    transition={{ type: 'spring', stiffness: 480, damping: 36 }}
+                    className="absolute inset-0 rounded-xl bg-[#141414] border border-[#242424]"
+                  />
                 )}
-                <Icon className={`w-[18px] h-[18px] min-w-[18px] ${isActive ? 'text-[#FFB35C]' : ''}`} />
-                {expanded && <span className="text-[13px] font-medium whitespace-nowrap flex-1 text-left">{label}</span>}
-                {expanded && id === 'GRAPHICS' && (
-                  <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded-md bg-white/[0.08] text-zinc-300">
-                    {modifiedCount}
-                  </span>
+
+                <span className="relative z-10 w-5 h-5 flex items-center justify-center shrink-0">
+                  <Icon
+                    className={`w-4 h-4 ${
+                      item.id === 'play' && active ? 'fill-current' : ''
+                    }`}
+                    strokeWidth={1.9}
+                  />
+                  {item.id === 'play' && isGameRunning && (
+                    <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400" />
+                  )}
+                </span>
+
+                {expanded && (
+                  <motion.div
+                    initial={{ opacity: 0, x: -4 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    transition={{ duration: 0.12 }}
+                    className="relative z-10 min-w-0 flex-1 flex items-center justify-between gap-1.5"
+                  >
+                    <span className="text-[13px] font-medium truncate">
+                      {item.label}
+                    </span>
+                    {badgeText && (
+                      <span className="font-mono tabular-nums text-[10.5px] px-1.5 py-0.2 rounded-md bg-[#1c1c1c] border border-[#2a2a2a] text-[#a3a3a3] shrink-0">
+                        {badgeText}
+                      </span>
+                    )}
+                  </motion.div>
                 )}
               </button>
-            );
+            )
           })}
         </nav>
       </div>
 
-      <div className="pt-3 border-t border-white/[0.08] flex flex-col gap-2">
-        <div className="px-2 py-1.5 rounded-lg bg-white/[0.04] flex items-center gap-2.5 overflow-hidden">
-          <span
-            className={`w-2 h-2 min-w-[8px] rounded-full ${
-              hardware?.vendor === 'NVIDIA' && hardware.nvHeapUnset ? 'bg-[#F59E0B]' : 'bg-[#2DD4BF]'
-            }`}
-          />
+      {/* Bottom: Launcher Settings Modal Trigger */}
+      <div className="pt-3 border-t border-[#1a1a1a]">
+        <button
+          type="button"
+          onClick={onOpenSettingsModal}
+          title={!expanded ? `Launcher Settings (${shortGpuName})` : undefined}
+          className="w-full h-10 rounded-xl hover:bg-[#141414] border border-transparent hover:border-[#242424] px-3 flex items-center gap-3 text-[#9a9a9a] hover:text-white transition-colors cursor-pointer"
+        >
+          <span className="relative w-5 h-5 flex items-center justify-center shrink-0">
+            <Settings className="w-4 h-4" strokeWidth={1.9} />
+            {!heapHealthy && (
+              <span
+                title="Driver shader cache optimization available"
+                className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-400 border border-[#0a0a0a]"
+              />
+            )}
+          </span>
+
           {expanded && (
-            <div className="overflow-hidden whitespace-nowrap">
-              <div className="text-[11px] font-medium text-zinc-200 truncate">
-                {hardware ? hardware.gpu.replace('NVIDIA GeForce ', '') : 'Scanning GPU...'}
+            <div className="min-w-0 flex-1 text-left">
+              <div className="text-[13px] font-medium leading-tight truncate">
+                Settings
               </div>
-              <div
-                className={`text-[10px] font-mono-num ${
-                  hardware?.vendor === 'NVIDIA' && hardware.nvHeapUnset ? 'text-amber-300/90' : 'text-[#2DD4BF]'
-                }`}
-              >
-                {heapText}
+              <div className="text-[10.5px] text-[#666666] truncate">
+                {shortGpuName}
               </div>
             </div>
           )}
-        </div>
-
-        <button
-          onClick={() => setPinned((p) => !p)}
-          className="h-8 w-full rounded-lg px-2.5 flex items-center gap-3 text-zinc-400 hover:text-white hover:bg-white/[0.06] transition"
-        >
-          <Pin className={`w-4 h-4 min-w-[16px] ${pinned ? 'text-[#FFB35C]' : ''}`} />
-          {expanded && <span className="text-xs whitespace-nowrap">{pinned ? 'Unpin Sidebar' : 'Pin Sidebar'}</span>}
         </button>
       </div>
     </aside>
-  );
-};
+  )
+}

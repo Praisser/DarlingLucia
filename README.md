@@ -23,16 +23,18 @@
 
 ---
 
-## What's New in v2.4.9
+## What's New in v2.4.13
 
-- **Faster frames (v2.4.6 → v2.4.9)**
-  - **New GPU submission pipeline** (v2.4.6): about 20–30% more FPS on the baseline laptop than v2.4.4, with fewer and shorter hitches.
-  - **Replacement shaders and a shader optimizer** (v2.4.8): busy city scenes about 2–3 FPS faster again, and the CPU's work per frame nearly halved. The shader cache rebuilds once after updating to v2.4.8.
-  - **Smarter scheduling, binding and pipeline warmup** (v2.4.9). No cache reset.
-- **Ray tracing on for every card** in the Auto profile.
-- **DualShock 4 / DualSense support** out of the box: the installer includes `SDL3.dll`.
-- **DLSS Ray Reconstruction:** **Setup DLSS** now installs its DLL too.
-- **Launcher fixes:** each install runs its own game (a test folder and the main install no longer swap builds), a warning when the stream budget is far below what your card holds, and no stale version label.
+- **All-New Desktop Launcher (v2.4.13):**
+  - Redesigned frameless UI with bundled artwork backdrops, custom wallpaper/video support, collapsible icon sidebar, `Ctrl+K` command palette, and instant boot splash with non-blocking background scans.
+  - Full 113-lever **Game Tuning (F10)** two-way sync, **DualSense & Input** panel, **Add-ons** manager, **Performance & PortWatch 4K** capture suite (F11 PresentMon hotkey), and concise release highlights.
+- **30 FPS / MVFG Half-Rate Lock Fixed (#14, v2.4.11):**
+  - Keeps raw NVAPI Reflex off whenever `LARP_REFLEX_SLEEP=0` (unless Streamline FG is active), eliminating the NVIDIA driver 30 Hz `Present()` stall that capped gameplay to 30 FPS (or 15 FPS base with MVFG 2×).
+  - Fixed Home ↔ Advanced FPS cap sync and title `sync_interval=1` override.
+- **Water-Fringe & Pooled-Texture Barrier Fix (v2.4.12):**
+  - Ported the Neon3 pooled-texture barrier and water-fringe fix for clean water edges without neon outlines.
+- **Earlier Performance & Hardware Highlights (v2.4.6 → v2.4.10):**
+  - Faster GPU submission pipeline, 113+ embedded HLSL replacement shaders, DualShock 4 / DualSense (`SDL3.dll`), DLSS Ray Reconstruction, and 16 GB RAM / 8 GB VRAM stability tuning.
 
 > [!IMPORTANT]
 > **From v2.4.6 on, DarlingLucia needs a CPU with AVX2** (Intel 4th gen Core / Haswell or newer, AMD Ryzen or newer). On older CPUs, stay on v2.4.5.

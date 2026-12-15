@@ -49,6 +49,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "launcher-wpf/Fonts/Poppins-SemiBold.ttf",
         "SIL OFL 1.1 open-source Poppins font embedded by launcher-wpf/Build.ps1",
     ),
+    (
+        "launcher-tauri/public/backdrops/vice-twilight.jpg",
+        "Original Figma launcher backdrop artwork compressed to JPEG (<=256 KiB)",
+    ),
+    (
+        "launcher-tauri/public/backdrops/coastal-night.jpg",
+        "Original Figma launcher backdrop artwork compressed to JPEG (<=256 KiB)",
+    ),
 ];
 
 /// Signatures of formats that must never be committed.
