@@ -402,6 +402,9 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     }
     if g.skip_intro {
         cmd.env("LARP_SKIP_INTRO", "1");
+    } else {
+        cmd.env("LARP_SKIP_INTRO", "0");
+        cmd.env("LARP_SKIP_BINK", "0");
     }
     if g.hdr_output {
         cmd.env("LARP_HDR", "1");

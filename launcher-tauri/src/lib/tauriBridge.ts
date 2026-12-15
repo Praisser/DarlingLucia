@@ -39,7 +39,7 @@ import type {
   UpscalerQuickId,
 } from '@/types/launcher'
 
-export const LAUNCHER_APP_VERSION = '2.4.15'
+export const LAUNCHER_APP_VERSION = '2.4.16'
 
 const LS_UI_PREFS_KEY = 'dl_launcher_ui_prefs_v2412'
 

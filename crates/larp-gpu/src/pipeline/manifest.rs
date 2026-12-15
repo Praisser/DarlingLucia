@@ -49,8 +49,8 @@ const RECORD: usize = 32;
 const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 18] = [
+/// runtime knobs, logging, audio/thread tuning, and this switch itself.
+const RUNTIME_ONLY: [&str; 33] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -69,9 +69,47 @@ const RUNTIME_ONLY: [&str; 18] = [
     "LARP_TRACY_WAIT",
     "LARP_DYNAMIC_VRAM",
     "LARP_WARM_MANIFEST",
+    "LARP_SUBMIT_AHEAD",
+    "LARP_PLACE_MOVE",
+    "LARP_ASYNC_COMPUTE",
+    "LARP_TRUE_COMPUTE",
+    "LARP_FAST_HEAP_TABLES",
+    "LARP_WEATHER_FIX",
+    "LARP_PERF_OVERLAY",
+    "LARP_COMPILE_ASYNC",
+    "LARP_FRAME_GENERATION",
+    "LARP_HDR",
+    "LARP_NO_MODS",
+    "LARP_CONSOLE",
+    "LARP_FRAME_RATE",
+    "LARP_PROMPTS",
+    "LARP_SKIP_PIPELINE_PREBUILD",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_CAPTURE_"];
+const RUNTIME_ONLY_PREFIXES: [&str; 22] = [
+    "LARP_PRELOAD_",
+    "LARP_LOG_",
+    "LARP_CAPTURE_",
+    "LARP_WAVE",
+    "LARP_PREP_METER",
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SUBRENDER_",
+    "LARP_THIN_",
+    "LARP_DEFER_",
+    "LARP_OPT_",
+    "LARP_REFLEX_",
+    "LARP_APU_",
+    "LARP_DSP_",
+    "LARP_AUDIO_",
+    "LARP_SKIP_",
+    "LARP_DLSS",
+    "LARP_FG_",
+    "LARP_MODS_",
+    "LARP_STREAM_BUDGET",
+    "LARP_CACHE_",
+    "LARP_SAVES_",
+    "LARP_DATA_",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -716,6 +754,11 @@ mod tests {
             "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX", "LARP_SHADER_REPLACE",
             "LARP_NVIDIA_SHADOW_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "LARP_CAPTUREX",
             "Larp_Pipeline_Blobs",
+            "LARP_WAVE8_PRIORITY", "LARP_PREP_METER", "LARP_THIN_THREADS",
+            "LARP_SEND_AS_PREPARED", "LARP_DEFER_LISTS", "LARP_SUBMIT_AHEAD",
+            "LARP_PLACE_MOVE", "LARP_ASYNC_COMPUTE", "LARP_OPT_LIST_REUSE",
+            "LARP_FAST_HEAP_TABLES", "LARP_REFLEX_SLEEP", "LARP_SKIP_INTRO",
+            "LARP_APU_THREADS", "LARP_DSP_THREADS", "LARP_STREAM_BUDGET_MB",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();

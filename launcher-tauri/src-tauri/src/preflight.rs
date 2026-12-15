@@ -28,8 +28,8 @@ pub struct PreflightReport {
     pub fsr_installed: bool,
     pub mfg_installed: bool,
     pub sdl3_installed: bool,
-    pub pipeline_cache_mb: u64,
-    pub dstorage_cache_mb: u64,
+    pub pipeline_cache_mb: Option<u64>,
+    pub dstorage_cache_mb: Option<u64>,
     pub saves_dir: String,
     pub logs_dir: String,
     pub mods: Vec<ModEntry>,
@@ -38,26 +38,54 @@ pub struct PreflightReport {
 
 use std::sync::Mutex;
 
-static CACHED_SIZES: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+struct CacheSizeScan {
+    generation: u64,
+    directory: Option<PathBuf>,
+    sizes: Option<(u64, u64)>,
+}
 
-fn cached_cache_sizes_mb(cache_dir: &Path) -> (u64, u64) {
-    if let Ok(guard) = CACHED_SIZES.lock() {
-        if let Some(pair) = *guard {
-            return pair;
+static CACHED_SIZES: Mutex<CacheSizeScan> = Mutex::new(CacheSizeScan {
+    generation: 0,
+    directory: None,
+    sizes: None,
+});
+
+fn cached_cache_sizes_mb(cache_dir: &Path) -> Option<(u64, u64)> {
+    let mut guard = CACHED_SIZES.lock().ok()?;
+    if guard.directory.as_deref() == Some(cache_dir) {
+        return guard.sizes;
+    }
+
+    guard.generation += 1;
+    guard.sizes = None;
+    let generation = guard.generation;
+    let dir = cache_dir.to_path_buf();
+    let scan = std::thread::Builder::new().spawn(move || {
+        let pipe = dir_size_bytes(&dir.join("pipelines")) / (1024 * 1024);
+        let dstorage = dir_size_bytes(&dir.join("dstorage")) / (1024 * 1024);
+        if let Ok(mut guard) = CACHED_SIZES.lock() {
+            if guard.generation == generation {
+                guard.sizes = Some((pipe, dstorage));
+            }
         }
-    }
-    let pipe = dir_size_bytes(&cache_dir.join("pipelines")) / (1024 * 1024);
-    let dstorage = dir_size_bytes(&cache_dir.join("dstorage")) / (1024 * 1024);
-    if let Ok(mut guard) = CACHED_SIZES.lock() {
-        *guard = Some((pipe, dstorage));
-    }
-    (pipe, dstorage)
+    });
+    guard.directory = scan.ok().map(|_| cache_dir.to_path_buf());
+    None
 }
 
 fn invalidate_cache_sizes() {
     if let Ok(mut guard) = CACHED_SIZES.lock() {
-        *guard = None;
+        guard.generation += 1;
+        guard.directory = None;
+        guard.sizes = None;
     }
+}
+
+#[tauri::command]
+pub async fn read_cache_sizes() -> Option<(u64, u64)> {
+    tauri::async_runtime::spawn_blocking(|| cached_cache_sizes_mb(&crate::config::current_cache_dir()))
+        .await
+        .unwrap_or_default()
 }
 
 fn dir_size_bytes(path: &Path) -> u64 {
@@ -185,8 +213,8 @@ pub async fn run_preflight(runtime_exe: String, game_dir: String) -> PreflightRe
             fsr_installed: false,
             mfg_installed: false,
             sdl3_installed: false,
-            pipeline_cache_mb: 0,
-            dstorage_cache_mb: 0,
+            pipeline_cache_mb: None,
+            dstorage_cache_mb: None,
             saves_dir: String::new(),
             logs_dir: String::new(),
             mods: Vec::new(),
@@ -258,7 +286,7 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
     let s = crate::config::load_settings();
     let root = crate::config::effective_data_dir(&s);
     let cache_dir = crate::config::effective_cache_dir(&s);
-    let (pipeline_cache_mb, dstorage_cache_mb) = cached_cache_sizes_mb(&cache_dir);
+    let sizes = cached_cache_sizes_mb(&cache_dir);
 
     // Saves are isolated under effective saves dir (passed via LARP_DATA_DIR).
     let saves_dir = crate::config::effective_saves_dir(&s);
@@ -303,8 +331,8 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         fsr_installed,
         mfg_installed,
         sdl3_installed,
-        pipeline_cache_mb,
-        dstorage_cache_mb,
+        pipeline_cache_mb: sizes.map(|(pipe, _)| pipe),
+        dstorage_cache_mb: sizes.map(|(_, dstorage)| dstorage),
         saves_dir: saves_dir.to_string_lossy().to_string(),
         logs_dir: logs_dir.to_string_lossy().to_string(),
         mods,
@@ -347,11 +375,14 @@ pub async fn clean_pipeline_cache() -> Result<u64, String> {
 fn clean_pipeline_cache_blocking() -> Result<u64, String> {
     let pipe_dir = crate::config::current_cache_dir().join("pipelines");
     let freed_mb = dir_size_bytes(&pipe_dir) / (1024 * 1024);
-    if pipe_dir.exists() {
-        fs::remove_dir_all(&pipe_dir).map_err(|e| e.to_string())?;
-    }
-    fs::create_dir_all(&pipe_dir).map_err(|e| e.to_string())?;
+    let cleaned = (|| {
+        if pipe_dir.exists() {
+            fs::remove_dir_all(&pipe_dir)?;
+        }
+        fs::create_dir_all(&pipe_dir)
+    })();
     invalidate_cache_sizes();
+    cleaned.map_err(|e| e.to_string())?;
     Ok(freed_mb)
 }
 

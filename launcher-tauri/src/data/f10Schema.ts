@@ -1764,9 +1764,16 @@ export function applyQuickDockToF10(
   const next = { ...currentF10 }
   next.resolution = RES_QUICK_TO_F10[settings.resolution] ?? '1920x1080'
   next.console = settings.consoleProfile
-  next.frame_rate = settings.displayMode
-  next.desired_fps = settings.fpsCap === 0 ? 'default' : String(settings.fpsCap)
-  next.rt_directional_shadows = settings.rayTracing ? 'true' : 'false'
+  next.display_mode = settings.displayMode
+  next.frame_rate = settings.fpsCap === 0 ? 'default' : String(settings.fpsCap)
+  if (settings.fpsCap === 30 || settings.fpsCap === 40 || settings.fpsCap === 60) {
+    next.desired_fps = String(settings.fpsCap)
+  } else {
+    next.desired_fps = 'default'
+  }
+  if (next.rt_directional_shadows === 'true' || next.rt_directional_shadows === 'false') {
+    next.rt_directional_shadows = 'default'
+  }
 
   switch (settings.upscaler) {
     case 'dlss-perf':
@@ -1817,19 +1824,16 @@ export function deriveQuickDockPatchFromF10(
     patch.consoleProfile = value
   }
   if (
-    key === 'frame_rate' &&
+    key === 'display_mode' &&
     (value === 'borderless' || value === 'windowed' || value === 'fullscreen')
   ) {
     patch.displayMode = value
   }
-  if (key === 'desired_fps') {
+  if (key === 'frame_rate') {
     const num = value === 'default' ? 0 : Number(value)
     if ([0, 30, 40, 60, 90, 120, 144, 1000].includes(num)) {
       patch.fpsCap = num as LauncherSettings['fpsCap']
     }
-  }
-  if (key === 'rt_directional_shadows') {
-    patch.rayTracing = value === 'true'
   }
   if (key === 'upscaler' || key === 'upscaler_mode') {
     const up = key === 'upscaler' ? value : allF10.upscaler
