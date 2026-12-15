@@ -339,8 +339,13 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if !g.dlss_preset.is_empty() {
         cmd.env("LARP_DLSS_PRESET", &g.dlss_preset);
     }
-    if g.frame_cap != "0" && !g.frame_cap.is_empty() {
-        cmd.env("LARP_FRAME_RATE", &g.frame_cap);
+    let frame_cap = ov
+        .get("frame_rate")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        .unwrap_or_else(|| g.frame_cap.clone());
+    if frame_cap != "0" && !frame_cap.is_empty() && !frame_cap.eq_ignore_ascii_case("default") {
+        cmd.env("LARP_FRAME_RATE", &frame_cap);
     }
     if !g.control_mode.is_empty() {
         cmd.env("LARP_PROMPTS", &g.control_mode);

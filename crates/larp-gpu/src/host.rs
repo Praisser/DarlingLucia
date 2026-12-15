@@ -14353,12 +14353,19 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// The swap chain's back buffers: [`BUFFERS`] (3 to prevent 2-buffer flip-queue
+/// starvation when `LARP_REFLEX_SLEEP=0`), 4 when non-Streamline frame generation
+/// (`MVFG` / `FSR FG`) is requested, or Streamline's count (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else if crate::dlssfg::asked() > 0 {
+        4
+    } else {
+        BUFFERS
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the
