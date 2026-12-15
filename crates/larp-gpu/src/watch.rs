@@ -20,6 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
+use crate::pagetable::PageBits;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -1177,18 +1179,18 @@ fn lock_block_stripe_list(stripes: &mut Vec<usize>) -> Vec<std::sync::MutexGuard
 
 struct Guards {
     /// Blocks we made read-only.
-    protected: BTreeSet<usize>,
+    protected: PageBits,
     /// Of those, the ones not written since a copy took them.
-    clean: BTreeSet<usize>,
+    clean: PageBits,
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
-    absent: BTreeSet<usize>,
+    absent: PageBits,
     /// Disjoint `[lo, hi)` block intervals already covered by guards; cleared
     /// on remap by [`unguarded`].
     covered: BTreeMap<usize, usize>,
     /// Blocks in `covered` that are open/dirty (not in `clean` and not in `absent`),
     /// so covered fast paths walk only dirty blocks.
-    dirty: BTreeSet<usize>,
+    dirty: PageBits,
     /// Incremented whenever [`unguarded`] invalidates covered ranges.
     remap_epoch: u64,
     /// Other addresses of guarded blocks' bytes, made read-only with them:
@@ -1203,7 +1205,7 @@ struct Guards {
     alias_of: BTreeMap<usize, BTreeSet<usize>>,
     /// Blocks found to be view memory by a guarding,
     /// kept until the runtime maps or unmaps them ([`title_memory_remapped`]).
-    views: BTreeSet<usize>,
+    views: PageBits,
     /// When each guarded block was last made read-only, kept only with
     /// [`hot`] on: a write fault soon after makes the block hot.
     guarded_at: BTreeMap<usize, std::time::Instant>,
@@ -1254,10 +1256,7 @@ impl Guards {
         if first >= last {
             return;
         }
-        let dirty: Vec<usize> = self.dirty.range(first..last).copied().collect();
-        for b in dirty {
-            self.dirty.remove(&b);
-        }
+        self.dirty.remove_range(first, last);
         let mut to_remove = Vec::new();
         let mut to_insert = Vec::new();
         if let Some((&k, &v)) = self.covered.range(..first).next_back()
@@ -1353,15 +1352,15 @@ fn hot() -> Option<std::time::Duration> {
 }
 
 static GUARDS: RwLock<Guards> = RwLock::new(Guards {
-    protected: BTreeSet::new(),
-    clean: BTreeSet::new(),
-    absent: BTreeSet::new(),
+    protected: PageBits::new(),
+    clean: PageBits::new(),
+    absent: PageBits::new(),
     covered: BTreeMap::new(),
-    dirty: BTreeSet::new(),
+    dirty: PageBits::new(),
     remap_epoch: 0,
     alias: BTreeMap::new(),
     alias_of: BTreeMap::new(),
-    views: BTreeSet::new(),
+    views: PageBits::new(),
     guarded_at: BTreeMap::new(),
     hot: BTreeMap::new(),
 });
@@ -1536,8 +1535,8 @@ fn publish_clean(first: usize, last: usize) {
     }
     let g = guards_read();
     if !g.is_covered(first, last)
-        || g.dirty.range(first..last).next().is_some()
-        || (!g.absent.is_empty() && g.absent.range(first..last).next().is_some())
+        || g.dirty.any_in_range(first, last)
+        || g.absent.any_in_range(first, last)
     {
         return;
     }
@@ -1552,7 +1551,7 @@ fn publish_clean(first: usize, last: usize) {
             continue;
         }
         for b in block..chunk_end {
-            if g.clean.contains(&b) {
+            if g.clean.contains(b) {
                 PUBLISHED.set(b);
             }
         }
@@ -1620,9 +1619,9 @@ pub fn has_guarded_in_range(at: usize, len: usize) -> bool {
     }
     let g = guards_read();
     g.is_covered(first, last)
-        || g.views.range(first..last).next().is_some()
-        || g.protected.range(first..last).next().is_some()
-        || g.absent.range(first..last).next().is_some()
+        || g.views.any_in_range(first, last)
+        || g.protected.any_in_range(first, last)
+        || g.absent.any_in_range(first, last)
 }
 
 fn known_view(at: usize) -> bool {
@@ -1632,9 +1631,9 @@ fn known_view(at: usize) -> bool {
     }
     let g = guards_read();
     g.is_covered(block, block + 1)
-        || g.views.contains(&block)
-        || g.protected.contains(&block)
-        || g.absent.contains(&block)
+        || g.views.contains(block)
+        || g.protected.contains(block)
+        || g.absent.contains(block)
 }
 
 fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
@@ -1716,8 +1715,8 @@ fn guard(start: usize, end: usize) -> Option<(Vec<usize>, Option<PendingNote>)> 
     {
         let g = guards_read();
         if g.is_covered(first, end.div_ceil(BLOCK))
-            && g.dirty.range(first..end.div_ceil(BLOCK)).next().is_none()
-            && (g.absent.is_empty() || g.absent.range(first..end.div_ceil(BLOCK)).next().is_none())
+            && !g.dirty.any_in_range(first, end.div_ceil(BLOCK))
+            && !g.absent.any_in_range(first, end.div_ceil(BLOCK))
         {
             return Some((Vec::new(), None));
         }
@@ -1725,17 +1724,17 @@ fn guard(start: usize, end: usize) -> Option<(Vec<usize>, Option<PendingNote>)> 
     let known = {
         let g = guards_read();
         g.is_covered(first, first + 1)
-            || g.protected.contains(&first)
-            || g.absent.contains(&first)
-            || g.views.contains(&first)
+            || g.protected.contains(first)
+            || g.absent.contains(first)
+            || g.views.contains(first)
     };
     if !known && !is_view(start, end) {
         return None;
     }
     {
         let mut g = guards_mut();
-        if !g.views.contains(&first) {
-            g.views.extend(first..end.div_ceil(BLOCK));
+        if !g.views.contains(first) {
+            g.views.insert_range(first, end.div_ceil(BLOCK));
         }
     }
     Some(guard_view(start, end))
@@ -1751,8 +1750,8 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
     {
         let g = guards_read();
         if g.is_covered(first, last)
-            && g.dirty.range(first..last).next().is_none()
-            && (g.absent.is_empty() || g.absent.range(first..last).next().is_none())
+            && !g.dirty.any_in_range(first, last)
+            && !g.absent.any_in_range(first, last)
         {
             return (Vec::new(), None);
         }
@@ -1763,16 +1762,16 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
         if !g.absent.is_empty() {
             let mut newly_committed = Vec::new();
             let mut uncommitted_until = first;
-            for &block in g.absent.range(first..last) {
+            g.absent.for_each_in_range(first, last, |block| {
                 if block >= uncommitted_until {
                     uncommitted_until = uncommitted_end(block);
                 }
                 if block >= uncommitted_until {
                     newly_committed.push(block);
                 }
-            }
+            });
             for block in newly_committed {
-                g.absent.remove(&block);
+                g.absent.remove(block);
                 g.dirty.insert(block);
             }
         }
@@ -1785,14 +1784,14 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
         DIRTY_SCRATCH.with(|cell| {
             let mut dirty = cell.borrow_mut();
             dirty.clear();
-            dirty.extend(g.dirty.range(first..last).copied());
+            g.dirty.for_each_in_range(first, last, |b| dirty.push(b));
             for &block in dirty.iter() {
-                if g.absent.contains(&block) || g.clean.contains(&block) {
-                    g.dirty.remove(&block);
-                } else if g.protected.contains(&block) {
+                if g.absent.contains(block) || g.clean.contains(block) {
+                    g.dirty.remove(block);
+                } else if g.protected.contains(block) {
                     // Written through the runtime, still read-only.
                     g.clean.insert(block);
-                    g.dirty.remove(&block);
+                    g.dirty.remove(block);
                     written_blocks.push(block);
                     protect_aliases(&mut g, block, block + 1);
                 } else if !g.hot.is_empty() && still_hot(&mut g, block) {
@@ -1820,7 +1819,7 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
     // First-time slow path: establish clean/protected/absent/dirty status for [first, last).
     let mut written = Vec::new();
     let mut run: Option<usize> = None;
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
+    let clean: Vec<usize> = g.clean.collect_range(first, last);
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     for block in first..=last {
@@ -1829,20 +1828,20 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
         }
         let is_clean = next_clean < clean.len() && clean[next_clean] == block;
         let mut open = block < last && !is_clean;
-        if open && g.absent.contains(&block) {
+        if open && g.absent.contains(block) {
             if block >= uncommitted_until {
                 uncommitted_until = uncommitted_end(block);
             }
             open = block >= uncommitted_until;
             if open {
-                g.absent.remove(&block);
+                g.absent.remove(block);
             }
         }
         if open {
             written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
-            if g.protected.contains(&block) {
+            if g.protected.contains(block) {
                 g.clean.insert(block);
-                g.dirty.remove(&block);
+                g.dirty.remove(block);
                 protect_aliases(&mut g, block, block + 1);
             } else if !g.hot.is_empty() && still_hot(&mut g, block) {
                 g.dirty.insert(block);
@@ -1888,7 +1887,7 @@ fn arm_blocks(
     }
     for b in aliased_blocks {
         protect(&mut g, b, b + 1);
-        if !g.absent.contains(&b) {
+        if !g.absent.contains(b) {
             written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
         }
     }
@@ -1950,9 +1949,9 @@ fn arm_stripes_off_lock(
             let valid_epoch =
                 g.remap_epoch == epoch && VIEW_EPOCH.load(Ordering::Acquire) == snap_view;
             for b in absent_blocks {
-                if valid_epoch && g.is_covered(b, b + 1) && g.dirty.contains(&b) {
+                if valid_epoch && g.is_covered(b, b + 1) && g.dirty.contains(b) {
                     g.absent.insert(b);
-                    g.dirty.remove(&b);
+                    g.dirty.remove(b);
                     PUBLISHED.clear(b);
                 }
             }
@@ -1962,21 +1961,21 @@ fn arm_stripes_off_lock(
             for b in protected_blocks {
                 if valid_epoch
                     && g.is_covered(b, b + 1)
-                    && g.dirty.contains(&b)
-                    && !g.clean.contains(&b)
-                    && !g.absent.contains(&b)
-                    && !g.protected.contains(&b)
+                    && g.dirty.contains(b)
+                    && !g.clean.contains(b)
+                    && !g.absent.contains(b)
+                    && !g.protected.contains(b)
                 {
                     g.protected.insert(b);
                     g.clean.insert(b);
-                    g.dirty.remove(&b);
+                    g.dirty.remove(b);
                     if let Some(now) = now {
                         g.guarded_at.insert(b, now);
                     }
                     written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
                 } else {
                     written.extend(b * BLOCK / PAGE..(b + 1) * BLOCK / PAGE);
-                    if !g.protected.contains(&b) && !g.alias.contains_key(&b) {
+                    if !g.protected.contains(b) && !g.alias.contains_key(&b) {
                         bump_region_epochs(b * BLOCK, (b + 1) * BLOCK);
                         to_undo.push(b);
                     }
@@ -2082,11 +2081,9 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     };
     let now = hot().map(|_| std::time::Instant::now());
     let note = |g: &mut Guards, from: usize, to: usize| {
-        g.protected.extend(from..to);
-        g.clean.extend(from..to);
-        for b in from..to {
-            g.dirty.remove(&b);
-        }
+        g.protected.insert_range(from, to);
+        g.clean.insert_range(from, to);
+        g.dirty.remove_range(from, to);
         if let Some(now) = now {
             g.guarded_at.extend((from..to).map(|b| (b, now)));
         }
@@ -2099,7 +2096,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
                 note(g, block, block + 1);
             } else if block < uncommitted_end(block) {
                 g.absent.insert(block);
-                g.dirty.remove(&block);
+                g.dirty.remove(block);
                 PUBLISHED.clear(block);
             } else {
                 g.dirty.insert(block);
@@ -2131,7 +2128,7 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
     let g = &mut *g;
     crate::titleviews::aliases_of_range(at, len, MANY_VIEWS, |a| {
         let block = a / BLOCK;
-        if g.protected.contains(&block) && g.clean.remove(&block) {
+        if g.protected.contains(block) && g.clean.remove(block) {
             PUBLISHED.clear(block);
             g.dirty.insert(block);
             bump_region_epochs(block * BLOCK, (block + 1) * BLOCK);
@@ -2173,18 +2170,18 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return 1,
     };
-    if g.protected.range(first..last).count() == last - first {
+    if g.protected.first_missing(first, last) == last {
         return 0;
     }
-    let known = |b: &usize| {
+    let known = |b: usize| {
         g.protected.contains(b)
             || g.absent.contains(b)
             || g.views.contains(b)
-            || g.is_covered(*b, *b + 1)
-            || g.alias.contains_key(b)
-            || g.alias_of.contains_key(b)
+            || g.is_covered(b, b + 1)
+            || g.alias.contains_key(&b)
+            || g.alias_of.contains_key(&b)
     };
-    if (first..last).all(|b| known(&b)) { 2 } else { 3 }
+    if (first..last).all(known) { 2 } else { 3 }
 }
 
 /// Sets one block's protection; true if it was set.
@@ -2204,7 +2201,7 @@ fn set_block(block: usize, protection: u32) -> bool {
 fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::PAGE_READONLY;
     for block in from..to {
-        if !g.protected.contains(&block) {
+        if !g.protected.contains(block) {
             continue;
         }
         let aliases = crate::titleviews::aliases_of_block(block * BLOCK);
@@ -2218,7 +2215,7 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
         for alias in aliases {
             let a = alias / BLOCK;
             // Read-only already: guarded itself, or an alias of another.
-            let read_only = g.protected.contains(&a) || g.alias.contains_key(&a);
+            let read_only = g.protected.contains(a) || g.alias.contains_key(&a);
             if !read_only {
                 wait_off_lock_open_range(a, a + 1);
                 if !set_block(a, PAGE_READONLY) {
@@ -2243,7 +2240,7 @@ fn release_aliases(g: &mut Guards, block: usize) -> usize {
         shown.remove(&block);
         if shown.is_empty() {
             g.alias.remove(&a);
-            if !g.protected.contains(&a) {
+            if !g.protected.contains(a) {
                 PUBLISHED.clear(a);
                 opened += usize::from(set_block(a, PAGE_READWRITE));
             }
@@ -2331,15 +2328,15 @@ pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
 /// `to_open` if `later`, else opened here one by one.
 fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>) -> bool {
     let range = start / BLOCK..end.div_ceil(BLOCK);
-    let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
+    let blocks: Vec<usize> = g.protected.collect_range(range.start, range.end);
     // Aliases in the range: the guarded blocks whose bytes they show are
     // written as well.
     let shown: Vec<usize> = g.alias.range(range).flat_map(|(_, s)| s.iter().copied()).collect();
     let mut opened = false;
     for block in blocks.into_iter().chain(shown) {
-        if g.protected.remove(&block) {
+        if g.protected.remove(block) {
             PUBLISHED.clear(block);
-            g.clean.remove(&block);
+            g.clean.remove(block);
             g.dirty.insert(block);
             bump_region_epochs(block * BLOCK, (block + 1) * BLOCK);
             // A block we made read-only.
@@ -2850,14 +2847,8 @@ fn unguarded(at: usize, len: usize) {
     bump_region_epochs(at, end);
     g.uncover(first, last);
     g.remap_epoch = g.remap_epoch.wrapping_add(1);
-    let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
-    for block in absent {
-        g.absent.remove(&block);
-    }
-    let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
-    for block in views {
-        g.views.remove(&block);
-    }
+    g.absent.remove_range(range.start, range.end);
+    g.views.remove_range(range.start, range.end);
     if !g.hot.is_empty() || !g.guarded_at.is_empty() {
         let gone: Vec<usize> = g.hot.range(range.clone()).map(|(&b, _)| b).collect();
         for block in gone {
@@ -2868,10 +2859,10 @@ fn unguarded(at: usize, len: usize) {
             g.guarded_at.remove(&block);
         }
     }
-    let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
+    let blocks: Vec<usize> = g.protected.collect_range(range.start, range.end);
     for block in blocks {
-        g.protected.remove(&block);
-        g.clean.remove(&block);
+        g.protected.remove(block);
+        g.clean.remove(block);
         // Its aliases elsewhere still show the old pages, read-only by us.
         let _opened = release_aliases(&mut g, block);
         #[cfg(feature = "diagnostics")]
@@ -2899,7 +2890,7 @@ fn open_unaliased_block(
     stripe_idx: usize,
 ) {
     PUBLISHED.clear(block);
-    g.clean.remove(&block);
+    g.clean.remove(block);
     g.dirty.insert(block);
     faulted(&mut g, block);
     OFF_LOCK_OPEN[stripe_idx].fetch_add(1, Ordering::SeqCst);
@@ -2941,7 +2932,7 @@ fn try_open_guarded_inner(at: usize) -> (bool, bool, bool) {
             }
             return (false, false, false);
         }
-        if g.protected.remove(&block) {
+        if g.protected.remove(block) {
             open_unaliased_block(g, block, stripe_idx);
             return (true, true, observed_any);
         }
@@ -3039,7 +3030,7 @@ pub(crate) fn observe(start: usize, end: usize) {
     let g = guards_read();
     let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
     for block in start / BLOCK..end.div_ceil(BLOCK) {
-        if g.protected.contains(&block) || g.absent.contains(&block) || g.views.contains(&block) || observed.contains_key(&block) {
+        if g.protected.contains(block) || g.absent.contains(block) || g.views.contains(block) || observed.contains_key(&block) {
             continue;
         }
         wait_off_lock_open_range(block, block + 1);
@@ -3498,7 +3489,7 @@ mod watch_tests {
 
         let (epoch, snap_view) = {
             let g = guards_read();
-            assert!(g.protected.contains(&b0) && g.clean.contains(&b0));
+            assert!(g.protected.contains(b0) && g.clean.contains(b0));
             (g.remap_epoch, VIEW_EPOCH.load(Ordering::Acquire))
         };
 
@@ -3511,16 +3502,16 @@ mod watch_tests {
         assert!(PUBLISHED.all(b0, b0 + 1));
         {
             let g = guards_read();
-            assert!(g.protected.contains(&b0));
-            assert!(g.clean.contains(&b0));
+            assert!(g.protected.contains(b0));
+            assert!(g.clean.contains(b0));
         }
 
         // Also verify an aliased block in `g.alias` is never reverted to PAGE_READWRITE.
         {
             let mut g = guards_mut();
-            g.protected.remove(&b1);
-            g.clean.remove(&b1);
-            g.dirty.remove(&b1);
+            g.protected.remove(b1);
+            g.clean.remove(b1);
+            g.dirty.remove(b1);
             g.alias.entry(b1).or_default().insert(b0);
             g.alias_of.entry(b0).or_default().insert(b1);
         }
@@ -3553,8 +3544,8 @@ mod watch_tests {
             assert!(try_open_guarded(view.base) || writable(view.base));
             {
                 let mut g = guards_mut();
-                g.protected.remove(&b0);
-                g.clean.remove(&b0);
+                g.protected.remove(b0);
+                g.clean.remove(b0);
                 g.dirty.insert(b0);
             }
             let (ep, sv) = (guards_read().remap_epoch, VIEW_EPOCH.load(Ordering::Acquire));
@@ -3573,7 +3564,7 @@ mod watch_tests {
             }
             assert!(!writable(view.base) && accessible(view.base, false));
             let g = guards_read();
-            assert!(g.protected.contains(&b0) && g.clean.contains(&b0));
+            assert!(g.protected.contains(b0) && g.clean.contains(b0));
         }
 
         LIGHT_REFRESH_HERE.set(None);

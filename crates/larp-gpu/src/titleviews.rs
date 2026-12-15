@@ -7,6 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::pagetable::AtomicPageBits;
 
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
@@ -22,6 +25,11 @@ struct Views {
 
 static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), by_bytes: BTreeMap::new() });
 
+/// Lock-free 64 KiB page bitmap mirroring every mapped view when all active
+/// views are block-aligned, so `shown(at, len)` can answer without locking `VIEWS`.
+static SHOWN_PAGES: AtomicPageBits = AtomicPageBits::new();
+static UNALIGNED_VIEWS: AtomicUsize = AtomicUsize::new(0);
+
 /// The unit of [`Views::by_bytes`]: the write guards' block.
 const ALIAS_BLOCK: usize = 64 << 10;
 
@@ -29,6 +37,23 @@ impl Views {
     /// Adds (or, with `add` false, removes) the blocks of the view at `at`
     /// to [`Views::by_bytes`]. Views not aligned to blocks are left out.
     fn index(&mut self, at: usize, (len, section, offset): (usize, usize, u64), add: bool) {
+        let aligned = at % ALIAS_BLOCK == 0 && len % ALIAS_BLOCK == 0;
+        if aligned && len > 0 {
+            let (first, last) = (at / ALIAS_BLOCK, (at + len) / ALIAS_BLOCK);
+            if AtomicPageBits::covers(first, last) {
+                if add {
+                    SHOWN_PAGES.set_range(first, last);
+                } else {
+                    SHOWN_PAGES.clear_range(first, last);
+                }
+            }
+        } else if len > 0 {
+            if add {
+                UNALIGNED_VIEWS.fetch_add(1, Ordering::Release);
+            } else {
+                UNALIGNED_VIEWS.fetch_sub(1, Ordering::Release);
+            }
+        }
         if at % ALIAS_BLOCK != 0 || offset % ALIAS_BLOCK as u64 != 0 {
             return;
         }
@@ -146,8 +171,13 @@ pub(crate) fn views_gone(at: usize, len: usize) {
 /// in place). Holds only while the caller excludes changes of the mapping
 /// over the range (`crate::watch::title_memory_reading_now`).
 pub(crate) fn shown(at: usize, len: usize) -> bool {
+    let end = at.saturating_add(len.max(1));
+    let first = at / ALIAS_BLOCK;
+    let last = end.div_ceil(ALIAS_BLOCK);
+    if UNALIGNED_VIEWS.load(Ordering::Acquire) == 0 && AtomicPageBits::covers(first, last) {
+        return SHOWN_PAGES.all_set(first, last);
+    }
     let v = views();
-    let end = at + len.max(1);
     let Some((&base, &(bytes, ..))) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
         return false;
     };
