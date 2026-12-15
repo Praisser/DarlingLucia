@@ -1,6 +1,6 @@
 ﻿//! Ahead-of-frame view-heap buffer pass (`LARP_HEAP_AHEAD`, ported from bandaid/jaxe;
-//! default OFF; set `LARP_HEAP_AHEAD=1` to enable on high-core-count CPUs,
-//! `LARP_HEAP_AHEAD=0`/`off` to force inline, or `LARP_HEAP_AHEAD=order` to run
+//! default OFF on `<= 12` logical CPUs to avoid sawtooth pacing, ON on `> 12` logical
+//! CPUs; set `LARP_HEAP_AHEAD=1` / `0` to override, or `LARP_HEAP_AHEAD=order` to run
 //! inline on a separate ordered host list).
 //!
 //! Moves the once-per-frame 8–11 ms view-heap buffer refresh pass
@@ -67,14 +67,16 @@ enum Mode {
     Order,
 }
 
-fn parse_mode(asked: Option<&str>) -> Mode {
+fn parse_mode_for_cpus(asked: Option<&str>, logical_cpus: usize) -> Mode {
+    let default = if logical_cpus > 12 { Mode::Ahead } else { Mode::Off };
     match asked.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("") | Some("0") | Some("off") | Some("false") | Some("no") => Mode::Off,
+        None | Some("") => default,
+        Some("0") | Some("off") | Some("false") | Some("no") => Mode::Off,
         Some("order") => Mode::Order,
         Some("1") | Some("on") | Some("true") | Some("yes") => Mode::Ahead,
         Some(other) => {
-            tracing::warn!("heap ahead: unknown LARP_HEAP_AHEAD={other}; using off");
-            Mode::Off
+            tracing::warn!("heap ahead: unknown LARP_HEAP_AHEAD={other}; using default ({default:?})");
+            default
         }
     }
 }
@@ -82,7 +84,8 @@ fn parse_mode(asked: Option<&str>) -> Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let asked = parse_mode(std::env::var("LARP_HEAP_AHEAD").ok().as_deref());
+        let cpus = std::thread::available_parallelism().map_or(6, |n| n.get());
+        let asked = parse_mode_for_cpus(std::env::var("LARP_HEAP_AHEAD").ok().as_deref(), cpus);
         match asked {
             Mode::Off => Mode::Off,
             Mode::Order => {
@@ -359,18 +362,27 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, parse_mode};
+    use super::{Mode, parse_mode_for_cpus};
 
     #[test]
-    fn heap_ahead_defaults_off_and_opts_in_with_one() {
-        assert_eq!(parse_mode(None), Mode::Off);
-        assert_eq!(parse_mode(Some("")), Mode::Off);
-        assert_eq!(parse_mode(Some("0")), Mode::Off);
-        assert_eq!(parse_mode(Some("off")), Mode::Off);
-        assert_eq!(parse_mode(Some("1")), Mode::Ahead);
-        assert_eq!(parse_mode(Some("on")), Mode::Ahead);
-        assert_eq!(parse_mode(Some("true")), Mode::Ahead);
-        assert_eq!(parse_mode(Some("order")), Mode::Order);
-        assert_eq!(parse_mode(Some("unknown")), Mode::Off);
+    fn heap_ahead_defaults_off_on_12t_or_less_and_on_above_12t() {
+        for cpus in [4, 6, 8, 12] {
+            assert_eq!(parse_mode_for_cpus(None, cpus), Mode::Off);
+            assert_eq!(parse_mode_for_cpus(Some(""), cpus), Mode::Off);
+            assert_eq!(parse_mode_for_cpus(Some("1"), cpus), Mode::Ahead);
+            assert_eq!(parse_mode_for_cpus(Some("0"), cpus), Mode::Off);
+        }
+        for cpus in [16, 20, 24] {
+            assert_eq!(parse_mode_for_cpus(None, cpus), Mode::Ahead);
+            assert_eq!(parse_mode_for_cpus(Some(""), cpus), Mode::Ahead);
+            assert_eq!(parse_mode_for_cpus(Some("0"), cpus), Mode::Off);
+            assert_eq!(parse_mode_for_cpus(Some("off"), cpus), Mode::Off);
+            assert_eq!(parse_mode_for_cpus(Some("1"), cpus), Mode::Ahead);
+        }
+        assert_eq!(parse_mode_for_cpus(Some("on"), 12), Mode::Ahead);
+        assert_eq!(parse_mode_for_cpus(Some("true"), 12), Mode::Ahead);
+        assert_eq!(parse_mode_for_cpus(Some("order"), 12), Mode::Order);
+        assert_eq!(parse_mode_for_cpus(Some("unknown"), 12), Mode::Off);
+        assert_eq!(parse_mode_for_cpus(Some("unknown"), 16), Mode::Ahead);
     }
 }

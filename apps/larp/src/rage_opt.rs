@@ -1358,13 +1358,7 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
         LARP_FAST_TANF = u8::from(tanf_on),
         LARP_FAST_SCAN_4DA9EC0 = u8::from(scan_on),
         LARP_FAST_SCAN_4D9D9F0 = u8::from(priority_scan_on),
-        "larp::rage_opt: LARP_PSO_CACHE={} LARP_PSO_CACHE_VERIFY={} LARP_CAS_TO_LOCK_ADD={} LARP_DIV4_PATCH={} LARP_FAST_TANF={} LARP_FAST_SCAN_4DA9EC0={}",
-        u8::from(pso_on),
-        u8::from(pso_verify),
-        u8::from(cas_on),
-        u8::from(div4_on),
-        u8::from(tanf_on),
-        u8::from(scan_on),
+        "larp::rage_opt: initialized RAGE guest optimization flags"
     );
     if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on) {
         return;
