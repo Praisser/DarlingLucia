@@ -1972,6 +1972,14 @@ fn category(op: u64) -> usize {
 }
 
 fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+    struct ActiveGuard;
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            TRANSLATORS_ACTIVE.fetch_sub(1, Release);
+        }
+    }
+    TRANSLATORS_ACTIVE.fetch_add(1, AcqRel);
+    let _active = ActiveGuard;
     let _detail = meter::wave6::sample();
     let deep = meter::wave5::sample();
     let sample = w4::sample_chunk();

@@ -140,12 +140,12 @@ pub(crate) fn made_in_order(
         crate::list::recycle(vec![list], &[]);
     }
     let began = Instant::now();
-    let _ = (heap, host, frame);
     let made = crate::list::spare_list(false).map(|list| {
         list.reset();
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
+        crate::draw::State::heap_buffers_pass(&list, heap, host, frame);
         list.close();
         Detached::own(list)
     });
@@ -234,6 +234,7 @@ fn make(heap: This) -> Option<Detached> {
     if let Some(buffer) = host.strides_buffer() {
         list.keep(buffer);
     }
+    crate::draw::State::heap_buffers_pass(&list, heap, host, crate::frame::current());
     list.close();
     Some(Detached::own(list))
 }
@@ -306,7 +307,7 @@ pub(crate) fn before(lists: &[This]) -> Option<Detached> {
             return None;
         }
     }
-    if !lists.iter().flat_map(|&l| crate::list::host_lists_of(l)).next().is_some() {
+    if !lists.iter().flat_map(|&l| crate::list::host_lists_of(l)).any(|h| h.used(ASKED)) {
         return None;
     }
     let mut st = state();

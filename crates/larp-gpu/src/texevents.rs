@@ -1027,6 +1027,13 @@ enum Bytes {
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
     Read(Option<(ID3D12Resource, u64)>, u64),
+    /// Detiled on the GPU into `Pool::Streamed` scratch (plus optional CPU fallback
+    /// for smaller mips), with the bytes counted against [`BOUND`].
+    GpuRead {
+        cpu: Option<(ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)>,
+        gpu: Vec<(u32, crate::detile_gpu::Prepared)>,
+        counted: u64,
+    },
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -1091,6 +1098,91 @@ fn read_late(late: &Late, by_drain: bool) {
         return;
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
+    if !by_drain
+        && !check_on()
+        && crate::detile_gpu::enabled()
+        && let Some(f) = footprints
+        && f.parts.iter().any(|p| p.footprint.Footprint.Depth == 1 && crate::detile_gpu::supports(&late.shape.layout, p.mip))
+    {
+        let reserved = with_queue(|q| {
+            if q.bytes == 0 || q.bytes + f.total <= BOUND {
+                q.bytes += f.total;
+                true
+            } else {
+                false
+            }
+        });
+        if !reserved {
+            settle(Bytes::Waiting);
+            return;
+        }
+        let mut gpu_parts = Vec::new();
+        let mut cpu_parts = Vec::new();
+        let ((gpu_ok, cpu_res), _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, Reader::Thread, |tiled| {
+            for (p, &sub) in f.parts.iter().zip(&f.subresources) {
+                if p.footprint.Footprint.Depth == 1 && crate::detile_gpu::supports(&late.shape.layout, p.mip) {
+                    let m = &late.shape.layout.mips[p.mip as usize];
+                    let start = (u64::from(p.slice) * late.shape.layout.slice_size + m.offset) as usize;
+                    let mip_bytes = (u64::from(m.pitch) * u64::from(m.rows) * u64::from(late.shape.layout.desc.element_bytes)) as usize;
+                    let out_bytes = u64::from(p.footprint.Footprint.RowPitch) * u64::from(p.rows);
+                    if let Some(source) = start.checked_add(mip_bytes).and_then(|end| tiled.get(start..end))
+                        && let Some(prepared) = crate::detile_gpu::prepare(&late.shape.layout, p.mip, source, p.footprint, out_bytes)
+                    {
+                        gpu_parts.push((sub, prepared));
+                        continue;
+                    }
+                }
+                cpu_parts.push((p.clone(), sub));
+            }
+            if gpu_parts.is_empty() {
+                return (false, Ok(None));
+            }
+            if cpu_parts.is_empty() {
+                return (true, Ok(None));
+            }
+            let mut total = 0u64;
+            let mut adjusted = Vec::with_capacity(cpu_parts.len());
+            let mut copies = Vec::with_capacity(cpu_parts.len());
+            for (p, sub) in &cpu_parts {
+                total = total.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64);
+                let mut part: crate::texture::Part = (*p).clone();
+                part.footprint.Offset = total;
+                copies.push((*sub, part.footprint));
+                total += u64::from(part.footprint.Footprint.RowPitch) * u64::from(part.rows) * u64::from(part.footprint.Footprint.Depth);
+                adjusted.push(part);
+            }
+            let Some((buffer, base_off, at)) = upload_memory(total) else {
+                return (true, Err(()));
+            };
+            for (_, fp) in &mut copies {
+                fp.Offset += base_off;
+            }
+            if !crate::texture::detile_into(&late.shape.layout, tiled, at, &adjusted) {
+                return (true, Err(()));
+            }
+            (true, Ok(Some((buffer, copies))))
+        });
+        if gpu_ok {
+            let Ok(cpu) = cpu_res else {
+                with_queue(|q| q.bytes = q.bytes.saturating_sub(f.total));
+                settle(Bytes::Waiting);
+                return;
+            };
+            if !settle(Bytes::GpuRead { cpu, gpu: gpu_parts, counted: f.total }) {
+                add(READ_RELEASED, 1);
+                return;
+            }
+            #[cfg(feature = "diagnostics")]
+            add(LATE_US, began.elapsed().as_micros() as u64);
+            add(BYTES_AT_EVENT, f.total);
+            let before = late.hosted.read_for_copy(late.address, &late.shape, _missing);
+            if filled_on() {
+                filled_read(late, before);
+            }
+            return;
+        }
+        with_queue(|q| q.bytes = q.bytes.saturating_sub(f.total));
+    }
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
@@ -3029,7 +3121,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                 let mut state = p.late.state();
                 match std::mem::replace(&mut *state, Bytes::Dropped) {
                     Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
+                    Bytes::Read(_, bytes) | Bytes::GpuRead { counted: bytes, .. } => freed += bytes,
                     Bytes::Waiting | Bytes::Reading => {}
                 }
                 drop(state);
@@ -3998,6 +4090,8 @@ pub(crate) struct Upload {
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
     from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    cpu_parts: Option<(ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)>,
+    pub(crate) gpu: Vec<(u32, crate::detile_gpu::Prepared)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -4006,12 +4100,18 @@ impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
     pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+        self.from
+            .as_ref()
+            .map(|(buffer, _, _)| buffer.clone())
+            .or_else(|| self.cpu_parts.as_ref().map(|(buffer, _)| buffer.clone()))
     }
 
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
+        if let Some((buffer, copies)) = &self.cpu_parts {
+            return Some((buffer, copies.clone()));
+        }
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
         let copies = f
@@ -4110,16 +4210,20 @@ pub(crate) fn take() -> Option<Drained> {
         late.hosted.queued.fetch_sub(1, Relaxed);
         #[cfg(feature = "diagnostics")]
         waited(now.saturating_sub(p.frame), late.hosted.ready());
-        let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
-            Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
-            _ => None,
+        let (from, cpu_parts, gpu) = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
+            Bytes::Read(Some((buffer, offset)), _) => (Some((buffer, offset, late.shape.clone())), None, Vec::new()),
+            Bytes::GpuRead { cpu, gpu, .. } => {
+                add(COPIES, (gpu.len() + cpu.as_ref().map_or(0, |(_, c)| c.len())) as u64);
+                (None, cpu, gpu)
+            }
+            _ => (None, None, Vec::new()),
         };
         if let Some((_, _, shape)) = &from
             && let Some(Some(f)) = shape.footprints.get()
         {
             add(COPIES, f.parts.len() as u64);
         }
-        uploads.push(Upload { hosted: late.hosted.clone(), from });
+        uploads.push(Upload { hosted: late.hosted.clone(), from, cpu_parts, gpu });
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);

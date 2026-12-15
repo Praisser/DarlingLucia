@@ -245,6 +245,11 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb.saturating_mul(1 << 20))).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
+    // Task-graph join wake fix (byte-verified retail build only; LARP_JOIN_WAKE=0 disables).
+    // Must install BEFORE `render_phases` (which detours `Job_PoolWakeWorkers` 0x4da4240 for
+    // `LARP_JOB_FUTEX`); at runtime `joinwake` calls through `base + 0x4da4240` seamlessly.
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
@@ -284,6 +289,9 @@ pub fn run(
     // A child entity gone from memory: skipped, not called (supported build).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    if larp_game::hooks::hooks(&hash).is_some() {
+        crate::rage_opt::install(&hash, image.base(), image.info());
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

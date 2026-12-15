@@ -834,6 +834,25 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
+            if let Some(ahead) = crate::heapahead::before(lists) {
+                let mut held = lock(&queue(this).held);
+                if held.is_empty() && crate::host::late() {
+                    drop(held);
+                    host.execute_late(
+                        vec![ahead],
+                        vec![0],
+                        crate::queues::for_kind(queue(this).kind),
+                        [0; 2],
+                    );
+                } else {
+                    held.push(Held::Run(vec![ahead], vec![0], [0; 2]));
+                    drop(held);
+                    let mut waiting = lock(&WAITING);
+                    if !waiting.contains(&(this as usize)) {
+                        waiting.push(this as usize);
+                    }
+                }
+            }
             submit_cut(this, lists);
             return;
         }
@@ -1265,6 +1284,8 @@ extern "system" fn present(
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
+    // Kick next frame's ahead-of-frame view-heap pass AFTER `host.present()`.
+    crate::heapahead::kick();
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

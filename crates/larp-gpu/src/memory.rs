@@ -584,6 +584,10 @@ pub(crate) fn report(frames: f64) {
 /// reuse an answer only while this has not moved.
 static MEMORY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+pub(crate) fn current_gen() -> u64 {
+    MEMORY_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// One hand-out or give-back of a copy number: `handed` and [`MEMORY_GEN`].
 fn bump_handed(handed: &mut u64) {
     *handed += 1;

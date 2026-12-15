@@ -395,6 +395,7 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 /// One subresource to detile into upload memory: the title's level and
 /// array slice, and where its rows go (the footprint's offset is from
 /// `data`) with their count.
+#[derive(Clone)]
 pub(crate) struct Part {
     pub(crate) mip: u32,
     pub(crate) slice: u32,

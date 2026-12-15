@@ -3662,8 +3662,10 @@ impl State {
         let state_time = w5::span(w5::STATE);
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
-        if list.pass_state_left() {
+        let pass_left = list.pass_state_left();
+        if pass_left {
             self.set_again(list);
+            list.set_stage_delta(0, 0, 0);
         }
         let timing = crate::prep_meter::wave10::options();
         if timing.active() && (!timing.passes || !crate::prep_meter::wave10::sample(crate::frame::current())) {
@@ -3705,6 +3707,47 @@ impl State {
             list.keep(&p.root);
         }
         drop(state_time);
+        let stage_delta_key = if !cfg!(feature = "diagnostics")
+            && crate::w4::stage_elide()
+            && !pass_left
+            && !p.stages.iter().any(|s| s.heap_structures || s.plan.structures)
+        {
+            let mut h = 0x9e37_79b9_7f4a_7c15u64
+                ^ (p.pso.as_raw() as u64)
+                ^ ((p.root.as_raw() as u64).rotate_left(17))
+                ^ (self.heaps[0] as u64)
+                ^ (self.heaps[1] as u64).rotate_left(11)
+                ^ self.tables_epoch.rotate_left(23)
+                ^ u64::from(compute)
+                ^ crate::descriptor::stage::moved().rotate_left(7)
+                ^ self.seen.buffers_emptied.rotate_left(13)
+                ^ self.seen.textures_emptied.rotate_left(29)
+                ^ self.seen.objects_emptied.rotate_left(37)
+                ^ list.refresh_key().1.rotate_left(41);
+            for r in self.roots_ref(compute) {
+                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                match r {
+                    Root::View(a, d) => h ^= a ^ u64::from(*d).rotate_left(31),
+                    Root::Table(a) => h ^= a ^ 0x1357_2468,
+                    Root::Constants(vals) => {
+                        h ^= vals.len() as u64;
+                        for &v in vals {
+                            h = h.wrapping_mul(0x94d0_49bb_1331_11eb) ^ u64::from(v);
+                        }
+                    }
+                    Root::None => h ^= 0x55aa_55aa,
+                }
+            }
+            let hash = h | 1;
+            let mem_gen = crate::memory::current_gen();
+            let bar_epoch = list.barrier_epoch();
+            if list.stage_delta_matches(hash, mem_gen, bar_epoch) {
+                return true;
+            }
+            Some(hash)
+        } else {
+            None
+        };
         for stage in &p.stages {
             let table_time = w5::span(w5::TABLE);
             let t = stage.translated();
@@ -4004,6 +4047,9 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        if let Some(hash) = stage_delta_key {
+            list.set_stage_delta(hash, crate::memory::current_gen(), list.barrier_epoch());
+        }
         true
     }
 
@@ -4248,12 +4294,13 @@ impl State {
         {
             return Some(self.heap_tables[0].2);
         }
-        let heap = self
+        let (object, heap) = self
             .heaps
             .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+            .copied()
+            .filter(|&h| h != 0)
+            .map(|h| (h as usize, crate::descriptor::heap(h as This)))
+            .find(|(_, h)| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
@@ -4267,8 +4314,13 @@ impl State {
             list.keep(buffer);
         }
         // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
+        const ONCE: usize = crate::heapahead::ASKED;
         if !list.first_use(ONCE) {
+            return Some(gpu);
+        }
+        // `LARP_HEAP_AHEAD=1`: the frame's pass was started ahead of the frame
+        // on our background thread and its list will be submitted before us.
+        if crate::heapahead::serves(object) {
             return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
@@ -4279,9 +4331,33 @@ impl State {
         static CLAIMED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
+        if crate::heapahead::made_in_order(heap, host, frame) {
+            return Some(gpu);
+        }
         let Some(pass) = HeapPass::begin(&CLAIMED, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
+        Self::heap_buffers_pass_with_scratch(list, heap, host, frame, Some(&mut self.scratch.heap_spans));
+        pass.finish();
+        Some(gpu)
+    }
+
+    pub(crate) fn heap_buffers_pass(
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        frame: u64,
+    ) {
+        Self::heap_buffers_pass_with_scratch(list, heap, host, frame, None);
+    }
+
+    fn heap_buffers_pass_with_scratch(
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        frame: u64,
+        mut scratch_spans: Option<&mut Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    ) {
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4496,7 +4572,7 @@ impl State {
         slots.reuse();
         picks.scratch_slots = slots;
         let (cached, bytes) = picks.spans();
-        let mut spans = std::mem::take(&mut self.scratch.heap_spans);
+        let mut spans = scratch_spans.as_deref_mut().map(std::mem::take).unwrap_or_default();
         spans.clear();
         spans.extend_from_slice(cached);
         drop(kept);
@@ -4517,7 +4593,9 @@ impl State {
         }
         let span_count = spans.len() as u64;
         spans.reuse();
-        self.scratch.heap_spans = spans;
+        if let Some(dest) = scratch_spans {
+            *dest = spans;
+        }
         HEAP_PASS_VIEWS[0].fetch_add(slot_count, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(span_count, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -4536,8 +4614,6 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        pass.finish();
-        Some(gpu)
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
@@ -7023,6 +7099,7 @@ impl State {
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
+        crate::w4::count(crate::w4::Count::StageStood);
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
@@ -7293,6 +7370,7 @@ impl State {
         was_bytes: bool,
     ) {
         use crate::tablefill::{self, N};
+        crate::w4::count(crate::w4::Count::StageStood);
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {

@@ -3135,6 +3135,11 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// Incremented on every barrier recorded on this list (Invention 2 invalidation).
+    barrier_epoch: std::sync::atomic::AtomicU64,
+    /// Intra-frame stage-table delta cache `(stage_table_hash, memory_gen, barrier_epoch)`,
+    /// reset on `HostList::reset` / `HostList::clear`.
+    stage_delta: Mutex<(u64, u64, u64)>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -7681,6 +7686,8 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                barrier_epoch: std::sync::atomic::AtomicU64::new(0),
+                stage_delta: Mutex::new((0, 0, 0)),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -8470,20 +8477,42 @@ impl Host {
                         list.ResourceBarrier(&to_copy);
                     }
                     for upload in &drained.uploads {
-                        let Some((buffer, copies)) = upload.copies() else { continue };
-                        let Some(texture) = upload.hosted.made() else { continue };
-                        for (subresource, footprint) in copies {
-                            let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(texture),
-                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                            };
-                            let from = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(buffer),
-                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                            };
-                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        if let Some(texture) = upload.hosted.made() {
+                            if !upload.gpu.is_empty() {
+                                crate::detile_gpu::record_wave(
+                                    &list,
+                                    &upload.gpu,
+                                    |(_, prepared)| Some(prepared),
+                                    |&(subresource, ref prepared)| {
+                                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(texture),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                        };
+                                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(&prepared.output),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                        };
+                                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    },
+                                );
+                            }
+                            if let Some((buffer, copies)) = upload.copies() {
+                                for (subresource, footprint) in copies {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(buffer),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
                         }
                     }
                     if !to_read.is_empty() {
@@ -8508,9 +8537,22 @@ impl Host {
             self.ahead_sent();
         }
         // Until this submission has finished (it is counted started).
-        retire_unique_upload_buffers(
-            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
-        );
+        let mut gpu_holds = Vec::new();
+        let mut upload_buffers = Vec::new();
+        for upload in drained.uploads {
+            if let Some(buf) = upload.buffer() {
+                upload_buffers.push(buf);
+            }
+            for (_, prepared) in upload.gpu {
+                upload_buffers.push(prepared.raw.clone());
+                let hold = prepared.scratch_hold();
+                gpu_holds.push((prepared.output, hold));
+            }
+        }
+        retire_unique_upload_buffers(upload_buffers);
+        if !gpu_holds.is_empty() {
+            retire_release(0, gpu_holds);
+        }
         // A view written for a texture placed where one of the same normalized
         // shape was gets the same record key (`normalize_placed_desc`); remake
         // unconditionally so `prev_made == key` never skips updating the slot
@@ -11886,6 +11928,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        *self.stage_delta.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0);
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
@@ -11952,6 +11995,7 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        *self.stage_delta.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0);
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -12490,6 +12534,22 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+        self.barrier_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn barrier_epoch(&self) -> u64 {
+        self.barrier_epoch.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn stage_delta_matches(&self, stage_table_hash: u64, memory_gen: u64, barrier_epoch: u64) -> bool {
+        stage_table_hash != 0
+            && *self.stage_delta.lock().unwrap_or_else(|e| e.into_inner())
+                == (stage_table_hash, memory_gen, barrier_epoch)
+    }
+
+    pub(crate) fn set_stage_delta(&self, stage_table_hash: u64, memory_gen: u64, barrier_epoch: u64) {
+        *self.stage_delta.lock().unwrap_or_else(|e| e.into_inner()) =
+            (stage_table_hash, memory_gen, barrier_epoch);
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -13291,6 +13351,10 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    pub(crate) fn used(&self, key: usize) -> bool {
+        self.deferred().textures.contains(&key)
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -14725,6 +14789,9 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::detile_gpu::trim_idle();
+        crate::heapahead::report(frames);
+        crate::w4::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
