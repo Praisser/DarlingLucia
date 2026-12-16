@@ -171,7 +171,7 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 5 XeSS, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
@@ -245,17 +245,27 @@ pub fn ask(count: u32) -> u32 {
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeSS; `None`: the
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
     );
+}
+
+/// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
+/// (`5`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
+pub(crate) fn asked_xess_multiplier() -> u32 {
+    if ASKED_GENERATOR.load(Relaxed) != 5 {
+        return 0;
+    }
+    let generated = ASKED.load(Relaxed);
+    if (1..=3).contains(&generated) { generated + 1 } else { 0 }
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -264,16 +274,23 @@ pub fn status() -> String {
     // Intel's swap chain generates in this run (`crate::xefg`, chosen at startup):
     // F10 frame-generation entries apply in a run without it.
     if crate::xefg::presents() {
+        let cap_note = match crate::xefg::capped() {
+            Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),
+            None => String::new(),
+        };
         return match crate::xefg::status() {
             Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen at startup); these entries count in a run without it.")
+                format!("Intel XeSS {version} {shown}x generates (chosen at startup){cap_note}; these entries count in a run without it.")
             }
-            None => "Intel XeSS frame generation is on (chosen at startup), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
+            None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
         };
     }
     let asked = asked();
     if asked == 0 {
         return String::new();
+    }
+    if ASKED_GENERATOR.load(Relaxed) == 5 {
+        return "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.".to_owned();
     }
     if let Some(said) = crate::slfg::status() {
         return said;

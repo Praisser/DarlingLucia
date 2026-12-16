@@ -86,7 +86,7 @@ const RUNTIME_ONLY: [&str; 33] = [
     "LARP_SKIP_PIPELINE_PREBUILD",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 22] = [
+const RUNTIME_ONLY_PREFIXES: [&str; 25] = [
     "LARP_PRELOAD_",
     "LARP_LOG_",
     "LARP_CAPTURE_",
@@ -98,6 +98,9 @@ const RUNTIME_ONLY_PREFIXES: [&str; 22] = [
     "LARP_DEFER_",
     "LARP_OPT_",
     "LARP_REFLEX_",
+    "LARP_XESS_",
+    "LARP_XEFG_",
+    "LARP_XELL_",
     "LARP_APU_",
     "LARP_DSP_",
     "LARP_AUDIO_",
@@ -759,6 +762,7 @@ mod tests {
             "LARP_PLACE_MOVE", "LARP_ASYNC_COMPUTE", "LARP_OPT_LIST_REUSE",
             "LARP_FAST_HEAP_TABLES", "LARP_REFLEX_SLEEP", "LARP_SKIP_INTRO",
             "LARP_APU_THREADS", "LARP_DSP_THREADS", "LARP_STREAM_BUDGET_MB",
+            "LARP_XESS_PATH", "LARP_XEFG_TEST", "LARP_XELL_TEST", "LARP_REFLEX_WITH_XEFG",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();

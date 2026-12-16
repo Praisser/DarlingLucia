@@ -341,7 +341,8 @@ fn env_with(s: &Setting, mut get: impl FnMut(&str) -> Option<String>) -> Option<
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.

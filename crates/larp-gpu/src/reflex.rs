@@ -183,8 +183,24 @@ pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
 }
 
+/// `LARP_REFLEX_WITH_XEFG=1` overrides the automatic pause of NVAPI Reflex while
+/// Intel XeSS Frame Generation (which runs its own XeLL pacer and doubles DXGI
+/// presents) is active.
+fn reflex_with_xefg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_REFLEX_WITH_XEFG").is_some_and(|v| v == "1"))
+}
+
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
+    let wanted = WANTED.load(Relaxed);
+    if crate::xefg::on() && !reflex_with_xefg() {
+        return if wanted != Mode::Off as u8 {
+            "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
+        } else {
+            String::new()
+        };
+    }
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted {
         return larp_core::i18n::text("status.reflex_next_frame").to_owned();
@@ -207,6 +223,17 @@ pub fn status() -> String {
 /// raw NVAPI Reflex stays off unless pre-tick sleep is enabled.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
+    if crate::xefg::on() && !reflex_with_xefg() {
+        if wanted != Mode::Off as u8 {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
+                );
+            }
+        }
+        return Mode::Off as u8;
+    }
     let streamline_fg = crate::slfg::live() && crate::dlssfg::asked_count() != 0;
     if streamline_fg {
         return if wanted == Mode::Off as u8 { Mode::On as u8 } else { wanted };

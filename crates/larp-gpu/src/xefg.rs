@@ -141,10 +141,38 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
+/// The multiplier asked for (`LARP_XESS_FG` or `settings.ini` `frame_generator = xess`:
+/// 2 to 4; anything else: off).
 fn asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+    *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .trim_end_matches(['x', 'X'])
+            .parse()
+            .ok()
+            .filter(|n| (2..=4).contains(n))
+            .unwrap_or(0),
+        _ => crate::dlssfg::asked_xess_multiplier(),
+    })
+}
+
+/// If the user asked for a higher multiplier than Intel's SDK allows on this GPU
+/// (e.g. 3x/4x on NVIDIA/AMD, where Intel caps `libxess_fg` to 2x), stores the
+/// capped multiplier (`> 0`) so the overlay and logs can explain why.
+static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
+
+/// If XeSS FG was clamped below the requested multiplier (Intel caps non-Intel
+/// GPUs at 2x), returns `(requested, active)`.
+pub(crate) fn capped() -> Option<(u32, u32)> {
+    let cap = CAPPED_TO.load(Relaxed);
+    (cap > 0 && asked() > cap).then(|| (asked(), cap))
+}
+
+/// Cross-vendor XeLL guard: Intel's XeLL must NOT be activated standalone on
+/// non-Intel GPUs; it activates on NVIDIA/AMD strictly when paired with XeSS-FG.
+pub(crate) fn xell_allowed_with_fg(is_intel_gpu: bool, xefg_active: bool) -> bool {
+    is_intel_gpu || xefg_active
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
@@ -177,16 +205,12 @@ fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
             return Ok(std::path::PathBuf::from(trimmed));
         }
     }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        for candidate in [parent.join("xess"), parent.to_path_buf()] {
-            if candidate.join("libxess_fg.dll").is_file() && candidate.join("libxell.dll").is_file() {
-                return Ok(candidate);
-            }
+    for candidate in crate::xess::xess_dir_candidates() {
+        if candidate.join("libxess_fg.dll").is_file() && candidate.join("libxell.dll").is_file() {
+            return Ok(candidate);
         }
     }
-    Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found beside exe or in xess\\)".to_owned())
+    Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found beside exe, in xess\\, or in D:\\VIctory Data\\intel-xess\\)".to_owned())
 }
 
 fn load() -> Result<Api, String> {
@@ -361,7 +385,7 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if !on() {
+    if !on() || !xell_allowed_with_fg(false, on()) {
         return None;
     }
     let api = api()?;
@@ -412,7 +436,24 @@ pub(crate) fn swap_chain(
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
+    let most = props.max_supported_interpolations.max(1);
+    let interpolated = (asked() - 1).min(most);
+    let max_mult = most.saturating_add(1);
+    let actual_mult = interpolated.saturating_add(1);
+    if asked() > max_mult {
+        CAPPED_TO.store(actual_mult, Relaxed);
+        tracing::warn!(
+            asked = asked(),
+            max_mult,
+            actual = actual_mult,
+            "XeSS frame generation: requested {}x, but Intel libxess_fg caps non-Intel GPUs at {}x (3x/4x require Intel Arc); using {}x",
+            asked(),
+            max_mult,
+            actual_mult,
+        );
+    } else {
+        CAPPED_TO.store(0, Relaxed);
+    }
     // SAFETY: as above.
     unsafe { (api.set_interpolated)(fg, interpolated) };
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
@@ -607,5 +648,18 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xell_standalone_blocked_on_non_intel_without_xefg() {
+        assert!(!xell_allowed_with_fg(false, false));
+        assert!(xell_allowed_with_fg(false, true));
+        assert!(xell_allowed_with_fg(true, false));
+        assert!(xell_allowed_with_fg(true, true));
     }
 }
