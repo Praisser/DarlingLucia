@@ -915,7 +915,11 @@ export default function LauncherSettingsModal({
                                     onClick={() => onInstallSdk(sdk)}
                                     className="h-7 px-3 rounded-lg bg-[#ededed] text-[#0a0a0a] text-[11.5px] font-semibold cursor-pointer"
                                   >
-                                    {busy ? 'Installing...' : 'Install'}
+                                    {busy
+                                      ? 'Installing...'
+                                      : sdk.id === 'latewarp'
+                                        ? 'Open DLL Folder'
+                                        : 'Install'}
                                   </button>
                                 )}
                               </div>
@@ -1005,6 +1009,7 @@ export default function LauncherSettingsModal({
                           <option value="dlss">NVIDIA DLSS-G</option>
                           <option value="fsr">AMD FSR 3</option>
                           <option value="mvfg">MVFG Unlocker</option>
+                          <option value="xess">Intel XeSS 3.0.2 FG</option>
                         </select>
                       </ModalSettingRow>
                     </CollapsibleCard>

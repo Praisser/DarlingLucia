@@ -267,6 +267,12 @@ fn upscaler_env(mode: &str) -> (&'static str, Option<&'static str>) {
         "fsr-quality" => ("fsr", Some("0.6667")),
         "fsr-balanced" => ("fsr", Some("0.58")),
         "fsr-performance" => ("fsr", Some("0.5")),
+        "xess-native" => ("xess", Some("1.0")),
+        "xess-ultra-quality" => ("xess", Some("0.77")),
+        "xess-quality" => ("xess", Some("0.6667")),
+        "xess-balanced" => ("xess", Some("0.58")),
+        "xess-performance" => ("xess", Some("0.5")),
+        "xess-ultra-performance" => ("xess", Some("0.3333")),
         "off" => ("off", None),
         _ => ("dlss", Some("0.6667")),
     }
@@ -409,6 +415,15 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     }
     if g.hdr_output {
         cmd.env("LARP_HDR", "1");
+    }
+    for key in [
+        "LARP_FRAME_WARP",
+        "LARP_FRAME_WARP_MAX_DEG",
+        "LARP_REFLEX_WITH_XEFG",
+    ] {
+        if let Some(val) = ov.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            cmd.env(key, val);
+        }
     }
     if settings.allow_native_mods {
         cmd.env("LARP_MODS_DIR", &mods_dir);

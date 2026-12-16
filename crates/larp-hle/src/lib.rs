@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub use larp_gpu::xess;
 pub mod crashguard;
 pub mod firstperson;
 pub mod fov;

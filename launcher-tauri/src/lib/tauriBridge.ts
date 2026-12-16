@@ -138,8 +138,16 @@ interface BackendPreflightReport {
   dlssInstalled: boolean
   dlssRrInstalled?: boolean
   fsrInstalled: boolean
+  xessInstalled?: boolean
+  latewarpInstalled?: boolean
   mfgInstalled: boolean
   sdl3Installed: boolean
+  binDir?: string
+  dlssPath?: string | null
+  fsrPath?: string | null
+  xessPath?: string | null
+  latewarpPath?: string | null
+  sdl3Path?: string | null
   pipelineCacheMb: number | null
   dstorageCacheMb: number | null
   savesDir: string
@@ -1043,7 +1051,16 @@ export async function saveF10Menu(controls: ControlsConfig): Promise<void> {
 // ============================================================================
 // 3. Preflight & Maintenance Commands
 // ============================================================================
+function parentFolderOf(filePath: string | null | undefined, fallback: string): string {
+  if (!filePath) return fallback
+  const trimmed = filePath.replace(/[\\/]+$/, '')
+  if (!trimmed.toLowerCase().endsWith('.dll')) return trimmed
+  const idx = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'))
+  return idx > 0 ? trimmed.slice(0, idx) : fallback
+}
+
 function buildSdkListFromPreflight(pf: BackendPreflightReport): SdkStatus[] {
+  const binDir = pf.binDir || ''
   return [
     {
       id: 'd3d12',
@@ -1053,6 +1070,8 @@ function buildSdkListFromPreflight(pf: BackendPreflightReport): SdkStatus[] {
       installed: pf.d3d12Installed,
       sizeMb: 18.4,
       description: 'D3D12Core.dll enhanced barriers and shader model runtime.',
+      detectedPath: pf.d3d12Installed && binDir ? `${binDir}\\D3D12\\D3D12Core.dll` : null,
+      folderPath: binDir ? `${binDir}\\D3D12` : binDir,
     },
     {
       id: 'dlss',
@@ -1062,15 +1081,52 @@ function buildSdkListFromPreflight(pf: BackendPreflightReport): SdkStatus[] {
       installed: pf.dlssInstalled,
       sizeMb: 64.2,
       description: 'DLSS Super Resolution, DLAA, DLSS-RR, and Frame Generation.',
+      detectedPath: pf.dlssPath ?? null,
+      folderPath: parentFolderOf(pf.dlssPath, binDir ? `${binDir}\\dlss` : binDir),
     },
     {
       id: 'fsr',
-      name: 'AMD FidelityFX FSR 3',
+      name: 'AMD FidelityFX FSR 3.1.6',
       toolCmd: 'get-fsr',
-      version: '3.1+',
+      version: '3.1.6',
       installed: pf.fsrInstalled,
       sizeMb: 22.8,
-      description: 'AMD FSR 3 upscaling and optical-flow frame generation.',
+      description: 'AMD FSR 3.1.6 upscaling and optical-flow frame generation.',
+      detectedPath: pf.fsrPath ?? null,
+      folderPath: parentFolderOf(pf.fsrPath, binDir ? `${binDir}\\fsr` : binDir),
+    },
+    {
+      id: 'xess',
+      name: 'Intel XeSS 3.0.2 SDK',
+      toolCmd: 'install-xess',
+      version: '3.0.2 + XeLL 1.3.2.10',
+      installed: Boolean(pf.xessInstalled),
+      sizeMb: 42.0,
+      description: 'libxess.dll, libxess_fg.dll (2x–4x), and libxell.dll 1.3.2.10.',
+      detectedPath: pf.xessPath ?? null,
+      folderPath: parentFolderOf(pf.xessPath, binDir ? `${binDir}\\xess` : binDir),
+    },
+    {
+      id: 'latewarp',
+      name: 'Reflex 2 Frame Warp (Experimental)',
+      toolCmd: 'open-latewarp-folder',
+      version: 'Local DLL',
+      installed: Boolean(pf.latewarpInstalled),
+      sizeMb: 1.5,
+      description: 'Checks bin/ and nvidia-sdk/Streamline/bin/x64/ for nvngx_latewarp.dll.',
+      detectedPath: pf.latewarpPath ?? null,
+      folderPath: parentFolderOf(pf.latewarpPath, binDir),
+    },
+    {
+      id: 'sdl3',
+      name: 'SDL3 Controller Runtime',
+      toolCmd: 'open-sdl3-folder',
+      version: 'SDL3',
+      installed: pf.sdl3Installed,
+      sizeMb: 4.2,
+      description: 'SDL3.dll in bin/ for native PlayStation DualSense & SDL pad support (falls back to XInput when missing).',
+      detectedPath: pf.sdl3Path ?? null,
+      folderPath: binDir,
     },
     {
       id: 'mfg',
@@ -1080,6 +1136,7 @@ function buildSdkListFromPreflight(pf: BackendPreflightReport): SdkStatus[] {
       installed: pf.mfgInstalled,
       sizeMb: 9.6,
       description: 'Multi-frame generation 3× / 4× unlocker DLLs.',
+      folderPath: binDir ? `${binDir}\\mfg-unlocker` : binDir,
     },
   ]
 }
@@ -1318,6 +1375,52 @@ export async function openFolder(path: string): Promise<void> {
   if (isTauriRuntime() && path) {
     await invoke('open_folder', { path })
   }
+}
+
+export async function installXessSdk(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return 'Skipped outside Tauri runtime'
+  }
+  const runtimeExe =
+    cachedBackendSettings?.runtimeExe || cachedBackendPaths?.bundledRuntime || ''
+  const msg = await invoke<string>('install_xess_sdk', { runtimeExe })
+  emitLog('INFO', 'SDK', msg)
+  return msg
+}
+
+export async function openLatewarpFolder(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return
+  }
+  const runtimeExe =
+    cachedBackendSettings?.runtimeExe || cachedBackendPaths?.bundledRuntime || ''
+  const binDir = runtimeExe.replace(/[\\/][^\\/]+$/, '')
+  if (binDir) {
+    await invoke('open_folder', { path: binDir })
+  }
+}
+
+export async function importLatewarpDll(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null
+  }
+  const { open } = await import('@tauri-apps/plugin-dialog')
+  const selected = await open({
+    multiple: false,
+    title: 'Select nvngx_latewarp.dll',
+    filters: [{ name: 'NVIDIA Reflex 2 Latewarp DLL', extensions: ['dll'] }],
+  })
+  if (!selected || Array.isArray(selected)) {
+    return null
+  }
+  const runtimeExe =
+    cachedBackendSettings?.runtimeExe || cachedBackendPaths?.bundledRuntime || ''
+  const msg = await invoke<string>('import_latewarp_dll', {
+    sourcePath: selected,
+    runtimeExe,
+  })
+  emitLog('INFO', 'SDK', msg)
+  return msg
 }
 
 export async function getStorageStats(): Promise<StorageStats> {

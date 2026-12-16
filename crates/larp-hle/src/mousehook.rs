@@ -190,12 +190,14 @@ fn cached_radial_wheel_active() -> bool {
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
         CAM_DELTA.add(dx, dy);
+        larp_gpu::framewarp::record_mouse_counts(dx, dy);
     }
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
     CAM_DELTA.clear();
+    larp_gpu::framewarp::discard_mouse();
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -246,13 +248,16 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 
     if !mouse::mouse_captured() {
         clear_motion();
+        larp_gpu::framewarp::set_look_locked(true);
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
+        larp_gpu::framewarp::set_look_locked(true);
         return;
     }
+    larp_gpu::framewarp::set_look_locked(false);
     let base = BASE.load(Ordering::Relaxed);
     // SAFETY: `ENGINE_TIME_MS` lies in the mapped image's `.data` once hooked.
     let engine_ms = if base != 0 { unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() } } else { 0 };
@@ -272,8 +277,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let scale_x = -(sens * sx);
+            let scale_y = if invert_y { sens * sy } else { -(sens * sy) };
+            let dh = (dx as f32) * scale_x;
+            let dp = (dy as f32) * scale_y;
+            larp_gpu::framewarp::mark_input_consumed([scale_x, scale_y]);
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
             let cur_h = heading_ptr.read_unaligned();
