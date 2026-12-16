@@ -51,8 +51,38 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
+mod direct;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+pub(crate) fn direct_wanted() -> bool {
+    direct::wanted()
+}
+
+pub(crate) fn mapped_heap_allowed(upload_heaps: bool) -> bool {
+    direct::mapped_heap_allowed(upload_heaps)
+}
+
+/// Marks submission `number` past its last take of `heapfeed` copies and waits
+/// for any in-place writes decided before this cut to drain their WC buffers.
+pub(crate) fn cut(number: u64) {
+    if !direct::in_use() {
+        return;
+    }
+    let epoch = {
+        let _guard = feed();
+        direct::cut_locked(number)
+    };
+    direct::wait_written(epoch);
+}
+
+/// Closes the post-cut window once submission `number`'s lists are handed to the card.
+pub(crate) fn executed(number: u64) {
+    if direct::in_use() {
+        direct::executed(number);
+    }
+}
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -775,6 +805,33 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
+        let rel_from = from - start;
+        let rel_to = to - start;
+        let pad = if self.cards_own.is_empty() { 0 } else { coalesce_gap() };
+        let conflicts_pending = !self.pending_small.is_empty()
+            && pending_conflicts(
+                &self.pending_small,
+                self.pending_min_at,
+                self.pending_max_end,
+                rel_from as u64,
+                rel_to as u64,
+                pad,
+            );
+        if !conflicts_pending
+            && let Some(mapped) = self.heap.as_ref().and_then(|h| h.shadow.fed_mapping())
+            && direct::may(rel_from, rel_to)
+        {
+            // Strict lock order: `feed` lock held -> `WRITE_ORDER` acquired.
+            // Strictly write-only into WC `GPU_UPLOAD` card memory (never read back).
+            let _order = direct::write_order();
+            direct::wrote(rel_from, rel_to);
+            let epoch = direct::writing(1);
+            // SAFETY: `mapped` covers the full fed heap `[0, end - start)` and
+            // `rel_from..rel_to` lies inside it.
+            take(from, unsafe { mapped.add(rel_from) }, byte_len);
+            direct::written(epoch, 1);
+            return Ok(());
+        }
         if coalesce_on() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
@@ -788,6 +845,7 @@ impl Feed {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
             }
             let at = (from - start) as u64;
+            direct::queued(rel_from, rel_to);
             self.pending_min_at = self.pending_min_at.min(at);
             self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
             self.pending_small.push(SmallWrite { at, scratch_off: scratch_off as u32, len: byte_len as u32 });
@@ -798,14 +856,10 @@ impl Feed {
         }
         // Preserve strict chronological ordering only when the direct large
         // write overlaps or lies within a bridgeable gap of buffered writes.
-        let rel_from = (from - start) as u64;
-        let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() { 0 } else { coalesce_gap() };
-        if !self.pending_small.is_empty()
-            && pending_conflicts(&self.pending_small, self.pending_min_at, self.pending_max_end, rel_from, rel_to, pad)
-        {
+        if conflicts_pending {
             self.flush_pending(made)?;
         }
+        direct::queued(rel_from, rel_to);
         let len = byte_len as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -880,6 +934,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                 "the fed graphics heap's check (LARP_HEAP_CHECK=1): title memory against what went up, at each flip and at \
                  each list's submission over the ranges its binds read"
             );
+        }
+        if shadow.fed_mapping().is_some() {
+            direct::start(end - start);
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
@@ -1956,6 +2013,7 @@ pub(crate) fn line(frames: f64) {
     if !made() {
         return;
     }
+    direct::line(frames);
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
@@ -2116,6 +2174,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         None
     } else {
         let queued = std::mem::take(&mut guard.queued);
+        direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
         for q in &queued {
             guard.staging.taken(q.arena, number);
         }
