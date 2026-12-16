@@ -2327,6 +2327,7 @@ mod upload_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+            fresh_state: std::sync::atomic::AtomicBool::new(true),
             thin: thin::Front::default(),
         });
         list.thin.closed = true;
@@ -2439,6 +2440,7 @@ mod upload_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+            fresh_state: std::sync::atomic::AtomicBool::new(true),
             thin: thin::Front::default(),
         });
         let back_this: This = (&*back as *const List).cast();

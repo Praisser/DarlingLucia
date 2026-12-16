@@ -711,6 +711,9 @@ fn init_worker_priority() -> i32 {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    static READER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let reader = READER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::modules::placement::prefer_background_ideal_core(reader);
     #[cfg(windows)]
     let _ = init_worker_priority();
     let mut lanes = scheduler.lock();
