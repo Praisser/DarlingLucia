@@ -19,7 +19,7 @@ import {
   Video,
   X,
 } from 'lucide-react'
-import { DEFAULT_PATHS, formatBytes } from '@/lib/tauriBridge'
+import { DEFAULT_PATHS, formatBytes, pickPathDialog } from '@/lib/tauriBridge'
 import type {
   AppPaths,
   BackdropPresetId,
@@ -53,6 +53,7 @@ interface LauncherSettingsModalProps {
 
   onUpdateSettings: (patch: Partial<LauncherSettings>) => void
   onImportMediaFile: (file: File) => void
+  onImportMediaPath?: (filePath: string) => void
   onVerifySha256: () => void
   onOpenNvHeapModal: () => void
   onInstallSdk: (sdk: SdkStatus) => void
@@ -103,6 +104,7 @@ export default function LauncherSettingsModal({
   busyToolCmd,
   onUpdateSettings,
   onImportMediaFile,
+  onImportMediaPath,
   onVerifySha256,
   onOpenNvHeapModal,
   onInstallSdk,
@@ -403,7 +405,24 @@ export default function LauncherSettingsModal({
                           />
                           <button
                             type="button"
-                            onClick={() => imageInputRef.current?.click()}
+                            onClick={() => {
+                              void pickPathDialog({
+                                title: 'Select Custom Backdrop Image',
+                                directory: false,
+                                filters: [
+                                  {
+                                    name: 'Images',
+                                    extensions: ['png', 'jpg', 'jpeg', 'webp'],
+                                  },
+                                ],
+                              }).then((picked) => {
+                                if (picked && onImportMediaPath) {
+                                  onImportMediaPath(picked)
+                                } else if (!picked && !(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
+                                  imageInputRef.current?.click()
+                                }
+                              })
+                            }}
                             className="h-8 px-3 rounded-lg bg-[#0d0d0d] hover:bg-[#1b1b1b] border border-[#262626] text-[12px] text-[#dedede] inline-flex items-center gap-1.5 cursor-pointer"
                           >
                             <Upload className="w-3.5 h-3.5" />
@@ -411,7 +430,24 @@ export default function LauncherSettingsModal({
                           </button>
                           <button
                             type="button"
-                            onClick={() => videoInputRef.current?.click()}
+                            onClick={() => {
+                              void pickPathDialog({
+                                title: 'Select Custom Backdrop Video',
+                                directory: false,
+                                filters: [
+                                  {
+                                    name: 'Videos',
+                                    extensions: ['mp4', 'webm'],
+                                  },
+                                ],
+                              }).then((picked) => {
+                                if (picked && onImportMediaPath) {
+                                  onImportMediaPath(picked)
+                                } else if (!picked && !(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) {
+                                  videoInputRef.current?.click()
+                                }
+                              })
+                            }}
                             className="h-8 px-3 rounded-lg bg-[#0d0d0d] hover:bg-[#1b1b1b] border border-[#262626] text-[12px] text-[#dedede] inline-flex items-center gap-1.5 cursor-pointer"
                           >
                             <Video className="w-3.5 h-3.5" />
@@ -742,13 +778,19 @@ export default function LauncherSettingsModal({
                             <button
                               type="button"
                               onClick={() => {
-                                const next = window.prompt(
-                                  `Set ${row.label}:`,
-                                  settings.paths[row.key],
-                                )
-                                if (next && next.trim()) {
-                                  updatePathField(row.key, next.trim())
-                                }
+                                const isExe = row.key === 'runtimeExe'
+                                void pickPathDialog({
+                                  title: `Select ${row.label}`,
+                                  directory: !isExe,
+                                  defaultPath: settings.paths[row.key],
+                                  filters: isExe
+                                    ? [{ name: 'Executable', extensions: ['exe'] }]
+                                    : undefined,
+                                }).then((picked) => {
+                                  if (picked) {
+                                    updatePathField(row.key, picked)
+                                  }
+                                })
                               }}
                               className="h-7.5 px-2 rounded-lg bg-[#181818] border border-[#2a2a2a] text-[11px] text-[#d4d4d4] cursor-pointer"
                             >

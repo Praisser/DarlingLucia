@@ -134,6 +134,9 @@ fn fetch_github_releases_sync() -> Result<Vec<ReleaseInfo>, String> {
                 }
             })
         });
+        if installer_url.is_none() && exe_url.is_none() {
+            continue;
+        }
         out.push(ReleaseInfo {
             tag,
             name: item["name"].as_str().unwrap_or("").to_string(),
@@ -458,15 +461,31 @@ fn self_update_launcher_sync(app: &AppHandle, tag: &str, url: &str) -> Result<St
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let nsis_args = if install_dir.is_empty() {
+    let install_dir_clean = install_dir.trim_end_matches('\\').replace('\'', "''");
+    let nsis_args = if install_dir_clean.is_empty() {
         "/S".to_string()
     } else {
         // NSIS requires /D=path to be the last argument and unquoted (even with spaces).
-        format!("/S /D={}", install_dir.replace('\'', "''"))
+        format!("/S /D={install_dir_clean}")
+    };
+    let victory_link = if install_dir.is_empty() {
+        String::new()
+    } else {
+        Path::new(&install_dir)
+            .join("bin")
+            .join("victory.exe")
+            .to_string_lossy()
+            .replace('\'', "''")
+    };
+    let remove_stale_link = if victory_link.is_empty() {
+        String::new()
+    } else {
+        format!("if (Test-Path '{victory_link}') {{ Remove-Item -Force '{victory_link}' -ErrorAction SilentlyContinue }}; ")
     };
     let script = format!(
-        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400; $p = Start-Process -FilePath '{setup}' -ArgumentList '{args}' -Wait -PassThru; if ($p.ExitCode -eq 0 -and (Test-Path '{exe}')) {{ Start-Process -FilePath '{exe}' }}",
+        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 1200; {remove_stale_link}$p = Start-Process -FilePath '{setup}' -ArgumentList '{args}' -Wait -PassThru; if ($p.ExitCode -eq 0 -and (Test-Path '{exe}')) {{ Start-Process -FilePath '{exe}' }} elseif ($p.ExitCode -ne 0) {{ Start-Process -FilePath '{setup}' }}",
         pid = pid,
+        remove_stale_link = remove_stale_link,
         setup = setup_path.display().to_string().replace('\'', "''"),
         args = nsis_args,
         exe = current_exe.replace('\'', "''"),

@@ -62,6 +62,7 @@ pub fn run() {
             telemetry::list_telemetry_runs,
             telemetry::parse_run_telemetry,
             telemetry::read_raw_log,
+            telemetry::export_support_zip,
             uac::apply_nv_shader_heap,
             preflight::run_preflight,
             preflight::read_cache_sizes,

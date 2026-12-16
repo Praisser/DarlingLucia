@@ -86,3 +86,9 @@ Thumbs.db
 # Python bytecode
 __pycache__/
 *.pyc
+
+# LLVM PGO artifacts (never commit)
+*.profraw
+*.profdata
+*.profdata.zst
+/target/pgo-data/

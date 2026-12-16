@@ -5,6 +5,15 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      use_pgo:
+        description: 'Apply LLVM PGO profile when PGO_PROFILE_URL is configured'
+        type: boolean
+        default: true
+      pgo_profile_url:
+        description: 'Optional override URL to a .profdata.zst, .zip, or .profdata profile'
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -62,8 +71,84 @@ jobs:
       - name: Policy check
         run: cargo xtask policy
 
-      - name: Build plain release DarlingLucia.exe
-        run: cargo build --release --locked --bin DarlingLucia
+      - name: Fetch LLVM PGO Profile (optional)
+        id: pgo
+        shell: pwsh
+        env:
+          INPUT_USE_PGO: ${{ github.event.inputs.use_pgo }}
+          INPUT_PGO_URL: ${{ github.event.inputs.pgo_profile_url }}
+          VAR_PGO_URL: ${{ vars.PGO_PROFILE_URL }}
+          VAR_PGO_SHA256: ${{ vars.PGO_PROFILE_SHA256 }}
+        run: |
+          $usePgo = if ($env:INPUT_USE_PGO -eq 'false') { $false } else { $true }
+          $url = if ($env:INPUT_PGO_URL) { $env:INPUT_PGO_URL.Trim() } else { $env:VAR_PGO_URL.Trim() }
+          if (-not $usePgo -or -not $url) {
+            Write-Host "::warning::Building standard release LTO without PGO (PGO_PROFILE_URL unset or use_pgo=false)."
+            "pgo_active=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            exit 0
+          }
+          try {
+            $pgoDir = Join-Path $env:RUNNER_TEMP "pgo"
+            New-Item -ItemType Directory -Force -Path $pgoDir | Out-Null
+            $leaf = ($url -split '\?')[0].Split('/')[-1]
+            if (-not $leaf) { $leaf = "profile.profdata" }
+            $dlPath = Join-Path $pgoDir $leaf
+            Write-Host "Downloading PGO profile from $url ..."
+            curl.exe -fsSL --retry 3 -o $dlPath $url
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $dlPath)) {
+              throw "curl failed downloading PGO profile"
+            }
+            $dlHash = (Get-FileHash -Algorithm SHA256 $dlPath).Hash.ToLowerInvariant()
+            if ($env:VAR_PGO_SHA256 -and (-not $env:INPUT_PGO_URL)) {
+              $expected = $env:VAR_PGO_SHA256.Trim().ToLowerInvariant()
+              if ($dlHash -ne $expected) {
+                throw "PGO profile SHA-256 mismatch: expected $expected, got $dlHash"
+              }
+            }
+            $profdata = Join-Path $pgoDir "merged.profdata"
+            if ($dlPath -like "*.zst") {
+              $zstd = Get-Command zstd -ErrorAction SilentlyContinue
+              if (-not $zstd) { throw "zstd not available on runner to extract .zst profile" }
+              & $zstd.Source -d -f $dlPath -o $profdata
+              if ($LASTEXITCODE -ne 0) { throw "zstd decompression failed" }
+            } elseif ($dlPath -like "*.zip") {
+              $unpacked = Join-Path $pgoDir "unpacked"
+              Expand-Archive -Path $dlPath -DestinationPath $unpacked -Force
+              $found = Get-ChildItem -Path $unpacked -Filter "*.profdata" -Recurse | Select-Object -First 1
+              if (-not $found) { throw "No .profdata file inside PGO zip archive" }
+              Copy-Item -Force $found.FullName $profdata
+            } else {
+              Copy-Item -Force $dlPath $profdata
+            }
+            if (-not (Test-Path $profdata) -or (Get-Item $profdata).Length -eq 0) {
+              throw "Extracted merged.profdata is missing or empty"
+            }
+            $profHash = (Get-FileHash -Algorithm SHA256 $profdata).Hash.ToLowerInvariant()
+            Write-Host "LLVM PGO profile ready: $profdata (SHA-256: $profHash)"
+            "pgo_active=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "profdata_path=$profdata" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            "profdata_sha256=$profHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } catch {
+            Write-Host "::warning::Building standard release LTO without PGO ($($_.Exception.Message))"
+            "pgo_active=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
+      - name: Build release DarlingLucia.exe
+        shell: pwsh
+        env:
+          PGO_ACTIVE: ${{ steps.pgo.outputs.pgo_active }}
+          PGO_PROFDATA: ${{ steps.pgo.outputs.profdata_path }}
+        run: |
+          if ($env:PGO_ACTIVE -eq 'true' -and $env:PGO_PROFDATA -and (Test-Path $env:PGO_PROFDATA)) {
+            $sep = [char]0x1f
+            $parts = @('-C', 'target-cpu=x86-64-v3', "-Cprofile-use=$($env:PGO_PROFDATA)", '-Cllvm-args=-pgo-warn-missing-function')
+            $env:CARGO_ENCODED_RUSTFLAGS = ($parts -join [string]$sep)
+            Write-Host "Compiling DarlingLucia.exe with LLVM PGO ($($env:PGO_PROFDATA))..."
+          } else {
+            Write-Host "Compiling DarlingLucia.exe with standard release LTO..."
+          }
+          cargo build --release --locked --bin DarlingLucia
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify PE32+ exports, standard Windows imports, and SHA-256
         shell: pwsh
@@ -211,6 +296,16 @@ jobs:
           Set-Content -Path 'SHA256SUMS.txt' -Value "$hash  $installer" -Encoding ascii
           Get-Content 'SHA256SUMS.txt'
           "RELEASE_INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $exeHash = (Get-FileHash -Algorithm SHA256 'target\release\DarlingLucia.exe').Hash.ToLowerInvariant()
+          $mode = if ('${{ steps.pgo.outputs.pgo_active }}' -eq 'true') { 'LLVM PGO + Fat LTO' } else { 'Standard Fat LTO' }
+          $summary = @(
+            "### DarlingLucia Release Build Summary ($tag)",
+            "- **Codegen Mode:** $mode",
+            "- **PGO Profile SHA-256:** `${{ steps.pgo.outputs.profdata_sha256 || 'n/a' }}`",
+            "- **DarlingLucia.exe SHA-256:** ``$exeHash``",
+            "- **$installer SHA-256:** ``$hash``"
+          )
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')

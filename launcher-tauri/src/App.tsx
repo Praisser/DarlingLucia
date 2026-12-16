@@ -20,6 +20,7 @@ import {
   buildPresetF10Values,
   countModifiedF10,
   deriveQuickDockPatchFromF10,
+  resolveAutoTier,
   serializeSettingsIni,
 } from '@/data/f10Schema'
 import {
@@ -38,6 +39,7 @@ import {
   getPortWatchStatus,
   getStorageStats,
   importBackdrop,
+  importBackdropFromPath,
   launchGame,
   listInstalledBuilds,
   listTelemetryRuns,
@@ -424,27 +426,49 @@ export default function App() {
   const handleSelectSpecPreset = useCallback(
     async (preset: SpecPresetId) => {
       pulseSavedIndicator()
-      const nextF10 = buildPresetF10Values(preset)
+      const hwCtx = {
+        vramTotalGb: hardware.vramTotalGb,
+        systemRamGb: hardware.systemRamGb,
+        gpuVendor: hardware.gpuVendor,
+      }
+      const effective = preset === 'auto' ? resolveAutoTier(hwCtx) : preset
+      const isNvidia = hardware.gpuVendor === 'nvidia'
+      const nextF10 = buildPresetF10Values(preset, hwCtx)
       const nextSettings: LauncherSettings = {
         ...settings,
         specPreset: preset,
-        resolution: preset === 'high-1440p' ? '1440p' : '1080p',
+        resolution: effective === 'high-1440p' ? '1440p' : '1080p',
+        fpsCap: effective === 'high-1440p' ? 60 : 30,
         upscaler:
-          preset === 'low-spec'
-            ? 'dlss-perf'
-            : preset === 'high-1440p'
-              ? 'dlss-quality'
-              : 'dlss-balanced',
-        consoleProfile: preset === 'high-1440p' ? 'series-x' : 'series-s',
-        rayTracing: preset === 'high-1440p',
+          effective === 'low-spec'
+            ? preset === 'auto'
+              ? isNvidia
+                ? 'dlss-balanced'
+                : 'fsr3-balanced'
+              : isNvidia
+                ? 'dlss-perf'
+                : 'fsr3-perf'
+            : effective === 'high-1440p'
+              ? isNvidia
+                ? 'dlss-quality'
+                : 'fsr3-quality'
+              : isNvidia
+                ? 'dlss-balanced'
+                : 'fsr3-balanced',
+        consoleProfile: effective === 'high-1440p' ? 'series-x' : 'series-s',
+        rayTracing: true,
       }
       setSettings(nextSettings)
       setF10Values(nextF10)
       await Promise.all([saveSettings(nextSettings), saveF10All(nextF10)])
       await refreshAllDiagnostics(nextSettings, nextF10)
-      pushToast('info', `Profile switched to ${preset.toUpperCase()}`)
+      const tierNote =
+        preset === 'auto'
+          ? `AUTO (${effective.toUpperCase()} · ${hardware.vramTotalGb} GB VRAM)`
+          : preset.toUpperCase()
+      pushToast('info', `Profile switched to ${tierNote}`)
     },
-    [pulseSavedIndicator, pushToast, refreshAllDiagnostics, settings],
+    [hardware.gpuVendor, hardware.systemRamGb, hardware.vramTotalGb, pulseSavedIndicator, pushToast, refreshAllDiagnostics, settings],
   )
 
   const handleChangeF10Value = useCallback(
@@ -497,15 +521,22 @@ export default function App() {
       const msg = await runRuntimeTool('warm-shaders')
       await refreshAllDiagnostics(settings, f10Values)
       pushToast('success', 'Shaders Pre-warmed', msg)
+    } catch (err) {
+      pushToast('error', 'Shader Pre-warm Failed', String(err))
     } finally {
       setIsWarmingShaders(false)
     }
   }, [f10Values, pushToast, refreshAllDiagnostics, settings])
 
   const handleVerifySha256 = useCallback(async () => {
-    await verifyOrCacheSha256()
-    await refreshAllDiagnostics(settings, f10Values)
-    pushToast('success', 'Game Files Verified', 'SHA-256 checksum matches manifest')
+    try {
+      await verifyOrCacheSha256()
+      await refreshAllDiagnostics(settings, f10Values)
+      pushToast('success', 'Game Files Verified', 'SHA-256 checksum matches manifest')
+    } catch (err) {
+      await refreshAllDiagnostics(settings, f10Values).catch(() => {})
+      pushToast('error', 'Verification Failed', String(err))
+    }
   }, [f10Values, pushToast, refreshAllDiagnostics, settings])
 
   const handleRunPreflightAction = useCallback(
@@ -550,6 +581,8 @@ export default function App() {
         }
         await refreshAllDiagnostics(settings, f10Values)
         pushToast('success', 'Optimization Applied')
+      } catch (err) {
+        pushToast('error', 'Action Failed', String(err))
       } finally {
         setBusyPreflightAction(null)
       }
@@ -583,6 +616,25 @@ export default function App() {
     [handleUpdateSettings, pushToast],
   )
 
+  const handleImportBackdropPath = useCallback(
+    async (filePath: string) => {
+      try {
+        const imported = await importBackdropFromPath(filePath)
+        await handleUpdateSettings({
+          backdropPreset: 'custom',
+          customBackdropUrl: imported.url,
+          customBackdropType: imported.mediaType,
+          customBackdropName: imported.name,
+          backdropPlaying: true,
+        })
+        pushToast('success', 'Wallpaper Updated', imported.name)
+      } catch (err) {
+        pushToast('error', 'Wallpaper Import Failed', String(err))
+      }
+    },
+    [handleUpdateSettings, pushToast],
+  )
+
   const handleSelfUpdate = useCallback(async () => {
     if (!newerReleaseTag) return
     setIsSelfUpdating(true)
@@ -593,8 +645,13 @@ export default function App() {
       setInstalledBuilds(builds)
       await handleUpdateSettings({ activeBuildVersion: newerReleaseTag })
       pushToast('success', `Updated to ${newerReleaseTag}`)
-    } catch {
-      pushToast('warn', 'Update Cancelled')
+    } catch (err) {
+      const msg = String(err)
+      if (/cancel/i.test(msg)) {
+        pushToast('warn', 'Update Cancelled')
+      } else {
+        pushToast('error', 'Update Failed', msg)
+      }
     } finally {
       setIsSelfUpdating(false)
       setDownloadingTag(null)
@@ -610,8 +667,13 @@ export default function App() {
         setInstalledBuilds(builds)
         await handleUpdateSettings({ activeBuildVersion: rel.tagName })
         pushToast('success', `Installed ${rel.tagName}`)
-      } catch {
-        pushToast('warn', 'Download Cancelled')
+      } catch (err) {
+        const msg = String(err)
+        if (/cancel/i.test(msg)) {
+          pushToast('warn', 'Download Cancelled')
+        } else {
+          pushToast('error', 'Download Failed', msg)
+        }
       } finally {
         setDownloadingTag(null)
         setDownloadProgress(null)
@@ -948,6 +1010,9 @@ export default function App() {
                       .then((archive) => {
                         pushToast('success', 'Support Bundle Created', archive)
                       })
+                      .catch((err) => {
+                        pushToast('error', 'Export Failed', String(err))
+                      })
                       .finally(() => setIsZippingLogs(false))
                   }}
                   onOpenFolder={(p) => {
@@ -1028,6 +1093,7 @@ export default function App() {
         busyToolCmd={busyToolCmd}
         onUpdateSettings={(p) => void handleUpdateSettings(p)}
         onImportMediaFile={(f) => void handleImportBackdropFile(f)}
+        onImportMediaPath={(p) => void handleImportBackdropPath(p)}
         onVerifySha256={() => void handleVerifySha256()}
         onOpenNvHeapModal={() => setNvHeapModalOpen(true)}
         onInstallSdk={(sdk) => {
@@ -1036,6 +1102,9 @@ export default function App() {
             .then(async () => {
               await refreshAllDiagnostics(settings, f10Values)
               pushToast('success', `Installed ${sdk.name}`)
+            })
+            .catch((err) => {
+              pushToast('error', `Failed to install ${sdk.name}`, String(err))
             })
             .finally(() => setBusyToolCmd(null))
         }}
@@ -1118,21 +1187,29 @@ export default function App() {
         onCloseUninstallSdk={() => setConfirmUninstallSdk(null)}
         onConfirmUninstallSdk={(sdk) => {
           setConfirmUninstallSdk(null)
-          void uninstallSdk(sdk.id).then(async () => {
-            await refreshAllDiagnostics(settings, f10Values)
-            pushToast('warn', `Uninstalled ${sdk.name}`)
-          })
+          void uninstallSdk(sdk.id)
+            .then(async () => {
+              await refreshAllDiagnostics(settings, f10Values)
+              pushToast('warn', `Uninstalled ${sdk.name}`)
+            })
+            .catch((err) => {
+              pushToast('error', `Failed to uninstall ${sdk.name}`, String(err))
+            })
         }}
         confirmDeleteBuild={confirmDeleteBuild}
         onCloseDeleteBuild={() => setConfirmDeleteBuild(null)}
         onConfirmDeleteBuild={(build) => {
           setConfirmDeleteBuild(null)
-          void deleteCachedBuild(build.version).then(async (builds) => {
-            setInstalledBuilds(builds)
-            const st = await getStorageStats()
-            setStorage(st)
-            pushToast('info', `Deleted Build ${build.version}`)
-          })
+          void deleteCachedBuild(build.version)
+            .then(async (builds) => {
+              setInstalledBuilds(builds)
+              const st = await getStorageStats()
+              setStorage(st)
+              pushToast('info', `Deleted Build ${build.version}`)
+            })
+            .catch((err) => {
+              pushToast('error', `Failed to delete ${build.version}`, String(err))
+            })
         }}
         toasts={toasts}
         onDismissToast={(id) =>

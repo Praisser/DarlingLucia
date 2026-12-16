@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import {
   F10_SCHEMA,
   applyQuickDockToF10,
@@ -39,7 +40,7 @@ import type {
   UpscalerQuickId,
 } from '@/types/launcher'
 
-export const LAUNCHER_APP_VERSION = '2.4.16'
+export const LAUNCHER_APP_VERSION = '2.4.17'
 
 const LS_UI_PREFS_KEY = 'dl_launcher_ui_prefs_v2412'
 
@@ -780,6 +781,50 @@ export async function getAppPaths(): Promise<AppPaths> {
   return DEFAULT_PATHS
 }
 
+export async function pickPathDialog(options: {
+  title: string
+  directory: boolean
+  defaultPath?: string
+  filters?: { name: string; extensions: string[] }[]
+}): Promise<string | null> {
+  if (!isTauriRuntime()) return null
+  const picked = await openDialog({
+    title: options.title,
+    directory: options.directory,
+    multiple: false,
+    defaultPath: options.defaultPath || undefined,
+    filters: options.filters,
+  })
+  if (typeof picked === 'string' && picked.trim()) return picked
+  return null
+}
+
+export async function importBackdropFromPath(filePath: string): Promise<{
+  url: string
+  mediaType: 'image' | 'video'
+  name: string
+}> {
+  const name = filePath.split(/[\\/]/).pop() || filePath
+  const isVideo = /\.(mp4|webm)$/i.test(name)
+  if (isTauriRuntime()) {
+    const copied = await invoke<string>('import_backdrop', { path: filePath })
+    if (cachedBackendSettings) {
+      cachedBackendSettings.appearance.customMediaPath = copied
+    }
+    emitLog('INFO', 'MEDIA', `Imported backdrop "${name}"`)
+    return {
+      url: convertFileSrc(copied),
+      mediaType: isVideo ? 'video' : 'image',
+      name,
+    }
+  }
+  return {
+    url: filePath,
+    mediaType: isVideo ? 'video' : 'image',
+    name,
+  }
+}
+
 export async function importBackdrop(file: File): Promise<{
   url: string
   mediaType: 'image' | 'video'
@@ -789,15 +834,7 @@ export async function importBackdrop(file: File): Promise<{
     file.type.startsWith('video/') || /\.(mp4|webm)$/i.test(file.name)
   const filePath = (file as File & { path?: string }).path
   if (isTauriRuntime() && filePath) {
-    const copied = await invoke<string>('import_backdrop', { path: filePath })
-    if (cachedBackendSettings) {
-      cachedBackendSettings.appearance.customMediaPath = copied
-    }
-    return {
-      url: convertFileSrc(copied),
-      mediaType: isVideo ? 'video' : 'image',
-      name: file.name,
-    }
+    return importBackdropFromPath(filePath)
   }
   const objectUrl = URL.createObjectURL(file)
   emitLog('INFO', 'MEDIA', `Loaded backdrop "${file.name}"`)
@@ -848,12 +885,33 @@ export async function loadF10All(settings?: LauncherSettings): Promise<F10Values
   return settings ? applyQuickDockToF10(base, settings) : base
 }
 
+const ALWAYS_PERSIST_F10_KEYS = new Set([
+  'console',
+  'resolution',
+  'display_mode',
+  'frame_rate',
+  'desired_fps',
+  'upscaler',
+  'upscaler_mode',
+  'stream_budget',
+])
+
 export async function saveF10All(values: F10Values): Promise<void> {
   if (isTauriRuntime()) {
-    if (cachedBackendSettings) {
-      cachedBackendSettings.f10Overrides = { ...values }
+    const cleaned: F10Values = {}
+    for (const item of F10_SCHEMA) {
+      const val = values[item.key]
+      if (val === undefined) continue
+      if (!ALWAYS_PERSIST_F10_KEYS.has(item.key) && val === item.defaultValue) {
+        cleaned[item.key] = 'default'
+      } else {
+        cleaned[item.key] = val
+      }
     }
-    await invoke('save_f10_all', { values }).catch((e) => {
+    if (cachedBackendSettings) {
+      cachedBackendSettings.f10Overrides = { ...cleaned }
+    }
+    await invoke('save_f10_all', { values: cleaned }).catch((e) => {
       emitLog('WARN', 'F10SYNC', String(e))
     })
   }
@@ -1303,7 +1361,6 @@ export async function launchGame(
   if (isTauriRuntime()) {
     const backendSettings =
       cachedBackendSettings ?? (await invoke<BackendLauncherSettings>('load_settings'))
-    backendSettings.f10Overrides = { ...f10 }
     await invoke('launch_game', { settings: backendSettings, preloadOnly: false })
     await invoke('trim_working_set').catch(() => {})
     return { pid: 0 }
@@ -1327,9 +1384,12 @@ export async function runRuntimeTool(
       await invoke('launch_game', { settings: backendSettings, preloadOnly: true })
       return 'Shader pre-warm started'
     }
+    if (tool === 'zip-logs') {
+      return invoke<string>('export_support_zip')
+    }
     const runtimeExe =
       cachedBackendSettings?.runtimeExe || cachedBackendPaths?.bundledRuntime || ''
-    const args: string[] = tool === 'zip-logs' ? ['logs'] : [tool]
+    const args: string[] = [tool]
     const code = await invoke<number>('run_runtime_tool', { runtimeExe, args })
     return code === 0 ? `${tool} completed successfully` : `${tool} exited with code ${code}`
   }
@@ -1589,15 +1649,29 @@ export async function fetchGithubReleases(
 
 export async function downloadRelease(release: GithubReleaseItem): Promise<InstalledBuild[]> {
   if (isTauriRuntime()) {
-    const exePath = await invoke<string>('download_release', {
-      tag: release.tagName,
-      url: release.downloadUrl,
-    })
-    if (cachedBackendSettings) {
-      cachedBackendSettings.runtimeExe = exePath
+    const cached = cachedReleases.find((r) => r.tag === release.tagName)
+    const isInstaller =
+      !cached?.exeUrl &&
+      Boolean(cached?.installerUrl || /-Setup\.exe$/i.test(release.downloadUrl))
+    const url = cached?.exeUrl || cached?.installerUrl || release.downloadUrl
+    const kind = isInstaller ? 'installer' : 'exe'
+    const currentRuntime =
+      cachedBackendSettings?.runtimeExe || cachedBackendPaths?.bundledRuntime || null
+    const result = await invoke<{ kind: string; path: string; message: string }>(
+      'download_release',
+      {
+        tag: release.tagName,
+        url,
+        kind,
+        currentRuntime,
+      },
+    )
+    if (result.kind === 'exe' && result.path && cachedBackendSettings) {
+      cachedBackendSettings.runtimeExe = result.path
       await invoke('save_settings', { settings: cachedBackendSettings })
     }
     saveUiPrefs({ activeBuildVersion: release.tagName })
+    emitLog('INFO', 'UPDATER', result.message)
     return listInstalledBuilds()
   }
   return []
@@ -1637,12 +1711,25 @@ export async function verifyOrCacheSha256(): Promise<{
     const exePath =
       cachedBackendSettings?.runtimeExe || cachedBackendPaths?.bundledRuntime || ''
     const tag = `v${LAUNCHER_APP_VERSION}`
-    const hash = await invoke<string>('verify_or_cache_sha256', { tag, exePath })
-      .catch(() => invoke<string>('sha256_runtime', { path: exePath }))
-    cachedSha256Hash = hash
-    cachedSha256State = 'verified'
-    emitLog('INFO', 'SHA256', `Verified ${tag}: ${hash.slice(0, 16)}...`)
-    return { state: 'verified', hash }
+    try {
+      const hash = await invoke<string>('verify_or_cache_sha256', { tag, exePath })
+      cachedSha256Hash = hash
+      cachedSha256State = 'verified'
+      emitLog('INFO', 'SHA256', `Verified ${tag}: ${hash.slice(0, 16)}...`)
+      return { state: 'verified', hash }
+    } catch (err) {
+      const msg = String(err)
+      if (/mismatch/i.test(msg)) {
+        cachedSha256State = 'mismatch'
+        emitLog('ERROR', 'SHA256', msg)
+        throw new Error(msg)
+      }
+      const hash = await invoke<string>('sha256_runtime', { path: exePath })
+      cachedSha256Hash = hash
+      cachedSha256State = 'verified'
+      emitLog('INFO', 'SHA256', `Hashed local runtime (${tag}): ${hash.slice(0, 16)}...`)
+      return { state: 'verified', hash }
+    }
   }
   return { state: 'verified', hash: '' }
 }
@@ -1673,8 +1760,12 @@ export async function deleteCachedBuild(version: string): Promise<InstalledBuild
 export async function selfUpdateLauncher(tagName: string): Promise<void> {
   if (isTauriRuntime()) {
     const rel = cachedReleases.find((r) => r.tag === tagName)
-    const url = rel?.installerUrl || rel?.exeUrl
-    if (!url) throw new Error(`No installer URL found for ${tagName}`)
+    const url = rel?.installerUrl
+    if (!url) {
+      throw new Error(
+        `Release ${tagName} does not include a Windows Setup installer asset yet.`,
+      )
+    }
     await invoke('self_update_launcher', { tag: tagName, url })
   }
 }

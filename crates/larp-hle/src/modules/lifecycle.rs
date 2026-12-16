@@ -421,6 +421,18 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // TerminateProcess skips CRT atexit() handlers, so flush LLVM PGO counters explicitly
+    // when compiled with `-Cprofile-generate` (`scripts/build-pgo.ps1 -Stage Instrument`).
+    #[allow(unexpected_cfgs)]
+    #[cfg(larp_pgo_gen)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: linked by rustc's profiler_builtins when `-Cprofile-generate` is active.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "pgo: flushed profile counters before TerminateProcess");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

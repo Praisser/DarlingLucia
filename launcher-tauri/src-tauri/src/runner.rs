@@ -350,10 +350,11 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if !g.control_mode.is_empty() {
         cmd.env("LARP_PROMPTS", &g.control_mode);
     }
-    let stream_budget_mb = ov
-        .get("stream_budget")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(g.stream_budget_mb);
+    let stream_budget_mb = match settings.f10_overrides.get("stream_budget").map(|s| s.trim()) {
+        Some(s) if s.eq_ignore_ascii_case("auto") || crate::f10sync::is_default(s) => 0,
+        Some(s) => s.parse::<u32>().unwrap_or(g.stream_budget_mb),
+        None => g.stream_budget_mb,
+    };
     if stream_budget_mb > 0 {
         cmd.env("LARP_STREAM_BUDGET_MB", stream_budget_mb.to_string());
     }

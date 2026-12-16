@@ -550,6 +550,129 @@ fn read_raw_log_blocking(path: String, max_bytes: Option<usize>) -> Result<Strin
     Ok(String::from_utf8_lossy(slice).into_owned())
 }
 
+#[tauri::command]
+pub async fn export_support_zip() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(export_support_zip_blocking)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn export_support_zip_blocking() -> Result<String, String> {
+    let settings = crate::config::load_settings();
+    let logs_dir = crate::config::effective_logs_dir(&settings);
+    let data_root = crate::config::data_root();
+    let saves_dir = crate::config::effective_saves_dir(&settings);
+    fs::create_dir_all(&logs_dir).map_err(|e| e.to_string())?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stage = std::env::temp_dir().join(format!("dl-support-{stamp}"));
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+
+    let mut copied = 0usize;
+
+    // 1. Copy latest 3 session-*.log and telemetry-*.jsonl files.
+    if let Ok(rd) = fs::read_dir(&logs_dir) {
+        let mut sessions: Vec<(u64, PathBuf)> = Vec::new();
+        let mut telems: Vec<(u64, PathBuf)> = Vec::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_string();
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if name.starts_with("session-") && name.ends_with(".log") {
+                sessions.push((mtime, p));
+            } else if name.starts_with("telemetry-") && name.ends_with(".jsonl") {
+                telems.push((mtime, p));
+            }
+        }
+        sessions.sort_by(|a, b| b.0.cmp(&a.0));
+        telems.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, p) in sessions.into_iter().take(3).chain(telems.into_iter().take(3)) {
+            if let Some(fname) = p.file_name() {
+                if fs::copy(&p, stage.join(fname)).is_ok() {
+                    copied += 1;
+                }
+            }
+        }
+    }
+
+    // 2. Copy launcher-settings.json.
+    let ls_path = data_root.join("launcher-settings.json");
+    if ls_path.is_file() && fs::copy(&ls_path, stage.join("launcher-settings.json")).is_ok() {
+        copied += 1;
+    }
+
+    // 3. Copy settings.ini, controls.ini, menu_style.ini from title data folder.
+    if let Ok(rd) = fs::read_dir(&saves_dir) {
+        for e in rd.flatten() {
+            let dir = e.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            for fname in ["settings.ini", "controls.ini", "menu_style.ini"] {
+                let src = dir.join(fname);
+                if src.is_file() && fs::copy(&src, stage.join(fname)).is_ok() {
+                    copied += 1;
+                }
+            }
+        }
+    }
+
+    if copied == 0 {
+        let _ = fs::remove_dir_all(&stage);
+        return Err("No logs or config files found to bundle yet.".into());
+    }
+
+    let zip_path = logs_dir.join(format!("DarlingLucia-Support-{stamp}.zip"));
+    let src_glob = format!("{}\\*", stage.display());
+    let ps_cmd = format!(
+        "Compress-Archive -Path '{}' -DestinationPath '{}' -Force",
+        src_glob.replace('\'', "''"),
+        zip_path.display().to_string().replace('\'', "''")
+    );
+
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+            .creation_flags(0x0800_0000)
+            .status()
+            .map_err(|e| format!("Failed to run Compress-Archive: {e}"))?
+    };
+    #[cfg(not(windows))]
+    let status = std::process::Command::new("zip")
+        .args(["-j", &zip_path.to_string_lossy(), &src_glob])
+        .status()
+        .map_err(|e| format!("Failed to run zip: {e}"))?;
+
+    let _ = fs::remove_dir_all(&stage);
+    if !status.success() || !zip_path.is_file() {
+        return Err("Failed to create support archive.".into());
+    }
+
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", zip_path.display()))
+            .spawn();
+    }
+
+    Ok(zip_path.to_string_lossy().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
