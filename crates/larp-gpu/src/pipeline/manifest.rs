@@ -50,7 +50,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, audio/thread tuning, and this switch itself.
-const RUNTIME_ONLY: [&str; 54] = [
+const RUNTIME_ONLY: [&str; 57] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -106,6 +106,8 @@ const RUNTIME_ONLY: [&str; 54] = [
     "LARP_HDR_REFRESH",
     "LARP_WATCH_FAST_FILTER",
     "LARP_SUBMIT_MERGE",
+    "LARP_DRIVER_CACHE_WARM",
+    "LARP_VRAM_FEATURE_RESERVE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 25] = [
@@ -784,14 +786,11 @@ mod tests {
             "LARP_PLACE_MOVE", "LARP_ASYNC_COMPUTE", "LARP_OPT_LIST_REUSE",
             "LARP_FAST_HEAP_TABLES", "LARP_REFLEX_SLEEP", "LARP_SKIP_INTRO",
             "LARP_APU_THREADS", "LARP_DSP_THREADS", "LARP_STREAM_BUDGET_MB",
-<<<<<<< HEAD
-=======
             "LARP_HEAP_AHEAD", "LARP_FG_PACE_MADE", "LARP_JOIN_WAKE",
             "LARP_HUDLESS", "LARP_PSO_CACHE", "LARP_PSO_CACHE_VERIFY",
             "LARP_CAS_TO_LOCK_ADD", "LARP_DIV4_PATCH", "LARP_FAST_TANF",
             "LARP_FAST_SCAN_4DA9EC0", "LARP_REBAR_UPLOAD", "LARP_GPU_DETILE",
             "LARP_W4_STAGE_ELIDE", "LARP_RAGE_OPT",
->>>>>>> 6fb25065 (perf(gpu,larp): port warm-manifest RUNTIME_ONLY, thin QUAD_MASK fix, and rage_opt log cleanup)
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();

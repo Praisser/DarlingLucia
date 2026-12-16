@@ -16314,15 +16314,15 @@ impl Host {
     /// is: the heap is new and made zeroed. The heap is counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
-    /// Opt-in (`LARP_SUBMIT_MERGE=1`, default OFF): merge consecutive direct-queue
+    /// Default ON (`LARP_SUBMIT_MERGE=0` to disable): merge consecutive direct-queue
 /// command-list groups strictly within a single `Host::submit` pass (never
 /// buffering unsubmitted lists across a return to the title thread).
 pub(crate) fn submit_merge_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_SUBMIT_MERGE")
+        !std::env::var("LARP_SUBMIT_MERGE")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
 }
 

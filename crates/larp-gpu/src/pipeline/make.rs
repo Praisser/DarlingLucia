@@ -1986,6 +1986,7 @@ fn release_hold() {
         HOLD.store(false, Ordering::Release);
         AVAILABLE.notify_all();
     }
+    crate::drivercache::warm_at_startup();
     crate::drivercache::trim_now();
     super::shed_dxil();
 }
