@@ -1,4 +1,4 @@
-export type MainTabId = 'play' | 'tuning' | 'mods' | 'performance'
+export type MainTabId = 'play' | 'tuning' | 'mods' | 'sdks' | 'performance'
 
 export type TuningSubTabId = 'visuals' | 'advanced-f10' | 'input'
 
@@ -30,7 +30,7 @@ export type FpsCapQuickId = 0 | 30 | 40 | 60 | 90 | 120 | 144 | 1000
 
 export type DlssPresetLetter = 'K' | 'J' | 'E' | 'D' | 'C' | 'A'
 export type FgBackendId = 'auto' | 'dlss' | 'fsr' | 'mvfg' | 'ditto' | 'xess'
-export type SdkId = 'd3d12' | 'dlss' | 'fsr' | 'mfg' | 'xess' | 'latewarp'
+export type SdkId = 'd3d12' | 'dlss' | 'fsr' | 'mfg' | 'xess' | 'latewarp' | 'sdl3'
 
 export interface AppPaths {
   titleFolder: string
@@ -120,10 +120,13 @@ export interface SdkStatus {
     | 'get-mfg'
     | 'install-xess'
     | 'open-latewarp-folder'
+    | 'open-sdl3-folder'
   version: string
   installed: boolean
   sizeMb: number
   description: string
+  detectedPath?: string | null
+  folderPath?: string | null
 }
 
 export interface ModEntry {

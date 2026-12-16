@@ -30,6 +30,12 @@ pub struct PreflightReport {
     pub latewarp_installed: bool,
     pub mfg_installed: bool,
     pub sdl3_installed: bool,
+    pub bin_dir: String,
+    pub dlss_path: Option<String>,
+    pub fsr_path: Option<String>,
+    pub xess_path: Option<String>,
+    pub latewarp_path: Option<String>,
+    pub sdl3_path: Option<String>,
     pub pipeline_cache_mb: Option<u64>,
     pub dstorage_cache_mb: Option<u64>,
     pub saves_dir: String,
@@ -217,6 +223,12 @@ pub async fn run_preflight(runtime_exe: String, game_dir: String) -> PreflightRe
             latewarp_installed: false,
             mfg_installed: false,
             sdl3_installed: false,
+            bin_dir: String::new(),
+            dlss_path: None,
+            fsr_path: None,
+            xess_path: None,
+            latewarp_path: None,
+            sdl3_path: None,
             pipeline_cache_mb: None,
             dstorage_cache_mb: None,
             saves_dir: String::new(),
@@ -264,28 +276,47 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         mfg_candidates.push(h.join("mfg-unlocker"));
     }
 
-    let dlss_installed = dlss_candidates.iter().any(|d| {
-        d.join("nvngx_dlss.dll").is_file()
-            || d.join("sl.dlss.dll").is_file()
-            || d.join("sl.interposer.dll").is_file()
-    });
+    let dlss_path = dlss_candidates
+        .iter()
+        .find_map(|d| {
+            ["nvngx_dlss.dll", "sl.dlss.dll", "sl.interposer.dll"]
+                .into_iter()
+                .map(|f| d.join(f))
+                .find(|p| p.is_file())
+        })
+        .map(|p| p.to_string_lossy().to_string());
+    let dlss_installed = dlss_path.is_some();
     let dlss_rr_installed = bin_dir.join("nvngx_dlssd.dll").is_file()
         || dlss_candidates
             .iter()
             .any(|d| d.join("nvngx_dlssd.dll").is_file());
-    let fsr_installed = fsr_candidates
+    let fsr_path = fsr_candidates
         .iter()
-        .any(|d| d.join("amd_fidelityfx_loader_dx12.dll").is_file());
-    let xess_candidates = [
+        .map(|d| d.join("amd_fidelityfx_loader_dx12.dll"))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().to_string());
+    let fsr_installed = fsr_path.is_some();
+    let mut xess_candidates = Vec::new();
+    if let Ok(env_dir) = std::env::var("LARP_XESS_PATH") {
+        let t = env_dir.trim();
+        if !t.is_empty() {
+            xess_candidates.push(PathBuf::from(t));
+        }
+    }
+    xess_candidates.extend([
         bin_dir.join("xess"),
         bin_dir.clone(),
         PathBuf::from(r"D:\VIctory Data\intel-xess"),
-    ];
-    let xess_installed = xess_candidates.iter().any(|d| {
-        d.join("libxess.dll").is_file()
-            && d.join("libxess_fg.dll").is_file()
-            && d.join("libxell.dll").is_file()
-    });
+    ]);
+    let xess_path = xess_candidates
+        .iter()
+        .find(|d| {
+            d.join("libxess.dll").is_file()
+                && d.join("libxess_fg.dll").is_file()
+                && d.join("libxell.dll").is_file()
+        })
+        .map(|d| d.to_string_lossy().to_string());
+    let xess_installed = xess_path.is_some();
     let mut latewarp_candidates = vec![
         bin_dir.clone(),
         bin_dir.join("dlss"),
@@ -298,12 +329,17 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
     for h in &homes {
         latewarp_candidates.push(h.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
     }
-    let latewarp_installed = latewarp_candidates
+    let latewarp_path = latewarp_candidates
         .iter()
-        .any(|d| d.join("nvngx_latewarp.dll").is_file());
+        .map(|d| d.join("nvngx_latewarp.dll"))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().to_string());
+    let latewarp_installed = latewarp_path.is_some();
     let mfg_installed = mfg_candidates.iter().any(|d| dir_has_any_dll(d));
 
-    let sdl3_installed = bin_dir.join("SDL3.dll").is_file();
+    let sdl3_file = bin_dir.join("SDL3.dll");
+    let sdl3_installed = sdl3_file.is_file();
+    let sdl3_path = sdl3_installed.then(|| sdl3_file.to_string_lossy().to_string());
 
     if !d3d12_installed {
         issues.push(
@@ -362,6 +398,12 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         latewarp_installed,
         mfg_installed,
         sdl3_installed,
+        bin_dir: bin_dir.to_string_lossy().to_string(),
+        dlss_path,
+        fsr_path,
+        xess_path,
+        latewarp_path,
+        sdl3_path,
         pipeline_cache_mb: sizes.map(|(pipe, _)| pipe),
         dstorage_cache_mb: sizes.map(|(_, dstorage)| dstorage),
         saves_dir: saves_dir.to_string_lossy().to_string(),
@@ -571,4 +613,34 @@ fn install_xess_sdk_sync(runtime_exe: &str) -> Result<String, String> {
     }
     let _ = fs::remove_dir_all(&tmp_root);
     Ok(format!("Installed Intel XeSS 3.0.2 SDK to {}", xess_dir.display()))
+}
+
+#[tauri::command]
+pub async fn import_latewarp_dll(source_path: String, runtime_exe: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || import_latewarp_dll_sync(&source_path, &runtime_exe))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn import_latewarp_dll_sync(source_path: &str, runtime_exe: &str) -> Result<String, String> {
+    let src = PathBuf::from(source_path);
+    if !src.is_file() {
+        return Err("Selected path is not a file.".to_owned());
+    }
+    let name_ok = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("nvngx_latewarp.dll"));
+    if !name_ok {
+        return Err("Please select nvngx_latewarp.dll.".to_owned());
+    }
+    let bin_dir = PathBuf::from(runtime_exe)
+        .parent()
+        .map(Path::to_path_buf)
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Runtime executable path is not set.".to_owned())?;
+    fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    let dst = bin_dir.join("nvngx_latewarp.dll");
+    fs::copy(&src, &dst).map_err(|e| format!("Failed to copy nvngx_latewarp.dll: {e}"))?;
+    Ok(format!("Imported nvngx_latewarp.dll to {}", dst.display()))
 }

@@ -70,6 +70,7 @@ pub fn run() {
             preflight::clean_pipeline_cache,
             preflight::uninstall_sdk,
             preflight::install_xess_sdk,
+            preflight::import_latewarp_dll,
             preflight::open_folder,
             runner::launch_game,
             runner::stop_game,
