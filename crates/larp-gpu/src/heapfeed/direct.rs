@@ -310,6 +310,7 @@ pub(super) fn cut_locked(number: u64) -> u64 {
 }
 
 /// The newest host submission past its cut ([`cut_locked`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn cut_now() -> u64 {
     CUT.load(Relaxed)
 }
@@ -327,6 +328,7 @@ pub(super) fn executed(number: u64) {
 /// write epoch under that same lock, so one is either counted in an epoch
 /// the cut waits for or enters the next one (decided after the cut, hence
 /// covered by the [`post_cut`] gate). Returns the waited epoch.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn bump_epoch_locked() -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }

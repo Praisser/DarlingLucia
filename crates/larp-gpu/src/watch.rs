@@ -1656,6 +1656,7 @@ fn tls_note_unguarded(first: usize, last: usize, gen_locked: u64) {
 /// Whether `[at, at + len)` overlaps any guarded, view, protected, or absent
 /// block tracked by `watch` (used by `fread` to skip `BESIDE` staging on
 /// ordinary heap/stack buffers).
+#[allow(dead_code)]
 pub fn has_guarded_in_range(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
