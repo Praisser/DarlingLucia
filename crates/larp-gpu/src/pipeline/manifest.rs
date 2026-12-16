@@ -50,15 +50,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, audio/thread tuning, and this switch itself.
-<<<<<<< HEAD
-<<<<<<< HEAD
-const RUNTIME_ONLY: [&str; 34] = [
-=======
-const RUNTIME_ONLY: [&str; 54] = [
->>>>>>> aba44586 (perf(gpu): add watch GUARDS_GEN fast filter, dead-code cleanup, and opt-in LARP_SUBMIT_MERGE)
-=======
-const RUNTIME_ONLY: [&str; 57] = [
->>>>>>> 124fbb65 (perf(gpu): default LARP_SUBMIT_MERGE on, throttle heapfeed log, and port VODKA v0.7.6 prep/stall/VRAM-RR relief)
+const RUNTIME_ONLY: [&str; 40] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -93,23 +85,12 @@ const RUNTIME_ONLY: [&str; 57] = [
     "LARP_PROMPTS",
     "LARP_SKIP_PIPELINE_PREBUILD",
     "LARP_HEAP_DIRECT",
-<<<<<<< HEAD
-=======
-    "LARP_RT_RECORD_SCRATCH",
-    "LARP_RT_DISJOINT_BLAS",
-    "LARP_SYNC_LOG",
-    "LARP_VIEW_STRIPES",
-    "LARP_HDR_PAPER_WHITE",
-    "LARP_HDR_MAX_NITS",
-    "LARP_HDR_REFRESH",
     "LARP_WATCH_FAST_FILTER",
     "LARP_SUBMIT_MERGE",
-<<<<<<< HEAD
->>>>>>> aba44586 (perf(gpu): add watch GUARDS_GEN fast filter, dead-code cleanup, and opt-in LARP_SUBMIT_MERGE)
-=======
     "LARP_DRIVER_CACHE_WARM",
     "LARP_VRAM_FEATURE_RESERVE",
->>>>>>> 124fbb65 (perf(gpu): default LARP_SUBMIT_MERGE on, throttle heapfeed log, and port VODKA v0.7.6 prep/stall/VRAM-RR relief)
+    "LARP_DSTORAGE_TAIL_SMT",
+    "LARP_RESIDENCY_PRIORITY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 22] = [
@@ -785,14 +766,6 @@ mod tests {
             "LARP_PLACE_MOVE", "LARP_ASYNC_COMPUTE", "LARP_OPT_LIST_REUSE",
             "LARP_FAST_HEAP_TABLES", "LARP_REFLEX_SLEEP", "LARP_SKIP_INTRO",
             "LARP_APU_THREADS", "LARP_DSP_THREADS", "LARP_STREAM_BUDGET_MB",
-<<<<<<< HEAD
-=======
-            "LARP_HEAP_AHEAD", "LARP_FG_PACE_MADE", "LARP_JOIN_WAKE",
-            "LARP_HUDLESS", "LARP_PSO_CACHE", "LARP_PSO_CACHE_VERIFY",
-            "LARP_CAS_TO_LOCK_ADD", "LARP_DIV4_PATCH", "LARP_FAST_TANF",
-            "LARP_FAST_SCAN_4DA9EC0", "LARP_REBAR_UPLOAD", "LARP_GPU_DETILE",
-            "LARP_W4_STAGE_ELIDE", "LARP_RAGE_OPT",
->>>>>>> 124fbb65 (perf(gpu): default LARP_SUBMIT_MERGE on, throttle heapfeed log, and port VODKA v0.7.6 prep/stall/VRAM-RR relief)
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();

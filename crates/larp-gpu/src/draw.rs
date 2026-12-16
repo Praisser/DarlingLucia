@@ -2480,6 +2480,19 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Fast path for [`Self::reset`] when `self` was just swapped in from the
+    /// already-cleared `SPARE_STATES` pool (`list::detach`) or is a fresh `State::default()`.
+    pub(crate) fn reset_clean(&mut self, pipeline: This) {
+        debug_assert!(
+            self.dynamic.is_empty()
+                && self.held.is_empty()
+                && self.host_pipeline == 0
+                && !self.targets_set
+                && !self.topology_set
+        );
+        self.pipeline = pipeline as usize;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -4755,6 +4768,7 @@ impl State {
 
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        order_compute_output(list, p);
         drop(record_time);
         if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
         #[cfg(feature = "diagnostics")]
@@ -8583,6 +8597,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            order_compute_output(list, p);
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
             self.observe_rr_dispatch(p);
         } else {
@@ -8603,6 +8618,14 @@ impl State {
             self.host_compute_lost();
         }
         true
+    }
+}
+
+fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
+    if let Some(wait) = pipeline.stages.first().and_then(|s| crate::barriers::Wait::after_compute(&s.shader.hash)) {
+        crate::barriers::wait(list, wait);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("window visibility: ordered the culling dispatch's writes on the GPU"));
     }
 }
 
