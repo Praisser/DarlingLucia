@@ -309,26 +309,12 @@ pub(super) fn cut_locked(number: u64) -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }
 
-/// The newest host submission past its cut ([`cut_locked`]).
-pub(super) fn cut_now() -> u64 {
-    CUT.load(Relaxed)
-}
-
 /// Submission `number`'s lists were handed to the card: from here on a write
 /// decided in place is first seen by a later submission, so the post-cut
 /// window closes. Fired on every path past the cut (a guard in
 /// `Host::submit`); `fetch_max` so a stale fire can never move it back.
 pub(super) fn executed(number: u64) {
     EXECUTED.fetch_max(number, Relaxed);
-}
-
-/// The cut's second epoch bump, for object-direct closes: call while holding
-/// `OWNED_SENDS` (`crate::shadow`), after [`cut_locked`]. Closes enter their
-/// write epoch under that same lock, so one is either counted in an epoch
-/// the cut waits for or enters the next one (decided after the cut, hence
-/// covered by the [`post_cut`] gate). Returns the waited epoch.
-pub(super) fn bump_epoch_locked() -> u64 {
-    EPOCH.fetch_add(1, Relaxed)
 }
 
 /// The card-buffer memcpy order of writes decided in place (P1, #5707):

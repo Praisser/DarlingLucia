@@ -3,7 +3,7 @@
 //! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -27,8 +27,22 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
+static ASKED_PAPER_WHITE: AtomicU32 = AtomicU32::new(0);
+
+/// Sets a live HUD/overlay paper-white brightness override (clamped to `80..=500` nits;
+/// `0` clears the override and reverts to `LARP_HDR_PAPER_WHITE` / default 150).
+pub fn ask_paper_white(nits: f32) {
+    let v = if nits <= 0.0 || !nits.is_finite() { 0 } else { nits.round().clamp(80.0, 500.0) as u32 };
+    ASKED_PAPER_WHITE.store(v, Ordering::Relaxed);
+}
+
 /// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
+/// Live overrides from [`ask_paper_white`] take effect on the next frame without restarting.
 pub fn paper_white() -> f32 {
+    let asked = ASKED_PAPER_WHITE.load(Ordering::Relaxed);
+    if asked != 0 {
+        return asked as f32;
+    }
     static NITS: OnceLock<f32> = OnceLock::new();
     *NITS.get_or_init(|| {
         std::env::var("LARP_HDR_PAPER_WHITE")
