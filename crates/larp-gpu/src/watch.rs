@@ -1606,16 +1606,105 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// as a view became write-watched memory without the runtime telling us, it
 /// is guarded instead of watched: writes by the title's threads still fault
 /// and are noted, and the kernel's are opened by [`kernel_write_begins`].
+/// Monotonic generation bumped (`Ordering::Release`) inside `guards_mut()`
+/// so lock-free TLS unguarded-range caches (`LARP_WATCH_FAST_FILTER`) never
+/// serve stale answers after any insert/remove/clear of `GUARDS`.
+static GUARDS_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Whether `LARP_WATCH_FAST_FILTER` is enabled (default ON; `0`/`off`/`false`/`no` disables).
+fn watch_fast_filter_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_WATCH_FAST_FILTER")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+thread_local! {
+    /// 4-slot direct-mapped cache of verified unguarded `(first_page, last_page, gen)`.
+    static TLS_UNGUARDED: std::cell::Cell<[(usize, usize, u64); 4]> =
+        const { std::cell::Cell::new([(0, 0, 0); 4]) };
+}
+
+#[inline]
+fn tls_unguarded_slot(first: usize, last: usize) -> usize {
+    (first ^ (last >> 4)) & 3
+}
+
+#[inline]
+fn tls_is_unguarded(first: usize, last: usize, gen_now: u64) -> bool {
+    if gen_now == 0 {
+        return false;
+    }
+    TLS_UNGUARDED.with(|c| {
+        c.get()
+            .iter()
+            .any(|&(lo, hi, g)| g == gen_now && lo <= first && hi >= last)
+    })
+}
+
+#[inline]
+fn tls_note_unguarded(first: usize, last: usize, gen_locked: u64) {
+    let idx = tls_unguarded_slot(first, last);
+    TLS_UNGUARDED.with(|c| {
+        let mut slots = c.get();
+        slots[idx] = (first, last, gen_locked);
+        c.set(slots);
+    });
+}
+
+/// Whether `[at, at + len)` overlaps any guarded, view, protected, or absent
+/// block tracked by `watch` (used by `fread` to skip `BESIDE` staging on
+/// ordinary heap/stack buffers).
+pub fn has_guarded_in_range(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let first = at / BLOCK;
+    let last = at.saturating_add(len - 1) / BLOCK + 1;
+    if light_refresh() && PUBLISHED.all(first, last) {
+        return true;
+    }
+    let fast = watch_fast_filter_on();
+    if fast {
+        let gen_now = GUARDS_GEN.load(Ordering::Acquire);
+        if tls_is_unguarded(first, last, gen_now) {
+            return false;
+        }
+    }
+    let g = guards_read();
+    let gen_locked = GUARDS_GEN.load(Ordering::Acquire);
+    let guarded = g.is_covered(first, last)
+        || g.views.range(first..last).next().is_some()
+        || g.protected.range(first..last).next().is_some()
+        || g.absent.range(first..last).next().is_some();
+    if fast && !guarded {
+        tls_note_unguarded(first, last, gen_locked);
+    }
+    guarded
+}
 fn known_view(at: usize) -> bool {
     let block = at / BLOCK;
     if light_refresh() && PUBLISHED.all(block, block + 1) {
         return true;
     }
+    let fast = watch_fast_filter_on();
+    if fast {
+        let gen_now = GUARDS_GEN.load(Ordering::Acquire);
+        if tls_is_unguarded(block, block + 1, gen_now) {
+            return false;
+        }
+    }
     let g = guards_read();
-    g.is_covered(block, block + 1)
+    let gen_locked = GUARDS_GEN.load(Ordering::Acquire);
+    let known = g.is_covered(block, block + 1)
         || g.views.contains(&block)
         || g.protected.contains(&block)
-        || g.absent.contains(&block)
+        || g.absent.contains(&block);
+    if fast && !known {
+        tls_note_unguarded(block, block + 1, gen_locked);
+    }
+    known
 }
 
 fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
@@ -1655,7 +1744,28 @@ fn guards_mut() -> std::sync::RwLockWriteGuard<'static, Guards> {
         }
     };
     crate::stall::took(0);
+    // Bump generation inside the exclusive write lock so every TLS unguarded-range
+    // cache slot (`LARP_WATCH_FAST_FILTER`) invalidates on any mutation of `GUARDS`.
+    GUARDS_GEN.fetch_add(1, Ordering::Release);
     g
+}
+
+#[cfg(test)]
+mod watch_fast_filter_tests {
+    use super::{GUARDS_GEN, Ordering, tls_is_unguarded, tls_note_unguarded};
+
+    #[test]
+    fn tls_unguarded_cache_invalidates_immediately_on_gen_bump() {
+        let gen0 = GUARDS_GEN.load(Ordering::Acquire);
+        tls_note_unguarded(100, 104, gen0);
+        assert!(tls_is_unguarded(100, 104, gen0));
+        assert!(tls_is_unguarded(101, 103, gen0));
+        assert!(!tls_is_unguarded(99, 104, gen0));
+        assert!(!tls_is_unguarded(100, 105, gen0));
+        // Simulating a `guards_mut()` bump invalidates immediately.
+        let gen1 = gen0.wrapping_add(1);
+        assert!(!tls_is_unguarded(100, 104, gen1));
+    }
 }
 
 /// Diagnostics, since the last frame-rate line: the time threads waited
