@@ -42,21 +42,8 @@ impl Gate {
     }
 }
 
-static MEMO_V2_GATE: Gate = Gate::new("LARP_W4_MEMO_V2");
 static STAGE_ELIDE_GATE: Gate = Gate::new("LARP_W4_STAGE_ELIDE");
-static PLACED_SRV_CACHE_GATE: Gate = Gate::new("LARP_W4_PLACED_SRV_CACHE");
-static GUEST_READ_FAST_GATE: Gate = Gate::new("LARP_W4_GUEST_READ_FAST");
 static STATS_GATE: Gate = Gate::new("LARP_W4_STATS");
-
-#[inline(always)]
-pub(crate) fn memo_v2() -> bool {
-    MEMO_V2_GATE.on()
-}
-
-#[cfg(test)]
-pub(crate) fn set_memo_v2(on: bool) -> bool {
-    MEMO_V2_GATE.set(on)
-}
 
 #[inline(always)]
 pub(crate) fn stage_elide() -> bool {
@@ -66,26 +53,6 @@ pub(crate) fn stage_elide() -> bool {
 #[cfg(test)]
 pub(crate) fn set_stage_elide(on: bool) -> bool {
     STAGE_ELIDE_GATE.set(on)
-}
-
-#[inline(always)]
-pub(crate) fn placed_srv_cache() -> bool {
-    PLACED_SRV_CACHE_GATE.on()
-}
-
-#[cfg(test)]
-pub(crate) fn set_placed_srv_cache(on: bool) -> bool {
-    PLACED_SRV_CACHE_GATE.set(on)
-}
-
-#[inline(always)]
-pub(crate) fn guest_read_fast() -> bool {
-    GUEST_READ_FAST_GATE.on()
-}
-
-#[cfg(test)]
-pub(crate) fn set_guest_read_fast(on: bool) -> bool {
-    GUEST_READ_FAST_GATE.set(on)
 }
 
 #[cfg(test)]
@@ -119,27 +86,6 @@ static TOTALS: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 pub(crate) fn count(what: Count) {
     if STATS_GATE.on() {
         TOTALS[what as usize].fetch_add(1, Relaxed);
-    }
-}
-
-#[inline(always)]
-pub(crate) fn guest_read(len: usize, fast: bool) {
-    if STATS_GATE.on() {
-        guest_read_counted(len, fast);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn guest_read_counted(len: usize, fast: bool) {
-    let add = |what: Count, n: u64| TOTALS[what as usize].fetch_add(n, Relaxed);
-    add(Count::GuestReads, 1);
-    add(Count::GuestReadsFast, u64::from(fast));
-    add(Count::GuestReadBytes, len as u64);
-    if len < 64 {
-        add(Count::GuestReadsUnder64, 1);
-    } else if len < 256 {
-        add(Count::GuestReadsUnder256, 1);
     }
 }
 

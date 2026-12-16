@@ -425,8 +425,6 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`.
-const PRESET_E: u32 = 5;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: Transformer v1 preset defaulted on pre-Ada NVIDIA GPUs (#6611).
 const PRESET_K: u32 = 11;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: Transformer v2 preset defaulted on Ada+ NVIDIA GPUs.

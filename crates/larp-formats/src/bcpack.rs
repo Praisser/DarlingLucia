@@ -4,7 +4,7 @@
 pub use fast_bcpack::{Error, TABLES_SIZE};
 use fast_bcpack::{bc6h, bc7, format::Mode, rans};
 
-const BUILTIN: &[u8] = include_bytes!("bcpack/bcpack-tables.bin");
+const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
 /// Keep the exact v0.7.2 source and table bytes hashed by the decoded-texture
 /// store. The frozen source doubles as the test oracle. A decoder change that

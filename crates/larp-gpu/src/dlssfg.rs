@@ -2147,7 +2147,7 @@ pub(crate) fn before_resize() {
 /// never stalls behind GPU completion) or at the title's present.
 fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(false, |v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// The thread that shows the pictures that wait, each at its time.

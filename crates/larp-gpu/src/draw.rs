@@ -3740,7 +3740,7 @@ impl State {
             for r in self.roots_ref(compute) {
                 h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
                 match r {
-                    Root::View(a, d) => h ^= a ^ u64::from(*d).rotate_left(31),
+                    Root::View(a, d) => h ^= a ^ (*d).rotate_left(31),
                     Root::Table(a) => h ^= a ^ 0x1357_2468,
                     Root::Constants(vals) => {
                         h ^= vals.len() as u64;

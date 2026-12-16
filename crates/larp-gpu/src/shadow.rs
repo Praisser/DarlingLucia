@@ -760,7 +760,7 @@ fn copy_parts(
 
 /// Copies only the unowned parts while each ownership guard is held.
 #[inline]
-fn copy_guarded_parts<G: Drop>(
+fn copy_guarded_parts<G>(
     parts: impl IntoIterator<Item = (usize, usize)>,
     mut guard: impl FnMut(usize, usize) -> Option<G>,
     mut copy: impl FnMut(usize, usize) -> usize,

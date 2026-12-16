@@ -32,6 +32,7 @@ use windows::core::Interface;
 use crate::dlssfg::View;
 use crate::host::Host;
 
+#[allow(dead_code)]
 pub(crate) mod field;
 mod margin;
 
@@ -204,6 +205,7 @@ pub(crate) fn note(state: WarpState) {
 }
 
 /// A resize clears a refused field; the next frame states its own reason.
+#[allow(dead_code)]
 pub(crate) fn clear_field_refused() {
     let _ = STATE.compare_exchange(
         WarpState::FieldRefused as u8,
@@ -339,12 +341,14 @@ pub(crate) fn wants_inputs() -> bool {
 
 /// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn with_fg_active() -> bool {
     active() && WITH_FG.load(Ordering::Relaxed)
 }
 
 /// The optional field describes a rotation around the eye. A translated
 /// view needs depth-dependent disocclusion handling and cannot use it.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WarpPath {
     Direct,
@@ -352,6 +356,7 @@ pub(crate) enum WarpPath {
     RotationField,
 }
 
+#[allow(dead_code)]
 impl WarpPath {
     pub(crate) fn for_generation(field: bool, refused: bool) -> Option<Self> {
         match (field, refused) {
@@ -366,6 +371,7 @@ impl WarpPath {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn generation_path(refused: bool) -> Option<WarpPath> {
     if !with_fg_active() {
         return None;

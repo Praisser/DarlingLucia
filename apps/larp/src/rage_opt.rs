@@ -1,4 +1,4 @@
-﻿//! Direct RAGE 9 (`game_scarlett_master.exe`) CPU micro-architectural optimizations.
+﻿//! Direct RAGE 9 (console title binary) CPU micro-architectural optimizations.
 //!
 //! All experimental RAGE guest hooks default **OFF** (`0`) so the base binary
 //! preserves exact `MT5-morning` semantics until solo-screened:
@@ -67,6 +67,7 @@ static ORIG_TANF: AtomicUsize = AtomicUsize::new(0);
 /// PSO L1 cache invalidation is driven directly by `hook_pso_teardown` (`0x2482c70`)
 /// whenever the global PSO table resets, so steady-state frames keep warm L1 entries.
 #[inline]
+#[allow(dead_code)]
 pub fn bump_frame_epoch() {}
 /// Monotonic generation bumped on `0x2482c70` entry/exit (and non-empty -> empty transitions).
 /// Always mapped to a non-zero 40-bit tag in `PsoEntry::tail_lo_gen`.
@@ -1281,7 +1282,7 @@ fn install_fast_scan_4da9ec0(base: usize) {
 
 #[inline(always)]
 fn fast_tanf_core(x: f32) -> f32 {
-    const INV_HALF_PI: f64 = 0.636_619_772_367_581_4;
+    const INV_HALF_PI: f64 = std::f64::consts::FRAC_2_PI;
     const HALF_PI_HI: f64 = 1.570_796_326_734_125_6;
     const HALF_PI_LO: f64 = 6.077_100_506_506_192e-11;
 

@@ -1501,7 +1501,7 @@ macro_rules! plain {
             let op = Plain::$op as u64;
             if op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 {
                 let mut words = [$(Word::word($a)),*];
-                if words.len() >= 2 && (words[0] == 0 || words[1] == 0) {
+                if words.first() == Some(&0) || words.get(1) == Some(&0) {
                     return;
                 }
                 let _ = &mut words;

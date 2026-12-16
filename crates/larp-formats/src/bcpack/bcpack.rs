@@ -36,7 +36,7 @@ const LOW: u32 = 1 << 24;
 const ROUND_BYTES: usize = 8;
 
 /// The tables larp ships with (see [`Tables::parse`]).
-const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
+const BUILTIN: &[u8] = include_bytes!("../bcpack-tables.bin");
 
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
