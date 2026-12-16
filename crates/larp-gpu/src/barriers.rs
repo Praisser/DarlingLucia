@@ -3691,6 +3691,7 @@ pub(crate) fn disjoint_blas_on() -> bool {
 }
 
 /// Whether any `[lo, hi)` interval in `a` overlaps any interval in `b`.
+#[cfg(test)]
 pub(crate) fn va_ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
     for &(alo, ahi) in a {
         if alo >= ahi {

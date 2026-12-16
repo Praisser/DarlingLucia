@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -190,10 +190,6 @@ impl Memo {
 static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
 static MEMO_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-pub(super) fn memo_counts() -> [u64; 3] {
-    MEMO_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
-}
-
 #[derive(Clone, Copy)]
 enum Pending {
     Nothing,
@@ -272,19 +268,6 @@ pub(super) fn prebuild_asked(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREB
     }
 }
 
-// ---- KEPT_PLACE ----
-
-pub(super) fn kept_place(dest: u64, need: u64) -> Option<(ID3D12Resource, Option<Arc<super::Span>>)> {
-    if !switches().kept {
-        return None;
-    }
-    super::map_read()
-        .as_ref()
-        .and_then(|m| m.get(&dest))
-        .filter(|r| r.lease.is_none() && r.size == need)
-        .map(|r| (r.resource.clone(), r.span.clone()))
-}
-
 // ---- LIVE_LEAN ----
 
 pub(super) fn live_lean() -> Option<Arc<super::Live>> {
@@ -341,27 +324,6 @@ pub(super) fn live_lean() -> Option<Arc<super::Live>> {
     drop(kept);
     drop(old);
     Some(live)
-}
-
-// ---- NO_POSITIONS ----
-
-static POOL_WANTED: AtomicBool = AtomicBool::new(false);
-
-pub(super) fn copied_triangles(triangles: u64) -> u64 {
-    let s = switches();
-    if s.no_positions && s.replace_off && !POOL_WANTED.load(Ordering::Relaxed) {
-        0
-    } else {
-        triangles
-    }
-}
-
-pub(super) fn pool_asked() {
-    let s = switches();
-    if !(s.no_positions && s.replace_off) || POOL_WANTED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    tracing::warn!("RT positions pool requested while LARP_SHADER_REPLACE=0; re-enabling BLAS position copies");
 }
 
 // ---- ONE_READ ----
@@ -423,31 +385,6 @@ fn from_window<T: Copy + Default>(w: &Window, at: u64) -> Option<T> {
     // SAFETY: `v` is `Copy` plain data of `n` bytes, and `off + n <= w.len <= WINDOW_MOST`.
     unsafe { std::ptr::copy_nonoverlapping(w.bytes.as_ptr().add(off), (&raw mut v).cast::<u8>(), n) };
     Some(v)
-}
-
-// ---- SAID_LOCAL ----
-
-pub(super) const SAID_BOUND: usize = 0;
-pub(super) const SAID_UNBUILT: usize = 1;
-
-thread_local! {
-    static SAID_HERE: std::cell::RefCell<[HashSet<String>; 2]> =
-        std::cell::RefCell::new([HashSet::new(), HashSet::new()]);
-}
-
-pub(super) fn said_here(which: usize, hash: &str) -> bool {
-    if !switches().said_local {
-        return false;
-    }
-    SAID_HERE.with(|s| {
-        let mut sets = s.borrow_mut();
-        let seen = &mut sets[which];
-        if seen.contains(hash) {
-            return true;
-        }
-        seen.insert(hash.to_owned());
-        false
-    })
 }
 
 #[cfg(test)]

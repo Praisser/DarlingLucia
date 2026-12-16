@@ -11288,8 +11288,14 @@ impl Host {
                     order
                 });
                 // A group that would end with the submission's last list
-                // is the submission itself.
-                ends.retain(|&end| end < lists.len());
+                // is the submission itself. With `LARP_SUBMIT_MERGE=1` (opt-in,
+                // default OFF), merge consecutive direct-queue groups strictly
+                // within this single submission pass (never across a title return).
+                if queue == crate::queues::GRAPHICS && Self::submit_merge_enabled() {
+                    ends.clear();
+                } else {
+                    ends.retain(|&end| end < lists.len());
+                }
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
@@ -16308,7 +16314,19 @@ impl Host {
     /// is: the heap is new and made zeroed. The heap is counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
-    /// Whether this device supports CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
+    /// Opt-in (`LARP_SUBMIT_MERGE=1`, default OFF): merge consecutive direct-queue
+/// command-list groups strictly within a single `Host::submit` pass (never
+/// buffering unsubmitted lists across a return to the title thread).
+pub(crate) fn submit_merge_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SUBMIT_MERGE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// Whether this device supports CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
     pub(crate) fn card_mapped_supported(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
