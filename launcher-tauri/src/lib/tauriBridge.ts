@@ -137,6 +137,8 @@ interface BackendPreflightReport {
   dlssInstalled: boolean
   dlssRrInstalled?: boolean
   fsrInstalled: boolean
+  xessInstalled?: boolean
+  latewarpInstalled?: boolean
   mfgInstalled: boolean
   sdl3Installed: boolean
   pipelineCacheMb: number | null
@@ -1023,6 +1025,24 @@ function buildSdkListFromPreflight(pf: BackendPreflightReport): SdkStatus[] {
       sizeMb: 9.6,
       description: 'Multi-frame generation 3× / 4× unlocker DLLs.',
     },
+    {
+      id: 'xess',
+      name: 'Intel XeSS 3.0.2 SDK',
+      toolCmd: 'install-xess',
+      version: '3.0.2',
+      installed: Boolean(pf.xessInstalled),
+      sizeMb: 42.0,
+      description: 'libxess.dll, libxess_fg.dll (2x–4x), and libxell.dll 1.3.2.10.',
+    },
+    {
+      id: 'latewarp',
+      name: 'Reflex 2 Frame Warp',
+      toolCmd: 'open-latewarp-folder',
+      version: 'Local DLL',
+      installed: Boolean(pf.latewarpInstalled),
+      sizeMb: 1.5,
+      description: 'Checks bin/ and nvidia-sdk/Streamline/bin/x64/ for nvngx_latewarp.dll.',
+    },
   ]
 }
 
@@ -1259,6 +1279,29 @@ export async function uninstallSdk(sdkId: SdkId): Promise<SdkStatus[]> {
 export async function openFolder(path: string): Promise<void> {
   if (isTauriRuntime() && path) {
     await invoke('open_folder', { path })
+  }
+}
+
+export async function installXessSdk(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return 'Skipped outside Tauri runtime'
+  }
+  const runtimeExe =
+    cachedBackendSettings?.runtimeExe || cachedBackendPaths?.bundledRuntime || ''
+  const msg = await invoke<string>('install_xess_sdk', { runtimeExe })
+  emitLog('INFO', 'SDK', msg)
+  return msg
+}
+
+export async function openLatewarpFolder(): Promise<void> {
+  if (!isTauriRuntime()) {
+    return
+  }
+  const runtimeExe =
+    cachedBackendSettings?.runtimeExe || cachedBackendPaths?.bundledRuntime || ''
+  const binDir = runtimeExe.replace(/[\\/][^\\/]+$/, '')
+  if (binDir) {
+    await invoke('open_folder', { path: binDir })
   }
 }
 

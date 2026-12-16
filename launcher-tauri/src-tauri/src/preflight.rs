@@ -26,6 +26,8 @@ pub struct PreflightReport {
     pub dlss_installed: bool,
     pub dlss_rr_installed: bool,
     pub fsr_installed: bool,
+    pub xess_installed: bool,
+    pub latewarp_installed: bool,
     pub mfg_installed: bool,
     pub sdl3_installed: bool,
     pub pipeline_cache_mb: Option<u64>,
@@ -211,6 +213,8 @@ pub async fn run_preflight(runtime_exe: String, game_dir: String) -> PreflightRe
             dlss_installed: false,
             dlss_rr_installed: false,
             fsr_installed: false,
+            xess_installed: false,
+            latewarp_installed: false,
             mfg_installed: false,
             sdl3_installed: false,
             pipeline_cache_mb: None,
@@ -272,6 +276,31 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
     let fsr_installed = fsr_candidates
         .iter()
         .any(|d| d.join("amd_fidelityfx_loader_dx12.dll").is_file());
+    let xess_candidates = [
+        bin_dir.join("xess"),
+        bin_dir.clone(),
+        PathBuf::from(r"D:\VIctory Data\intel-xess"),
+    ];
+    let xess_installed = xess_candidates.iter().any(|d| {
+        d.join("libxess.dll").is_file()
+            && d.join("libxess_fg.dll").is_file()
+            && d.join("libxell.dll").is_file()
+    });
+    let mut latewarp_candidates = vec![
+        bin_dir.clone(),
+        bin_dir.join("dlss"),
+        bin_dir.join("streamline"),
+        bin_dir.join("nvidia-sdk").join("Streamline").join("bin").join("x64"),
+    ];
+    if let Some(parent) = bin_dir.parent() {
+        latewarp_candidates.push(parent.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
+    }
+    for h in &homes {
+        latewarp_candidates.push(h.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
+    }
+    let latewarp_installed = latewarp_candidates
+        .iter()
+        .any(|d| d.join("nvngx_latewarp.dll").is_file());
     let mfg_installed = mfg_candidates.iter().any(|d| dir_has_any_dll(d));
 
     let sdl3_installed = bin_dir.join("SDL3.dll").is_file();
@@ -329,6 +358,8 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         dlss_installed,
         dlss_rr_installed,
         fsr_installed,
+        xess_installed,
+        latewarp_installed,
         mfg_installed,
         sdl3_installed,
         pipeline_cache_mb: sizes.map(|(pipe, _)| pipe),
@@ -405,6 +436,7 @@ pub fn uninstall_sdk(sdk_id: String, runtime_exe: String) -> Result<String, Stri
             for h in &homes { v.push(h.join("amd-fidelityfx")); }
             v
         }
+        "xess" => vec![bin_dir.join("xess")],
         "mfg" => {
             let mut v = vec![bin_dir.join("mfg-unlocker")];
             for h in &homes { v.push(h.join("mfg-unlocker")); }
@@ -443,4 +475,100 @@ pub fn open_folder(path: String) -> Result<(), String> {
         .spawn()
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+const XESS_SDK_URL: &str = "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip";
+const XESS_SDK_SHA256: &str = "88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990";
+
+#[tauri::command]
+pub async fn install_xess_sdk(runtime_exe: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || install_xess_sdk_sync(&runtime_exe))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn install_xess_sdk_sync(runtime_exe: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+
+    let bin_dir = PathBuf::from(runtime_exe)
+        .parent()
+        .map(Path::to_path_buf)
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Runtime executable path is not set.".to_owned())?;
+    let xess_dir = bin_dir.join("xess");
+    fs::create_dir_all(&xess_dir).map_err(|e| format!("Failed to create {}: {e}", xess_dir.display()))?;
+
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("DarlingLucia-Launcher/2.4.16")
+        .build()
+        .map_err(|e| e.to_string())?;
+    let bytes = client
+        .get(XESS_SDK_URL)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Failed to download Intel XeSS 3.0.2 SDK: {e}"))?
+        .bytes()
+        .map_err(|e| format!("Failed to read XeSS SDK archive: {e}"))?;
+
+    let digest = hex::encode(Sha256::digest(&bytes));
+    if !digest.eq_ignore_ascii_case(XESS_SDK_SHA256) {
+        return Err(format!(
+            "XeSS_SDK_3.0.2.zip SHA-256 mismatch: expected {XESS_SDK_SHA256}, got {digest}"
+        ));
+    }
+
+    let tmp_root = std::env::temp_dir().join(format!("dl-xess-3.0.2-{}", std::process::id()));
+    let zip_path = tmp_root.join("XeSS_SDK_3.0.2.zip");
+    let extract_dir = tmp_root.join("extract");
+    let _ = fs::remove_dir_all(&tmp_root);
+    fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
+    fs::write(&zip_path, &bytes).map_err(|e| e.to_string())?;
+
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                zip_path.display().to_string().replace('\'', "''"),
+                extract_dir.display().to_string().replace('\'', "''"),
+            ),
+        ])
+        .creation_flags(0x0800_0000)
+        .status()
+        .map_err(|e| format!("Failed to extract XeSS_SDK_3.0.2.zip: {e}"))?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&tmp_root);
+        return Err("PowerShell Expand-Archive failed for XeSS_SDK_3.0.2.zip.".to_owned());
+    }
+
+    fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+        let entries = fs::read_dir(dir).ok()?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(found) = find_file(&p, name) {
+                    return Some(found);
+                }
+            } else if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    for required in ["libxess.dll", "libxess_fg.dll", "libxell.dll"] {
+        let src = find_file(&extract_dir, required).ok_or_else(|| {
+            let _ = fs::remove_dir_all(&tmp_root);
+            format!("{required} was not found inside XeSS_SDK_3.0.2.zip")
+        })?;
+        fs::copy(&src, xess_dir.join(required))
+            .map_err(|e| format!("Failed to copy {required}: {e}"))?;
+    }
+    if let Some(license) = find_file(&extract_dir, "LICENSE.txt") {
+        let _ = fs::copy(&license, xess_dir.join("LICENSE.txt"));
+    }
+    let _ = fs::remove_dir_all(&tmp_root);
+    Ok(format!("Installed Intel XeSS 3.0.2 SDK to {}", xess_dir.display()))
 }

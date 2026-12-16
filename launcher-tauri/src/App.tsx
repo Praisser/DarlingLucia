@@ -67,6 +67,8 @@ import {
   subscribeTrayPreview,
   switchActiveBuild,
   toggleMod,
+  installXessSdk,
+  openLatewarpFolder,
   uninstallSdk,
   validateFrametimeLog,
   verifyOrCacheSha256,
@@ -1032,11 +1034,22 @@ export default function App() {
         onOpenNvHeapModal={() => setNvHeapModalOpen(true)}
         onInstallSdk={(sdk) => {
           setBusyToolCmd(sdk.toolCmd)
-          void runRuntimeTool(sdk.toolCmd)
-            .then(async () => {
-              await refreshAllDiagnostics(settings, f10Values)
-              pushToast('success', `Installed ${sdk.name}`)
-            })
+          const run =
+            sdk.toolCmd === 'install-xess'
+              ? installXessSdk().then(async (msg) => {
+                  await refreshAllDiagnostics(settings, f10Values)
+                  pushToast('success', msg)
+                })
+              : sdk.toolCmd === 'open-latewarp-folder'
+                ? openLatewarpFolder().then(() => {
+                    pushToast('info', 'Drop nvngx_latewarp.dll into bin/ then re-run preflight')
+                  })
+                : runRuntimeTool(sdk.toolCmd).then(async () => {
+                    await refreshAllDiagnostics(settings, f10Values)
+                    pushToast('success', `Installed ${sdk.name}`)
+                  })
+          void run
+            .catch((err) => pushToast('error', String(err)))
             .finally(() => setBusyToolCmd(null))
         }}
         onRequestUninstallSdk={setConfirmUninstallSdk}

@@ -60,7 +60,11 @@ fn upscaler_is_fsr(launcher_value: &str) -> bool {
     launcher_value.starts_with("fsr-")
 }
 
-/// The launcher's combined upscaler value for a runtime family (`dlss`/`fsr`)
+fn upscaler_is_xess(launcher_value: &str) -> bool {
+    launcher_value.starts_with("xess-")
+}
+
+/// The launcher's combined upscaler value for a runtime family (`dlss`/`fsr`/`xess`)
 /// and mode text (`quality`, `ultra performance`, `native`, ...).
 fn upscaler_value(family: &str, mode: &str) -> Option<&'static str> {
     Some(match (family, mode) {
@@ -73,17 +77,23 @@ fn upscaler_value(family: &str, mode: &str) -> Option<&'static str> {
         ("fsr", "quality") => "fsr-quality",
         ("fsr", "balanced") => "fsr-balanced",
         ("fsr", "performance") => "fsr-performance",
+        ("xess", "native") => "xess-native",
+        ("xess", "ultra quality") => "xess-ultra-quality",
+        ("xess", "quality") => "xess-quality",
+        ("xess", "balanced") => "xess-balanced",
+        ("xess", "performance") => "xess-performance",
+        ("xess", "ultra performance") => "xess-ultra-performance",
         _ => return None,
     })
 }
 
 fn upscaler_mode_of(launcher_value: &str) -> &'static str {
     match launcher_value {
-        "dlaa" => "native",
-        "ultra-quality" => "ultra quality",
-        "balanced" | "fsr-balanced" => "balanced",
-        "performance" | "fsr-performance" => "performance",
-        "ultra-performance" => "ultra performance",
+        "dlaa" | "xess-native" => "native",
+        "ultra-quality" | "xess-ultra-quality" => "ultra quality",
+        "balanced" | "fsr-balanced" | "xess-balanced" => "balanced",
+        "performance" | "fsr-performance" | "xess-performance" => "performance",
+        "ultra-performance" | "xess-ultra-performance" => "ultra performance",
         _ => "quality",
     }
 }
@@ -107,6 +117,8 @@ pub fn apply_changes(g: &mut GraphicsConfig, changes: &BTreeMap<String, String>)
             "dlss"
         } else if upscaler_is_fsr(&g.upscaler) {
             "fsr"
+        } else if upscaler_is_xess(&g.upscaler) {
+            "xess"
         } else {
             "dlss"
         });
@@ -504,14 +516,17 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     item("language", "picture", "display", "Menu Language", "Display language for the menu, performance overlay and advisor.", &["en","de","fr","pl","tr","zh-CN","zh-TW","es","pt-BR"], "now", Some("LARP_LANGUAGE")),
     item("resolution", "picture", "display", "Resolution", "Output size the title renders at: window, back buffers and output-sized targets.", &["3840x2400","3840x2160","7680x2160","5120x2160","5120x1440","3840x1600","3440x1440","2880x1800","2560x1600","2560x1080","2560x1440","1920x1200","1920x1080","1664x936","1280x720"], "start", Some("LARP_RESOLUTION")),
     lever("frame_rate", "picture", "display", "Frame-Rate Cap", "Frames a second the title aims for and minimum game clock step.", &["30","40","60","90","120","144","1000"], "now", None, Some("LARP_FRAME_RATE"), Some("30"), Some("30-60 FPS cap stabilizes frame pacing on mid-range GPUs.")),
-    lever("upscaler", "picture", "upscaling", "Upscaler", "Upscaling backend: NVIDIA DLSS, AMD FSR, DittoSR, or title's own (off).", &["off","dlss","fsr","dittosr"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER"), Some("dlss"), Some("DLSS Preset K removes water/edge shimmer on NVIDIA GPUs.")),
-    lever("upscaler_mode", "picture", "upscaling", "Upscaler Mode", "Internal render scale while DLSS, FSR or DittoSR upscales.", &["native","ultra quality","quality","balanced","performance","ultra performance"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER_SCALE"), Some("performance"), Some("Performance (~50% render scale) saves ~30-35% GPU fragment time.")),
+    lever("upscaler", "picture", "upscaling", "Upscaler", "Upscaling backend: NVIDIA DLSS, AMD FSR, DittoSR, Intel XeSS, or title's own (off).", &["off","dlss","fsr","dittosr","xess"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER"), Some("dlss"), Some("DLSS Preset K removes water/edge shimmer on NVIDIA GPUs.")),
+    lever("upscaler_mode", "picture", "upscaling", "Upscaler Mode", "Internal render scale while DLSS, FSR, DittoSR or XeSS upscales.", &["native","ultra quality","quality","balanced","performance","ultra performance"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER_SCALE"), Some("performance"), Some("Performance (~50% render scale) saves ~30-35% GPU fragment time.")),
     item("dlss_rr", "picture", "upscaling", "DLSS Ray Reconstruction", "Off by default. Replaces RT denoisers with DLSS-RR when supported; can cause heavy FPS loss on some RTX 20/30 cards unless paired with INT8 acceleration. Requires RT ON + DLSS.", SW, "now", Some("LARP_DLSS_RR")),
     item("upscaler_sharpening", "picture", "upscaling", "Upscaler Sharpening", "Sharpening of the upscaled picture (FSR or NVIDIA Image Scaling).", &["off","0.1","0.2","0.3","0.4","0.5","0.6","0.7","0.8","0.9","1"], "now", Some("LARP_SHARPENING")),
     item("exposure", "picture", "lighting", "Exposure (EV)", "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV).", &["-2.0","-1.5","-1.0","-0.75","-0.5","-0.25","0.0","+0.25","+0.5","+0.75","+1.0","+1.5","+2.0"], "now", Some("LARP_EXPOSURE")),
     item("frame_generation", "picture", "upscaling", "Frame Generation", "Generated frames inserted between title frames (2x to 4x).", &["off","2x","3x","4x"], "now", Some("LARP_FRAME_GENERATION")),
-    item("frame_generator", "picture", "upscaling", "Frame Generator", "Backend generating intermediate frames: DLSS, FSR, MVFG, or DittoSR.", &["dlss","fsr","mvfg","ditto"], "now", Some("LARP_FRAME_GENERATOR")),
+    item("frame_generator", "picture", "upscaling", "Frame Generator", "Backend generating intermediate frames: DLSS, FSR, MVFG, DittoSR, or Intel XeSS.", &["dlss","fsr","mvfg","ditto","xess"], "now", Some("LARP_FRAME_GENERATOR")),
     item("reflex", "picture", "upscaling", "NVIDIA Reflex", "Low-latency pacing mode for NVIDIA GPUs.", &["off","on","boost"], "now", Some("LARP_REFLEX")),
+    item("reflex_with_xefg", "picture", "upscaling", "Force Reflex With XeSS FG", "Override automatic Reflex pause while Intel XeLL paces XeSS FG (default OFF).", &["0","1"], "start", Some("LARP_REFLEX_WITH_XEFG")),
+    item("frame_warp", "picture", "upscaling", "Reflex 2 Frame Warp (Experimental)", "Experimental. Warps the 3D view to your aim. RTX, nvngx_latewarp.dll and an upscaler. Off by default.", SW, "now", Some("LARP_FRAME_WARP")),
+    item("frame_warp_reach", "picture", "upscaling", "Frame Warp Reach", "Max degrees Frame Warp may turn a frame (default 1.9°).", &["1.0","1.5","1.9","2.5","3.0","4.0"], "now", Some("LARP_FRAME_WARP_MAX_DEG")),
     item("nvapi_cvv", "picture", "shadows_rt", "NVAPI CPU-Visible VRAM", "Opt-in NVAPI CPU-visible VRAM for Resizable BAR NVIDIA GPUs when D3D12 GPU_UPLOAD is unavailable.", SW, "start", Some("LARP_CVV")),
     item("scaling_mode", "picture", "upscaling", "Render Scale (Title)", "The title's own render size ratio when DLSS/FSR is off.", &["1/1","1/2","2/3","3/4","4/5","5/6","7/8","9/10","11/12","14/15","29/30"], "reset", None),
     item("taa", "picture", "upscaling", "Temporal Anti-Aliasing", "The title's TAA2 pass (0 off, above 0 on).", &["0","1","2"], "reset", None),
@@ -713,7 +728,7 @@ mod tests_catalog {
         for item in F10_SCHEMA {
             assert!(keys.insert(item.key), "duplicate F10 key: {}", item.key);
         }
-        assert_eq!(F10_SCHEMA.len(), 124);
+        assert_eq!(F10_SCHEMA.len(), 127);
     }
 }
 
