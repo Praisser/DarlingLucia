@@ -566,6 +566,7 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    consumed: crate::framewarp::ConsumedInput,
 }
 
 const COPIES_RING: usize = 4;
@@ -742,8 +743,13 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline (`crate::slfg`) and Intel XeSS (`crate::xefg`) tag the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::presents() {
+    // Streamline (`crate::slfg`) and Intel XeSS (`crate::xefg`) tag the same copies,
+    // and Reflex 2 Frame Warp (`crate::framewarp`) consumes the depth + view.
+    if generated_each() == 0
+        && !(crate::slfg::live() && asked() != 0)
+        && !crate::xefg::presents()
+        && !crate::framewarp::wants_inputs()
+    {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -786,7 +792,12 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        consumed: crate::framewarp::snapshot_consumed(),
     };
+    let warp = crate::framewarp::active().then(|| {
+        let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
+        (view, inputs.consumed)
+    });
     let key = crate::list::submitted_as(title_list) as usize;
     let mut pending = held(&PENDING);
     // A list recorded again without having been submitted, and lists the
@@ -796,8 +807,12 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         pending.remove(0);
         UNSUBMITTED.fetch_add(1, Relaxed);
     }
+    let cut = inputs.reset;
     pending.push((key, inputs));
     PENDING_ANY.store(true, Relaxed);
+    if let Some((view, consumed)) = warp {
+        crate::framewarp::publish_view(view.filter(|_| !cut), consumed);
+    }
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
@@ -860,6 +875,25 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     })
 }
 
+/// Takes the submitted upscaler depth + camera inputs for Reflex 2 Frame Warp
+/// when frame generation is not consuming them.
+pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
+    let i = held(&SUBMITTED).take();
+    if i.is_none() {
+        crate::framewarp::missed_present();
+    }
+    let i = i?;
+    let view = i.camera.as_ref().and_then(|c| View::of(c, &i))?;
+    Some(crate::framewarp::WarpFrameInputs {
+        depth: i.copies.depth.clone(),
+        depth_size: i.render,
+        depth_inverted: i.depth_inverted,
+        reset: i.reset,
+        view,
+        consumed: i.consumed,
+    })
+}
+
 /// The state our input copies rest in between lists.
 pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 
@@ -882,18 +916,18 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
 #[derive(Clone, Copy)]
-struct View {
+pub(crate) struct View {
     /// Camera space to the world, and back.
-    to_world: M4,
-    from_world: M4,
+    pub(crate) to_world: M4,
+    pub(crate) from_world: M4,
     /// Camera space to clip space without jitter, and back.
-    to_clip: M4,
-    from_clip: M4,
-    near: f32,
-    far: f32,
+    pub(crate) to_clip: M4,
+    pub(crate) from_clip: M4,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
     /// Radians.
-    fov: f32,
-    aspect: f32,
+    pub(crate) fov: f32,
+    pub(crate) aspect: f32,
 }
 
 impl View {
@@ -955,7 +989,7 @@ impl View {
     }
 
     /// This camera's clip space to `other`'s.
-    fn clip_to_clip_of(&self, other: &View) -> M4 {
+    pub(crate) fn clip_to_clip_of(&self, other: &View) -> M4 {
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 

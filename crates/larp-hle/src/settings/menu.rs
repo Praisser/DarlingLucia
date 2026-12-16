@@ -109,7 +109,7 @@ fn picture_page(key: &str) -> usize {
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
         | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
-        | "panel_scale" | "perf_alerts" => TAB_HDR_FX,
+        | "panel_scale" | "perf_alerts" | "frame_warp" | "frame_warp_reach" => TAB_HDR_FX,
         _ => TAB_PICTURE,
     }
 }

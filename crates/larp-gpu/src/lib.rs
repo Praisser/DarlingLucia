@@ -63,6 +63,7 @@ pub mod bvh;
 pub mod dlss;
 pub(crate) mod rr;
 pub mod dlssfg;
+pub mod framewarp;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;

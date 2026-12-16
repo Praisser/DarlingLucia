@@ -720,7 +720,11 @@ fn active_feature_reserve() -> u64 {
     }
     let fg_each =
         crate::dlssfg::active_or_wanted_generated_each().max(crate::xefg::asked_generated_each());
-    feature_reserve_bytes(crate::rr::ready(), fg_each)
+    let mut reserve = feature_reserve_bytes(crate::rr::ready(), fg_each);
+    if crate::framewarp::active() {
+        reserve += 128 << 20;
+    }
+    reserve
 }
 
 /// Maximum card-memory ceiling for [`may_place`] given live `budget` and
