@@ -13,6 +13,7 @@ import Titlebar from '@/components/Titlebar'
 import ModsView from '@/components/views/ModsView'
 import PerformanceView from '@/components/views/PerformanceView'
 import PlayView from '@/components/views/PlayView'
+import SdkPanel from '@/components/views/SdkPanel'
 import TuningView from '@/components/views/TuningView'
 import {
   applyQuickDockToF10,
@@ -67,6 +68,7 @@ import {
   subscribeTrayPreview,
   switchActiveBuild,
   toggleMod,
+  importLatewarpDll,
   installXessSdk,
   openLatewarpFolder,
   uninstallSdk,
@@ -915,6 +917,61 @@ export default function App() {
                     void openFolder(`${settings.paths.dataFolder}\\mods`)
                     pushToast('info', 'Opened Add-ons Folder')
                   }}
+                />
+              )}
+
+              {activeTab === 'sdks' && (
+                <SdkPanel
+                  sdks={preflight.sdks}
+                  busyToolCmd={busyToolCmd}
+                  rescanning={busyPreflightAction === 'rescan-sdks'}
+                  onRescan={() => {
+                    setBusyPreflightAction('rescan-sdks')
+                    void refreshAllDiagnostics(settings, f10Values)
+                      .then(() => pushToast('info', 'SDKs Re-scanned'))
+                      .finally(() => setBusyPreflightAction(null))
+                  }}
+                  onInstallSdk={(sdk) => {
+                    setBusyToolCmd(sdk.toolCmd)
+                    const run =
+                      sdk.toolCmd === 'install-xess'
+                        ? installXessSdk().then(async (msg) => {
+                            await refreshAllDiagnostics(settings, f10Values)
+                            pushToast('success', msg)
+                          })
+                        : sdk.toolCmd === 'open-latewarp-folder'
+                          ? openLatewarpFolder().then(() => {
+                              pushToast('info', 'Drop nvngx_latewarp.dll into bin/ then re-scan SDKs')
+                            })
+                          : sdk.toolCmd === 'open-sdl3-folder'
+                            ? openLatewarpFolder().then(() => {
+                                pushToast('info', 'Drop SDL3.dll into bin/ then re-scan SDKs')
+                              })
+                            : runRuntimeTool(sdk.toolCmd).then(async () => {
+                                await refreshAllDiagnostics(settings, f10Values)
+                                pushToast('success', `Installed ${sdk.name}`)
+                              })
+                    void run
+                      .catch((err) => pushToast('error', String(err)))
+                      .finally(() => setBusyToolCmd(null))
+                  }}
+                  onImportLatewarp={() => {
+                    setBusyToolCmd('open-latewarp-folder')
+                    void importLatewarpDll()
+                      .then(async (msg) => {
+                        if (msg) {
+                          await refreshAllDiagnostics(settings, f10Values)
+                          pushToast('success', msg)
+                        }
+                      })
+                      .catch((err) => pushToast('error', String(err)))
+                      .finally(() => setBusyToolCmd(null))
+                  }}
+                  onOpenFolder={(folderPath) => {
+                    void openFolder(folderPath)
+                    pushToast('info', 'Opened Folder', folderPath)
+                  }}
+                  onRequestUninstallSdk={setConfirmUninstallSdk}
                 />
               )}
 

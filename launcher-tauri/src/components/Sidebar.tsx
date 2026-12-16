@@ -2,6 +2,7 @@ import { motion } from 'framer-motion'
 import {
   Activity,
   Boxes,
+  Download,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
@@ -32,6 +33,7 @@ const NAV_ENTRIES: NavEntry[] = [
   { id: 'play', label: 'Overview', icon: Play },
   { id: 'tuning', label: 'Game Tuning', icon: SlidersHorizontal },
   { id: 'mods', label: 'Add-ons', icon: Boxes },
+  { id: 'sdks', label: 'SDKs', icon: Download },
   { id: 'performance', label: 'Performance', icon: Activity },
 ]
 
