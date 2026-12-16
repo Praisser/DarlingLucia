@@ -29,8 +29,8 @@ export type DisplayModeId = 'borderless' | 'windowed' | 'fullscreen'
 export type FpsCapQuickId = 0 | 30 | 40 | 60 | 90 | 120 | 144 | 1000
 
 export type DlssPresetLetter = 'K' | 'J' | 'E' | 'D' | 'C' | 'A'
-export type FgBackendId = 'auto' | 'dlss' | 'fsr' | 'mvfg'
-export type SdkId = 'd3d12' | 'dlss' | 'fsr' | 'mfg'
+export type FgBackendId = 'auto' | 'dlss' | 'fsr' | 'mvfg' | 'ditto' | 'xess'
+export type SdkId = 'd3d12' | 'dlss' | 'fsr' | 'mfg' | 'xess' | 'latewarp'
 
 export interface AppPaths {
   titleFolder: string
@@ -113,7 +113,13 @@ export interface ReadinessCheckItem {
 export interface SdkStatus {
   id: SdkId
   name: string
-  toolCmd: 'get-d3d12' | 'get-dlss' | 'get-fsr' | 'get-mfg'
+  toolCmd:
+    | 'get-d3d12'
+    | 'get-dlss'
+    | 'get-fsr'
+    | 'get-mfg'
+    | 'install-xess'
+    | 'open-latewarp-folder'
   version: string
   installed: boolean
   sizeMb: number
