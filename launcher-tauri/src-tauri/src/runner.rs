@@ -409,6 +409,22 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if g.hdr_output {
         cmd.env("LARP_HDR", "1");
     }
+    for key in [
+        "LARP_HEAP_DIRECT",
+        "LARP_WATCH_FAST_FILTER",
+        "LARP_SUBMIT_MERGE",
+        "LARP_SUBMIT_AHEAD",
+        "LARP_OPT_VIEW_MIRROR",
+        "LARP_HEAP_AHEAD",
+        "LARP_DSTORAGE_TAIL_SMT",
+        "LARP_RESIDENCY_PRIORITY",
+        "LARP_HDR_PAPER_WHITE",
+        "LARP_HDR_MAX_NITS",
+    ] {
+        if let Some(val) = ov.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            cmd.env(key, val);
+        }
+    }
     if settings.allow_native_mods {
         cmd.env("LARP_MODS_DIR", &mods_dir);
     } else {

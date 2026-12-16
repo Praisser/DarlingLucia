@@ -620,6 +620,18 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     item("motion_blur_scale", "picture", "water_adv", "Motion Blur Scale", "Strength multiplier on motion blur (default 1).", &["0.25","0.5","0.75","1","1.5","2"], "now", None),
     item("lens_flares_screen_res_div_exponent", "untested", "water_adv", "Lens Flare Resolution Shift", "Lens flare buffer resolution power-of-two shift.", N04, "now", None),
     item("sharpen_intensity", "untested", "water_adv", "Sharpening Strength (Adv.)", "Secondary sharpening strength in advanced block.", &["0","0.25","0.5","0.75","1","1.25","1.5","2"], "now", None),
+    // Engine Tuning & HDR Controls
+    item("hdr", "picture", "display", "HDR Output", "Enable 10-bit HDR10 swapchain output.", SW, "start", Some("LARP_HDR")),
+    item("LARP_HDR_PAPER_WHITE", "launcher_env", "display", "HDR Paper White (nits)", "Reference white brightness in nits for HDR UI/scene.", &["100","150","200","250","300","350","400"], "now", Some("LARP_HDR_PAPER_WHITE")),
+    item("LARP_HDR_MAX_NITS", "launcher_env", "display", "HDR Peak Brightness (nits)", "Display peak luminance ceiling in nits.", &["400","600","800","1000","1200","1500","2000"], "now", Some("LARP_HDR_MAX_NITS")),
+    item("LARP_HEAP_DIRECT", "launcher_env", "key", "Direct ReBAR Heapfeed", "Write graphics-heap ranges directly to CPU-mapped GPU_UPLOAD memory (default ON).", &["1","0"], "start", Some("LARP_HEAP_DIRECT")),
+    item("LARP_WATCH_FAST_FILTER", "launcher_env", "key", "Watch Page Fast Filter", "Lock-free TLS unguarded-page fast path in watch.rs (default ON).", &["1","0"], "start", Some("LARP_WATCH_FAST_FILTER")),
+    item("LARP_SUBMIT_MERGE", "launcher_env", "key", "Submit Batch Merging", "Coalesce consecutive direct-queue lists within Host::submit (default ON).", &["1","0"], "start", Some("LARP_SUBMIT_MERGE")),
+    item("LARP_SUBMIT_AHEAD", "launcher_env", "key", "Submit Ahead (Experimental)", "Pre-split large command submissions ahead of Present (default OFF).", &["0","1"], "start", Some("LARP_SUBMIT_AHEAD")),
+    item("LARP_OPT_VIEW_MIRROR", "launcher_env", "key", "Optimized View Mirror", "Mirror read-only title view descriptors cleanly across frames.", &["0","1"], "start", Some("LARP_OPT_VIEW_MIRROR")),
+    item("LARP_HEAP_AHEAD", "launcher_env", "key", "Async Heap-Ahead", "Pre-process heap buffers on background thread (default OFF on <=12T CPUs).", &["0","1"], "start", Some("LARP_HEAP_AHEAD")),
+    item("LARP_DSTORAGE_TAIL_SMT", "launcher_env", "key", "DStorage Tail-SMT Hint", "Steer background DirectStorage workers to tail SMT siblings on uniform CPUs (default ON).", &["1","0"], "start", Some("LARP_DSTORAGE_TAIL_SMT")),
+    item("LARP_RESIDENCY_PRIORITY", "launcher_env", "key", "WDDM Residency Priority", "Tag targets/heaps/staging with tiered SetResidencyPriority (default ON).", &["1","0"], "start", Some("LARP_RESIDENCY_PRIORITY")),
 ];
 
 #[tauri::command]
@@ -701,7 +713,7 @@ mod tests_catalog {
         for item in F10_SCHEMA {
             assert!(keys.insert(item.key), "duplicate F10 key: {}", item.key);
         }
-        assert_eq!(F10_SCHEMA.len(), 113);
+        assert_eq!(F10_SCHEMA.len(), 124);
     }
 }
 
