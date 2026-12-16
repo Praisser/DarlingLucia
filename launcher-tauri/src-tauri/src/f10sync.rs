@@ -234,7 +234,20 @@ pub fn is_default(v: &str) -> bool {
     v.is_empty() || v.eq_ignore_ascii_case("default")
 }
 
-fn write_ini_updates(path: &std::path::Path, updates: &[(&str, &str)], default_header: Option<&str>) -> Result<(), String> {
+fn write_ini_updates(
+    path: &std::path::Path,
+    updates: &[(&str, &str)],
+    default_header: Option<&str>,
+) -> Result<(), String> {
+    write_ini_updates_inner(path, updates, default_header, false)
+}
+
+fn write_ini_updates_inner(
+    path: &std::path::Path,
+    updates: &[(&str, &str)],
+    default_header: Option<&str>,
+    clean_settings_ini: bool,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -253,12 +266,29 @@ fn write_ini_updates(path: &std::path::Path, updates: &[(&str, &str)], default_h
         for line in existing.lines() {
             let trimmed = line.trim();
             if !trimmed.is_empty() && !trimmed.starts_with(';') && !trimmed.starts_with('#') && !trimmed.starts_with('[') {
-                if let Some((k, _)) = trimmed.split_once('=') {
-                    let key_low = k.trim().to_ascii_lowercase();
+                if let Some((k, old_v)) = trimmed.split_once('=') {
+                    let key_trim = k.trim();
+                    let key_low = key_trim.to_ascii_lowercase();
+                    if clean_settings_ini && !is_settings_ini_key(&key_low) {
+                        // Strip previously leaked unknown / launcher-only keys on save.
+                        continue;
+                    }
                     if let Some((orig_k, new_v)) = remaining.remove(&key_low) {
                         // `default` hands the option back to the title: drop its line.
                         if !is_default(new_v) {
-                            out_lines.push(format!("{orig_k} = {new_v}"));
+                            if clean_settings_ini {
+                                if let Some(clean_v) = sanitize_ini_value(orig_k, new_v) {
+                                    out_lines.push(format!("{orig_k} = {clean_v}"));
+                                }
+                            } else {
+                                out_lines.push(format!("{orig_k} = {new_v}"));
+                            }
+                        }
+                        continue;
+                    }
+                    if clean_settings_ini {
+                        if let Some(clean_v) = sanitize_ini_value(key_trim, old_v.trim()) {
+                            out_lines.push(format!("{key_trim} = {clean_v}"));
                         }
                         continue;
                     }
@@ -270,7 +300,13 @@ fn write_ini_updates(path: &std::path::Path, updates: &[(&str, &str)], default_h
 
     for (_, (orig_k, new_v)) in remaining {
         if !is_default(new_v) {
-            out_lines.push(format!("{orig_k} = {new_v}"));
+            if clean_settings_ini {
+                if let Some(clean_v) = sanitize_ini_value(orig_k, new_v) {
+                    out_lines.push(format!("{orig_k} = {clean_v}"));
+                }
+            } else {
+                out_lines.push(format!("{orig_k} = {new_v}"));
+            }
         }
     }
 
@@ -524,7 +560,7 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     item("frame_generation", "picture", "upscaling", "Frame Generation", "Generated frames inserted between title frames (2x to 4x).", &["off","2x","3x","4x"], "now", Some("LARP_FRAME_GENERATION")),
     item("frame_generator", "picture", "upscaling", "Frame Generator", "Backend generating intermediate frames: DLSS, FSR, MVFG, DittoSR, or Intel XeSS.", &["dlss","fsr","mvfg","ditto","xess"], "now", Some("LARP_FRAME_GENERATOR")),
     item("reflex", "picture", "upscaling", "NVIDIA Reflex", "Low-latency pacing mode for NVIDIA GPUs.", &["off","on","boost"], "now", Some("LARP_REFLEX")),
-    item("reflex_with_xefg", "picture", "upscaling", "Force Reflex With XeSS FG", "Override automatic Reflex pause while Intel XeLL paces XeSS FG (default OFF).", &["0","1"], "start", Some("LARP_REFLEX_WITH_XEFG")),
+    item("reflex_with_xefg", "launcher_env", "upscaling", "Force Reflex With XeSS FG", "Override automatic Reflex pause while Intel XeLL paces XeSS FG (default OFF).", &["0","1"], "start", Some("LARP_REFLEX_WITH_XEFG")),
     item("frame_warp", "picture", "upscaling", "Reflex 2 Frame Warp (Experimental)", "Experimental. Warps the 3D view to your aim. RTX, nvngx_latewarp.dll and an upscaler. Off by default.", SW, "now", Some("LARP_FRAME_WARP")),
     item("frame_warp_reach", "picture", "upscaling", "Frame Warp Reach", "Max degrees Frame Warp may turn a frame (default 1.9°).", &["1.0","1.5","1.9","2.5","3.0","4.0"], "now", Some("LARP_FRAME_WARP_MAX_DEG")),
     item("nvapi_cvv", "picture", "shadows_rt", "NVAPI CPU-Visible VRAM", "Opt-in NVAPI CPU-visible VRAM for Resizable BAR NVIDIA GPUs when D3D12 GPU_UPLOAD is unavailable.", SW, "start", Some("LARP_CVV")),
@@ -657,11 +693,168 @@ pub fn load_f10_all() -> BTreeMap<String, String> {
     merged
 }
 
+pub fn is_settings_ini_key(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    F10_SCHEMA.iter().any(|it| it.page != "launcher_env" && it.key == low)
+}
+
+pub fn sanitize_ini_value(key: &str, raw: &str) -> Option<String> {
+    let low_key = key.trim().to_ascii_lowercase();
+    let item = F10_SCHEMA
+        .iter()
+        .find(|it| it.page != "launcher_env" && it.key == low_key)?;
+    let trimmed = raw.trim();
+    if is_default(trimmed) {
+        return None;
+    }
+    let low_val = trimmed.to_ascii_lowercase();
+
+    // Normalize on/off switch keys (never write true/false/1/0 to settings.ini).
+    if item.choices == SW {
+        return match low_val.as_str() {
+            "true" | "1" | "on" | "yes" => Some("on".to_owned()),
+            "false" | "0" | "off" | "no" => Some("off".to_owned()),
+            _ => None,
+        };
+    }
+
+    let mapped: &str = match item.key {
+        "language" => match low_val.as_str() {
+            "en-us" | "en_us" => "en",
+            _ => trimmed,
+        },
+        "upscaler" => match low_val.as_str() {
+            "fsr3" => "fsr",
+            _ => trimmed,
+        },
+        "upscaler_mode" => match low_val.as_str() {
+            "dlaa" => "native",
+            _ => trimmed,
+        },
+        "upscaler_sharpening" => match low_val.as_str() {
+            "0.25" => "0.2",
+            _ => trimmed,
+        },
+        "texture_detail" => match low_val.as_str() {
+            "medium" => "1 level down",
+            "low" => "2 levels down",
+            "high" | "ultra" => "full",
+            _ => trimmed,
+        },
+        "texture_quality" => match low_val.as_str() {
+            "16x" => "ultra",
+            "8x" => "high",
+            "4x" => "medium",
+            "2x" => "low",
+            _ => trimmed,
+        },
+        "grass_lod" | "lod_scale" => match low_val.as_str() {
+            "low" => "0.5",
+            "medium" => "1",
+            "high" => "1.5",
+            "ultra" => "2",
+            "0.8" => "0.75",
+            "0.9" | "1.15" | "1.0" => "1",
+            _ => trimmed,
+        },
+        "small_cull_threshold" => match low_val.as_str() {
+            "3" | "3.0" => "2",
+            _ => trimmed,
+        },
+        "rt_local_shadows" | "alpha_transmission" => match low_val.as_str() {
+            "false" | "off" | "0" => "low",
+            "true" | "on" | "1" => "medium",
+            _ => trimmed,
+        },
+        "ssro_sample_count" => match low_val.as_str() {
+            "low" => "1",
+            "medium" => "2",
+            "high" => "4",
+            "ultra" => "8",
+            _ => trimmed,
+        },
+        "max_tex_upgrades_per_frame" => match low_val.as_str() {
+            "12" => "10",
+            "16" => "20",
+            _ => trimmed,
+        },
+        "gamma" => match low_val.as_str() {
+            "2.2" | "2.4" => "15",
+            _ => trimmed,
+        },
+        "graphics_quality_preset" => match low_val.as_str() {
+            "low" => "0",
+            "balanced" | "medium" => "1",
+            "high" => "2",
+            "ultra" => "3",
+            _ => trimmed,
+        },
+        "motion_blur_scale" => match low_val.as_str() {
+            "0" | "0.0" => "0.25",
+            _ => trimmed,
+        },
+        "scaling_mode" => match low_val.as_str() {
+            "aspect" => "1/1",
+            _ => trimmed,
+        },
+        "sharpen_intensity" => match low_val.as_str() {
+            "0.15" => "0",
+            _ => trimmed,
+        },
+        "sync_interval" => match low_val.as_str() {
+            "0" => "1",
+            _ => trimmed,
+        },
+        "taa" => match low_val.as_str() {
+            "low" | "off" => "0",
+            "medium" => "1",
+            "high" => "2",
+            _ => trimmed,
+        },
+        "vehicle_lod_bias" => match low_val.as_str() {
+            "0.25" => "0",
+            _ => trimmed,
+        },
+        "draw_scale" | "crowd_density" | "traffic_density" => {
+            if let Some(exact) = item.choices.iter().find(|c| c.eq_ignore_ascii_case(trimmed)) {
+                return Some((*exact).to_owned());
+            }
+            if let Ok(num) = trimmed.trim_end_matches('%').parse::<f64>() {
+                let pct = if trimmed.ends_with('%') { num } else { num * 100.0 };
+                let best = item
+                    .choices
+                    .iter()
+                    .filter_map(|c| c.trim_end_matches('%').parse::<f64>().ok().map(|v| (c, (v - pct).abs())))
+                    .min_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((choice, _)) = best {
+                    return Some((*choice).to_owned());
+                }
+            }
+            return None;
+        }
+        _ => trimmed,
+    };
+
+    item.choices
+        .iter()
+        .find(|c| c.eq_ignore_ascii_case(mapped))
+        .map(|c| (*c).to_owned())
+}
+
 #[tauri::command]
 pub fn save_f10_all(values: BTreeMap<String, String>) -> Result<(), String> {
     let valid: BTreeMap<String, String> = values
         .into_iter()
-        .filter(|(k, _)| F10_SCHEMA.iter().any(|it| it.key == k))
+        .filter_map(|(k, v)| {
+            let item = F10_SCHEMA.iter().find(|it| it.key == k)?;
+            if item.page == "launcher_env" {
+                Some((k, v))
+            } else if is_default(&v) {
+                Some((k, "default".to_owned()))
+            } else {
+                sanitize_ini_value(&k, &v).map(|clean| (k, clean))
+            }
+        })
         .collect();
 
     let mut cfg = crate::config::load_settings();
@@ -695,15 +888,19 @@ pub fn flush_f10_to_ini(values: &BTreeMap<String, String>) -> Result<(), String>
     let Some(dir) = title_data_dir() else {
         return Ok(());
     };
-    let pairs: Vec<(&str, &str)> = values
+    let sanitized: Vec<(&str, String)> = values
         .iter()
-        .filter(|(k, _)| !k.starts_with("LARP_") && k.as_str() != "console" && k.as_str() != "stream_budget")
-        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .filter(|(k, _)| is_settings_ini_key(k))
+        .filter_map(|(k, v)| {
+            if is_default(v) {
+                Some((k.as_str(), "default".to_owned()))
+            } else {
+                sanitize_ini_value(k, v).map(|clean| (k.as_str(), clean))
+            }
+        })
         .collect();
-    if pairs.is_empty() {
-        return Ok(());
-    }
-    write_ini_updates(&dir.join("settings.ini"), &pairs, Some("[picture]"))
+    let pairs: Vec<(&str, &str)> = sanitized.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    write_ini_updates_inner(&dir.join("settings.ini"), &pairs, Some("[picture]"), true)
 }
 
 #[cfg(test)]
@@ -829,5 +1026,62 @@ mod tests {
         apply_changes(&mut g, &changes(&[("frame_rate", "default"), ("frame_generation", "off")]));
         assert_eq!(g.frame_cap, "0");
         assert!(!g.fg_enabled);
+    }
+
+    #[test]
+    fn settings_ini_sanitization_and_unknown_key_stripping() {
+        for item in F10_SCHEMA {
+            if item.page == "launcher_env" {
+                assert!(!is_settings_ini_key(item.key), "{} must not write to settings.ini", item.key);
+                continue;
+            }
+            assert!(is_settings_ini_key(item.key));
+            for choice in item.choices {
+                let clean = sanitize_ini_value(item.key, choice)
+                    .unwrap_or_else(|| panic!("{} choice '{}' rejected", item.key, choice));
+                assert_ne!(clean, "true");
+                assert_ne!(clean, "false");
+            }
+        }
+        assert_eq!(sanitize_ini_value("rt_dynamic_shadows", "false").as_deref(), Some("off"));
+        assert_eq!(sanitize_ini_value("frame_warp", "true").as_deref(), Some("on"));
+        assert_eq!(sanitize_ini_value("language", "en-US").as_deref(), Some("en"));
+        assert_eq!(sanitize_ini_value("upscaler_sharpening", "0.25").as_deref(), Some("0.2"));
+        assert_eq!(sanitize_ini_value("texture_detail", "medium").as_deref(), Some("1 level down"));
+        assert_eq!(sanitize_ini_value("texture_quality", "16x").as_deref(), Some("ultra"));
+        assert_eq!(sanitize_ini_value("grass_lod", "low").as_deref(), Some("0.5"));
+        assert_eq!(sanitize_ini_value("lod_scale", "0.8").as_deref(), Some("0.75"));
+        assert_eq!(sanitize_ini_value("small_cull_threshold", "3.0").as_deref(), Some("2"));
+        assert_eq!(sanitize_ini_value("rt_local_shadows", "false").as_deref(), Some("low"));
+        assert_eq!(sanitize_ini_value("ssro_sample_count", "low").as_deref(), Some("1"));
+        assert_eq!(sanitize_ini_value("max_tex_upgrades_per_frame", "12").as_deref(), Some("10"));
+        assert_eq!(sanitize_ini_value("gamma", "2.2").as_deref(), Some("15"));
+        assert_eq!(sanitize_ini_value("graphics_quality_preset", "low").as_deref(), Some("0"));
+        assert_eq!(sanitize_ini_value("motion_blur_scale", "0.0").as_deref(), Some("0.25"));
+        assert_eq!(sanitize_ini_value("scaling_mode", "aspect").as_deref(), Some("1/1"));
+        assert_eq!(sanitize_ini_value("sharpen_intensity", "0.15").as_deref(), Some("0"));
+        assert_eq!(sanitize_ini_value("sync_interval", "0").as_deref(), Some("1"));
+        assert_eq!(sanitize_ini_value("taa", "medium").as_deref(), Some("1"));
+        assert_eq!(sanitize_ini_value("vehicle_lod_bias", "0.25").as_deref(), Some("0"));
+        assert_eq!(sanitize_ini_value("hdr", "on"), None);
+        assert_eq!(sanitize_ini_value("alpha_shadows", "off"), None);
+
+        let dir = std::env::temp_dir().join(format!("dl-f10-clean-{}", std::process::id()));
+        let ini = dir.join("settings.ini");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &ini,
+            "[picture]\nlanguage = en-US\nrt_dynamic_shadows = false\nhdr = on\nalpha_shadows = off\n",
+        )
+        .unwrap();
+        write_ini_updates_inner(&ini, &[("first_person", "true")], Some("[picture]"), true).unwrap();
+        let saved = std::fs::read_to_string(&ini).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saved.contains("language = en\n"));
+        assert!(saved.contains("rt_dynamic_shadows = off\n"));
+        assert!(saved.contains("first_person = on\n"));
+        assert!(!saved.contains("hdr ="));
+        assert!(!saved.contains("alpha_shadows"));
     }
 }

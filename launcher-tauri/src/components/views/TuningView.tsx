@@ -109,8 +109,8 @@ export default function TuningView({
     if (res.includes('3840x2160') || res.includes('5120')) gb += 2.3
     else if (res.includes('2560') || res.includes('3440')) gb += 1.2
     else if (res.includes('1280')) gb -= 0.6
-    if (f10Values.rt_directional_shadows === 'true') gb += 1.4
-    if (f10Values.rt_local_shadows === 'true') gb += 0.8
+    if (f10Values.rt_directional_shadows && !['off', 'false', 'default', 'low'].includes(f10Values.rt_directional_shadows)) gb += 1.4
+    if (f10Values.rt_local_shadows && !['off', 'false', 'default', 'low'].includes(f10Values.rt_local_shadows)) gb += 0.8
     if (f10Values.texture_detail === 'ultra') gb += 1.1
     else if (f10Values.texture_detail === 'low') gb -= 0.7
     const clamped = Math.max(
@@ -122,7 +122,10 @@ export default function TuningView({
   }, [f10Values, hardware.vramTotalGb])
 
   const dlssActive = (f10Values.upscaler ?? 'dlss') === 'dlss'
-  const rtActive = f10Values.rt_directional_shadows === 'true'
+  const rtActive = Boolean(
+    f10Values.rt_directional_shadows &&
+    !['off', 'false', 'default'].includes(f10Values.rt_directional_shadows),
+  )
   const dlssRrUnlocked = hardware.dlssdDllPresent && dlssActive && rtActive
 
   const filteredF10 = useMemo(() => {
@@ -1107,9 +1110,11 @@ function AdvancedF10Row({
               </span>
             )}
             <CleanSwitch
-              checked={value === 'true'}
+              checked={value === 'on' || value === 'true' || value === '1'}
               onChange={(next) => {
-                if (!lockedByDlssRr) onChange(next ? 'true' : 'false')
+                if (lockedByDlssRr) return
+                const isEnvToggle = item.iniSection === 'LauncherEnv'
+                onChange(next ? (isEnvToggle ? '1' : 'on') : (isEnvToggle ? '0' : 'off'))
               }}
             />
           </div>
