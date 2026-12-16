@@ -103,11 +103,11 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Subtitle & UI Language',
     group: 'Display & Picture',
     kind: 'select',
-    defaultValue: 'en-US',
-    recommendedValue: 'en-US',
+    defaultValue: 'en',
+    recommendedValue: 'en',
     options: [
       { value: 'default', label: 'Default' },
-      { value: 'en-US', label: 'English (US)' },
+      { value: 'en', label: 'English (US)' },
       { value: 'fr-FR', label: 'Français' },
       { value: 'de-DE', label: 'Deutsch' },
       { value: 'es-ES', label: 'Español' },
@@ -159,8 +159,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Display Gamma (sRGB)',
     group: 'Display & Picture',
     kind: 'slider',
-    defaultValue: '2.2',
-    recommendedValue: '2.2',
+    defaultValue: '15',
+    recommendedValue: '15',
     min: 1.6,
     max: 2.8,
     step: 0.05,
@@ -238,8 +238,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Variable Rate Shading (Tier 2)',
     group: 'Display & Picture',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
+    defaultValue: 'on',
+    recommendedValue: 'on',
     applyTiming: 'now',
     perfImpact: 'Medium',
     iniSection: 'Display',
@@ -316,8 +316,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'DLSS Ray Reconstruction',
     group: 'Upscaling & Frame Gen',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     requiresDlssd: true,
     applyTiming: 'reset',
     perfImpact: 'Medium',
@@ -330,11 +330,11 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Upscaler RCAS Sharpening',
     group: 'Upscaling & Frame Gen',
     kind: 'slider',
-    defaultValue: '0.25',
-    recommendedValue: '0.25',
+    defaultValue: '0.2',
+    recommendedValue: '0.2',
     min: 0,
     max: 1,
-    step: 0.05,
+    step: 0.1,
     applyTiming: 'now',
     perfImpact: 'Low',
     iniSection: 'Upscaling',
@@ -456,11 +456,11 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Aspect Scaling Mode',
     group: 'Upscaling & Frame Gen',
     kind: 'select',
-    defaultValue: 'aspect',
-    recommendedValue: 'aspect',
+    defaultValue: '1/1',
+    recommendedValue: '1/1',
     options: [
       { value: 'default', label: 'Default' },
-      { value: 'aspect', label: 'Preserve Aspect Ratio' },
+      { value: '1/1', label: '1/1 (Native)' },
       { value: 'stretch', label: 'Stretch to Window' },
       { value: 'integer', label: 'Integer Pixel Scale' },
     ],
@@ -493,8 +493,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Default First-Person Mode',
     group: 'Camera & FOV',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Low',
     iniSection: 'Camera',
@@ -631,8 +631,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Geometry Mesh LOD Bias',
     group: 'World & LOD',
     kind: 'slider',
-    defaultValue: '0.9',
-    recommendedValue: '0.8',
+    defaultValue: '1',
+    recommendedValue: '0.75',
     min: 0.5,
     max: 1.5,
     step: 0.05,
@@ -649,7 +649,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'World & LOD',
     kind: 'slider',
     defaultValue: '2.0',
-    recommendedValue: '3.0',
+    recommendedValue: '2',
     min: 0.5,
     max: 6.0,
     step: 0.25,
@@ -679,7 +679,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Vehicle Mesh LOD Bias',
     group: 'World & LOD',
     kind: 'slider',
-    defaultValue: '0.0',
+    defaultValue: '0.25',
     recommendedValue: '0.25',
     min: -0.5,
     max: 1.0,
@@ -711,8 +711,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Deformable Vehicle Mesh',
     group: 'World & LOD',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
+    defaultValue: 'on',
+    recommendedValue: 'on',
     applyTiming: 'reset',
     perfImpact: 'Low',
     iniSection: 'World',
@@ -764,8 +764,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'NVAPI CPU-Visible VRAM Pool',
     group: 'Shadows & RT',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
+    defaultValue: 'on',
+    recommendedValue: 'on',
     applyTiming: 'start',
     perfImpact: 'Medium',
     iniSection: 'RayTracing',
@@ -777,8 +777,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'RT Sun & Moon Shadows',
     group: 'Shadows & RT',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     recommended: true,
     applyTiming: 'reset',
     perfImpact: 'Extreme',
@@ -791,8 +791,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'RT Local Point/Spot Shadows',
     group: 'Shadows & RT',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     applyTiming: 'reset',
     perfImpact: 'Extreme',
     iniSection: 'RayTracing',
@@ -804,8 +804,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'RT Distant Light Shadows',
     group: 'Shadows & RT',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     applyTiming: 'reset',
     perfImpact: 'High',
     iniSection: 'RayTracing',
@@ -817,8 +817,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'RT Skinned Character Shadows',
     group: 'Shadows & RT',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     applyTiming: 'reset',
     perfImpact: 'High',
     iniSection: 'RayTracing',
@@ -872,8 +872,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Contact Screen-Space Shadows',
     group: 'Shadows & RT',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
+    defaultValue: 'on',
+    recommendedValue: 'on',
     applyTiming: 'now',
     perfImpact: 'Low',
     iniSection: 'Shadows',
@@ -899,8 +899,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Grass Blade Shadow Casting',
     group: 'Shadows & RT',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Medium',
     iniSection: 'Shadows',
@@ -912,8 +912,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Golden-Hour Long Shadows',
     group: 'Shadows & RT',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
+    defaultValue: 'on',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Medium',
     iniSection: 'Shadows',
@@ -953,8 +953,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Terrain Heightfield Far Shadows',
     group: 'Shadows & RT',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
+    defaultValue: 'on',
+    recommendedValue: 'on',
     applyTiming: 'now',
     perfImpact: 'Low',
     iniSection: 'Shadows',
@@ -966,8 +966,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'D3D12 Async Compute Queue',
     group: 'Shadows & RT',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
+    defaultValue: 'on',
+    recommendedValue: 'on',
     applyTiming: 'start',
     perfImpact: 'Medium',
     iniSection: 'Shadows',
@@ -983,8 +983,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Auto-Exposure Bias (EV)',
     group: 'Lighting & Volumetrics',
     kind: 'slider',
-    defaultValue: '0.0',
-    recommendedValue: '0.0',
+    defaultValue: '0',
+    recommendedValue: '0',
     min: -2.0,
     max: 2.0,
     step: 0.1,
@@ -1058,8 +1058,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Unclamped Volumetric Raymarch',
     group: 'Lighting & Volumetrics',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'High',
     iniSection: 'Lighting',
@@ -1127,8 +1127,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Stained Glass & Canopy Transmission',
     group: 'Lighting & Volumetrics',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
+    defaultValue: 'on',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Low',
     iniSection: 'Lighting',
@@ -1154,8 +1154,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Async PCIe Copy Queue',
     group: 'Lighting & Volumetrics',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
+    defaultValue: 'on',
+    recommendedValue: 'on',
     applyTiming: 'start',
     perfImpact: 'Low',
     iniSection: 'Lighting',
@@ -1234,7 +1234,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
       { value: '2x', label: '2× Aniso' },
       { value: '4x', label: '4× Aniso' },
       { value: '8x', label: '8× Aniso' },
-      { value: '16x', label: '16× Aniso' },
+      { value: 'ultra', label: 'Ultra' },
     ],
     applyTiming: 'now',
     perfImpact: 'Low',
@@ -1261,8 +1261,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Max Mip Upgrades / Frame',
     group: 'Textures & Streaming',
     kind: 'slider',
-    defaultValue: '16',
-    recommendedValue: '12',
+    defaultValue: '20',
+    recommendedValue: '10',
     min: 4,
     max: 64,
     step: 2,
@@ -1277,8 +1277,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Global Sampler Mip Bias',
     group: 'Textures & Streaming',
     kind: 'slider',
-    defaultValue: '0.0',
-    recommendedValue: '0.0',
+    defaultValue: '0',
+    recommendedValue: '0',
     min: -1.0,
     max: 1.5,
     step: 0.1,
@@ -1445,8 +1445,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Water Screen-Space Reflections',
     group: 'Water, Foliage & Adv.',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
+    defaultValue: 'on',
+    recommendedValue: 'on',
     applyTiming: 'now',
     perfImpact: 'Low',
     iniSection: 'Advanced',
@@ -1486,8 +1486,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Water Mesh Hardware Tessellation',
     group: 'Water, Foliage & Adv.',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
+    defaultValue: 'on',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Medium',
     iniSection: 'Advanced',
@@ -1513,8 +1513,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Tree Bark Displacement',
     group: 'Water, Foliage & Adv.',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Medium',
     iniSection: 'Advanced',
@@ -1540,8 +1540,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Lit Translucent Particles',
     group: 'Water, Foliage & Adv.',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
+    defaultValue: 'on',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Medium',
     iniSection: 'Advanced',
@@ -1595,8 +1595,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Parallax Occlusion Mapping (POM)',
     group: 'Water, Foliage & Adv.',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
+    defaultValue: 'on',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Medium',
     iniSection: 'Advanced',
@@ -1636,8 +1636,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Strand Hair Physics Solver',
     group: 'Water, Foliage & Adv.',
     kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
+    defaultValue: 'on',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Medium',
     iniSection: 'Advanced',
@@ -1649,8 +1649,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Per-Object & Camera Motion Blur',
     group: 'Water, Foliage & Adv.',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Low',
     iniSection: 'PostProcess',
@@ -1727,8 +1727,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     label: 'Lens Chromatic Fringe',
     group: 'Water, Foliage & Adv.',
     kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
+    defaultValue: 'off',
+    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Low',
     iniSection: 'PostProcess',
@@ -1971,29 +1971,30 @@ export function buildPresetF10Values(preset: SpecPresetId): F10Values {
     for (const item of F10_SCHEMA) {
       base[item.key] = item.recommendedValue
     }
-    base.graphics_quality_preset = 'low'
+    base.graphics_quality_preset = '0'
+    base.vehicle_hd_count = '2'
   } else if (preset === 'balanced') {
-    base.graphics_quality_preset = 'balanced'
+    base.graphics_quality_preset = '1'
     base.resolution = '1920x1080'
     base.upscaler = 'dlss'
     base.upscaler_mode = 'balanced'
-    base.draw_scale = '0.9'
-    base.crowd_density = '0.7'
+    base.draw_scale = '75%'
+    base.crowd_density = '75%'
     base.global_illumination_quality = 'medium'
     base.volumetrics_quality = 'medium'
-    base.rt_directional_shadows = 'false'
+    base.rt_directional_shadows = 'low'
   } else if (preset === 'high-1440p') {
-    base.graphics_quality_preset = 'high'
+    base.graphics_quality_preset = '2'
     base.console = 'series-x'
     base.resolution = '2560x1440'
     base.upscaler = 'dlss'
     base.upscaler_mode = 'quality'
-    base.draw_scale = '1.15'
-    base.crowd_density = '0.95'
+    base.draw_scale = '100%'
+    base.crowd_density = '100%'
     base.global_illumination_quality = 'high'
     base.reflection_quality = 'high'
     base.volumetrics_quality = 'high'
-    base.rt_directional_shadows = 'true'
+    base.rt_directional_shadows = 'high'
   }
   return base
 }
@@ -2041,7 +2042,7 @@ export function applyQuickDockToF10(
   } else {
     next.desired_fps = 'default'
   }
-  if (next.rt_directional_shadows === 'true' || next.rt_directional_shadows === 'false') {
+  if (next.rt_directional_shadows === 'on' || next.rt_directional_shadows === 'off' || next.rt_directional_shadows === 'true' || next.rt_directional_shadows === 'false') {
     next.rt_directional_shadows = 'default'
   }
 
@@ -2129,6 +2130,7 @@ export function serializeSettingsIni(
 ): string {
   const bySection = new Map<string, string[]>()
   for (const item of F10_SCHEMA) {
+    if (item.iniSection === 'LauncherEnv' || item.envVar === 'LARP_HDR' || item.envVar === 'LARP_REFLEX_WITH_XEFG') continue
     const val = values[item.key] ?? item.defaultValue
     const list = bySection.get(item.iniSection) ?? []
     list.push(`${item.iniKey} = ${val}`)
