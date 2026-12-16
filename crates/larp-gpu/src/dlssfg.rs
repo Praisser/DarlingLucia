@@ -328,6 +328,29 @@ fn wanted() -> (Generator, u32) {
     }
 }
 
+fn reserved_generated_each(running: u32, asked: u32, offered: Option<Result<u32, ()>>, can_run: bool) -> u32 {
+    let pending = match offered {
+        Some(Ok(most)) if can_run => asked.min(most),
+        Some(_) => 0,
+        None => asked,
+    };
+    running.max(pending)
+}
+
+/// Frames generated per title frame either currently running or requested
+/// (0 when off or probed unavailable). Used by `cardmem` so NGX/Streamline
+/// VRAM headroom is reserved during world load before the first present.
+pub(crate) fn active_or_wanted_generated_each() -> u32 {
+    if ASKED_GENERATOR.load(Relaxed) == 3 {
+        return generated_each();
+    }
+    let generator = chosen();
+    let offered = OFFERED[generator.index()]
+        .get()
+        .map(|r| r.as_ref().map(|&most| most).map_err(|_| ()));
+    reserved_generated_each(generated_each(), asked(), offered, can(generator))
+}
+
 /// The frames generated to each of the title's as of its last present (0:
 /// off), and the generator (its index and one; 0: off); changed only by
 /// [`switch`], under the lock of [`PRESENTING`], which holds a presenting

@@ -368,7 +368,7 @@ pub(super) fn line(frames: f64) {
         return;
     }
     let all = c[0] + c[2] + c[4];
-    tracing::info!(
+    tracing::debug!(
         "the fed graphics heap written in place (LARP_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",

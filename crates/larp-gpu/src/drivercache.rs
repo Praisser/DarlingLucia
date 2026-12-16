@@ -209,6 +209,72 @@ fn find() -> Vec<(usize, usize)> {
     out
 }
 
+fn warm_enabled() -> bool {
+    !std::env::var("LARP_DRIVER_CACHE_WARM")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn needs_probe(views: &[(usize, usize)]) -> bool {
+    !views.iter().any(|&(_, len)| len >= 1 << 30)
+}
+
+/// An internal, never dispatched PSO. Its literal changes on every launch
+/// and survives optimization because the shader writes it to the UAV.
+fn compile_probe() -> windows::core::Result<()> {
+    use crate::host;
+    use std::mem::ManuallyDrop;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_ROOT_PARAMETER_TYPE_UAV,
+        D3D12_SHADER_BYTECODE, ID3D12PipelineState,
+    };
+    use windows::core::s;
+
+    let device = &host::host().ok_or_else(windows::core::Error::empty)?.device;
+    let literal = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u32;
+    let source = format!(
+        "RWByteAddressBuffer u : register(u0); [numthreads(1,1,1)] void main() {{ u.Store(0, {literal}u); }}"
+    );
+    let code = host::compile(&source, s!("main"), s!("cs_5_1"))?;
+    let root_sig = host::root_signature_from_params(
+        device,
+        &[host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
+    )?;
+    let p_root_signature = ManuallyDrop::new(Some(root_sig));
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: p_root_signature,
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+        ..Default::default()
+    };
+    // SAFETY: `device`, `pRootSignature`, and `CS` bytecode remain valid across the call.
+    let _pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc) }?;
+    Ok(())
+}
+
+/// Warm-maps NVIDIA's DXCache at startup if no >=1 GiB DXCache view is mapped yet,
+/// preventing a multi-second lazy DXCache map freeze on the first in-world compile.
+pub(crate) fn warm_at_startup() {
+    static ONCE: Once = Once::new();
+    if every() == 0 || !warm_enabled() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let views = find();
+        if !needs_probe(&views) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        match compile_probe() {
+            Ok(()) => tracing::info!(
+                elapsed_ms = started.elapsed().as_millis(),
+                "driver shader cache: startup probe warm-mapped DXCache"
+            ),
+            Err(err) => tracing::debug!("driver shader cache: startup probe skipped: {err}"),
+        }
+        trim_now();
+    });
+}
+
 /// Calls `VirtualUnlock` in [`PIECE`] (64 MiB) chunks with pauses so page
 /// faults on other threads never wait long on the working-set lock.
 fn take_out(base: usize, len: usize, pause: Duration) {
@@ -286,5 +352,12 @@ mod tests {
         let began = std::time::Instant::now();
         wait_for_cycle(&mut seen, Duration::from_secs(10));
         assert!(began.elapsed() < Duration::from_secs(2), "trim_now did not wake waiter immediately");
+    }
+
+    #[test]
+    fn needs_probe_only_when_no_gigabyte_view_is_mapped() {
+        assert!(needs_probe(&[]));
+        assert!(needs_probe(&[(0x1000, 16 << 20)]));
+        assert!(!needs_probe(&[(0x1000, 1 << 30)]));
     }
 }
