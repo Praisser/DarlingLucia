@@ -298,12 +298,15 @@ jobs:
           "RELEASE_INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $exeHash = (Get-FileHash -Algorithm SHA256 'target\release\DarlingLucia.exe').Hash.ToLowerInvariant()
           $mode = if ('${{ steps.pgo.outputs.pgo_active }}' -eq 'true') { 'LLVM PGO + Fat LTO' } else { 'Standard Fat LTO' }
+          $bt = [char]96
+          $pgoSha = '${{ steps.pgo.outputs.profdata_sha256 }}'
+          if (-not $pgoSha) { $pgoSha = 'n/a' }
           $summary = @(
             "### DarlingLucia Release Build Summary ($tag)",
             "- **Codegen Mode:** $mode",
-            "- **PGO Profile SHA-256:** `${{ steps.pgo.outputs.profdata_sha256 || 'n/a' }}`",
-            "- **DarlingLucia.exe SHA-256:** ``$exeHash``",
-            "- **$installer SHA-256:** ``$hash``"
+            "- **PGO Profile SHA-256:** $bt$pgoSha$bt",
+            "- **DarlingLucia.exe SHA-256:** $bt$exeHash$bt",
+            "- **$installer SHA-256:** $bt$hash$bt"
           )
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
