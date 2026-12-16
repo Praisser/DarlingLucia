@@ -689,6 +689,40 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// placement from `80%` to `72%` of budget so real streamed textures keep room.
 const PLACE_TIGHT_UNDER: u64 = 9 << 30;
 
+const UPSCALER_ROOM: u64 = 512 << 20;
+const FG_BASE_ROOM: u64 = 512 << 20;
+const FG_EXTRA_FRAME_ROOM: u64 = 128 << 20;
+
+fn feature_reserve_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_VRAM_FEATURE_RESERVE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn feature_reserve_bytes(rr: bool, fg_generated_each: u32) -> u64 {
+    let mut reserve = 0u64;
+    if rr {
+        reserve += UPSCALER_ROOM;
+    }
+    if fg_generated_each > 0 {
+        let extra = u64::from(fg_generated_each.saturating_sub(1).min(2));
+        reserve += FG_BASE_ROOM + extra * FG_EXTRA_FRAME_ROOM;
+    }
+    reserve
+}
+
+fn active_feature_reserve() -> u64 {
+    if !feature_reserve_enabled() {
+        return 0;
+    }
+    let fg_each =
+        crate::dlssfg::active_or_wanted_generated_each().max(crate::xefg::asked_generated_each());
+    feature_reserve_bytes(crate::rr::ready(), fg_each)
+}
+
 /// Maximum card-memory ceiling for [`may_place`] given live `budget` and
 /// whether hardware ray tracing is active:
 /// - `< 9 GiB` + RT ON: `64%` (balances RT BLAS/TLAS headroom without starving GPU placement)
@@ -707,9 +741,12 @@ pub(crate) fn may_place_cap_with_rt(budget: u64, hw_rt: bool) -> u64 {
 }
 
 /// Maximum card-memory ceiling for [`may_place`] given live `budget` (`72%`
-/// when `0 < budget < 9 GiB`, else `80%`, tightened further when HW RT is active).
+/// when `0 < budget < 9 GiB`, else `80%`, tightened further when HW RT is active),
+/// minus stacked NGX/FG feature reserve (clamped to half the cap).
 pub(crate) fn may_place_cap(budget: u64) -> u64 {
-    may_place_cap_with_rt(budget, crate::bvh::hooked())
+    let cap = may_place_cap_with_rt(budget, crate::bvh::hooked());
+    let reserve = active_feature_reserve().min(cap / 2);
+    cap.saturating_sub(reserve)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's

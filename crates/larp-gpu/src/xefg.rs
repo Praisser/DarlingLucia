@@ -180,6 +180,11 @@ pub(crate) fn on() -> bool {
     asked() > 0
 }
 
+/// Frames generated per title frame requested for XeFG (0 when off).
+pub(crate) fn asked_generated_each() -> u32 {
+    asked().saturating_sub(1)
+}
+
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
 /// presenting thread holds it through XeLL's wait ([`sleep`]), and other threads ask this each frame.
 pub(crate) fn presents() -> bool {
