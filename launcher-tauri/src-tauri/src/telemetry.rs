@@ -597,8 +597,8 @@ fn export_support_zip_blocking() -> Result<String, String> {
                 telems.push((mtime, p));
             }
         }
-        sessions.sort_by(|a, b| b.0.cmp(&a.0));
-        telems.sort_by(|a, b| b.0.cmp(&a.0));
+        sessions.sort_by_key(|a| std::cmp::Reverse(a.0));
+        telems.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, p) in sessions.into_iter().take(3).chain(telems.into_iter().take(3)) {
             if let Some(fname) = p.file_name() {
                 if fs::copy(&p, stage.join(fname)).is_ok() {
