@@ -95,10 +95,24 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGE_COUNT: usize = 3;
+const PAGE_COUNT: usize = 4;
 const TAB_PICTURE: usize = 0;
-const TAB_CONTROLS: usize = 1;
-const TAB_UNTESTED: usize = 2;
+const TAB_HDR_FX: usize = 1;
+const TAB_CONTROLS: usize = 2;
+const TAB_UNTESTED: usize = 3;
+
+/// Routes `[picture]` keys between `Picture` and `HDR & FX` in the F10 overlay
+/// while keeping `settings.ini` sections 100% compatible (VODKA `bfc640e`).
+fn picture_page(key: &str) -> usize {
+    match key {
+        "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
+        | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
+        | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
+        | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
+        | "panel_scale" | "perf_alerts" => TAB_HDR_FX,
+        _ => TAB_PICTURE,
+    }
+}
 
 /// Look sensitivity multiplier presets offered in `F1/F10 -> Controls`.
 const SENS_STEPS: &[f32] = &[
@@ -263,15 +277,13 @@ pub(super) fn switch_style(s: &mut State) {
     set_value(s, "style", Some(if to { "classic" } else { "new" }));
 }
 
-/// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
+/// The options of a settings page (`TAB_PICTURE`, `TAB_HDR_FX`, or `TAB_UNTESTED`), by index.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
-    let target = match page {
-        TAB_PICTURE => Page::Picture,
-        TAB_UNTESTED => Page::Untested,
-        _ => return Vec::new(),
-    };
     let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
+        .filter(|&i| match s.opts[i].def.page {
+            Page::Picture => picture_page(s.opts[i].def.key) == page,
+            Page::Untested => page == TAB_UNTESTED,
+        })
         .collect();
     // The first page ends with the menu's style: the way to the new look.
     if page == TAB_PICTURE {
@@ -1041,6 +1053,7 @@ fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
+        larp_core::i18n::lookup("menu.page.hdr_fx").unwrap_or("HDR & FX"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
         larp_core::i18n::text("menu.page.untested"),
     ];
@@ -1310,6 +1323,8 @@ fn show_classic(s: &State) {
     rows.push(title_row(page));
     let about_page = match page {
         TAB_PICTURE => larp_core::i18n::text("menu.page_about.picture"),
+        TAB_HDR_FX => larp_core::i18n::lookup("menu.page_about.hdr_fx")
+            .unwrap_or("HDR calibration, FOV, camera, and screen effects."),
         _ => larp_core::i18n::text("menu.page_about.untested"),
     };
     rows.push(row(
@@ -1448,6 +1463,21 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod hdr_fx_tab_tests {
+    use super::{TAB_HDR_FX, TAB_PICTURE, picture_page};
+
+    #[test]
+    fn hdr_and_fx_keys_route_to_hdr_fx_tab() {
+        for key in ["hdr", "hdr_paper_white", "hdr_peak_brightness", "gamma", "depth_of_field", "motion_blur", "first_person_fov"] {
+            assert_eq!(picture_page(key), TAB_HDR_FX, "{key}");
+        }
+        for key in ["fps_cap", "upscaler", "texture_detail", "lod_scale"] {
+            assert_eq!(picture_page(key), TAB_PICTURE, "{key}");
+        }
+    }
 }
 
 #[cfg(test)]
