@@ -15146,6 +15146,7 @@ impl Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::framewarp::before_resize();
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
@@ -15166,6 +15167,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::framewarp::before_resize();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -15282,8 +15284,31 @@ impl Host {
                 *state = next;
             };
             if whole {
+                // Experimental native Frame Warp: runs strictly on the HUDless 3D
+                // scene before `planes::record` and `overlay::record` composite the
+                // HUD/UI unwarped on top.
+                let direct_warped = if !xefg && crate::framewarp::active() {
+                    crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
+                        let mut work = crate::framewarp::WarpWork::default();
+                        let target = crate::framewarp::record_warp(
+                            self,
+                            list,
+                            shown,
+                            [width, height],
+                            format,
+                            &fw_in,
+                            crate::framewarp::WarpPath::Direct,
+                            &mut work,
+                        );
+                        let res = target.and_then(|_| work.output.clone());
+                        copy.hold(Box::new((fw_in.depth, work)));
+                        res
+                    })
+                } else {
+                    None
+                };
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                list.CopyResource(&back, direct_warped.as_ref().unwrap_or(texture));
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -15829,6 +15854,11 @@ impl Host {
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
+    pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: graphics command queue is live for the host's lifetime.
+        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.ok()
+    }
+
     pub(crate) fn log_video_memory(&self, when: &str) {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
