@@ -1167,7 +1167,11 @@ export default function App() {
                 ? openLatewarpFolder().then(() => {
                     pushToast('info', 'Drop nvngx_latewarp.dll into bin/ then re-run preflight')
                   })
-                : runRuntimeTool(sdk.toolCmd).then(async () => {
+                : sdk.toolCmd === 'open-sdl3-folder'
+                  ? openLatewarpFolder().then(() => {
+                      pushToast('info', 'Drop SDL3.dll into bin/ then re-run preflight')
+                    })
+                  : runRuntimeTool(sdk.toolCmd).then(async () => {
                     await refreshAllDiagnostics(settings, f10Values)
                     pushToast('success', `Installed ${sdk.name}`)
                   })
