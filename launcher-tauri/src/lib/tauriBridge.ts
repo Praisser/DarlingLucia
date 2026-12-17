@@ -1,3 +1,4 @@
+import pkg from '../../package.json'
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -40,7 +41,7 @@ import type {
   UpscalerQuickId,
 } from '@/types/launcher'
 
-export const LAUNCHER_APP_VERSION = '2.4.18'
+export const LAUNCHER_APP_VERSION = pkg.version
 
 const LS_UI_PREFS_KEY = 'dl_launcher_ui_prefs_v2412'
 
