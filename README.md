@@ -11,7 +11,7 @@
 
 1. Download and run **`DarlingLucia-vX.Y.Z-Setup.exe`** from [Releases](https://github.com/Praisser/DarlingLucia/releases/latest).
    - Per-user Windows installer (**zero Administrator prompt**), creates Desktop & Start Menu shortcuts, and registers cleanly in Windows **Apps & Features**.
-2. Open **DarlingLucia Launcher**. The **Play** page's readiness checks show what's missing: pick your local title folder and click **Install** for the **D3D12 Agility SDK** and **DLSS** (NVIDIA) or **FSR 3** (AMD / Intel). The **Auto** profile sets everything else from your VRAM and RAM.
+2. Open **DarlingLucia Launcher**. The **Play** page's readiness checks show what's missing: pick your local title folder and click **Install** for the **D3D12 Agility SDK** and **DLSS** (NVIDIA), **FSR 3** (AMD / Intel), or **Intel XeSS 3.0.2** (from the **SDKs** tab). The hardware-aware **Auto** profile sets everything else from your GPU vendor, VRAM, and RAM.
 3. **NVIDIA users:** Approve the one-time **NVIDIA Shader Heap** prompt (raises the 512 MiB driver default to 1024/2048 MiB to prevent `0x887A0005` Device Removed crashes).
 4. Click **Play**. Future launcher & runtime releases update directly from inside the launcher while preserving your saves, caches, and previous builds.
 
@@ -23,18 +23,21 @@
 
 ---
 
-## What's New in v2.4.13
+## What's New in v2.4.18
 
-- **All-New Desktop Launcher (v2.4.13):**
-  - Redesigned frameless UI with bundled artwork backdrops, custom wallpaper/video support, collapsible icon sidebar, `Ctrl+K` command palette, and instant boot splash with non-blocking background scans.
-  - Full 113-lever **Game Tuning (F10)** two-way sync, **DualSense & Input** panel, **Add-ons** manager, **Performance & PortWatch 4K** capture suite (F11 PresentMon hotkey), and concise release highlights.
-- **30 FPS / MVFG Half-Rate Lock Fixed (#14, v2.4.11):**
-  - Keeps raw NVAPI Reflex off whenever `LARP_REFLEX_SLEEP=0` (unless Streamline FG is active), eliminating the NVIDIA driver 30 Hz `Present()` stall that capped gameplay to 30 FPS (or 15 FPS base with MVFG 2×).
-  - Fixed Home ↔ Advanced FPS cap sync and title `sync_interval=1` override.
-- **Water-Fringe & Pooled-Texture Barrier Fix (v2.4.12):**
-  - Ported the Neon3 pooled-texture barrier and water-fringe fix for clean water edges without neon outlines.
-- **Earlier Performance & Hardware Highlights (v2.4.6 → v2.4.10):**
-  - Faster GPU submission pipeline, 113+ embedded HLSL replacement shaders, DualShock 4 / DualSense (`SDL3.dll`), DLSS Ray Reconstruction, and 16 GB RAM / 8 GB VRAM stability tuning.
+- **Intel XeSS 3.0.2 SDK, Optional Reflex 2 Frame Warp & SDKs Panel (#20, v2.4.18):**
+  - Full **Intel XeSS 3.0.2** support (`XeSS-SR`, `XeSS-FG 2x–4x`, `XeLL 1.3.2.10`) with automatic NVAPI Reflex pause while XeSS-FG runs its own XeLL pacer.
+  - Optional **NVIDIA Reflex 2 Frame Warp** (default `off`, zero cost when disabled).
+  - Dedicated **SDKs & Runtimes** launcher tab with 1-click SHA-256-verified XeSS 3.0.2 install, DLSS/FSR/SDL3 status, `nvngx_latewarp.dll` import, and automatic `settings.ini` sanitization.
+- **Runtime Pacing & VRAM Relief (#21, v2.4.18):**
+  - `LARP_HEAP_DIRECT` (direct ReBAR `GPU_UPLOAD` graphics heap writes), `LARP_WATCH_FAST_FILTER` (lock-free TLS fast path), `LARP_SUBMIT_MERGE` (consecutive direct-queue command-list coalescing), VODKA `v0.7.6` prep/VRAM-RR relief, and WDDM tiered residency priorities — all independently kill-switched.
+- **LLVM PGO Release Builds & Launcher Polish (v2.4.17):**
+  - Official releases are compiled with **LLVM Profile-Guided Optimization (PGO) + Fat LTO (`x86-64-v3`)** from real gameplay traces (see [`docs/PGO.md`](docs/PGO.md)), with automatic Fat LTO fallback.
+  - Hardware-aware **Auto / Low-Spec / Balanced / High 1440p** presets, native Windows file/folder pickers for paths and persistent custom wallpapers, working **Export Support Zip**, `stream_budget = auto` fix, and hardened in-place NSIS self-updates.
+- **Warm-Manifest Fast Boot & Redesigned Launcher (v2.4.13 → v2.4.16):**
+  - Warm-manifest startup skips `77,000+` cached pipelines for ~12–14 s cold-to-menu boot, non-blocking async cache scans, instant local SHA-256 preflight, and a frameless Tauri v2 UI with collapsible sidebar, `Ctrl+K` command palette, 113-lever **Game Tuning (F10)** two-way sync, **DualSense & Input** panel, and **Performance & PortWatch 4K** capture suite (`F11`).
+- **Core Stability Fixes (v2.4.11 → v2.4.12):**
+  - Fixed the NVIDIA 30 FPS / MVFG half-rate Reflex lock (#14) and ported the Neon3 water-fringe & pooled-texture barrier fix.
 
 > [!IMPORTANT]
 > **From v2.4.6 on, DarlingLucia needs a CPU with AVX2** (Intel 4th gen Core / Haswell or newer, AMD Ryzen or newer). On older CPUs, stay on v2.4.5.
@@ -43,15 +46,16 @@
 
 ## Performance
 
-Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM), warm cache (2nd+ run), in-world medians:
+Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM, 1080p DLSS Balanced, RT ON, Series S profile), warm cache (2nd+ run), in-world medians:
 
-| | Before | DarlingLucia | Change |
+| | Earlier Baseline | DarlingLucia v2.4.18 | Change |
 |---|---|---|---|
-| FPS, busy city (v2.4.8 vs v2.4.4, 1080p DLSS) | 16.2 | **21.7** | **+34 %** |
-| FPS, medium scenes (v2.4.8 vs v2.4.6) | 20.1 | **23.0** | **+14 %** |
-| CPU frame preparation (v2.4.8 vs v2.4.6) | 7.6 ms | **4.2 ms** | **−45 %** |
-| p99 frame time (v2.4.8 vs v2.4.4) | 125–175 ms | **98 ms** | **fewer hitches** |
-| Committed memory (built-in allocator tuning) | 15.10 GiB | **14.12 GiB** | **−1 GiB** |
+| Median FPS, mixed driving (30 FPS cap) | 20.1–23.0 | **30.0** | **locked cap** |
+| CPU frame preparation | 8.7–9.4 ms | **7.5 ms** | **−14–20 %** |
+| p99 frame time (mixed driving) | 117.2 ms | **50.8 ms** | **−57 %** |
+| Frame-to-frame delta (median) | 2.5 ms | **0.5 ms** | **−80 %** |
+| Dense driving `>=150 ms` hitches (`5k–8.5k` draws) | 40.5% (v2.4.16) | **0–10.5%** | **far smoother** |
+| Peak VRAM usage (8 GB card, RT ON) | 5,507 MB | **5,363 MB** | **−144 MB** |
 
 - **Fewer stalls:** thousands of tiny GPU uploads a frame are merged into a few (larp #936), and the D3D12MA texture packer, 32 MiB card heaps on <9 GiB GPUs and wave-batched mip barriers cut descriptor and memory churn.
 - **Fits in 16 GB:** the allocator returns memory sooner, the stream budget stays inside your VRAM so nothing spills into system RAM, and the launcher warns when RAM + page file is too small.
@@ -63,10 +67,13 @@ Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM)
 
 ## Documentation
 
-- [AI Agent & Contributor Guide](AGENTS.md)
+- [Setup & Quickstart](docs/setup-and-quickstart.md)
+- [LLVM PGO Builds](docs/PGO.md)
 - [Environment Variables](docs/environment-variables.md)
 - [Controls & Input](docs/controls-and-input.md)
 - [Troubleshooting & Crashes](docs/troubleshooting-and-crashes.md)
+- [FAQ](docs/faq.md)
+- [AI Agent & Contributor Guide](AGENTS.md)
 
 ---
 

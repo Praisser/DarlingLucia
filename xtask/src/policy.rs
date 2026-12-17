@@ -27,6 +27,7 @@ const ALLOWED_NAMES: &[&str] = &[
     ".editorconfig",
     ".larp-root",
     ".victory-root",
+    "1.portwatch",
     "pre-commit",
     "LICENSE",
     "LICENSE-MIT",
