@@ -82,12 +82,5 @@ Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM,
 Licensed under **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)). Third-party license notices are in [`NOTICE`](NOTICE).
 
 Thanks to everyone whose open-source work this builds on:
-- [`Androtim/MiniXS`](https://github.com/Androtim/MiniXS)
-- [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp)
-- [`larpcity/larp`](https://github.com/larpcity/larp)
-- `skuza-oss/vodka`
-- `krighz` (`Larper_krighz`)
-- `ToLIManl/VIctory-Hydra`
-- [`Marvisak/VIctory`](https://github.com/Marvisak/VIctory), `fxceless/victory-fork`, `DexNom/VIctory`, `Belobug/VIctory-Belobug-AMD`, [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd), [`wizard369op/wizardslop`](https://github.com/wizard369op/wizardslop), [`Tim-van-Oudheusden/VIctory-xmem-RDNA3`](https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3)
 - [SDL](https://github.com/libsdl-org/SDL), [D3D12 Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/D3D12MemoryAllocator) and [mimalloc](https://github.com/microsoft/mimalloc)
-- and all upstream community contributors.
+- and all upstream open-source contributors.
