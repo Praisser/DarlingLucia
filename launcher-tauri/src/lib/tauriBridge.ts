@@ -42,6 +42,7 @@ import type {
 } from '@/types/launcher'
 
 export const LAUNCHER_APP_VERSION = pkg.version
+export const FLUXER_INVITE_URL = 'https://fluxer.gg/i0J9ggEM'
 
 const LS_UI_PREFS_KEY = 'dl_launcher_ui_prefs_v2412'
 
@@ -1376,6 +1377,15 @@ export async function openFolder(path: string): Promise<void> {
   if (isTauriRuntime() && path) {
     await invoke('open_folder', { path })
   }
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!url) return
+  if (isTauriRuntime()) {
+    await invoke('open_external_url', { url })
+    return
+  }
+  window.open(url, '_blank', 'noopener,noreferrer')
 }
 
 export async function installXessSdk(): Promise<string> {

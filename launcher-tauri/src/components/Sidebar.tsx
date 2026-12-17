@@ -1,8 +1,10 @@
 import { motion } from 'framer-motion'
 import {
   Activity,
+  ArrowUpRight,
   Boxes,
   Download,
+  MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
@@ -20,6 +22,7 @@ interface SidebarProps {
   hardware: HardwareInfo
   pinned: boolean
   onTogglePin: () => void
+  onOpenFluxer: () => void
   onOpenSettingsModal: () => void
 }
 
@@ -46,6 +49,7 @@ export default function Sidebar({
   hardware,
   pinned,
   onTogglePin,
+  onOpenFluxer,
   onOpenSettingsModal,
 }: SidebarProps) {
   const expanded = pinned
@@ -163,8 +167,26 @@ export default function Sidebar({
         </nav>
       </div>
 
-      {/* Bottom: Launcher Settings Modal Trigger */}
-      <div className="pt-3 border-t border-[#1a1a1a]">
+      {/* Bottom: Fluxer Community Link + Launcher Settings Modal Trigger */}
+      <div className="pt-3 border-t border-[#1a1a1a] space-y-1">
+        <button
+          type="button"
+          onClick={onOpenFluxer}
+          title={!expanded ? 'Join Fluxer — Support & Logs' : undefined}
+          className="w-full h-9 rounded-xl hover:bg-[#141414] border border-transparent hover:border-[#242424] px-3 flex items-center gap-3 text-[#888888] hover:text-white transition-colors cursor-pointer"
+        >
+          <span className="relative w-5 h-5 flex items-center justify-center shrink-0">
+            <MessageSquare className="w-4 h-4" strokeWidth={1.9} />
+          </span>
+
+          {expanded && (
+            <div className="min-w-0 flex-1 flex items-center justify-between gap-1.5 text-left">
+              <span className="text-[12.5px] font-medium truncate">Fluxer</span>
+              <ArrowUpRight className="w-3.5 h-3.5 text-[#666666] shrink-0" />
+            </div>
+          )}
+        </button>
+
         <button
           type="button"
           onClick={onOpenSettingsModal}

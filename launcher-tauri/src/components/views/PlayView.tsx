@@ -9,7 +9,9 @@ import {
   Flame,
   FolderOpen,
   HelpCircle,
+  Info,
   Layers,
+  MessageSquare,
   Play,
   ShieldCheck,
   SlidersHorizontal,
@@ -57,6 +59,8 @@ interface PlayViewProps {
   onJumpToTuning: () => void
   onJumpToPerformance: () => void
   onJumpToBuilds: () => void
+  onOpenFluxer: () => void
+  onOpenLogs: () => void
   onPlayOrStop: () => void
   onWarmShaders: () => void
 }
@@ -104,6 +108,8 @@ export default function PlayView({
   onJumpToTuning,
   onJumpToPerformance,
   onJumpToBuilds,
+  onOpenFluxer,
+  onOpenLogs,
   onPlayOrStop,
   onWarmShaders,
 }: PlayViewProps) {
@@ -133,8 +139,18 @@ export default function PlayView({
 
   return (
     <div className="relative h-full w-full flex flex-col justify-between px-8 sm:px-10 pb-8 pt-2 select-none">
-      {/* Top-Right: Single Quiet System Health Indicator */}
-      <div className="flex items-center justify-end">
+      {/* Top-Right: Fluxer Community Pill + Quiet System Health Indicator */}
+      <div className="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          onClick={onOpenFluxer}
+          className="h-8 px-3 rounded-full bg-[#141414]/88 hover:bg-[#1c1c1c] backdrop-blur-md border border-[#262626] inline-flex items-center gap-1.5 text-[12px] text-[#c4c4c4] hover:text-white transition-colors cursor-pointer"
+        >
+          <MessageSquare className="w-3.5 h-3.5 text-[#a3a3a3]" />
+          <span>Fluxer</span>
+          <ArrowUpRight className="w-3 h-3 text-[#777777]" />
+        </button>
+
         <button
           type="button"
           onClick={() => setReadinessOpen(true)}
@@ -569,6 +585,16 @@ export default function PlayView({
             </AnimatePresence>
           </div>
 
+          {/* Subtle First-Run Shader Compilation Notice (auto-hides once shaders are warm) */}
+          {(!preflight.shadersWarm || !lastRun) && !isGameRunning && !launchStage && (
+            <div className="inline-flex items-center gap-2 rounded-xl bg-[#141414]/85 backdrop-blur-md border border-[#242424] px-3.5 py-2 text-[12px] text-[#b5b5b5]">
+              <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>
+                First run compiles shaders and may not feel optimal — performance smooths out from your 2nd session.
+              </span>
+            </div>
+          )}
+
           {/* Subtle Hairline Pre-Launch Verification Progress */}
           {launchStage && (
             <div className="w-72 h-1 rounded-full bg-[#1a1a1a] overflow-hidden">
@@ -583,8 +609,12 @@ export default function PlayView({
           )}
         </div>
 
-        {/* Bottom Calm Editorial Cards (2 Clean #141414 Cards, Generous Spacing) */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-w-3xl">
+        {/* Bottom Calm Editorial Cards */}
+        <div
+          className={`grid grid-cols-1 gap-4 ${
+            lastRun ? 'md:grid-cols-3 max-w-4xl' : 'md:grid-cols-2 max-w-3xl'
+          }`}
+        >
           {/* Card 1: What's New / Patch Highlights */}
           <button
             type="button"
@@ -648,6 +678,41 @@ export default function PlayView({
               )}
             </button>
           )}
+
+          {/* Card 3: Fluxer Community & Log Support */}
+          <div className="rounded-2xl bg-[#141414]/92 border border-[#222222] p-4 text-left flex flex-col justify-between gap-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[#9e9e9e]">
+                <MessageSquare className="w-3.5 h-3.5 text-white" />
+                <span>Support &amp; Community</span>
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onOpenLogs}
+                  className="px-2 py-0.5 rounded-md bg-[#1d1d1d] hover:bg-[#262626] border border-[#2c2c2c] text-[11px] font-medium text-[#d4d4d4] hover:text-white transition-colors cursor-pointer"
+                >
+                  Logs
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenFluxer}
+                  className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/18 border border-white/15 text-[11px] font-medium text-white inline-flex items-center gap-1 transition-colors cursor-pointer"
+                >
+                  <span>Fluxer</span>
+                  <ArrowUpRight className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+            <div>
+              <div className="text-[13.5px] font-semibold text-white">
+                Need help? Contact us on Fluxer
+              </div>
+              <p className="text-[12px] text-[#888888] line-clamp-2 mt-0.5">
+                Hit a crash or bug? Share your session log in our Fluxer server so we can help.
+              </p>
+            </div>
+          </div>
         </div>
       </div>
 

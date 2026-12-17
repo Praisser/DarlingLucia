@@ -72,6 +72,7 @@ pub fn run() {
             preflight::install_xess_sdk,
             preflight::import_latewarp_dll,
             preflight::open_folder,
+            preflight::open_external_url,
             runner::launch_game,
             runner::stop_game,
             runner::run_runtime_tool,

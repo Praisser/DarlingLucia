@@ -27,6 +27,7 @@ import {
 import {
   DEFAULT_CONTROLS,
   DEFAULT_SETTINGS,
+  FLUXER_INVITE_URL,
   applyNvShaderHeap,
   cancelDownload,
   cleanPipelineCache,
@@ -48,6 +49,7 @@ import {
   loadF10Menu,
   loadSettings,
   minimizeToTray,
+  openExternalUrl,
   openFolder,
   parseRunTelemetry,
   quitLauncher,
@@ -330,7 +332,9 @@ export default function App() {
         pushToast(
           'error',
           `Session Failed (exit ${codeStr})`,
-          ev.lastError || 'Open Performance → Logs to inspect the startup error',
+          ev.lastError
+            ? `${ev.lastError} — share your log on Fluxer if this persists`
+            : 'Open Performance → Logs and share your session log on Fluxer for help',
         )
       } else if (ev.elapsedSecs < 3 && ev.lastError) {
         pushToast('error', 'Session Exited Immediately', ev.lastError)
@@ -903,6 +907,11 @@ export default function App() {
           onTogglePin={() =>
             void handleUpdateSettings({ sidebarPinned: !settings.sidebarPinned })
           }
+          onOpenFluxer={() => {
+            void openExternalUrl(FLUXER_INVITE_URL).catch((err) =>
+              pushToast('error', 'Could not open Fluxer', String(err)),
+            )
+          }}
           onOpenSettingsModal={() => setSettingsModalOpen(true)}
         />
 
@@ -957,6 +966,15 @@ export default function App() {
                   onJumpToBuilds={() => {
                     setSettingsSubTab('builds')
                     setSettingsModalOpen(true)
+                  }}
+                  onOpenFluxer={() => {
+                    void openExternalUrl(FLUXER_INVITE_URL).catch((err) =>
+                      pushToast('error', 'Could not open Fluxer', String(err)),
+                    )
+                  }}
+                  onOpenLogs={() => {
+                    void openFolder(settings.paths.logsFolder)
+                    pushToast('info', 'Opened Logs Folder', settings.paths.logsFolder)
                   }}
                   onPlayOrStop={() => void handlePlayOrStop()}
                   onWarmShaders={() => void handleWarmShaders()}
