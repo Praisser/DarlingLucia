@@ -2112,10 +2112,29 @@ export async function subscribeRuntimeLogs(cb: LogCb): Promise<UnlistenFn> {
   return () => logSubs.delete(cb)
 }
 
-export async function subscribeGameExited(cb: (code: number) => void): Promise<UnlistenFn> {
+export interface SessionEndedEvent {
+  exitCode: number
+  elapsedSecs: number
+  deviceRemoved: boolean
+  nvHeapWarned: boolean
+  logPath: string
+  lastError: string | null
+}
+
+export async function subscribeGameExited(
+  cb: (ev: SessionEndedEvent) => void,
+): Promise<UnlistenFn> {
   if (isTauriRuntime()) {
-    return listen<{ exitCode?: number }>('session-ended', (ev) => {
-      cb(ev.payload?.exitCode ?? 0)
+    return listen<Partial<SessionEndedEvent>>('session-ended', (ev) => {
+      const p = ev.payload ?? {}
+      cb({
+        exitCode: p.exitCode ?? 0,
+        elapsedSecs: p.elapsedSecs ?? 0,
+        deviceRemoved: Boolean(p.deviceRemoved),
+        nvHeapWarned: Boolean(p.nvHeapWarned),
+        logPath: p.logPath ?? '',
+        lastError: p.lastError ?? null,
+      })
     })
   }
   return () => {}

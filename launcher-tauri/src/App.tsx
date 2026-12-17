@@ -312,9 +312,31 @@ export default function App() {
     }).then((u) => {
       unsubLogs = u
     })
-    void subscribeGameExited(() => {
+    void subscribeGameExited((ev) => {
       setIsGameRunning(false)
-      pushToast('info', 'Session Ended', 'Settings synced cleanly')
+      if (ev.deviceRemoved) {
+        pushToast(
+          'error',
+          'GPU Device Removed (0x887A0005)',
+          ev.nvHeapWarned
+            ? 'Raise NVIDIA Shader Heap to 1024+ MiB in Play → Readiness'
+            : ev.lastError || 'Check Performance → Logs for crash details',
+        )
+      } else if (ev.exitCode !== 0) {
+        const codeStr =
+          ev.exitCode < 0 || ev.exitCode > 0xffff
+            ? `0x${(ev.exitCode >>> 0).toString(16).toUpperCase().padStart(8, '0')}`
+            : String(ev.exitCode)
+        pushToast(
+          'error',
+          `Session Failed (exit ${codeStr})`,
+          ev.lastError || 'Open Performance → Logs to inspect the startup error',
+        )
+      } else if (ev.elapsedSecs < 3 && ev.lastError) {
+        pushToast('error', 'Session Exited Immediately', ev.lastError)
+      } else {
+        pushToast('info', 'Session Ended', 'Settings synced cleanly')
+      }
     }).then((u) => {
       unsubExit = u
     })

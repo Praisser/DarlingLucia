@@ -364,8 +364,21 @@ fn verify_or_cache_sha256_sync(tag: &str, exe_path: &str) -> Result<String, Stri
     if safe_tag.is_empty() {
         return Ok(actual);
     }
-    let cache_dir = data_root().join("builds").join(&safe_tag);
-    let cached_sums = cache_dir.join("SHA256SUMS.txt");
+    let cache_dir = data_root().join("checksums");
+    let cached_sums = cache_dir.join(format!("{safe_tag}-SHA256SUMS.txt"));
+    let legacy_dir = data_root().join("builds").join(&safe_tag);
+    let legacy_sums = legacy_dir.join("SHA256SUMS.txt");
+
+    // Migrate legacy builds/<tag>/SHA256SUMS.txt out of builds/ so empty-looking
+    // build folders don't confuse users when running the bundled installer build.
+    if !cached_sums.is_file() && legacy_sums.is_file() {
+        if let Ok(text) = fs::read_to_string(&legacy_sums) {
+            let _ = fs::create_dir_all(&cache_dir);
+            let _ = fs::write(&cached_sums, &text);
+            let _ = fs::remove_file(&legacy_sums);
+            let _ = fs::remove_dir(&legacy_dir);
+        }
+    }
 
     let expected = if let Ok(text) = fs::read_to_string(&cached_sums) {
         parse_expected_sha(&text, "DarlingLucia.exe")

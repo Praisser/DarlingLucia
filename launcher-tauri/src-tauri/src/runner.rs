@@ -94,6 +94,7 @@ pub struct SessionEndedPayload {
     pub device_removed: bool,
     pub nv_heap_warned: bool,
     pub log_path: String,
+    pub last_error: Option<String>,
     pub last_run: Option<LastRunStats>,
 }
 
@@ -432,31 +433,60 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     }
 }
 
-fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
-    reader: R,
-    app: AppHandle,
+fn is_error_line(line: &str, lower: &str) -> bool {
+    line.contains(" ERROR ")
+        || lower.starts_with("error:")
+        || lower.starts_with("fatal:")
+        || lower.contains("panicked at")
+        || lower.contains("0x887a0005")
+        || lower.contains("host gpu failure")
+        || lower.contains("failed to ")
+        || lower.contains("missing ")
+}
+
+#[derive(Clone)]
+struct StreamContext {
     log_file: Arc<Mutex<std::fs::File>>,
     device_removed: Arc<Mutex<bool>>,
     nv_heap_warned: Arc<Mutex<bool>>,
+    last_error: Arc<Mutex<Option<String>>>,
+    last_line: Arc<Mutex<Option<String>>>,
     stats: Arc<Mutex<LiveStats>>,
-) {
+}
+
+fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    app: AppHandle,
+    ctx: StreamContext,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let buf = BufReader::new(reader);
         for line in buf.lines().map_while(Result::ok) {
-            if let Ok(mut f) = log_file.lock() {
+            if let Ok(mut f) = ctx.log_file.lock() {
                 let _ = writeln!(f, "{line}");
             }
-            if let Ok(mut st) = stats.lock() {
+            if let Ok(mut st) = ctx.stats.lock() {
                 st.ingest(&line);
             }
-            let lower = line.to_ascii_lowercase();
+            let trimmed = line.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                if let Ok(mut ll) = ctx.last_line.lock() {
+                    *ll = Some(trimmed.to_string());
+                }
+                if is_error_line(trimmed, &lower) {
+                    if let Ok(mut le) = ctx.last_error.lock() {
+                        *le = Some(trimmed.to_string());
+                    }
+                }
+            }
             if lower.contains("nvidia shader heap is not set") {
-                if let Ok(mut w) = nv_heap_warned.lock() {
+                if let Ok(mut w) = ctx.nv_heap_warned.lock() {
                     *w = true;
                 }
             }
             if lower.contains("0x887a0005") || lower.contains("host gpu device removed") {
-                if let Ok(mut d) = device_removed.lock() {
+                if let Ok(mut d) = ctx.device_removed.lock() {
                     *d = true;
                 }
             }
@@ -468,7 +498,7 @@ fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
                 },
             );
         }
-    });
+    })
 }
 
 /// Creates/refreshes a zero-cost hardlink `victory.exe` beside `DarlingLucia.exe`
@@ -560,6 +590,8 @@ pub fn launch_game(
 
     let device_removed = Arc::new(Mutex::new(false));
     let nv_heap_warned = Arc::new(Mutex::new(false));
+    let last_error = Arc::new(Mutex::new(None::<String>));
+    let last_line = Arc::new(Mutex::new(None::<String>));
     let stats = Arc::new(Mutex::new(LiveStats::default()));
     let preset_summary = format!(
         "{} · {} · {} · RT {}",
@@ -569,25 +601,28 @@ pub fn launch_game(
         if settings.graphics.ray_tracing { "ON" } else { "OFF" }
     );
 
+    let stream_ctx = StreamContext {
+        log_file: Arc::clone(&log_file),
+        device_removed: Arc::clone(&device_removed),
+        nv_heap_warned: Arc::clone(&nv_heap_warned),
+        last_error: Arc::clone(&last_error),
+        last_line: Arc::clone(&last_line),
+        stats: Arc::clone(&stats),
+    };
+    let mut reader_handles = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        spawn_stream_reader(
+        reader_handles.push(spawn_stream_reader(
             stdout,
             app.clone(),
-            Arc::clone(&log_file),
-            Arc::clone(&device_removed),
-            Arc::clone(&nv_heap_warned),
-            Arc::clone(&stats),
-        );
+            stream_ctx.clone(),
+        ));
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_stream_reader(
+        reader_handles.push(spawn_stream_reader(
             stderr,
             app.clone(),
-            Arc::clone(&log_file),
-            Arc::clone(&device_removed),
-            Arc::clone(&nv_heap_warned),
-            Arc::clone(&stats),
-        );
+            stream_ctx,
+        ));
     }
 
     let active_pid = Arc::clone(&state.active_pid);
@@ -601,6 +636,9 @@ pub fn launch_game(
             .ok()
             .and_then(|s| s.code())
             .unwrap_or(-1);
+        for handle in reader_handles {
+            let _ = handle.join();
+        }
         stop_sampler.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut guard) = active_pid.lock() {
             *guard = None;
@@ -608,6 +646,17 @@ pub fn launch_game(
         let elapsed = started.elapsed().as_secs();
         let dr = device_removed.lock().map(|g| *g).unwrap_or(false);
         let nv = nv_heap_warned.lock().map(|g| *g).unwrap_or(false);
+        let err_line = last_error
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                if code != 0 {
+                    last_line.lock().ok().and_then(|g| g.clone())
+                } else {
+                    None
+                }
+            });
         let last_run = stats
             .lock()
             .ok()
@@ -641,6 +690,7 @@ pub fn launch_game(
                 device_removed: dr,
                 nv_heap_warned: nv,
                 log_path: log_path_str,
+                last_error: err_line,
                 last_run,
             },
         );
