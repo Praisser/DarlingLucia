@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -163,6 +164,112 @@ fn probe_runtime_version(rt: &Path) -> Option<String> {
     if txt.is_empty() { None } else { Some(txt) }
 }
 
+/// Checks whether a PE32+ executable imports Xbox GDK / Scarlett runtime DLLs
+/// (e.g. `d3d12_xs.dll`, `xg_xs.dll`, `xgameplatform.dll`, `xgameruntime.dll`).
+/// Reads only the PE headers and import directory (< 32 KB) so 100+ MB binaries
+/// are probed in under a millisecond.
+pub fn is_xbox_title_pe(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut dos = [0u8; 64];
+    if f.read_exact(&mut dos).is_err() || &dos[0..2] != b"MZ" {
+        return false;
+    }
+    let pe_off = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as u64;
+    if f.seek(SeekFrom::Start(pe_off)).is_err() {
+        return false;
+    }
+    let mut coff = [0u8; 24];
+    if f.read_exact(&mut coff).is_err() || &coff[0..4] != b"PE\0\0" {
+        return false;
+    }
+    let num_sections = u16::from_le_bytes([coff[6], coff[7]]) as usize;
+    let opt_size = u16::from_le_bytes([coff[20], coff[21]]) as usize;
+    if num_sections == 0 || num_sections > 96 || !(128..=4096).contains(&opt_size) {
+        return false;
+    }
+    let mut opt = vec![0u8; opt_size];
+    if f.read_exact(&mut opt).is_err() {
+        return false;
+    }
+    // PE32+ magic is 0x20B; Import Table data directory is at offset 120.
+    let magic = u16::from_le_bytes([opt[0], opt[1]]);
+    if magic != 0x20B {
+        return false;
+    }
+    let imp_rva = u32::from_le_bytes([opt[120], opt[121], opt[122], opt[123]]);
+    let imp_size = u32::from_le_bytes([opt[124], opt[125], opt[126], opt[127]]);
+    if imp_rva == 0 || imp_size == 0 {
+        return false;
+    }
+    let mut sec_buf = vec![0u8; num_sections * 40];
+    if f.read_exact(&mut sec_buf).is_err() {
+        return false;
+    }
+    let sections: Vec<(u32, u32, u32, u32)> = sec_buf
+        .as_chunks::<40>()
+        .0
+        .iter()
+        .map(|s| {
+            let vsize = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
+            let vaddr = u32::from_le_bytes([s[12], s[13], s[14], s[15]]);
+            let rsize = u32::from_le_bytes([s[16], s[17], s[18], s[19]]);
+            let roff = u32::from_le_bytes([s[20], s[21], s[22], s[23]]);
+            (vsize, vaddr, rsize, roff)
+        })
+        .collect();
+    let rva_to_off = |rva: u32| -> Option<u64> {
+        sections.iter().find_map(|&(vsize, vaddr, rsize, roff)| {
+            let span = vsize.max(rsize);
+            if rva >= vaddr && rva < vaddr.saturating_add(span) {
+                Some((rva - vaddr) as u64 + roff as u64)
+            } else {
+                None
+            }
+        })
+    };
+    let Some(imp_off) = rva_to_off(imp_rva) else {
+        return false;
+    };
+    let read_len = (imp_size as usize).clamp(20, 16384);
+    let mut imp_buf = vec![0u8; read_len];
+    if f.seek(SeekFrom::Start(imp_off)).is_err() {
+        return false;
+    }
+    let n = f.read(&mut imp_buf).unwrap_or(0);
+    let mut name_buf = [0u8; 64];
+    for desc in imp_buf[..n].as_chunks::<20>().0 {
+        let orig_ft = u32::from_le_bytes([desc[0], desc[1], desc[2], desc[3]]);
+        let name_rva = u32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
+        let ft = u32::from_le_bytes([desc[16], desc[17], desc[18], desc[19]]);
+        if orig_ft == 0 && name_rva == 0 && ft == 0 {
+            break;
+        }
+        let Some(name_off) = rva_to_off(name_rva) else {
+            continue;
+        };
+        if f.seek(SeekFrom::Start(name_off)).is_err() {
+            continue;
+        }
+        let m = f.read(&mut name_buf).unwrap_or(0);
+        let end = name_buf[..m].iter().position(|&b| b == 0).unwrap_or(m);
+        if let Ok(raw) = std::str::from_utf8(&name_buf[..end]) {
+            let dll = raw.to_ascii_lowercase();
+            if dll.starts_with("d3d12_x")
+                || dll.starts_with("xg_x")
+                || matches!(
+                    dll.as_str(),
+                    "xgameplatform.dll" | "xgameruntime.dll" | "xcurl.dll" | "pixevt.dll"
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn resolve_game_exe(game_input: &str) -> Option<PathBuf> {
     let trimmed = game_input.trim().trim_matches('"');
     if trimmed.is_empty() {
@@ -173,7 +280,8 @@ pub fn resolve_game_exe(game_input: &str) -> Option<PathBuf> {
         return Some(p);
     }
     if p.is_dir() {
-        let mut best: Option<(PathBuf, u64)> = None;
+        let mut best_xbox: Option<(PathBuf, u64)> = None;
+        let mut best_any: Option<(PathBuf, u64)> = None;
         if let Ok(rd) = fs::read_dir(&p) {
             for e in rd.flatten() {
                 let child = e.path();
@@ -188,17 +296,26 @@ pub fn resolve_game_exe(game_input: &str) -> Option<PathBuf> {
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if name.contains("darlinglucia") || name.contains("uninstall") {
+                    if name.contains("darlinglucia")
+                        || name.contains("uninstall")
+                        || name.contains("victory")
+                        || name.contains("darner")
+                        || name.contains("setup")
+                    {
                         continue;
                     }
                     let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                    if best.as_ref().is_none_or(|b| size > b.1) {
-                        best = Some((child, size));
+                    if is_xbox_title_pe(&child) {
+                        if best_xbox.as_ref().is_none_or(|b| size > b.1) {
+                            best_xbox = Some((child, size));
+                        }
+                    } else if best_any.as_ref().is_none_or(|b| size > b.1) {
+                        best_any = Some((child, size));
                     }
                 }
             }
         }
-        if let Some((exe, _)) = best {
+        if let Some((exe, _)) = best_xbox.or(best_any) {
             return Some(exe);
         }
     }
@@ -257,10 +374,23 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
 
     let runtime_version = probe_runtime_version(&rt);
     let game_exe = resolve_game_exe(&game_dir);
-    let game_valid = game_exe.is_some();
-    if !game_valid {
-        issues.push("Select your local title folder or executable in Preflight & Tools.".into());
-    }
+    let game_valid = match &game_exe {
+        Some(exe) if is_xbox_title_pe(exe) => true,
+        Some(exe) => {
+            let fname = exe
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("executable");
+            issues.push(format!(
+                "{fname} is not an Xbox title executable (missing Xbox D3D12/GDK imports). Select the actual game .exe in Settings → Updates & Builds."
+            ));
+            false
+        }
+        None => {
+            issues.push("Select your local title folder or executable in Preflight & Tools.".into());
+            false
+        }
+    };
 
     let bin_dir = rt.parent().map(Path::to_path_buf).unwrap_or_default();
     let homes = victory_homes();
@@ -643,4 +773,58 @@ fn import_latewarp_dll_sync(source_path: &str, runtime_exe: &str) -> Result<Stri
     let dst = bin_dir.join("nvngx_latewarp.dll");
     fs::copy(&src, &dst).map_err(|e| format!("Failed to copy nvngx_latewarp.dll: {e}"))?;
     Ok(format!("Imported nvngx_latewarp.dll to {}", dst.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_xbox_title_pe, resolve_game_exe};
+    use std::fs;
+
+    /// Builds a minimal synthetic PE32+ image importing a single DLL name.
+    fn fake_pe64(dll_name: &str, extra_pad: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x600 + extra_pad];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        // PE\0\0 + COFF header at 0x80
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        buf[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes()); // opt_size = 240
+        // Optional header at 0x98
+        buf[0x98..0x9A].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+        // Import directory at opt + 120 = 0x110: RVA 0x2000, size 40
+        buf[0x110..0x114].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[0x114..0x118].copy_from_slice(&40u32.to_le_bytes());
+        // Section header at 0x98 + 0xF0 = 0x188 (.rdata: vaddr 0x2000, vsize 0x200, roff 0x400, rsize 0x200)
+        let sec = 0x188;
+        buf[sec + 8..sec + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        buf[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        // Import descriptor at file offset 0x400: name_rva = 0x2040
+        buf[0x400..0x404].copy_from_slice(&0x2080u32.to_le_bytes());
+        buf[0x40C..0x410].copy_from_slice(&0x2040u32.to_le_bytes());
+        buf[0x410..0x414].copy_from_slice(&0x2080u32.to_le_bytes());
+        // DLL name at file offset 0x440
+        let name_bytes = dll_name.as_bytes();
+        buf[0x440..0x440 + name_bytes.len()].copy_from_slice(name_bytes);
+        buf
+    }
+
+    #[test]
+    fn prefers_xbox_title_pe_over_larger_windows_exe() {
+        let dir = std::env::temp_dir().join(format!("dl-pe-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let pc_tool = dir.join("helper_tool.exe");
+        let xbox_game = dir.join("game_title.exe");
+        fs::write(&pc_tool, fake_pe64("d3d12.dll", 8192)).unwrap();
+        fs::write(&xbox_game, fake_pe64("d3d12_xs.dll", 0)).unwrap();
+
+        assert!(!is_xbox_title_pe(&pc_tool));
+        assert!(is_xbox_title_pe(&xbox_game));
+        assert_eq!(resolve_game_exe(&dir.to_string_lossy()), Some(xbox_game));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
