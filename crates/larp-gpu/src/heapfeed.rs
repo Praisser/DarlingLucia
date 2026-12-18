@@ -837,9 +837,13 @@ impl Feed {
                 self.flush_pending(made)?;
             }
             let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            self.scratch.reserve(byte_len);
+            // SAFETY: `scratch` has capacity >= `scratch_off + byte_len`, and `take()`
+            // initializes all `byte_len` bytes (copy or zero-fill on fault).
+            unsafe {
+                take(from, self.scratch.as_mut_ptr().add(scratch_off), byte_len);
+                self.scratch.set_len(scratch_off + byte_len);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);

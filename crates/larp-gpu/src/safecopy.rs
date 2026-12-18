@@ -162,6 +162,70 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl larp_read_in_place_avx2_u4",
+    ".def larp_read_in_place_avx2_u4; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_avx2_u4",
+    "larp_read_in_place_avx2_u4:",
+    "push rdi",
+    ".seh_pushreg rdi",
+    "push rsi",
+    ".seh_pushreg rsi",
+    ".seh_endprologue",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov r9, r8",
+    "shr r9, 7",
+    ".globl larp_read_in_place_avx2_u4_at",
+    "larp_read_in_place_avx2_u4_at:",
+    "jz 4f",
+    "3:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "vmovdqu ymmword ptr [rdi + 64], ymm2",
+    "vmovdqu ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "dec r9",
+    "jnz 3b",
+    "4:",
+    "mov rcx, r8",
+    "and rcx, 127",
+    "shr rcx, 5",
+    "jz 6f",
+    "5:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "add rsi, 32",
+    "add rdi, 32",
+    "dec rcx",
+    "jnz 5b",
+    "6:",
+    // Entry guarantees len >= 128, so [rsi + rem - 32] stays strictly within source.
+    "and r8, 31",
+    "jz 7f",
+    "vmovdqu ymm0, ymmword ptr [rsi + r8 - 32]",
+    "vmovdqu ymmword ptr [rdi + r8 - 32], ymm0",
+    "7:",
+    "vzeroupper",
+    ".globl larp_read_in_place_avx2_u4_end",
+    "larp_read_in_place_avx2_u4_end:",
+    "xor eax, eax",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".globl larp_read_in_place_avx2_u4_fault",
+    "larp_read_in_place_avx2_u4_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "pop rsi",
+    "pop rdi",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -170,6 +234,7 @@ unsafe extern "C" {
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn larp_read_in_place_avx2_u4(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction range `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_end: u8;
@@ -177,15 +242,22 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_at: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
+    static larp_read_in_place_avx2_u4_at: u8;
+    static larp_read_in_place_avx2_u4_end: u8;
+    static larp_read_in_place_avx2_u4_fault: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
     static HAS_AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static UNROLL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let avx2 = *HAS_AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"));
+    let unroll = *UNROLL.get_or_init(|| std::env::var("LARP_SAFECOPY_UNROLL").as_deref() != Ok("0"));
     // SAFETY: caller guarantees `dst` is writable for `len` bytes and VEH handler is installed.
-    if avx2 && len >= 64 {
+    if avx2 && unroll && len >= 128 {
+        unsafe { larp_read_in_place_avx2_u4(dst, src, len) }
+    } else if avx2 && len >= 64 {
         unsafe { larp_read_in_place_avx2(dst, src, len) }
     } else {
         unsafe { larp_read_in_place(dst, src, len) }
@@ -219,6 +291,12 @@ fn install() {
             }
             if rip >= avx2_at && rip < avx2_end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let u4_at = std::ptr::addr_of!(larp_read_in_place_avx2_u4_at) as usize;
+            let u4_end = std::ptr::addr_of!(larp_read_in_place_avx2_u4_end) as usize;
+            if rip >= u4_at && rip < u4_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_u4_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -481,5 +559,62 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avx2_u4_copies_exact_bytes_across_unaligned_and_tail_lengths() {
+        const GUARD: usize = 32;
+        const CANARY: u8 = 0xA5;
+        let lengths = [128usize, 129, 159, 160, 191, 255, 256, 257, 4097, 65539];
+        let max_len = *lengths.last().unwrap();
+        let src_buf: Vec<u8> = (0..max_len + 64)
+            .map(|i| (i.wrapping_mul(131).wrapping_add(17)) as u8)
+            .collect();
+        let mut dst_buf = vec![CANARY; max_len + 64 + GUARD * 2];
+
+        for &len in &lengths {
+            for &off in &[1usize, 3, 7, 15] {
+                dst_buf.fill(CANARY);
+                let src_slice = &src_buf[off..off + len];
+                let dst_start = GUARD + off;
+                let ok = copy_known(
+                    src_slice.as_ptr(),
+                    unsafe { dst_buf.as_mut_ptr().add(dst_start) },
+                    len,
+                );
+                assert!(ok, "copy_known failed for len={len}, off={off}");
+                assert_eq!(&dst_buf[dst_start..dst_start + len], src_slice, "mismatch len={len}, off={off}");
+                assert!(dst_buf[..dst_start].iter().all(|&b| b == CANARY), "underflow len={len}, off={off}");
+                assert!(dst_buf[dst_start + len..].iter().all(|&b| b == CANARY), "overflow len={len}, off={off}");
+            }
+        }
+    }
+
+    #[test]
+    fn avx2_u4_veh_recovers_on_mid_128b_unmapped_page_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // Reserve 2 pages, commit ONLY the first page so reading across the boundary
+        // faults strictly inside a 128-byte unrolled AVX2 chunk.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE * 2, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let committed = unsafe { VirtualAlloc(base, PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(committed, base);
+        let src = unsafe { (base as *const u8).add(PAGE - 64) };
+        let mut dst = vec![0xCCu8; 256];
+        let ok = copy_known(src, dst.as_mut_ptr(), dst.len());
+        if !ok {
+            dst.fill(0);
+        }
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        assert!(!ok, "expected VEH recovery to return false on unmapped second page");
+        assert!(dst.iter().all(|&b| b == 0), "expected full zeroing after fault");
     }
 }

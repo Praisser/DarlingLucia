@@ -2536,15 +2536,30 @@ impl Shadow {
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+        static USE_SLAB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_slab = *USE_SLAB.get_or_init(|| std::env::var("LARP_UPLOADED_SLAB").as_deref() != Ok("0"));
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        let host = host()?;
+        let mut slab = None;
+        let buffer = if use_slab
+            && let Some((heap, offset, placed)) = crate::ownedslab::place(size)
+            && let Some(buf) = host
+                .owned_title_buffer(size, Some((&heap, offset)))
+                .filter(|b| crate::poolheap::hold(b, &heap))
+        {
+            slab = Some(placed);
+            buf
+        } else {
+            host.uav_buffer(crate::hostmem::Pool::Copies, size)?
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4441,15 +4456,29 @@ fn owned_upload_held(
             }
         }
         None => {
-            // A readback object: what goes up is what the layer left on the
-            // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
+                thread_local! {
+                    static BESIDE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
                 }
-                into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
+                const MAX_RETAINED: usize = 4 << 20;
+                BESIDE_SCRATCH.with(|cell| {
+                    let mut beside = cell.borrow_mut();
+                    let n = len as usize;
+                    if beside.capacity() < n {
+                        let cur = beside.len();
+                        beside.reserve(n - cur);
+                    }
+                    // SAFETY: `read_title` writes all `n` bytes on success, else we zero all `n` bytes.
+                    unsafe { beside.set_len(n) };
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    crate::copyback::readbacks::sent_up(rb, &beside);
+                    if beside.capacity() > MAX_RETAINED {
+                        *beside = Vec::new();
+                    }
+                });
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
