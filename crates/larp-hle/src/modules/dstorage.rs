@@ -557,6 +557,7 @@ unsafe impl Send for Lane {}
 /// A read a worker runs.
 struct Job {
     lane: u64,
+    class: usize,
     seq: u64,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
@@ -686,9 +687,15 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// Keeps DirectStorage decompression workers at `THREAD_PRIORITY_NORMAL` (0)
-/// so Windows never starves animation/world/map decompression behind normal-
-/// priority game or layer threads on 6-core CPUs.
+#[cfg(windows)]
+fn priority_iso_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_THREAD_PRIORITY_ISO").as_deref() != Ok("0"))
+}
+
+/// Initializes DirectStorage workers at `THREAD_PRIORITY_NORMAL` (0) for fast
+/// boot/load screens; during active gameplay (`frame >= 120`) Low/Normal jobs
+/// yield to `THREAD_PRIORITY_BELOW_NORMAL` (-1) while High/Realtime stay `NORMAL`.
 #[cfg(windows)]
 fn init_worker_priority() -> i32 {
     use windows_sys::Win32::System::Threading::{
@@ -702,13 +709,33 @@ fn init_worker_priority() -> i32 {
     }
 }
 
+#[cfg(windows)]
+fn sync_worker_priority(cur: &mut i32, in_gameplay: bool, job_class: usize) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    // Only demote Low (0) and Normal (1) request classes; keep High (2) / Realtime (3) at NORMAL.
+    let want = if in_gameplay && job_class <= 1 && priority_iso_on() {
+        THREAD_PRIORITY_BELOW_NORMAL
+    } else {
+        THREAD_PRIORITY_NORMAL
+    };
+    if *cur != want {
+        // SAFETY: `GetCurrentThread` returns a valid pseudo-handle.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), want);
+        }
+        *cur = want;
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     static READER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let reader = READER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     crate::modules::placement::prefer_background_ideal_core(reader);
     #[cfg(windows)]
-    let _ = init_worker_priority();
+    let mut cur_prio = init_worker_priority();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -716,6 +743,8 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        #[cfg(windows)]
+        sync_worker_priority(&mut cur_prio, larp_gpu::frame::current() >= 120, job.class);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Once execute() returns, staging bytes are no longer needed; release
@@ -837,6 +866,7 @@ impl Lanes {
         lane.clock += size;
         Some(Job {
             lane: id,
+            class,
             seq,
             request,
             into,

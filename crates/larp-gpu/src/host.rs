@@ -6836,11 +6836,32 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// process ends it. Stays at default normal priority so it never causes
 /// priority-inversion stalls against title or storage threads holding
 /// shared locks.
+fn thread_priority_iso_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_THREAD_PRIORITY_ISO").as_deref() != Ok("0"))
+}
+
 fn boost_relay_priority() {
+    if !thread_priority_iso_on() {
+        return;
+    }
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-    // Keep larp-relay and larp-land above background workers without MMCSS priority inversion.
+    // Keep larp-relay, larp-land, larp-late-wait, and submit/present threads above background workers.
     // SAFETY: GetCurrentThread returns a valid pseudo-handle.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+}
+
+/// One-shot per-thread priority boost for the title's submit/present thread(s)
+/// so DirectStorage decompression never preempts GPU submission or Present().
+fn ensure_submit_thread_boost() {
+    thread_local! {
+        static BOOSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if BOOSTED.get() {
+        return;
+    }
+    BOOSTED.set(true);
+    boost_relay_priority();
 }
 
 fn lander() {
@@ -6868,6 +6889,7 @@ fn lander() {
 /// hold). It never ends; the process ends it.
 fn late_helper() {
     frame_thread();
+    boost_relay_priority();
     loop {
         {
             let mut line = line();
@@ -10773,6 +10795,7 @@ impl Host {
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         sendprep::begin();
+        ensure_submit_thread_boost();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -15103,6 +15126,7 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        ensure_submit_thread_boost();
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -15416,6 +15440,8 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
+                let fg_pacing = streamline || xefg || crate::dlssfg::active_or_wanted_generated_each() > 0;
+                crate::frame::pace_present(fg_pacing);
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);

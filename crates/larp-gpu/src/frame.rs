@@ -25,8 +25,121 @@ const ORIGIN: u32 = 0;
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
-/// Windows `sleep()` timer overshoot for smooth 30/40/60 FPS cap frame pacing.
+/// OS timer overshoot for smooth 30/40/60 FPS cap frame pacing.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// Minimum remaining duration before engaging the high-resolution waitable timer
+/// (`2.0 ms`); shorter waits spin with `_mm_pause()` / `spin_loop()`.
+const HIRES_MIN_SLEEP: Duration = Duration::from_micros(2000);
+
+fn hires_timer_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PACE_HIRES_TIMER").as_deref() != Ok("0"))
+}
+
+struct HiResTimer {
+    handle: *mut std::ffi::c_void,
+    set: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const i64,
+        i32,
+        *const std::ffi::c_void,
+        *const std::ffi::c_void,
+        i32,
+    ) -> i32,
+    wait: unsafe extern "system" fn(*mut std::ffi::c_void, u32) -> u32,
+    close: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+}
+
+impl HiResTimer {
+    fn new() -> Option<Self> {
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        use windows::core::{PCSTR, w};
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+        // SAFETY: kernel32 is always loaded in Win32 processes; signatures match Win32 SDK.
+        unsafe {
+            let k32 = GetModuleHandleW(w!("kernel32.dll")).ok()?;
+            let create: unsafe extern "system" fn(
+                *const std::ffi::c_void,
+                *const u16,
+                u32,
+                u32,
+            ) -> *mut std::ffi::c_void = std::mem::transmute(GetProcAddress(
+                k32,
+                PCSTR(c"CreateWaitableTimerExW".as_ptr().cast()),
+            )?);
+            let set = std::mem::transmute(GetProcAddress(
+                k32,
+                PCSTR(c"SetWaitableTimer".as_ptr().cast()),
+            )?);
+            let wait = std::mem::transmute(GetProcAddress(
+                k32,
+                PCSTR(c"WaitForSingleObject".as_ptr().cast()),
+            )?);
+            let close = std::mem::transmute(GetProcAddress(
+                k32,
+                PCSTR(c"CloseHandle".as_ptr().cast()),
+            )?);
+            let handle = create(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if handle.is_null() {
+                return None;
+            }
+            Some(Self { handle, set, wait, close })
+        }
+    }
+
+    fn sleep(&self, dur: Duration) -> bool {
+        // Negative relative due time in 100 ns intervals.
+        let ticks_100ns = (dur.as_nanos() / 100).min(i64::MAX as u128) as i64;
+        if ticks_100ns <= 0 {
+            return true;
+        }
+        let due: i64 = -ticks_100ns;
+        // SAFETY: valid timer handle owned by this thread.
+        unsafe {
+            if (self.set)(self.handle, &due, 0, std::ptr::null(), std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            let _ = (self.wait)(self.handle, u32::MAX);
+            true
+        }
+    }
+}
+
+impl Drop for HiResTimer {
+    fn drop(&mut self) {
+        // SAFETY: valid owned Win32 handle.
+        unsafe {
+            let _ = (self.close)(self.handle);
+        }
+    }
+}
+
+thread_local! {
+    static HIRES_TIMER: std::cell::OnceCell<Option<HiResTimer>> = const { std::cell::OnceCell::new() };
+}
+
+fn coarse_sleep(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    if hires_timer_on() {
+        let slept = HIRES_TIMER.with(|cell| {
+            cell.get_or_init(HiResTimer::new)
+                .as_ref()
+                .is_some_and(|t| t.sleep(dur))
+        });
+        if slept {
+            return;
+        }
+    }
+    std::thread::sleep(dur);
+}
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
 /// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
@@ -41,6 +154,26 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
     }
 }
 
+/// Sleeps until absolute monotonic `deadline` using a high-resolution waitable
+/// timer when `remaining > 2000 µs` (waking `1500 µs` early), then spins with
+/// `spin_loop()`. Falls back to `std::thread::sleep` on timer error.
+fn sleep_until_deadline(deadline: Instant) {
+    let now = Instant::now();
+    if now >= deadline {
+        return;
+    }
+    let rem = deadline - now;
+    if rem > HIRES_MIN_SLEEP {
+        let (coarse, _) = sleep_spin_split(rem);
+        if !coarse.is_zero() {
+            coarse_sleep(coarse);
+        }
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
 /// Hybrid sleep + `SPIN_MARGIN` spin tail wait; returns immediately when
 /// `wait` is zero.
 fn sleep_then_spin(wait: Duration) {
@@ -50,13 +183,7 @@ fn sleep_then_spin(wait: Duration) {
     let Some(deadline) = Instant::now().checked_add(wait) else {
         return;
     };
-    let (coarse, _) = sleep_spin_split(wait);
-    if !coarse.is_zero() {
-        std::thread::sleep(coarse);
-    }
-    while Instant::now() < deadline {
-        std::hint::spin_loop();
-    }
+    sleep_until_deadline(deadline);
 }
 
 struct Clock {
@@ -150,6 +277,101 @@ pub(crate) fn cap_fps() -> Option<f32> {
     interval_us_to_fps(INTERVAL_US.load(Ordering::Relaxed))
 }
 
+fn pace_smooth_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PACE_SMOOTH").as_deref() != Ok("0"))
+}
+
+fn pace_floor_max_us() -> u64 {
+    static MAX_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX_US.get_or_init(|| {
+        std::env::var("LARP_PACE_FLOOR_MAX_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|us| us.clamp(16_667, 100_000))
+            .unwrap_or(50_000)
+    })
+}
+
+/// Low-latency anti-snap-back adaptive pacing floor: prevents a single fast
+/// drained-queue frame (`14-21 ms`) immediately after a heavy frame (`48-70 ms`)
+/// from creating a violent sawtooth, while decaying smoothly back to the target
+/// interval with zero steady-state latency penalty.
+#[derive(Clone, Copy, Debug)]
+struct PaceFloor {
+    last_present: Option<Instant>,
+    ema_us: u64,
+}
+
+impl PaceFloor {
+    const fn new() -> Self {
+        Self { last_present: None, ema_us: 0 }
+    }
+
+    /// Computes optional target sleep deadline before `Present()`, and updates
+    /// the EMA using the *un-paced* raw work duration clamped to
+    /// `[base_us, max_floor_us]`, resetting on loading/menu gaps (`> 150 ms`).
+    fn plan(&mut self, now: Instant, base_us: u64, max_floor_us: u64) -> Option<Instant> {
+        const OUTLIER_US: u64 = 150_000;
+        if base_us == 0 {
+            self.last_present = Some(now);
+            self.ema_us = 0;
+            return None;
+        }
+        let max_floor_us = max_floor_us.max(base_us);
+        let Some(prev) = self.last_present else {
+            self.last_present = Some(now);
+            self.ema_us = base_us;
+            return None;
+        };
+        let raw_us = now.saturating_duration_since(prev).as_micros().min(u128::from(u64::MAX)) as u64;
+        if raw_us > OUTLIER_US {
+            // Loading screen / alt-tab pause: do not poison EMA.
+            self.last_present = Some(now);
+            self.ema_us = base_us;
+            return None;
+        }
+        if self.ema_us < base_us {
+            self.ema_us = base_us;
+        }
+        let floor_us = ((self.ema_us.saturating_mul(92)) / 100).clamp(base_us, max_floor_us);
+        let deadline = prev.checked_add(Duration::from_micros(floor_us)).filter(|&dl| dl > now);
+        let sample_us = raw_us.clamp(base_us, max_floor_us);
+        self.ema_us = if sample_us > self.ema_us {
+            (self.ema_us.saturating_mul(3) + sample_us) / 4
+        } else {
+            (self.ema_us.saturating_mul(15) + sample_us) / 16
+        };
+        deadline
+    }
+
+    fn presented(&mut self, at: Instant) {
+        self.last_present = Some(at);
+    }
+}
+
+static PACE_FLOOR: Mutex<PaceFloor> = Mutex::new(PaceFloor::new());
+
+/// Anti-snap-back present pacer called immediately before `swap_chain.Present()`.
+/// No-op when `LARP_PACE_SMOOTH=0`, uncapped, or an external pacer (Streamline/FSR/XeFG) is active.
+pub(crate) fn pace_present(external_pacer: bool) {
+    if !pace_smooth_on() || external_pacer || USER_INTERVAL_US.load(Ordering::Relaxed) == UNCAPPED {
+        return;
+    }
+    let base_us = INTERVAL_US.load(Ordering::Relaxed);
+    if base_us == 0 {
+        return;
+    }
+    let deadline = {
+        let mut floor = PACE_FLOOR.lock().unwrap_or_else(|e| e.into_inner());
+        floor.plan(Instant::now(), base_us, pace_floor_max_us())
+    };
+    if let Some(dl) = deadline {
+        sleep_until_deadline(dl);
+    }
+    PACE_FLOOR.lock().unwrap_or_else(|e| e.into_inner()).presented(Instant::now());
+}
+
 /// Device method: events are scheduled at every tick.
 pub(crate) extern "system" fn schedule(
     _: This,
@@ -177,18 +399,27 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32, limit: Duration) -> (u64, Duration, Duration) {
+fn next_tick_deadline(kind: u32, limit: Duration) -> (u64, Duration, Duration, Option<Instant>) {
     let mut clock = clock();
     let user = USER_INTERVAL_US.load(Ordering::Relaxed);
     if user == UNCAPPED {
-        return (0, Duration::ZERO, Duration::ZERO);
+        return (0, Duration::ZERO, Duration::ZERO, None);
     }
     let c = clock.get_or_insert_with(|| {
         INTERVAL_US.store(SIXTIETH.as_micros() as u64, Ordering::Relaxed);
         Clock { start: Instant::now(), interval: SIXTIETH, first: 0 }
     });
-    let (tick, wait) = tick_delay(c, c.start.elapsed(), last(kind).load(Ordering::Relaxed), limit, user != 0);
-    (tick, wait, c.interval)
+    let now = Instant::now();
+    let elapsed = now.saturating_duration_since(c.start);
+    let (tick, wait) = tick_delay(c, elapsed, last(kind).load(Ordering::Relaxed), limit, user != 0);
+    let deadline = if wait.is_zero() { None } else { now.checked_add(wait) };
+    (tick, wait, c.interval, deadline)
+}
+
+#[cfg(test)]
+fn next_tick(kind: u32, limit: Duration) -> (u64, Duration, Duration) {
+    let (tick, wait, interval, _) = next_tick_deadline(kind, limit);
+    (tick, wait, interval)
 }
 
 fn tick_delay(c: &Clock, elapsed: Duration, last: u64, limit: Duration, user: bool) -> (u64, Duration) {
@@ -221,7 +452,7 @@ pub(crate) extern "system" fn wait(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    let (tick, wait, interval) = next_tick(kind, limit);
+    let (tick, wait, interval, deadline) = next_tick_deadline(kind, limit);
     let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
@@ -234,7 +465,9 @@ pub(crate) extern "system" fn wait(
         sleep_then_spin(limit);
         TIMEOUT
     } else {
-        sleep_then_spin(wait);
+        if let Some(dl) = deadline {
+            sleep_until_deadline(dl);
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -380,5 +613,85 @@ mod tests {
         assert!((fps_60 - 60.0).abs() < 0.05);
         let fps_30 = interval_us_to_fps(33_333).unwrap();
         assert!((fps_30 - 30.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn pace_floor_eliminates_snapback_and_decays_smoothly() {
+        let base_us = 33_333;
+        let max_floor_us = 50_000;
+        let mut floor = PaceFloor::new();
+        let mut t = Instant::now();
+        assert!(floor.plan(t, base_us, max_floor_us).is_none());
+        floor.presented(t);
+        for raw_ms in [45u64, 46, 70] {
+            t += Duration::from_millis(raw_ms);
+            let _ = floor.plan(t, base_us, max_floor_us);
+            assert!(floor.ema_us <= max_floor_us);
+            floor.presented(t);
+        }
+        // Snap-back frame (16 ms after 70 ms spike) must be held >= 38 ms after prev
+        // (EMA ramped 33.3 -> 36.2 -> 38.7 -> 41.5 ms; 92% floor = 38.2 ms).
+        let prev = t;
+        t += Duration::from_millis(16);
+        let dl = floor.plan(t, base_us, max_floor_us).expect("snap-back frame must be paced");
+        assert!(dl.duration_since(prev) >= Duration::from_millis(38), "got {:?}", dl.duration_since(prev));
+        assert!(floor.ema_us <= max_floor_us);
+        floor.presented(dl);
+        t = dl;
+        // After 25 frames of 30 ms raw work, EMA decays back within <= 35.5 ms.
+        for _ in 0..25 {
+            t += Duration::from_millis(30);
+            let _ = floor.plan(t, base_us, max_floor_us);
+            floor.presented(t);
+        }
+        assert!(floor.ema_us <= 35_500, "ema_us did not decay: {}", floor.ema_us);
+    }
+
+    #[test]
+    fn pace_floor_ignores_loading_outliers_and_uncapped() {
+        let base_us = 33_333;
+        let max_floor_us = 50_000;
+        let mut floor = PaceFloor::new();
+        let t0 = Instant::now();
+        assert!(floor.plan(t0, base_us, max_floor_us).is_none());
+        // Drive EMA up first.
+        let t1 = t0 + Duration::from_millis(50);
+        let _ = floor.plan(t1, base_us, max_floor_us);
+        assert!(floor.ema_us > base_us);
+        // 500 ms loading spike must reset EMA and not pin subsequent frames.
+        let t2 = t1 + Duration::from_millis(500);
+        assert!(floor.plan(t2, base_us, max_floor_us).is_none());
+        assert_eq!(floor.ema_us, base_us);
+        let t3 = t2 + Duration::from_millis(34);
+        assert!(floor.plan(t3, base_us, max_floor_us).is_none());
+        assert!(floor.ema_us < 40_000);
+        // Uncapped disables pacing.
+        assert!(floor.plan(t3 + Duration::from_millis(10), 0, max_floor_us).is_none());
+        assert_eq!(floor.ema_us, 0);
+    }
+
+    #[test]
+    fn hires_waitable_timer_sleeps_near_deadline_without_overshoot() {
+        let t0 = Instant::now();
+        sleep_until_deadline(t0 + Duration::from_millis(4));
+        let elapsed = t0.elapsed();
+        assert!(elapsed >= Duration::from_micros(3500), "woke early: {elapsed:?}");
+        assert!(elapsed <= Duration::from_millis(12), "overshot excessively: {elapsed:?}");
+    }
+
+    #[test]
+    fn tick_delay_has_zero_cumulative_drift_across_120_ticks() {
+        let interval = Duration::from_micros(16_667);
+        let c = Clock { start: Instant::now(), interval, first: 0 };
+        let mut last = 0u64;
+        for i in 0..120u64 {
+            // Simulate jittery wakeups (0..=400 µs late on alternating ticks).
+            let jitter = Duration::from_micros((i % 5) * 100);
+            let elapsed = interval * (i as u32) + jitter;
+            let (tick, wait) = tick_delay(&c, elapsed, last, Duration::from_secs(1), true);
+            assert_eq!(tick, i + 1);
+            assert_eq!(elapsed + wait, interval * ((i + 1) as u32));
+            last = tick;
+        }
     }
 }
