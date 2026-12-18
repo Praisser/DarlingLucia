@@ -71,6 +71,28 @@ impl Fields {
     }
 }
 
+fn level_bias(first: f32, second: f32, with_second: bool) -> f32 {
+    const SECOND: (f32, f32) = (-2.0, 1.9375);
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let second = if with_second {
+        finite(second).clamp(SECOND.0, SECOND.1)
+    } else {
+        0.0
+    };
+    (finite(first) + second).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
+fn second_bias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SECOND_LOD_BIAS")
+            .ok()
+            .is_none_or(|v| v.trim() != "0");
+        tracing::info!(on, "samplers: secondary LOD bias enabled={on}");
+        on
+    })
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -85,7 +107,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12), second_bias()),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],

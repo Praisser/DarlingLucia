@@ -1682,6 +1682,11 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
+fn mip_publish_complete() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MIP_PUBLISH_COMPLETE").is_none_or(|v| v != "0"))
+}
+
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
@@ -1713,6 +1718,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 c.new.0, c.new.1
             )
         });
+        if r.shown.is_some() && mip_publish_complete() {
+            return;
+        }
     }
     // The levels it holds already, with nothing brought: no change.
     if c.new.0 == c.new.1 && r.shown.as_ref().is_some_and(|(first, ..)| *first == c.first) {

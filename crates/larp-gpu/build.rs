@@ -3,9 +3,11 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=d3d12ma");
+    println!("cargo:rerun-if-changed=native");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    cc::Build::new().file("native/guard.c").compile("larp_guard");
     cc::Build::new()
         .cpp(true)
         .std("c++17")

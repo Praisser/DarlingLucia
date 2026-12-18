@@ -101,6 +101,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_STAGED_MEMO",
     "LARP_DSTORAGE_STORE_ZLIB",
     "LARP_DSP_SIMD",
+    "LARP_SECOND_LOD_BIAS",
+    "LARP_MIP_PUBLISH_COMPLETE",
+    "LARP_COMPILER_GUARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
