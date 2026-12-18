@@ -102,6 +102,10 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    copy_waited_fast: [std::sync::atomic::AtomicU64; 2],
+    /// Per queue: `(copy_fence_ordered, queue_fence_at_or_after)` so a cross-queue
+    /// `order(other, val)` transitively proves `other` is behind `copy_fence_ordered`.
+    copy_transitive: Mutex<[(u64, u64); 2]>,
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -2933,6 +2937,8 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            copy_waited_fast: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            copy_transitive: Mutex::new([(0, 0); 2]),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -8336,14 +8342,24 @@ impl Host {
     /// Called under the submission lock, as [`Host::copy_send`] is; taken
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
+    fn copy_queue_transitive_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_COPY_QUEUE_TRANSITIVE").as_deref() != Ok("0"))
+    }
+
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
+        if value <= self.copy_waited_fast[queue].load(Ordering::Acquire) {
+            return;
+        }
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
+            self.copy_waited_fast[queue].fetch_max(waited[queue], Ordering::Release);
             return;
         }
         waited[queue] = value;
+        self.copy_waited_fast[queue].fetch_max(value, Ordering::Release);
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
@@ -8353,6 +8369,13 @@ impl Host {
         // signal is on the copy queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
+        }
+        // Record the queue fence value this wait precedes: any future cross-queue wait
+        // for `signalled[queue] + 1` or higher is transitively behind `copy_fence = value`.
+        let next_q = self.signalled[queue].load(Ordering::Acquire) + 1;
+        let mut tr = self.copy_transitive.lock().unwrap_or_else(|e| e.into_inner());
+        if value > tr[queue].0 {
+            tr[queue] = (value, next_q);
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
@@ -10162,6 +10185,15 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
+        if Self::copy_queue_transitive_on() {
+            let other = crate::queues::other(queue);
+            let tr_other = self.copy_transitive.lock().unwrap_or_else(|e| e.into_inner())[other];
+            let mut cw = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(copy_val) = transitive_copy_advance(tr_other, value, cw[queue]) {
+                cw[queue] = copy_val;
+                self.copy_waited_fast[queue].fetch_max(copy_val, Ordering::Release);
+            }
+        }
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
@@ -16548,6 +16580,38 @@ unsafe fn record_targeted_uav_barriers<'a>(
     }
     if n > 0 {
         unsafe { list.ResourceBarrier(&barriers[..n]) };
+    }
+}
+
+#[inline]
+fn transitive_copy_advance(
+    copy_transitive_other: (u64, u64),
+    order_value: u64,
+    cur_copy_waited_dest: u64,
+) -> Option<u64> {
+    let (copy_val, at_other) = copy_transitive_other;
+    (copy_val > 0 && order_value >= at_other && copy_val > cur_copy_waited_dest).then_some(copy_val)
+}
+
+#[cfg(test)]
+mod copy_transitive_tests {
+    use super::transitive_copy_advance;
+
+    #[test]
+    fn wait_on_queue_a_does_not_skip_needed_wait_on_queue_b() {
+        // Queue A waited for copy_fence=5 before signalling fence=10.
+        let tr_a = (5, 10);
+        // Queue B has waited for nothing (0). Ordering behind A's fence 9 (< 10)
+        // must NOT skip Queue B's wait on copy_fence=5.
+        assert_eq!(transitive_copy_advance(tr_a, 9, 0), None);
+        // Ordering behind A's fence 10 (>= 10) transitively satisfies copy_fence=5.
+        assert_eq!(transitive_copy_advance(tr_a, 10, 0), Some(5));
+        assert_eq!(transitive_copy_advance(tr_a, 12, 0), Some(5));
+        // Monotonic: if Queue B already waited >= 5, do not regress.
+        assert_eq!(transitive_copy_advance(tr_a, 12, 5), None);
+        assert_eq!(transitive_copy_advance(tr_a, 12, 7), None);
+        // Empty transitive stamp never skips.
+        assert_eq!(transitive_copy_advance((0, 0), 100, 0), None);
     }
 }
 

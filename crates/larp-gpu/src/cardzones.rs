@@ -130,10 +130,21 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
 
+/// Lightweight opt-in list-level GPU busy timing (`LARP_GPU_PASS_TIMING=1`,
+/// default OFF): takes only 2 timestamps per command list (start + close)
+/// with zero per-draw queries or string hashing.
+pub(crate) fn pass_timing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_GPU_PASS_TIMING")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 fn on() -> bool {
-    larp_tracy::ON || collecting()
+    larp_tracy::ON || collecting() || pass_timing()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -145,7 +156,15 @@ pub(crate) fn draws_by_pipeline() -> bool {
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if w10::options().active() { 1023 } else if times() { 4095 } else { 255 }
+    if w10::options().active() {
+        1023
+    } else if times() {
+        4095
+    } else if !larp_tracy::ON && pass_timing() {
+        1
+    } else {
+        255
+    }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -156,10 +175,14 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 /// and the report come every five.)
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// Lightweight `LARP_GPU_PASS_TIMING` accumulators per queue: `[ticks, lists]`.
+static LIGHT_BUSY: [[AtomicU64; 2]; 2] =
+    [[const { AtomicU64::new(0) }; 2], [const { AtomicU64::new(0) }; 2]];
+
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
-    if collecting() {
+    if collecting() || pass_timing() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -314,7 +337,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = collecting() || larp_tracy::connected();
+        m.on = collecting() || pass_timing() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -323,8 +346,10 @@ fn marked(
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
-        FULL.fetch_add(1, Ordering::Relaxed);
+    if m.marks.len() >= limit() {
+        if collecting() || larp_tracy::ON {
+            FULL.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
     let at = m.marks.len() as u32;
@@ -672,6 +697,11 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if pass_timing() && !collecting() && m.closed >= 2 && m.closed <= t.len() {
+        let ticks = t[m.closed - 1].saturating_sub(t[0]);
+        LIGHT_BUSY[queue][0].fetch_add(ticks, Ordering::Relaxed);
+        LIGHT_BUSY[queue][1].fetch_add(1, Ordering::Relaxed);
+    }
     if collecting() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -872,6 +902,25 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// heaviest thirty.
 pub(crate) fn report() {
     if !collecting() {
+        if pass_timing() {
+            let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+            let mut ms = [0.0f64; 2];
+            let mut lists = [0.0f64; 2];
+            for q in 0..2 {
+                let ticks = LIGHT_BUSY[q][0].swap(0, Ordering::Relaxed);
+                let n = LIGHT_BUSY[q][1].swap(0, Ordering::Relaxed);
+                lists[q] = n as f64 / frames;
+                if let Some((_, hz)) = crate::host::host().and_then(|h| h.queue_clock(q))
+                    && hz != 0
+                {
+                    ms[q] = ticks as f64 * 1e3 / hz as f64 / frames;
+                }
+            }
+            tracing::info!(
+                "gpu busy (LARP_GPU_PASS_TIMING), per frame over {frames:.0} frames: graphics {:.2} ms ({:.1} lists), compute {:.2} ms ({:.1} lists)",
+                ms[0], lists[0], ms[1], lists[1],
+            );
+        }
         return;
     }
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;

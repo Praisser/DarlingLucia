@@ -1254,7 +1254,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
     let _zone10 = crate::cardzones::segment(list, "w10 buffer", crate::prep_meter::wave10::options().transfers);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::copy_buffer_wait(list, true, &from.buffer, &to.buffer);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1290,7 +1290,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    crate::barriers::copy_buffer_wait(list, false, &from.buffer, &to.buffer);
     true
 }
 

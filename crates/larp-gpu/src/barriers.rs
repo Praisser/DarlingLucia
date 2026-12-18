@@ -485,6 +485,99 @@ pub(crate) fn compute_uav_sync(list: &HostList) {
     );
 }
 
+fn targeted_copy_barriers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TARGETED_COPY_BARRIERS").as_deref() != Ok("0"))
+}
+
+/// Returns queue-legal `(sync_before, sync_after)` for a `D3D12_BUFFER_BARRIER`
+/// around a buffer copy on DIRECT, COMPUTE, or COPY command lists.
+#[inline]
+fn copy_barrier_sync(
+    list_type: windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE,
+    before: bool,
+) -> (u32, u32) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
+    };
+    if list_type == D3D12_COMMAND_LIST_TYPE_COPY {
+        return (SYNC_COPY, SYNC_COPY);
+    }
+    let s_all = if list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE
+        && crate::queues::async_compute_enabled()
+    {
+        compute_sync(SYNC_ALL)
+    } else {
+        SYNC_ALL
+    };
+    if before { (s_all, SYNC_COPY) } else { (SYNC_COPY, s_all) }
+}
+
+/// Resource-targeted `D3D12_BUFFER_BARRIER` for on-card buffer copies (`list::copy_owned`),
+/// avoiding global `SYNC_ALL` pipeline drains across unrelated shaders.
+pub(crate) fn copy_buffer_wait(
+    list: &HostList,
+    before: bool,
+    src: &ID3D12Resource,
+    dst: &ID3D12Resource,
+) {
+    if !targeted_copy_barriers_on() {
+        wait(list, if before { Wait::CopyBefore } else { Wait::CopyAfter });
+        return;
+    }
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_BARRIER_TYPE_BUFFER, D3D12_BUFFER_BARRIER,
+    };
+    list.noted_barrier();
+    // SAFETY: plain query on an open `ID3D12GraphicsCommandList7`.
+    let list_type = unsafe { list.list7.GetType() };
+    let (sb, sa) = copy_barrier_sync(list_type, before);
+    let same = src.as_raw() == dst.as_raw();
+    let make = |res: &ID3D12Resource, ab: u32, aa: u32| -> D3D12_BUFFER_BARRIER {
+        D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+            // SAFETY: `ManuallyDrop` never releases; caller keeps `src`/`dst` live across `Barrier`.
+            pResource: unsafe { std::mem::transmute_copy(res) },
+            Offset: 0,
+            Size: u64::MAX,
+        }
+    };
+    let (bufs, count) = if same {
+        let (ab, aa) = if before {
+            (ACCESS_COMMON, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST)
+        } else {
+            (ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON)
+        };
+        ([make(src, ab, aa), make(src, ab, aa)], 1usize)
+    } else if before {
+        (
+            [
+                make(src, ACCESS_COMMON, ACCESS_COPY_SOURCE),
+                make(dst, ACCESS_COMMON, ACCESS_COPY_DEST),
+            ],
+            2usize,
+        )
+    } else {
+        (
+            [
+                make(src, ACCESS_COPY_SOURCE, ACCESS_COMMON),
+                make(dst, ACCESS_COPY_DEST, ACCESS_COMMON),
+            ],
+            2usize,
+        )
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: count as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: bufs.as_ptr() },
+    };
+    // SAFETY: open `ID3D12GraphicsCommandList7`; `bufs` and borrowed resources outlive call.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
 fn record_on(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, globals, textures),
