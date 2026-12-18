@@ -334,15 +334,27 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// Gives back all dynamic slots held by one list under a single `SHADER_HEAPS.read()` lock.
+pub(crate) fn release_dynamic_batch(slots: &[(usize, u32, u32)]) {
+    if slots.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(first, n);
+    let mut last_heap = 0usize;
+    let mut last_host: Option<&host::HostHeap> = None;
+    for &(heap, first, n) in slots {
+        if heap != last_heap {
+            last_heap = heap;
+            last_host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                // SAFETY: registered heaps are live while `SHADER_HEAPS.read()` is held.
+                unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
+            } else {
+                None
+            };
+        }
+        if let Some(host) = last_host {
+            host.release(first, n);
+        }
     }
 }
 

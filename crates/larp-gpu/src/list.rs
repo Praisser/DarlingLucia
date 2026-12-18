@@ -295,6 +295,7 @@ unsafe impl Send for Idle {}
 /// argument buffer (one run: "104 host lists made 21.2 ms" a frame, and the
 /// graphics kernel's time to free them).
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
@@ -325,6 +326,7 @@ fn idle_list(compute: bool) -> Option<crate::host::HostList> {
     let pos = idle.0.iter().rposition(|Idle(l, _)| l.is_compute() == compute)?;
     let Idle(list, bytes) = idle.0.swap_remove(pos);
     idle.1 -= bytes;
+    IDLE_COUNT.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
     Some(list)
 }
 
@@ -367,7 +369,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
-        let idle_len = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+        let idle_len = IDLE_COUNT.load(std::sync::atomic::Ordering::Relaxed);
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
@@ -406,6 +408,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
                     idle.0.push(Idle(host, bytes));
                     idle.1 += bytes;
+                    IDLE_COUNT.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
                 } else {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::HostListsOver, 1);
@@ -443,6 +446,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
+            IDLE_COUNT.store(idle.0.len(), std::sync::atomic::Ordering::Relaxed);
         } else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);

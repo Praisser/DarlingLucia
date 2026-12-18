@@ -337,6 +337,11 @@ pub(crate) enum Ahead {
 // outlives any queued item because `release` drains `submitahead` first.
 unsafe impl Send for Ahead {}
 
+fn offlock_reap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_OFFLOCK_REAP").as_deref() != Ok("0"))
+}
+
 impl Ahead {
     fn from_thin(this: This, batch: crate::list::ThinBatch) -> Ahead {
         Ahead::PendingThin {
@@ -372,8 +377,12 @@ impl Ahead {
                 let lists = batch.finish();
                 crate::dlssfg::submitted(&lists);
                 let detached = Ahead::take(this, &lists);
-                // `batch` (`Arc<Recording>`) drops only after `Ahead::take` has detached its `Back` lists.
-                drop(batch);
+                // All Back lists are now detached; offload Recording::drop (WORDS/BACKS/COM Release) off submit thread.
+                if offlock_reap_on() {
+                    crate::host::reap_now(0, batch);
+                } else {
+                    drop(batch);
+                }
                 detached.run();
             }
             Ahead::Detached { queue: q, to, head, tail, .. } => {

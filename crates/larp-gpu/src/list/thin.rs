@@ -57,12 +57,23 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
-/// Words after which a stream is handed to the translating threads (384:
-/// the best of 128, 384, 1024 and 4096 at a heavy spot).
-const CHUNK: usize = 384;
+const CHUNK: usize = 1536;
 
 fn chunk() -> usize {
-    CHUNK
+    static SZ: OnceLock<usize> = OnceLock::new();
+    *SZ.get_or_init(|| {
+        std::env::var("LARP_THIN_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(128, 8192))
+            .unwrap_or(CHUNK)
+    })
+}
+
+#[inline]
+fn wake_coalesce_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_THIN_WAKE_COALESCE").as_deref() != Ok("0"))
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -180,7 +191,6 @@ fn release_refs(refs: Vec<usize>) {
 
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
-#[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
@@ -188,14 +198,28 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// 64-slot direct-mapped COM pointer dedup table for the lifetime of the
+    /// current `Recording` (cleared only in `leave()`/`begin()`, never on `hand_over()`).
+    retained_set: [usize; 64],
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
     /// list closed): kept until the next reset, as without the deferral.
     unrecorded: Vec<Vec<u8>>,
+}
+
+impl Default for Front {
+    fn default() -> Self {
+        Self {
+            recording: None,
+            words: Vec::new(),
+            refs: Vec::new(),
+            retained_set: [0; 64],
+            closed: false,
+            submitted: false,
+            unrecorded: Vec::new(),
+        }
+    }
 }
 
 impl Drop for Front {
@@ -214,13 +238,14 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        let slot = (addr.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+        if self.retained_set[slot] == addr {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.retained_set[slot] = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -232,9 +257,9 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
-        self.last_ref = 0;
-        let refs = std::mem::take(&mut self.refs);
-        if !refs.is_empty() {
+        self.retained_set = [0; 64];
+        if !self.refs.is_empty() {
+            let refs = std::mem::take(&mut self.refs);
             release_refs(refs);
         }
     }
@@ -242,6 +267,9 @@ impl Front {
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
+        if self.words.capacity() < chunk() + 256 {
+            self.words = take_word_buf();
+        }
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
         self.unrecorded.clear();
@@ -256,9 +284,19 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.words.push(op | (args.len() as u64) << 16);
-        self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        let need = 1 + args.len();
+        let len = self.words.len();
+        if self.words.capacity() - len < need {
+            self.words.reserve(need.max(chunk() + 256));
+        }
+        // SAFETY: capacity >= len + need verified above.
+        unsafe {
+            let dst = self.words.as_mut_ptr().add(len);
+            dst.write(op | (args.len() as u64) << 16);
+            std::ptr::copy_nonoverlapping(args.as_ptr(), dst.add(1), args.len());
+            self.words.set_len(len + need);
+        }
+        if len + need >= chunk() {
             self.hand_over();
         }
     }
@@ -268,19 +306,23 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        let blob_words: usize = blobs.iter().map(|b| b.len().div_ceil(8)).sum();
+        let need = 1 + args.len() + blob_words;
         let at = self.words.len();
-        self.words.push(0);
+        if self.words.capacity() - at < need {
+            self.words.reserve(need.max(chunk() + 256));
+        }
+        self.words.push(op | ((args.len() + blob_words) as u64) << 16);
         self.words.extend_from_slice(args);
         for blob in blobs {
             let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
+            let wlen = blob.len().div_ceil(8);
+            self.words.resize(from + wlen, 0);
+            // SAFETY: resized room for `blob.len()` bytes.
             unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
+                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len());
+            }
         }
-        let len = (self.words.len() - at - 1) as u64;
-        self.words[at] = op | len << 16;
         if self.words.len() >= chunk() {
             self.hand_over();
         }
@@ -293,31 +335,31 @@ impl Front {
         }
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
-        let refs = std::mem::take(&mut self.refs);
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
             let queued = if w4::options().profile { Some(std::time::Instant::now()) } else { meter::stamp() };
             inner.chunks.push_back((words, queued));
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
+            if !self.refs.is_empty() {
+                inner.refs.extend(self.refs.drain(..));
             }
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if !schedule {
-            // A thread (of ours, or the title's) is on it and takes this
-            // chunk too, in order.
             return;
         }
-        // Not deferring: translated here, at once, as without the deferral
-        // ([`adapt`]). Not while this thread rewrites a global table: the
-        // translation would wait for the rewrite it is inside.
         if !deferring() && !REWRITING.get() {
             recording.clone().run_guarded();
             return;
         }
-        enqueue(&mut held(&READY), recording);
-        WORK.notify_one();
+        let should_wake = {
+            let mut ready = held(&READY);
+            enqueue(&mut ready, recording);
+            !wake_coalesce_on() || IDLE_WORKERS.load(Relaxed) > 0
+        };
+        if should_wake {
+            WORK.notify_one();
+        }
     }
 
     fn close(&mut self) {
@@ -337,7 +379,7 @@ static WORDS: Mutex<Pool> = Mutex::new(Pool::new());
 /// `chunk() + 256` words (5 KiB), so 1,024 of them are 5 MiB. Without a
 /// ceiling in bytes, 1,024 streams grown to `16 * CHUNK` words would be kept
 /// for good (48 MiB).
-const POOL_BYTES: usize = 8 << 20;
+const POOL_BYTES: usize = 16 << 20;
 
 /// Streams kept to use again, at most 1,024 and [`POOL_BYTES`].
 struct Pool {
@@ -438,6 +480,8 @@ fn give_back(streams: Vec<Vec<u64>>) {
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 static ARRIVALS: AtomicU64 = AtomicU64::new(0);
+/// Number of `larp-list-*` workers currently sleeping in `WORK.wait()` (mutated only under `READY`).
+static IDLE_WORKERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn enqueue(ready: &mut VecDeque<Arc<Recording>>, rec: &Arc<Recording>) {
     if w4::options().profile { rec.enqueued.store(w4::now(), Relaxed); }
@@ -494,6 +538,11 @@ fn should_yield(burst: usize, critical: bool, waiting: bool, competing: bool) ->
 
 /// Lists of ours no recording uses.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+const TLS_BACKS_MAX: usize = 4;
+thread_local! {
+    static TLS_BACKS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -684,10 +733,13 @@ impl Recording {
                             {
                                 if !normal { meter::wave12::add(3, 1); }
                                 enqueue(&mut ready, self);
+                                let should_wake = !wake_coalesce_on() || IDLE_WORKERS.load(Relaxed) > 0;
                                 drop(inner);
                                 drop(ready);
                                 w4::add(SHARD.get(), w4::YIELDS, 1);
-                                WORK.notify_one();
+                                if should_wake {
+                                    WORK.notify_one();
+                                }
                                 return;
                             }
                         }
@@ -770,13 +822,26 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             const BACKS_MOST: usize = 256;
-            let keep = {
-                let mut backs = held(&BACKS);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
-            };
-            if !keep {
-                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
+            let pushed_tls = TLS_BACKS
+                .try_with(|c| {
+                    let mut local = c.borrow_mut();
+                    if local.len() < TLS_BACKS_MAX {
+                        local.push(inner.back);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !pushed_tls {
+                let keep = {
+                    let mut backs = held(&BACKS);
+                    (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
+                };
+                if !keep {
+                    // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+                    unsafe { drop(Box::from_raw(inner.back as *mut List)) };
+                }
             }
         }
         let refs = std::mem::take(&mut inner.refs);
@@ -788,6 +853,11 @@ impl Drop for Recording {
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
 fn back_list(kind: u32) -> This {
+    if let Ok(Some(back)) = TLS_BACKS.try_with(|c| c.borrow_mut().pop()) {
+        // SAFETY: a list of ours nobody uses.
+        unsafe { (*(back as *mut List)).kind = kind };
+        return back as This;
+    }
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
@@ -836,7 +906,9 @@ fn start() {
                             break (r, ready.len() + 1);
                         }
                         let idle = if cfg.profile { Some(std::time::Instant::now()) } else { meter::stamp() };
+                        IDLE_WORKERS.fetch_add(1, Relaxed);
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
+                        IDLE_WORKERS.fetch_sub(1, Relaxed);
                         if let Some(t) = idle { idle_ns += t.elapsed().as_nanos() as u64; }
                     }
                 };
@@ -1719,14 +1791,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     let f = front(this);
-    let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
-    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
-    for g in gs {
-        heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
-        let size = group_record_size(g.kind).unwrap_or(0);
-        let bytes = bytes_of(g.records, size * g.count as usize);
-        // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
-        // or buffer (offset 16, stride 40) barrier records.
+    let retain_group = |f: &mut Front, g: &Group, bytes: &[u8], size: usize| {
         let res_off = match g.kind {
             1 => Some(24usize),
             2 => Some(16usize),
@@ -1740,10 +1805,33 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 f.retain(raw as This);
             }
         }
+    };
+    if gs.len() <= 8 {
+        let mut args = [0u64; 10];
+        let mut blobs: [&[u8]; 8] = [&[]; 8];
+        args[0] = u64::from(count);
+        args[1] = 1;
+        for (i, g) in gs.iter().enumerate() {
+            args[2 + i] = u64::from(g.kind) | u64::from(g.count) << 32;
+            let size = group_record_size(g.kind).unwrap_or(0);
+            let bytes = bytes_of(g.records, size * g.count as usize);
+            retain_group(f, g, bytes, size);
+            blobs[i] = bytes;
+        }
+        f.put_with(BARRIER_GROUPS, &args[..2 + gs.len()], &blobs[..gs.len()]);
+        return;
+    }
+    let mut args: Vec<u64> = Vec::with_capacity(2 + gs.len());
+    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
+    args.push(u64::from(count));
+    args.push(1);
+    for g in gs {
+        args.push(u64::from(g.kind) | u64::from(g.count) << 32);
+        let size = group_record_size(g.kind).unwrap_or(0);
+        let bytes = bytes_of(g.records, size * g.count as usize);
+        retain_group(f, g, bytes, size);
         blobs.push(bytes);
     }
-    let mut args = vec![u64::from(count), 1];
-    args.extend_from_slice(&heads);
     f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 

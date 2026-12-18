@@ -409,20 +409,67 @@ pub(crate) struct Framed {
 /// at each end of its life, and once per staged view or set that ends;
 /// what is given back is dropped after it is let go.
 struct Order {
-    /// The last serial given (0: none yet).
     serial: u64,
-    /// The serials of the live lists.
-    live: BTreeSet<u64>,
-    /// What ended, with its stamp (`serial` when it ended), in the order of
-    /// the stamps.
+    /// Serial corresponding to index 0 of `live_active` (the oldest live list when non-empty).
+    base_serial: u64,
+    /// `live_active[s - base_serial] == true` iff list `s` is currently live; front is always `true` when non-empty.
+    live_active: VecDeque<bool>,
+    live_count: usize,
     ended: VecDeque<(u64, Ended)>,
 }
 
-static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+static ORDER: Mutex<Order> = Mutex::new(Order {
+    serial: 0,
+    base_serial: 1,
+    live_active: VecDeque::new(),
+    live_count: 0,
+    ended: VecDeque::new(),
+});
 
 impl Order {
-    /// Stamps and records `ended` under `ORDER`, returning any entries whose
-    /// stamp is already below every live list's serial.
+    #[inline]
+    fn oldest(&self) -> Option<u64> {
+        (!self.live_active.is_empty()).then_some(self.base_serial)
+    }
+
+    fn begin_live(&mut self) -> u64 {
+        self.serial += 1;
+        let s = self.serial;
+        if self.live_active.is_empty() {
+            self.base_serial = s;
+            self.live_active.push_back(true);
+        } else {
+            let idx = (s - self.base_serial) as usize;
+            if idx >= self.live_active.len() {
+                self.live_active.resize(idx + 1, false);
+            }
+            self.live_active[idx] = true;
+        }
+        self.live_count += 1;
+        s
+    }
+
+    /// Ends `serial`. Returns `true` iff the oldest live serial advanced (so `ready()` may have items).
+    fn end_live(&mut self, serial: u64) -> bool {
+        if serial < self.base_serial {
+            return false;
+        }
+        let idx = (serial - self.base_serial) as usize;
+        if idx >= self.live_active.len() || !self.live_active[idx] {
+            return false;
+        }
+        self.live_active[idx] = false;
+        self.live_count -= 1;
+        if idx != 0 {
+            return false;
+        }
+        while self.live_active.front() == Some(&false) {
+            self.live_active.pop_front();
+            self.base_serial += 1;
+        }
+        true
+    }
+
     fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
         let stamp = self.serial;
         for ended in ended {
@@ -435,10 +482,11 @@ impl Order {
         self.ready()
     }
 
-    /// What may be given back now: what ended with a stamp below every
-    /// live list's serial (no list that could have found it is live).
     fn ready(&mut self) -> Vec<Ended> {
-        let oldest = self.live.first().copied().unwrap_or(u64::MAX);
+        let oldest = self.oldest().unwrap_or(u64::MAX);
+        if self.ended.front().is_none_or(|(stamp, _)| *stamp >= oldest) {
+            return Vec::new();
+        }
         let mut ready = Vec::new();
         while self.ended.front().is_some_and(|(stamp, _)| *stamp < oldest) {
             if let Some((_, ended)) = self.ended.pop_front() {
@@ -508,7 +556,7 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
         // it: said once.)
         if order.ended.len() > WAITING_MOST {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            let age = order.serial - order.live.first().copied().unwrap_or(order.serial);
+            let age = order.serial - order.oldest().unwrap_or(order.serial);
             ONCE.call_once(|| {
                 tracing::warn!(
                     waiting = order.ended.len(),
@@ -526,7 +574,11 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 /// Lets go the ended views and sets no live list can find any more: a
 /// burst on the releasing thread, not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
-    if ready.len() >= REAPED_FROM {
+    if ready.is_empty() {
+        return;
+    }
+    // Always offload `Ended::Set` (can hold thousands of Framed slots needing `null_for`) and batches >= 8.
+    if ready.len() >= REAPED_FROM || ready.iter().any(|e| matches!(e, Ended::Set(_))) {
         crate::host::reap_now(0, ready);
     } else {
         drop(ready);
@@ -534,18 +586,11 @@ fn let_go(ready: Vec<Ended>) {
 }
 
 /// From this many at once the ended are released by the reaper ([`let_go`]).
-const REAPED_FROM: usize = 32;
+const REAPED_FROM: usize = 8;
 
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;
 
-/// A draw state's place in the order of lists (the module notes, "The
-/// order of lists"): its serial while it is live, 0 otherwise. Made live
-/// at its first bind of tables through lists ([`Live::begin`], before any
-/// look at a staged view), it ends when its submission has run or it is
-/// reset or dropped ([`Live::end`]). While it is live, what [`take`] and
-/// [`find`] gave it stands: the slots stay with their views, and the
-/// views' records may be read.
 #[derive(Default)]
 pub(crate) struct Live(u64);
 
@@ -555,10 +600,7 @@ impl Live {
     pub(crate) fn begin(&mut self) -> u64 {
         if self.0 == 0 {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            order.serial += 1;
-            self.0 = order.serial;
-            let serial = self.0;
-            order.live.insert(serial);
+            self.0 = order.begin_live();
         }
         self.0
     }
@@ -570,15 +612,19 @@ impl Live {
 
     /// It is live no more: what ended and waited only for it is given back.
     pub(crate) fn end(&mut self) {
-        if self.0 == 0 {
+        let serial = self.0;
+        if serial == 0 {
             return;
         }
+        self.0 = 0;
         let ready = {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            order.live.remove(&self.0);
-            order.ready()
+            if order.end_live(serial) {
+                order.ready()
+            } else {
+                Vec::new()
+            }
         };
-        self.0 = 0;
         let_go(ready);
     }
 }
@@ -720,8 +766,9 @@ pub(crate) fn published() -> u64 {
 /// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
 /// `find` taken while it was this count is what `find` gives while it still
 /// is.
+#[inline]
 pub(crate) fn seq() -> u64 {
-    SEQ.load(SeqCst)
+    SEQ.load(Acquire)
 }
 
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
@@ -1199,13 +1246,18 @@ struct Carried {
 /// The words a record carries for a view of per-frame memory: its staging
 /// slot, its set's serial (two words), its place in the set, and a check of
 /// them all with the record's own.
+#[inline(always)]
 fn carried_words(r: &Record, c: &Carried) -> [u32; 5] {
-    let words = [c.slot, c.serial as u32, (c.serial >> 32) as u32, c.position];
-    let mut h = KeyHasher::default();
-    h.write_u64(u64::from(r.generation) << 32 | u64::from(r.i));
-    h.write_u64(u64::from(words[0]) | u64::from(words[1]) << 32);
-    h.write_u64(u64::from(words[2]) | u64::from(words[3]) << 32);
-    [words[0], words[1], words[2], words[3], (h.finish() >> 32) as u32 | 1]
+    let w0 = c.slot;
+    let w1 = c.serial as u32;
+    let w2 = (c.serial >> 32) as u32;
+    let w3 = c.position;
+    let a = (u64::from(r.generation) << 32) | u64::from(r.i);
+    let b = u64::from(w0) | (u64::from(w1) << 32);
+    let d = u64::from(w2) | (u64::from(w3) << 32);
+    let mut h = (a ^ b.rotate_left(17)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ (h >> 29) ^ d).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    [w0, w1, w2, w3, ((h ^ (h >> 31)) >> 32) as u32 | 1]
 }
 
 /// The place a record carries for an entry of [`PLACED_TABLE`] in place of
@@ -2673,7 +2725,7 @@ pub(crate) fn line(frames: f64) {
     );
     let (waiting, live, oldest, serial) = {
         let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        (order.ended.len(), order.live.len(), order.live.first().copied(), order.serial)
+        (order.ended.len(), order.live_count, order.oldest(), order.serial)
     };
     let oldest = oldest.map_or_else(|| "none".to_owned(), |first| format!("made live {} lists ago", serial - first));
     static SERIAL_SEEN: AtomicU64 = AtomicU64::new(0);
@@ -2820,15 +2872,46 @@ mod tests {
         assert_eq!(retired.len(), 40);
         assert!(retired.len() >= REAPED_FROM);
 
-        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new() };
-        order.live.insert(5);
+        let mut order = Order {
+            serial: 4,
+            base_serial: 1,
+            live_active: VecDeque::new(),
+            live_count: 0,
+            ended: VecDeque::new(),
+        };
+        let s = order.begin_live();
+        assert_eq!(s, 5);
         let ready_while_live = order.retire_batch(retired);
         assert!(ready_while_live.is_empty());
         assert_eq!(order.ended.len(), 40);
 
-        order.live.remove(&5);
+        assert!(order.end_live(s));
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+
+    #[test]
+    fn order_ring_grows_dynamically_with_pinned_oldest_serial() {
+        let mut order = Order {
+            serial: 0,
+            base_serial: 1,
+            live_active: VecDeque::new(),
+            live_count: 0,
+            ended: VecDeque::new(),
+        };
+        let pinned = order.begin_live();
+        assert_eq!(pinned, 1);
+        let others: Vec<u64> = (0..10_000).map(|_| order.begin_live()).collect();
+        assert_eq!(order.live_count, 10_001);
+        for &s in others.iter().rev() {
+            assert!(!order.end_live(s));
+        }
+        assert_eq!(order.oldest(), Some(pinned));
+        assert_eq!(order.live_count, 1);
+        assert!(order.end_live(pinned));
+        assert_eq!(order.oldest(), None);
+        assert_eq!(order.live_count, 0);
+        assert!(order.live_active.is_empty());
     }
 }
