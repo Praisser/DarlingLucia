@@ -809,7 +809,6 @@ fn default_threads_for_cpus(cpus: usize) -> usize {
 
 fn threads() -> usize {
     let requested = std::env::var("LARP_THIN_THREADS");
-    if matches!(requested, Err(std::env::VarError::NotPresent)) { return 8; }
     if let Ok(raw) = requested
         && let Ok(n) = raw.trim().parse::<usize>()
         && n >= 1

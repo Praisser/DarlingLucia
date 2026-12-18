@@ -98,6 +98,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SHADER_REPLACE_DISK",
     "LARP_SHADER_REPLACE_DIR",
     "LARP_RESIDENCY_PLACED_GUARD",
+    "LARP_STAGED_MEMO",
+    "LARP_DSTORAGE_STORE_ZLIB",
+    "LARP_DSP_SIMD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

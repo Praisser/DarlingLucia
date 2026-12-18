@@ -433,6 +433,11 @@ pub(crate) struct State {
     /// The staged slots the host list's tables named and made readable
     /// ([`Seen`]).
     seen: Seen,
+    /// L1 8 KiB direct-mapped memo for staged descriptor records in this list.
+    staged_memo: StagedMemo,
+    /// Per-list cache of constant-buffer raw SRVs keyed by `(heap_key, res_raw, offset, len)`.
+    table_const_raw_epoch: ((u64, u64), u64),
+    table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64), u32>,
     /// Root UAVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -919,6 +924,9 @@ impl State {
         self.rect_indirect_cache = None;
         // The staged slots its lists named may be given back.
         self.live.end();
+        self.staged_memo.invalidate();
+        self.table_const_raw_srv.clear();
+        self.table_const_raw_epoch = ((0, 0), 0);
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -1294,6 +1302,131 @@ enum Source {
 /// views when the list's refreshes are emptied (a title copy,
 /// `HostList::refresh_key`); the textures' when a texture of the list goes
 /// from another use to one that writes it (`HostList::texture_writes`).
+const STAGED_MEMO_LEN: usize = 512;
+
+fn staged_memo_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_STAGED_MEMO").as_deref() != Ok("0"))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StagedMemoEntry {
+    key: u64,
+    slot: u32,
+    epoch: u16,
+    flags: u8,
+    _pad: u8,
+}
+
+const _: () = assert!(size_of::<StagedMemoEntry>() == 16);
+
+impl StagedMemoEntry {
+    #[inline]
+    fn texture(self) -> bool {
+        self.flags & 1 != 0
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct StagedScope {
+    heap_key: usize,
+    list_id: u64,
+    live_serial: u64,
+    moved: u64,
+    seq: u64,
+    published: u64,
+}
+
+struct StagedMemo {
+    entries: Box<[StagedMemoEntry; STAGED_MEMO_LEN]>,
+    epoch: u16,
+    scope: StagedScope,
+    enabled: bool,
+}
+
+impl Default for StagedMemo {
+    fn default() -> Self {
+        Self {
+            entries: Box::new([StagedMemoEntry::default(); STAGED_MEMO_LEN]),
+            epoch: 1,
+            scope: StagedScope::default(),
+            enabled: staged_memo_enabled(),
+        }
+    }
+}
+
+impl StagedMemo {
+    fn invalidate(&mut self) {
+        self.scope = StagedScope::default();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entries.fill(StagedMemoEntry::default());
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn sync(&mut self, scope: StagedScope) {
+        if self.scope != scope {
+            self.scope = scope;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.entries.fill(StagedMemoEntry::default());
+                self.epoch = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn key(r: &crate::descriptor::Record) -> u64 {
+        (u64::from(r.generation) << 32) | u64::from(r.i)
+    }
+
+    #[inline]
+    fn index(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - STAGED_MEMO_LEN.ilog2())) as usize
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, slot: u32, texture: bool) {
+        if self.enabled && key != 0 {
+            self.entries[Self::index(key)] = StagedMemoEntry {
+                key,
+                slot,
+                epoch: self.epoch,
+                flags: u8::from(texture),
+                _pad: 0,
+            };
+        }
+    }
+
+    #[inline]
+    fn repeat(
+        &self,
+        key: u64,
+        seen: &mut Seen,
+        read: bool,
+        ready: impl FnOnce(&mut Seen, usize, bool) -> Option<Lasts>,
+    ) -> Option<(StagedMemoEntry, Option<Lasts>)> {
+        if !self.enabled {
+            return None;
+        }
+        let e = self.entries[Self::index(key)];
+        if key != 0
+            && e.epoch == self.epoch
+            && e.key == key
+            && let Some(n) = crate::descriptor::stage::numbered(e.slot)
+            && seen.named.test(n)
+        {
+            let lasts = ready(seen, n, e.texture());
+            (lasts.is_some() || !read).then_some((e, lasts))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Default)]
 struct Seen {
     /// The state's serial in the order of lists the bits stand under.
@@ -2541,6 +2674,9 @@ impl State {
             held,
             live,
             seen,
+            staged_memo: _,
+            table_const_raw_epoch,
+            table_const_raw_srv,
             root_uav_slots,
             table_slots,
             persistent,
@@ -2578,6 +2714,8 @@ impl State {
         *targets_key = 0;
         *depth_state = 0;
         *targets_noted = None;
+        *table_const_raw_epoch = ((0, 0), 0);
+        table_const_raw_srv.reuse();
         *topology = 0;
         *topology_set = false;
         target_handles.reuse();
@@ -6571,6 +6709,14 @@ impl State {
         // readable stands while the state stays live.
         let live = self.live.begin();
         self.seen.begin(list, live);
+        self.staged_memo.sync(StagedScope {
+            heap_key,
+            list_id: list.id(),
+            live_serial: live,
+            moved: crate::descriptor::stage::moved(),
+            seq: crate::descriptor::stage::seq(),
+            published: crate::descriptor::stage::published(),
+        });
         // The counts the lists stand under, before any record's slot is
         // loaded: a count that moves after this is found moved at the next
         // bind.
@@ -7521,6 +7667,23 @@ impl State {
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
         let record = crate::descriptor::staged_record(handle);
+        if staged_here
+            && let Some(r) = &record
+            && let Some((e, ready)) = self.staged_memo.repeat(
+                StagedMemo::key(r),
+                &mut self.seen,
+                read,
+                |seen, n, texture| seen.ready(list, n, kind, texture),
+            )
+        {
+            #[cfg(feature = "diagnostics")]
+            self.repeat_checked(list, r, read && !e.texture());
+            count_view(Sight::Repeat);
+            count(staged_kind);
+            as_constants();
+            let lasts = ready.unwrap_or(Lasts::Counts);
+            return Some(Entry { word: e.slot, owed: ready.is_none(), lasts, own: Own::None });
+        }
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -7531,6 +7694,9 @@ impl State {
         {
             let ready = self.seen.ready(list, n, kind, q.texture);
             if ready.is_some() || !read {
+                if !cfg!(feature = "diagnostics") || ready.is_some() {
+                    self.staged_memo.insert(StagedMemo::key(r), q.index, q.texture);
+                }
                 #[cfg(feature = "diagnostics")]
                 self.repeat_checked(list, r, read && !q.texture);
                 count_view(if q.carried { Sight::Carried } else { Sight::Table });
@@ -7587,6 +7753,9 @@ impl State {
                     }
                     let texture = taken.is_texture();
                     debug_assert_eq!(texture, crate::descriptor::host::is_texture_view(taken.view()));
+                    if n.is_some() && why == 0 {
+                        self.staged_memo.insert(StagedMemo::key(&r), index, texture);
+                    }
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
@@ -7668,12 +7837,25 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    let len = u64::from(size).next_multiple_of(256);
+                    let epoch = (list.refresh_key(), list.indirect_epoch());
+                    if self.table_const_raw_epoch != epoch {
+                        self.table_const_raw_epoch = epoch;
+                        self.table_const_raw_srv.clear();
+                    }
+                    let key = (heap_key, windows::core::Interface::as_raw(&buffer) as usize, offset, len);
+                    let (index, made) = if let Some(&slot) = self.table_const_raw_srv.get(&key) {
+                        (slot, false)
+                    } else {
+                        let slot = self.single(heap_key, host)?;
+                        host.raw_at(slot, &buffer, offset, len);
+                        self.table_const_raw_srv.insert(key, slot);
+                        (slot, true)
+                    };
                     count(constant_kind);
-                    count(constant_made_kind);
+                    if made {
+                        count(constant_made_kind);
+                    }
                     constants(index)
                 }
                 None => {

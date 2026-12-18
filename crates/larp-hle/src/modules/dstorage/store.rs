@@ -54,6 +54,7 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 64 << 20;
+const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
 const DEFAULT_CAP_GB: u64 = 8;
 /// Refuse growing `data.bin` when free disk space drops below 20 GiB.
 const MIN_FREE: u64 = 20 << 30;
@@ -188,6 +189,11 @@ struct Entry {
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
+
+fn store_zlib_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_ZLIB").as_deref() != Ok("0"))
+}
 
 /// Parses `LARP_DSTORAGE_CACHE_GB` into a byte cap, or `None` when disabled
 /// (`0`, `off`, `false`, `no`, case-insensitive).
@@ -619,7 +625,11 @@ impl Key {
     fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
-        let intermediate = if decoding & ZLIB != 0 { request.intermediate_size } else { 0 };
+        let intermediate = if decoding & ZLIB != 0 && decoding & BCPACK != 0 {
+            request.intermediate_size
+        } else {
+            0
+        };
         let words = [file.path_hash, file.size, file.time, request.offset];
         for (i, w) in words.iter().enumerate() {
             key[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
@@ -643,11 +653,14 @@ pub(crate) struct Wanted<'a> {
 }
 
 /// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// zlib) or a plain-zlib request >= 16 KiB from a file the store can tell apart.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    let bcpack = request.options & BCPACK != 0;
+    let plain_zlib = !bcpack
+        && request.options & ZLIB != 0
+        && request.destination_size >= ZLIB_STORE_MIN_BYTES
+        && store_zlib_enabled();
+    if !bcpack && !plain_zlib {
         return None;
     }
     match STATE.load(Relaxed) {

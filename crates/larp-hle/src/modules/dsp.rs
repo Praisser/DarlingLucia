@@ -260,6 +260,66 @@ fn fft_butterfly_block(
     }
 }
 
+#[derive(Clone, Copy)]
+struct DspKernels {
+    #[cfg(target_arch = "x86_64")]
+    avx2_fma: bool,
+}
+
+impl DspKernels {
+    fn configured() -> Self {
+        static KERNELS: OnceLock<DspKernels> = OnceLock::new();
+        *KERNELS.get_or_init(|| Self::select(std::env::var("LARP_DSP_SIMD").ok().as_deref()))
+    }
+
+    fn select(_setting: Option<&str>) -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            avx2_fma: _setting.map(str::trim) != Some("0")
+                && is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma"),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fft_stages_avx2_fma(
+    re: &mut [f32; FFT_SIZE],
+    im: &mut [f32; FFT_SIZE],
+    tw_re: &[f32],
+    tw_im: &[f32],
+) {
+    use std::arch::x86_64::*;
+    for stage in 3..FFT_LOG2 {
+        let half = 1usize << stage;
+        let wr = &tw_re[half - 1..2 * half - 1];
+        let wi = &tw_im[half - 1..2 * half - 1];
+        for start in (0..FFT_SIZE).step_by(2 * half) {
+            for k in (0..half).step_by(8) {
+                let a = start + k;
+                let b = a + half;
+                // SAFETY: half is a multiple of 8 for stage >= 3, 2*half divides FFT_SIZE,
+                // and wr/wi have length half.
+                unsafe {
+                    let ar = _mm256_loadu_ps(re.as_ptr().add(a));
+                    let ai = _mm256_loadu_ps(im.as_ptr().add(a));
+                    let br = _mm256_loadu_ps(re.as_ptr().add(b));
+                    let bi = _mm256_loadu_ps(im.as_ptr().add(b));
+                    let cr = _mm256_loadu_ps(wr.as_ptr().add(k));
+                    let ci = _mm256_loadu_ps(wi.as_ptr().add(k));
+                    let tr = _mm256_fmsub_ps(br, cr, _mm256_mul_ps(bi, ci));
+                    let ti = _mm256_fmadd_ps(br, ci, _mm256_mul_ps(bi, cr));
+                    _mm256_storeu_ps(re.as_mut_ptr().add(a), _mm256_add_ps(ar, tr));
+                    _mm256_storeu_ps(im.as_mut_ptr().add(a), _mm256_add_ps(ai, ti));
+                    _mm256_storeu_ps(re.as_mut_ptr().add(b), _mm256_sub_ps(ar, tr));
+                    _mm256_storeu_ps(im.as_mut_ptr().add(b), _mm256_sub_ps(ai, ti));
+                }
+            }
+        }
+    }
+}
+
 /// In-place radix-2 DIT FFT over split real/imaginary arrays (unnormalized for
 /// both forward and inverse) so butterfly stages auto-vectorize cleanly.
 fn fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool) {
@@ -299,6 +359,21 @@ fn fft(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE], inverse: bool) {
         ic[1] = a1i + t1i;
         rc[3] = a1r - t1r;
         ic[3] = a1i - t1i;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if DspKernels::configured().avx2_fma {
+        let half = 4usize;
+        let step = 8usize;
+        let wr = &tw_re[(half - 1)..(half - 1 + half)];
+        let wi = &tw_im[(half - 1)..(half - 1 + half)];
+        for (rc, ic) in re.chunks_exact_mut(step).zip(im.chunks_exact_mut(step)) {
+            let (are, bre) = rc.split_at_mut(half);
+            let (aim, bim) = ic.split_at_mut(half);
+            fft_butterfly_block(are, aim, bre, bim, wr, wi);
+        }
+        // SAFETY: DspKernels::configured verified avx2 + fma.
+        unsafe { fft_stages_avx2_fma(re, im, tw_re, tw_im) };
+        return;
     }
     for stage in 2..FFT_LOG2 {
         let half = 1usize << stage;
