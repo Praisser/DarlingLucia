@@ -238,6 +238,21 @@ pub fn set_embedded(entries: &'static [(&'static str, &'static [u8])]) {
     let _ = EMBEDDED.set(entries);
 }
 
+/// Parses every embedded replacement `.dxil`, `.views`, and `.interface` entry and
+/// returns the loaded count, failing if any entry is refused.
+pub fn validate_embedded(entries: &[(&'static str, &'static [u8])]) -> Result<usize, String> {
+    let before = REFUSED.load(Relaxed);
+    let loaded = read_embedded(entries)?;
+    let refused = REFUSED.load(Relaxed).saturating_sub(before);
+    if refused != 0 {
+        return Err(format!("{refused} embedded replacement shader(s) refused"));
+    }
+    if loaded.is_empty() {
+        return Err("no embedded replacement shaders loaded".to_owned());
+    }
+    Ok(loaded.len())
+}
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);

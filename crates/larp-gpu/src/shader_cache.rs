@@ -53,7 +53,7 @@ pub(crate) fn counts() -> (u64, u64) {
 ///
 /// Bump ONLY when the binary format of `HostShader` changes so editing comments,
 /// telemetry, logging, or unrelated code in this file never invalidates cached shaders.
-const SHADER_CACHE_ENCODE_VERSION: u32 = 1;
+const SHADER_CACHE_ENCODE_VERSION: u32 = 2;
 
 /// Explicit cache epoch for translated shaders.
 ///

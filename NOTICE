@@ -29,3 +29,7 @@ incorporates or links against the following third-party open-source libraries:
    - `iced-x86` (MIT), `zlib-rs` (Zlib), `opus-pure` (BSD-3-Clause),
      `blake3` (CC0-1.0 OR Apache-2.0), `windows-rs` / `windows-sys` (MIT OR Apache-2.0),
      and additional crates listed in `Cargo.lock`.
+
+6. Upstream GPL-3.0-or-later Projects
+   - VODKA: https://github.com/skuza-oss/vodka (GPL-3.0-or-later; skuza and the VODKA contributors)
+   - Kelvaroq: https://github.com/fablinoo/kelvaroq (GPL-3.0-or-later; the Kelvaroq contributors; no Kelvaroq name, logo, or visual identity is used per GPL-3.0 section 7(e))

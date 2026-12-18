@@ -799,4 +799,13 @@ mod tests {
             Some(0)
         );
     }
+
+    #[test]
+    fn embedded_shader_replacements_parse_with_zero_refusals() {
+        let count = larp_hle::modules::d3d12x::shader_replace::validate_embedded(
+            super::embedded_shaders::EMBEDDED_SHADER_REPLACE,
+        )
+        .expect("all embedded replacement shaders must parse without refusal");
+        assert!(count > 0);
+    }
 }

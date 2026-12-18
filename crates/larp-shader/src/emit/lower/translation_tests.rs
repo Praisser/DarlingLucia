@@ -35,6 +35,7 @@ fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32
             (12, 2) if ops[2] == super::Bin::Add as u64 => (f(0) + f(1)).to_bits(),
             (12, 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
             (12, 28) if ops[2] == u64::from(super::pred::OLE) => u32::from(f(0) <= f(1)),
+            (12, 28) if ops[2] == u64::from(super::pred::OLT) => u32::from(f(0) < f(1)),
             (12, 28) if ops[2] == u64::from(super::pred::OGE) => u32::from(f(0) >= f(1)),
             (12, 29) => read(usize::from(read(2) == 0)),
             (12, 34) if read(4) == 27 => f(5).floor().to_bits(),
