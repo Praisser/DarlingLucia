@@ -7991,10 +7991,7 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                record_targeted_uav_barriers(&list, owned.iter().map(|send| &send.copy.buffer));
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -8075,7 +8072,7 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                record_targeted_uav_barriers(&list, owned.iter().map(|send| &send.copy.buffer));
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -9334,15 +9331,11 @@ impl Host {
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    record_targeted_uav_barriers(
+                        list,
+                        std::iter::once(&work.differs.0)
+                            .chain(compares.iter().map(|run| &plan.ranges[run.owner].shadow.buffer)),
+                    );
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -9363,15 +9356,7 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        record_targeted_uav_barriers(list, std::iter::once(&work.differs.0));
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -12380,10 +12365,10 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                record_targeted_uav_barriers(
+                    list,
+                    fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer),
+                );
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -12637,14 +12622,22 @@ impl HostList {
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
+            let uav = if targeted_uav_barriers_on() {
+                uav_barrier_for(&shadow.buffer)
+            } else {
+                D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }
+            };
             if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                self.list.ResourceBarrier(&[
+                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
+                    uav,
+                ]);
+            } else {
+                self.list.ResourceBarrier(&[uav]);
             }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -16488,6 +16481,74 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+fn targeted_uav_barriers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TARGETED_UAV_BARRIERS").as_deref() != Ok("0"))
+}
+
+const _: () = assert!(
+    size_of::<ID3D12Resource>() == size_of::<std::mem::ManuallyDrop<Option<ID3D12Resource>>>()
+);
+
+/// Builds a resource-targeted `D3D12_RESOURCE_BARRIER_TYPE_UAV` borrowing `res`
+/// (zero refcount traffic; caller must keep `res` alive through `ResourceBarrier`).
+#[inline]
+unsafe fn uav_barrier_for(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: `ManuallyDrop` never releases; `res` outlives the `ResourceBarrier` call.
+                pResource: unsafe { std::mem::transmute_copy(res) },
+            }),
+        },
+    }
+}
+
+/// Emits deduplicated resource-targeted UAV barriers for `resources`, falling
+/// back to a single global UAV barrier if `LARP_TARGETED_UAV_BARRIERS=0` or if
+/// more than 16 unique resources are touched.
+unsafe fn record_targeted_uav_barriers<'a>(
+    list: &ID3D12GraphicsCommandList,
+    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+) {
+    if !targeted_uav_barriers_on() {
+        unsafe {
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            }]);
+        }
+        return;
+    }
+    let mut raws = [std::ptr::null_mut::<std::ffi::c_void>(); 16];
+    let mut barriers: [D3D12_RESOURCE_BARRIER; 16] =
+        std::array::from_fn(|_| D3D12_RESOURCE_BARRIER::default());
+    let mut n = 0usize;
+    for res in resources {
+        let raw = res.as_raw();
+        if raws[..n].contains(&raw) {
+            continue;
+        }
+        if n == 16 {
+            unsafe {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }]);
+            }
+            return;
+        }
+        raws[n] = raw;
+        barriers[n] = unsafe { uav_barrier_for(res) };
+        n += 1;
+    }
+    if n > 0 {
+        unsafe { list.ResourceBarrier(&barriers[..n]) };
+    }
 }
 
 pub(crate) fn transition(

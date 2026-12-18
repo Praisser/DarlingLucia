@@ -878,12 +878,15 @@ impl Read {
     }
 
     /// Removes duplicate and strictly subsumed global barriers in place before
-    /// passing `self.kept` to `ID3D12GraphicsCommandList7::Barrier`. Never
-    /// widens or merges distinct non-subsumed barriers.
+    /// passing `self.kept` to `ID3D12GraphicsCommandList7::Barrier`, and
+    /// optionally coalesces same-sync barriers whose union passes `global_takes()`.
     fn dedup_kept(&mut self) {
         if self.kept.len() <= 1 {
             return;
         }
+        static COALESCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let coalesce = *COALESCE
+            .get_or_init(|| std::env::var("LARP_BARRIER_COALESCE_GLOBAL").as_deref() != Ok("0"));
         #[inline]
         fn sync_covers(wider: u32, narrower: u32) -> bool {
             wider & SYNC_ALL != 0 || (narrower & SYNC_ALL == 0 && (narrower & !wider) == 0)
@@ -911,6 +914,36 @@ impl Read {
             let g = self.kept[i];
             if self.kept[..out].iter().any(|&k| subsumes(k, g)) {
                 continue;
+            }
+            if coalesce {
+                if let Some(slot) = self.kept[..out].iter_mut().find(|k| {
+                    k.sync == g.sync
+                        && k.access[0] != ACCESS_NO_ACCESS
+                        && k.access[1] != ACCESS_NO_ACCESS
+                        && g.access[0] != ACCESS_NO_ACCESS
+                        && g.access[1] != ACCESS_NO_ACCESS
+                        && !subsumes(g, **k)
+                }) {
+                    let merged = Global {
+                        sync: g.sync,
+                        access: [
+                            if slot.access[0] == ACCESS_COMMON || g.access[0] == ACCESS_COMMON {
+                                ACCESS_COMMON
+                            } else {
+                                slot.access[0] | g.access[0]
+                            },
+                            if slot.access[1] == ACCESS_COMMON || g.access[1] == ACCESS_COMMON {
+                                ACCESS_COMMON
+                            } else {
+                                slot.access[1] | g.access[1]
+                            },
+                        ],
+                    };
+                    if merged.global_takes() {
+                        *slot = merged;
+                        continue;
+                    }
+                }
             }
             let mut w = 0usize;
             for r in 0..out {
@@ -973,6 +1006,7 @@ impl Read {
             }
         }
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let is_twin = twin.is_some();
         if let Some(twin) = twin {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
@@ -984,6 +1018,24 @@ impl Read {
             } else if unordered(from) && !unordered(to) && to != LAYOUT_UNDEFINED {
                 self.twins.push((false, at, twin, r.sub));
             }
+        }
+        // Drop pure read-to-read texture barriers whose host layout does not change,
+        // have no discard flag, zero write access bits, and no depth-twin copy.
+        static NOOP_READ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let noop_read_on = *NOOP_READ
+            .get_or_init(|| std::env::var("LARP_BARRIER_NOOP_READ").as_deref() != Ok("0"));
+        if noop_read_on
+            && is_noop_read_transition(
+                before.0,
+                after.0,
+                before.1,
+                after.1,
+                r.layout[1],
+                r.flags,
+                is_twin,
+            )
+        {
+            return;
         }
         let mut zeros = false;
         // (Only an entry out of the undefined layout takes a texture into
@@ -1344,6 +1396,32 @@ fn transition_runs_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_TRANSITION_RUNS").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Returns `true` only for a pure read-to-read texture transition with identical
+/// host layout, zero discard/other flags, non-twin, and zero write bits on both sides
+/// (never drops `UAV`, `RTV`, `DSV_WRITE`, `COPY_DEST`, `RT_AS_WRITE`, or `COMMON`).
+#[inline]
+fn is_noop_read_transition(
+    before_layout: u32,
+    after_layout: u32,
+    before_access: u32,
+    after_access: u32,
+    guest_after_layout: u32,
+    flags: u32,
+    is_twin: bool,
+) -> bool {
+    const PURE_READ_ACCESS: u32 =
+        ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | 0x40 | 0x2000 | 0x1_0000 | ACCESS_NO_ACCESS;
+    !is_twin
+        && before_layout == after_layout
+        && before_layout != LAYOUT_UNDEFINED
+        && flags == 0
+        && !written_layout(guest_after_layout)
+        && before_access != ACCESS_COMMON
+        && after_access != ACCESS_COMMON
+        && (before_access & !PURE_READ_ACCESS) == 0
+        && (after_access & !PURE_READ_ACCESS) == 0
+}
+
 fn adjacent_transition(a: &Texture, b: &Texture) -> Option<Texture> {
     if a.resource != b.resource
         || a.sync != b.sync
@@ -1366,12 +1444,21 @@ fn adjacent_transition(a: &Texture, b: &Texture) -> Option<Texture> {
         if (x, n) == (y, m) {
             continue;
         }
-        if extended || x.checked_add(n)? != y {
+        if extended {
             return None;
         }
-        y.checked_add(m)?;
-        joined.sub[i + 1] = n.checked_add(m)?;
-        extended = true;
+        if x.checked_add(n) == Some(y) {
+            y.checked_add(m)?;
+            joined.sub[i + 1] = n.checked_add(m)?;
+            extended = true;
+        } else if y.checked_add(m) == Some(x) {
+            x.checked_add(n)?;
+            joined.sub[i] = y;
+            joined.sub[i + 1] = n.checked_add(m)?;
+            extended = true;
+        } else {
+            return None;
+        }
     }
     extended.then_some(joined)
 }
@@ -1381,16 +1468,50 @@ fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, 
     if !enabled || textures.len() <= 1 {
         return Cow::Borrowed(textures);
     }
-    let Some(start) = textures.windows(2).position(|w| adjacent_transition(&w[0], &w[1]).is_some()) else {
+    // Fast check: only allocate if at least two entries of the same resource can coalesce.
+    let mut any = false;
+    'scan: for i in 1..textures.len() {
+        let cur = &textures[i];
+        for j in (0..i).rev() {
+            if textures[j].resource != cur.resource {
+                continue;
+            }
+            if adjacent_transition(&textures[j], cur).is_some() {
+                any = true;
+                break 'scan;
+            }
+            if ranges_overlap(textures[j].sub, cur.sub) {
+                break;
+            }
+        }
+    }
+    if !any {
         return Cow::Borrowed(textures);
-    };
-    let mut runs = Vec::with_capacity(textures.len());
-    runs.extend_from_slice(&textures[..=start]);
-    for &texture in &textures[start + 1..] {
+    }
+    let mut runs: Vec<Texture> = Vec::with_capacity(textures.len());
+    for &texture in textures {
         let mut next = texture;
-        while let Some(joined) = runs.last().and_then(|tail| adjacent_transition(tail, &next)) {
-            runs.pop();
-            next = joined;
+        loop {
+            let mut merged_idx = None;
+            for j in (0..runs.len()).rev() {
+                if runs[j].resource != next.resource {
+                    continue;
+                }
+                if let Some(joined) = adjacent_transition(&runs[j], &next) {
+                    merged_idx = Some((j, joined));
+                    break;
+                }
+                // Stop scanning past an overlapping barrier on the same resource to preserve order.
+                if ranges_overlap(runs[j].sub, next.sub) {
+                    break;
+                }
+            }
+            if let Some((j, joined)) = merged_idx {
+                runs.remove(j);
+                next = joined;
+            } else {
+                break;
+            }
         }
         runs.push(next);
     }
@@ -3746,6 +3867,139 @@ mod dedup_tests {
             compute_texture_side(SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_DIRECT_SHADER_RESOURCE),
             (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, LAYOUT_COMPUTE_SHADER_RESOURCE)
         );
+    }
+
+    #[test]
+    fn dedup_kept_coalesces_same_sync_compatible_globals() {
+        let mut r = Read::default();
+        let a = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let b = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+        };
+        r.kept = vec![a, b];
+        r.dedup_kept();
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE]);
+
+        // Different sync scopes are never merged.
+        let c = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        r.kept = vec![a, c];
+        r.dedup_kept();
+        assert_eq!(r.kept.len(), 2);
+    }
+
+    #[test]
+    fn transition_runs_coalesces_interleaved_non_overlapping_and_preserves_order_on_overlap() {
+        let tex = |resource: *mut std::ffi::c_void, sub: [u32; 6], layout: [u32; 2]| Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            layout,
+            resource,
+            sub,
+            flags: 0,
+        };
+        let a_ptr = 0x1000usize as *mut std::ffi::c_void;
+        let b_ptr = 0x2000usize as *mut std::ffi::c_void;
+        let same_layout = [LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE];
+
+        // Interleaved non-overlapping same-resource mips coalesce cleanly.
+        let merged_in = [
+            tex(a_ptr, [0, 1, 0, 1, 0, 1], same_layout),
+            tex(b_ptr, [0, 1, 0, 1, 0, 1], same_layout),
+            tex(a_ptr, [1, 1, 0, 1, 0, 1], same_layout),
+        ];
+        let merged = transition_runs(&merged_in, true);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1].sub, [0, 2, 0, 1, 0, 1]);
+
+        // Overlapping ALL_SUBRESOURCES barrier (sub[5] == 0) prevents reordering across it.
+        let blocked_in = [
+            tex(a_ptr, [0, 1, 0, 1, 0, 1], same_layout),
+            tex(a_ptr, [0, 0, 0, 0, 0, 0], [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]),
+            tex(a_ptr, [1, 1, 0, 1, 0, 1], same_layout),
+        ];
+        let blocked = transition_runs(&blocked_in, true);
+        assert_eq!(blocked.len(), 3);
+    }
+
+    #[test]
+    fn noop_read_filter_preserves_raw_hazards_discard_twins_and_layout_changes() {
+        // Pure read -> read with same host layout drops.
+        assert!(is_noop_read_transition(
+            LAYOUT_GENERIC_READ,
+            LAYOUT_GENERIC_READ,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+            LAYOUT_GENERIC_READ,
+            0,
+            false,
+        ));
+        // Discard flag / undefined layout / layout change / twin never drop.
+        assert!(!is_noop_read_transition(
+            LAYOUT_GENERIC_READ,
+            LAYOUT_GENERIC_READ,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            LAYOUT_GENERIC_READ,
+            1,
+            false,
+        ));
+        assert!(!is_noop_read_transition(
+            LAYOUT_UNDEFINED,
+            LAYOUT_UNDEFINED,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            LAYOUT_GENERIC_READ,
+            0,
+            false,
+        ));
+        assert!(!is_noop_read_transition(
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_GENERIC_READ,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            LAYOUT_GENERIC_READ,
+            0,
+            false,
+        ));
+        assert!(!is_noop_read_transition(
+            LAYOUT_GENERIC_READ,
+            LAYOUT_GENERIC_READ,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_SHADER_RESOURCE,
+            LAYOUT_GENERIC_READ,
+            0,
+            true,
+        ));
+        // RAW hazards: any write access bit on `before` refuses drop (UAV, RTV, DSV_WRITE, COPY_DEST, RT_AS_WRITE, COMMON).
+        for write_bit in [
+            ACCESS_COMMON,
+            ACCESS_UNORDERED_ACCESS,
+            0x4, // RENDER_TARGET
+            ACCESS_DEPTH_STENCIL_WRITE,
+            ACCESS_COPY_DEST,
+            0x10_0000, // RT_AS_WRITE
+        ] {
+            assert!(
+                !is_noop_read_transition(
+                    LAYOUT_GENERIC_READ,
+                    LAYOUT_GENERIC_READ,
+                    write_bit,
+                    ACCESS_SHADER_RESOURCE,
+                    LAYOUT_GENERIC_READ,
+                    0,
+                    false,
+                ),
+                "RAW hazard bit {write_bit:#x} must NOT be dropped"
+            );
+        }
     }
 }
 
