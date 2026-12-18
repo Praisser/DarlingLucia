@@ -4343,6 +4343,21 @@ const PREFER_FAST_BUILD: u32 =
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
 const PERFORM_UPDATE: u32 =
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+const MINIMIZE_MEMORY: u32 =
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+
+fn rt_minimize_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        match std::env::var("LARP_RT_MINIMIZE_MEM").ok().as_deref().map(str::trim) {
+            Some("1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            _ => crate::host::host()
+                .and_then(|h| h.video_memory())
+                .is_some_and(|v| v[0] < (9u64 << 30)),
+        }
+    })
+}
 
 /// Normalizes title AS build flags for host D3D12: static / non-updating BLASes
 /// (including rehydrated world geometry) use `PREFER_FAST_TRACE` (clearing
@@ -4356,6 +4371,9 @@ fn effective_build_flags(top: bool, flags: u32) -> u32 {
     let mut f = flags & 0x3F;
     if !top && (f & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
         f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
+        if rt_minimize_memory() {
+            f |= MINIMIZE_MEMORY;
+        }
         debug_assert!(f & (PREFER_FAST_TRACE | PREFER_FAST_BUILD) == PREFER_FAST_TRACE);
     }
     f

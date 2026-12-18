@@ -12001,10 +12001,10 @@ impl HostList {
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+        if let Some((buffer, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Every submission of the list has run: return the 1 MiB slab to
+            // the bounded 32 MiB CardConstPool so excess slabs are freed.
+            give_card_const_slab(buffer);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         {
@@ -12597,7 +12597,7 @@ impl HostList {
         let room = len.next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
+            let buffer = take_card_const_slab(host, SIZE)?;
             name(&buffer, || "list constants on the card".into());
             *c = Some((buffer, 0, false));
         }
@@ -14289,7 +14289,6 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                 note_buffer("read-back", b, size);
             }),
             Err(e) => {
@@ -14362,7 +14361,6 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                     note_buffer("upload", b, size);
                 })?,
                 data.cast(),
@@ -16134,7 +16132,6 @@ impl Host {
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &reported_heap, b);
-                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                     note_buffer("mapped in the card's memory", b, size);
                 })?,
                 data.cast(),
@@ -16187,7 +16184,6 @@ impl Host {
         match made {
             Ok(()) => buffer.inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", b, size);
             }),
             Err(e) => {
@@ -16240,7 +16236,6 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        crate::residency::set_resource(&self.device, buffer, crate::residency::Priority::Elevated);
                         note_buffer("unordered access", buffer, size);
                     }
                 })
@@ -16263,15 +16258,15 @@ impl Host {
     /// is: the heap is new and made zeroed. The heap is counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
-    /// Default ON (`LARP_SUBMIT_MERGE=0` to disable): merge consecutive direct-queue
+    /// Default OFF (`LARP_SUBMIT_MERGE=1` to enable): merge consecutive direct-queue
 /// command-list groups strictly within a single `Host::submit` pass (never
 /// buffering unsubmitted lists across a return to the title thread).
 pub(crate) fn submit_merge_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_SUBMIT_MERGE")
+        std::env::var("LARP_SUBMIT_MERGE")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
 
@@ -17023,6 +17018,34 @@ fn prelude_read_state(on_compute: bool) -> D3D12_RESOURCE_STATES {
     } else {
         D3D12_RESOURCE_STATE_GENERIC_READ
     }
+}
+
+const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
+const CARD_CONST_SLAB_SIZE: u64 = 1 << 20;
+
+static CARD_CONST_SPARE: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
+    if size == CARD_CONST_SLAB_SIZE {
+        if let Some(slab) = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(slab);
+        }
+    }
+    host.uav_buffer(Pool::Bind, size)
+}
+
+fn give_card_const_slab(slab: ID3D12Resource) {
+    let max_slabs = (CARD_CONST_SPARE_MOST / CARD_CONST_SLAB_SIZE) as usize;
+    let excess = {
+        let mut pool = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < max_slabs {
+            pool.push(slab);
+            None
+        } else {
+            Some(slab)
+        }
+    };
+    drop(excess);
 }
 
 /// Returns the constant-buffer read state for [`HostList::card_constants_at`] (#206: omit

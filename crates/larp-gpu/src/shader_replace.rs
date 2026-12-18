@@ -350,7 +350,10 @@ pub fn open() -> Result<(), String> {
                 );
                 return Ok(HashMap::new());
             }
-            if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").filter(|v| !v.is_empty()) {
+            if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE_DIR")
+                .or_else(|| std::env::var_os("LARP_SHADER_REPLACE"))
+                .filter(|v| !v.is_empty())
+            {
                 let dir = PathBuf::from(dir);
                 // Before the files load: an edit while reading changes this, so it fails closed.
                 let _ = READ_IDENTITY.set(folder_identity(b"env-dir", &dir));
@@ -361,6 +364,19 @@ pub fn open() -> Result<(), String> {
                 let _ = READ_IDENTITY.set(*blake3::hash(b"embedded").as_bytes());
                 read_embedded(entries)
             };
+            let allow_disk = std::env::var("LARP_SHADER_REPLACE_DISK").as_deref() == Ok("1");
+            if !allow_disk {
+                if let Ok(Some(stale)) = disk_folder() {
+                    tracing::warn!(
+                        path = %stale.display(),
+                        "shader replacements: ignoring stale on-disk shader-replace/ folder; using embedded shaders (set LARP_SHADER_REPLACE_DISK=1 to override)"
+                    );
+                }
+                return match EMBEDDED.get().copied() {
+                    Some(entries) => read_embedded_with_id(entries),
+                    None => Err("no embedded replacement shaders".to_owned()),
+                };
+            }
             match disk_folder() {
                 Ok(Some(dir)) => {
                     let _ = READ_IDENTITY.set(folder_identity(b"disk-dir", &dir));

@@ -1534,6 +1534,38 @@ pub(crate) fn sound_threads() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SOUND_THREADS").map_or(true, |v| v.trim() != "0"))
 }
 
+fn no_eco_qos_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_AUDIO_NO_ECOQOS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Opts the calling audio thread out of Windows 11 EcoQoS throttling.
+#[cfg(windows)]
+pub(crate) fn disable_thread_eco_qos() {
+    if !no_eco_qos_enabled() {
+        return;
+    }
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, ThreadPowerThrottling,
+        THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        THREAD_POWER_THROTTLING_STATE,
+    };
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: valid `THREAD_POWER_THROTTLING_STATE` pointer of its exact size for the current thread.
+    unsafe {
+        let _ = SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&state as *const THREAD_POWER_THROTTLING_STATE).cast(),
+            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        );
+    }
+}
+
 #[cfg(windows)]
 type AvSetMmThreadFn =
     unsafe extern "system" fn(*const u16, *mut u32) -> windows_sys::Win32::Foundation::HANDLE;
@@ -1588,6 +1620,8 @@ pub(crate) fn sound_thread_seen() {
     if SOUND_THREAD.replace(true) || !sound_threads() {
         return;
     }
+    #[cfg(windows)]
+    disable_thread_eco_qos();
     let class = sound_class();
     #[cfg(windows)]
     // SAFETY: the current thread's id.
@@ -1632,6 +1666,8 @@ fn wake_decoder() {
         std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
+                #[cfg(windows)]
+                disable_thread_eco_qos();
                 #[cfg(windows)]
                 if classed {
                     use windows_sys::Win32::System::Threading::{

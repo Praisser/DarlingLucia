@@ -100,6 +100,7 @@ fn run(every: u64) {
     let low_mb = low_mb();
     let mut done: Vec<usize> = Vec::new();
     let mut looks = 0u32;
+    let mut pressure_trim_cooldown_until: Option<std::time::Instant> = None;
     let mut seen = *WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         wait_for_cycle(&mut seen, Duration::from_secs(every));
@@ -108,7 +109,9 @@ fn run(every: u64) {
         let views = fresh(found.clone(), &done);
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
         let under_pressure = short_of_memory(available, low_mb);
-        let (target_views, again) = if under_pressure && !done.is_empty() {
+        let cooldown_active = pressure_trim_cooldown_until
+            .is_some_and(|until| std::time::Instant::now() < until);
+        let (target_views, again) = if under_pressure && !done.is_empty() && !cooldown_active {
             (found, true)
         } else {
             (views, false)
@@ -123,6 +126,15 @@ fn run(every: u64) {
             }
             let after = working_set();
             let mb = |b: u64| b >> 20;
+            let reclaimed_mb = mb(before.saturating_sub(after));
+            if again && reclaimed_mb < 16 {
+                pressure_trim_cooldown_until =
+                    Some(std::time::Instant::now() + Duration::from_secs(180));
+                tracing::debug!(
+                    reclaimed_mb,
+                    "drivercache: <16 MiB reclaimed; backing off pressure trims for 180s"
+                );
+            }
             let total_mb = mb(target_views.iter().map(|v| v.1 as u64).sum());
             if again {
                 tracing::info!(
@@ -210,9 +222,9 @@ fn find() -> Vec<(usize, usize)> {
 }
 
 fn warm_enabled() -> bool {
-    !std::env::var("LARP_DRIVER_CACHE_WARM")
+    std::env::var("LARP_DRIVER_CACHE_WARM")
         .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn needs_probe(views: &[(usize, usize)]) -> bool {

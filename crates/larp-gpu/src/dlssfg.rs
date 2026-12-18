@@ -2150,14 +2150,23 @@ fn pace_from_made() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
+fn card_pace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CARD_PACE").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    let fence_event = unsafe {
+        windows::Win32::System::Threading::CreateEventW(None, false, false, None).ok()
+    };
     let mut presenting = held(&PRESENTING);
     loop {
         // Wait for the first generated picture before pacing waiting pictures,
-        // checking its fence every half millisecond.
+        // using an event-driven fence wait when `LARP_CARD_PACE` is enabled and
+        // XeLL does not own pacing, falling back to 500 us polling otherwise.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -2168,6 +2177,19 @@ fn pacer() {
             if made || took >= most {
                 p.anchor = None;
                 anchor_deadlines(&mut p.waiting, since, took.min(most));
+            } else if card_pace_enabled()
+                && !crate::xefg::presents()
+                && let Some(ev) = fence_event
+                && unsafe { p.fence.SetEventOnCompletion(value, ev) }.is_ok()
+            {
+                let wait_ms = (most - took).as_millis().clamp(1, 50) as u32;
+                drop(presenting);
+                // SAFETY: valid auto-reset event handle.
+                unsafe {
+                    windows::Win32::System::Threading::WaitForSingleObject(ev, wait_ms);
+                }
+                presenting = held(&PRESENTING);
+                continue;
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
