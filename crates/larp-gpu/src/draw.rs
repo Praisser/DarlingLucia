@@ -6996,12 +6996,20 @@ impl State {
             use crate::descriptor::host::drawstat;
             drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
         };
-        // (The plan's entries read through tables.)
+        let sampler_heap_raw = self.heaps[1];
+        if sampler_heap_raw == 0 {
+            return;
+        }
+        let sampler_heap = crate::descriptor::heap(sampler_heap_raw as This);
+        let host_count = sampler_heap.host().map_or(u32::MAX, |h| h.count());
+        let roots = self.roots_ref(compute);
         for u in used {
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
                 continue;
             };
-            if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
+            if let Some(idx) = sampler_heap.index(table + u64::from(u.table_offset_dwords) * 4)
+                && idx < host_count
+            {
                 self.table_entry(list, u, compute);
             }
         }

@@ -340,21 +340,33 @@ pub(crate) fn release_dynamic_batch(slots: &[(usize, u32, u32)]) {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut last_heap = 0usize;
-    let mut last_host: Option<&host::HostHeap> = None;
+    let mut batch: Vec<(u32, u32)> = Vec::with_capacity(slots.len().min(64));
+    let mut cur_heap = 0usize;
+    let mut cur_host: Option<&host::HostHeap> = None;
     for &(heap, first, n) in slots {
-        if heap != last_heap {
-            last_heap = heap;
-            last_host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+        if heap != cur_heap {
+            if let Some(host) = cur_host
+                && !batch.is_empty()
+            {
+                host.release_batch(&batch);
+            }
+            batch.clear();
+            cur_heap = heap;
+            cur_host = if heaps.iter().any(|&(_, _, h)| h == heap) {
                 // SAFETY: registered heaps are live while `SHADER_HEAPS.read()` is held.
                 unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
             } else {
                 None
             };
         }
-        if let Some(host) = last_host {
-            host.release(first, n);
+        if cur_host.is_some() {
+            batch.push((first, n));
         }
+    }
+    if let Some(host) = cur_host
+        && !batch.is_empty()
+    {
+        host.release_batch(&batch);
     }
 }
 

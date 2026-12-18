@@ -21,10 +21,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -161,19 +161,39 @@ pub struct Connection {
     state: Mutex<State>,
 }
 
+/// Cache-line-isolated per-stream mutex eliminating false sharing between
+/// `larp-apu-0` and `larp-apu-1` decoding adjacent stream indices.
+#[repr(align(64))]
+struct StreamSlot(Mutex<Option<Stream>>);
+
+impl StreamSlot {
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl std::ops::Deref for StreamSlot {
+    type Target = Mutex<Option<Stream>>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// What a connection's commands share with the decoder worker threads.
 struct Shared {
     /// Connection pointer address used only as a diagnostic log key (never dereferenced).
     connection_addr: usize,
     /// The result event (a `HANDLE`), 0 for none.
     event: usize,
-    /// One stream state per stream; a stream's commands run on one thread in
-    /// order (`stream % threads`), so its lock is uncontended.
-    streams: Vec<Mutex<Option<Stream>>>,
-    /// FIFO queue of `(slot, signal)` pairs mirroring `state.results` when
-    /// `event != 0`, so `SetEvent` fires only once the contiguous completed
-    /// FIFO prefix covers a `SIGNAL` command. Never held across decoding or send.
+    /// One cache-line-isolated stream state per stream.
+    streams: Vec<StreamSlot>,
+    /// FIFO queue of `(slot, signal)` pairs mirroring `state.results` when `event != 0`.
     pending_signals: Mutex<VecDeque<(Arc<Slot>, bool)>>,
+    /// Next sequence number assigned to a command enqueued with `event != 0`.
+    next_seq: AtomicU64,
+    /// Sequence number at the front of `pending_signals` (Dekker fast-skip gate).
+    head_seq: AtomicU64,
     /// Commands queued and not yet finished.
     in_flight: AtomicU32,
 }
@@ -186,15 +206,46 @@ struct State {
     dequeued: u32,
 }
 
-/// One command's result, published once the command has finished.
+/// One command's result, published lock-free once `done` transitions `false -> true`.
+///
+/// Safety invariant: `result` is initialized on enqueue, mutated exclusively by the
+/// single worker running its `Job` strictly before `done.store(true, SeqCst)`, and
+/// read by `XApuDequeueResult` strictly after `done.load(Acquire) == true`.
 struct Slot {
     done: AtomicBool,
-    result: Mutex<ApuResult>,
+    seq: u64,
+    result: UnsafeCell<ApuResult>,
 }
 
+// SAFETY: `Slot::result` obeys single-writer-before-Release / reader-after-Acquire.
+unsafe impl Sync for Slot {}
+
 impl Slot {
+    fn new(result: ApuResult, seq: u64) -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            seq,
+            result: UnsafeCell::new(result),
+        }
+    }
+
+    #[inline]
     fn is_done(&self) -> bool {
         self.done.load(Ordering::Acquire)
+    }
+
+    /// # Safety
+    /// Caller must be the sole writer (before `done` is set) or reader (after `is_done()`).
+    #[inline]
+    unsafe fn read(&self) -> ApuResult {
+        unsafe { *self.result.get() }
+    }
+
+    /// # Safety
+    /// Caller must be the sole writer strictly before publishing `done = true`.
+    #[inline]
+    unsafe fn write(&self, value: ApuResult) {
+        unsafe { *self.result.get() = value };
     }
 }
 
@@ -264,10 +315,23 @@ fn threads() -> usize {
         .map_or(default, |n| n.clamp(1, 16))
 }
 
-/// Bounded worker thread pool with deterministic per-stream sharding and
-/// clean shutdown support.
+fn priority_cap_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_APU_PRIORITY_CAP").as_deref() != Ok("0"))
+}
+
+fn lockfree_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_APU_LOCKFREE_POOL").as_deref() != Ok("0"))
+}
+
+/// Bounded worker thread pool with deterministic per-stream sharding, lock-free
+/// submission (immutable senders + `None` shutdown sentinel), and FIFO drain.
 struct WorkerPool {
-    senders: Vec<Mutex<Option<SyncSender<Job>>>>,
+    senders: Vec<Option<SyncSender<Option<Job>>>>,
+    closed: AtomicBool,
+    /// Fallback lock path when `LARP_APU_LOCKFREE_POOL=0`.
+    submit_lock: Mutex<()>,
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -279,51 +343,60 @@ impl WorkerPool {
         let mut handles = Vec::with_capacity(count);
         for i in 0..count {
             if larp_loader::is_exiting() || larp_gpu::pipeline::exiting() {
-                senders.push(Mutex::new(None));
+                senders.push(None);
                 continue;
             }
-            let (tx, rx) = sync_channel::<Job>(queue_capacity);
+            let (tx, rx) = sync_channel::<Option<Job>>(queue_capacity + 1);
             match std::thread::Builder::new()
                 .name(format!("larp-apu-{i}"))
                 .spawn(move || {
                     raise_priority();
-                    while let Ok(job) = rx.recv() {
-                        run_job(job);
+                    'outer: while let Ok(Some(mut job)) = rx.recv() {
+                        loop {
+                            run_job(job);
+                            match rx.try_recv() {
+                                Ok(Some(next)) => job = next,
+                                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'outer,
+                                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            }
+                        }
                     }
                 })
             {
                 Ok(handle) => {
-                    senders.push(Mutex::new(Some(tx)));
+                    senders.push(Some(tx));
                     handles.push(handle);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, worker = i, "audio decoder: worker thread not started");
-                    senders.push(Mutex::new(None));
+                    senders.push(None);
                 }
             }
         }
         Self {
             senders,
+            closed: AtomicBool::new(false),
+            submit_lock: Mutex::new(()),
             handles: Mutex::new(handles),
         }
     }
 
     fn submit(&self, stream: usize, job: Job) -> Result<(), Job> {
-        let tx = {
-            let guard = self.senders[stream % self.senders.len()]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
-        let Some(tx) = tx else {
+        let _guard = (!lockfree_pool_on()).then(|| self.submit_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        if self.closed.load(Ordering::Acquire) {
+            return Err(job);
+        }
+        let Some(tx) = self.senders[stream % self.senders.len()].as_ref() else {
             return Err(job);
         };
-        tx.send(job).map_err(|e| e.0)
+        tx.send(Some(job)).map_err(|e| e.0.expect("job payload"))
     }
 
     fn shutdown(&self) {
-        for slot in &self.senders {
-            slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            for tx in self.senders.iter().flatten() {
+                let _ = tx.send(None);
+            }
         }
         let handles = {
             let mut guard = self.handles.lock().unwrap_or_else(|e| e.into_inner());
@@ -351,10 +424,11 @@ fn workers() -> &'static WorkerPool {
 #[cfg(windows)]
 fn raise_priority() {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
     };
+    let prio = if priority_cap_on() { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_HIGHEST };
     // SAFETY: current thread pseudo-handle.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    unsafe { SetThreadPriority(GetCurrentThread(), prio) };
 }
 
 #[cfg(not(windows))]
@@ -383,7 +457,8 @@ fn run_job(job: Job) {
         command,
         slot,
     } = job;
-    let mut result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: sole writer before `done = true`.
+    let mut result = unsafe { slot.read() };
     let exec = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut guard = shared.streams[stream]
             .lock()
@@ -462,24 +537,30 @@ fn run_job(job: Job) {
         result.error = E_FAIL;
     }
     report(&result.id, process_kind, &result);
-    *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
-    slot.done.store(true, Ordering::Release);
+    // SAFETY: sole writer strictly before setting `done = true`.
+    unsafe { slot.write(result) };
+    slot.done.store(true, Ordering::SeqCst);
     if shared.event != 0 {
-        let mut should_signal = false;
-        {
-            let mut pending = shared
-                .pending_signals
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            while pending.front().is_some_and(|(s, _)| s.is_done()) {
-                if let Some((_, sig)) = pending.pop_front() {
-                    should_signal |= sig;
+        // Dekker fast-skip: only acquire `pending_signals` when our slot is at or
+        // behind the FIFO front; out-of-order completions skip the mutex completely.
+        if slot.seq <= shared.head_seq.load(Ordering::SeqCst) {
+            let mut should_signal = false;
+            {
+                let mut pending = shared
+                    .pending_signals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while pending.front().is_some_and(|(s, _)| s.done.load(Ordering::SeqCst)) {
+                    if let Some((popped, sig)) = pending.pop_front() {
+                        shared.head_seq.store(popped.seq.wrapping_add(1), Ordering::SeqCst);
+                        should_signal |= sig;
+                    }
                 }
             }
-        }
-        if should_signal {
-            // SAFETY: the connection's event, closed only once `in_flight` hits 0.
-            unsafe { SetEvent(shared.event as HANDLE) };
+            if should_signal {
+                // SAFETY: the connection's event, closed only once `in_flight` hits 0.
+                unsafe { SetEvent(shared.event as HANDLE) };
+            }
         }
     }
     shared.in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -541,8 +622,10 @@ pub extern "system" fn XApuConnect(
     let shared = Arc::new(Shared {
         connection_addr: 0,
         event: event as usize,
-        streams: (0..streams).map(|_| Mutex::new(None)).collect(),
+        streams: (0..streams).map(|_| StreamSlot::new()).collect(),
         pending_signals: Mutex::new(VecDeque::new()),
+        next_seq: AtomicU64::new(0),
+        head_seq: AtomicU64::new(0),
         in_flight: AtomicU32::new(0),
     });
     let connection = Box::new(Connection {
@@ -661,10 +744,12 @@ pub extern "system" fn XApuEnqueueCommand(
         PROCESS => Command::Process(unsafe { command.cast::<Process>().read_unaligned() }),
         _ => return INVALID_COMMAND,
     };
-    let slot = Arc::new(Slot {
-        done: AtomicBool::new(false),
-        result: Mutex::new(result),
-    });
+    let seq = if connection.shared.event != 0 {
+        connection.shared.next_seq.fetch_add(1, Ordering::Relaxed)
+    } else {
+        0
+    };
+    let slot = Arc::new(Slot::new(result, seq));
     let signal = id.options & SIGNAL != 0;
     let job = Job {
         shared: connection.shared.clone(),
@@ -905,10 +990,10 @@ impl Converter {
             channels,
             start_pitch,
             pitch: start_pitch,
-            input: Vec::new(),
+            input: Vec::with_capacity(1024 * channels),
             input_head: 0,
             pos: 0.0,
-            output: VecDeque::new(),
+            output: VecDeque::with_capacity(1024 * channels),
         }
     }
 
@@ -1090,7 +1175,8 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     let Some(slot) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
-    let result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: `slot.is_done()` observed `true` with `Acquire` ordering above.
+    let result = unsafe { slot.read() };
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
     state.dequeued = state.dequeued.wrapping_add(1);
@@ -1697,14 +1783,15 @@ mod tests {
         let shared = Arc::new(Shared {
             connection_addr: 0,
             event: 0,
-            streams: (0..4).map(|_| Mutex::new(None)).collect(),
+            streams: (0..4).map(|_| StreamSlot::new()).collect(),
             pending_signals: Mutex::new(VecDeque::new()),
+            next_seq: AtomicU64::new(0),
+            head_seq: AtomicU64::new(0),
             in_flight: AtomicU32::new(0),
         });
         let make_job = |stream: usize| {
-            let slot = Arc::new(Slot {
-                done: AtomicBool::new(false),
-                result: Mutex::new(ApuResult {
+            let slot = Arc::new(Slot::new(
+                ApuResult {
                     id: id(NOTIFY, stream as u32),
                     state: 0,
                     state_data: 0,
@@ -1716,8 +1803,9 @@ mod tests {
                     pitch: 1.0,
                     input_length: 0,
                     input: std::ptr::null(),
-                }),
-            });
+                },
+                0,
+            ));
             shared.in_flight.fetch_add(1, Ordering::AcqRel);
             (
                 slot.clone(),

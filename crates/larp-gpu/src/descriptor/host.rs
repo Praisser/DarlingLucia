@@ -1036,14 +1036,31 @@ pub(crate) mod drawstat {
 struct DynamicSlots {
     next: u32,
     words: Vec<u64>,
+    /// 2-level summary bitset: bit `w` is 1 iff `words[w]` has at least one free (0) bit.
+    summary: Vec<u64>,
     dynamic: u32,
+}
+
+fn dynamic_slot_summary_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DYNAMIC_SLOT_SUMMARY").as_deref() != Ok("0"))
 }
 
 impl DynamicSlots {
     fn new(dynamic: u32, fixed: u32) -> Self {
+        let words_len = (dynamic as usize).div_ceil(64);
+        let summary_len = words_len.div_ceil(64);
+        let mut summary = vec![!0u64; summary_len];
+        let summary_tail = words_len & 63;
+        if summary_tail != 0 {
+            if let Some(last) = summary.last_mut() {
+                *last = (1u64 << summary_tail) - 1;
+            }
+        }
         let mut slots = Self {
             next: 0,
-            words: vec![0u64; (dynamic as usize).div_ceil(64)],
+            words: vec![0u64; words_len],
+            summary,
             dynamic,
         };
         let tail_bits = (dynamic as usize) % 64;
@@ -1051,9 +1068,23 @@ impl DynamicSlots {
             if let Some(last) = slots.words.last_mut() {
                 *last = !0u64 << tail_bits;
             }
+            if words_len > 0 {
+                slots.sync_summary(words_len - 1);
+            }
         }
         slots.set_bits(0, fixed.min(dynamic) as usize);
         slots
+    }
+
+    #[inline]
+    fn sync_summary(&mut self, w_idx: usize) {
+        let sw = w_idx >> 6;
+        let bit = 1u64 << (w_idx & 63);
+        if self.words[w_idx] == !0u64 {
+            self.summary[sw] &= !bit;
+        } else {
+            self.summary[sw] |= bit;
+        }
     }
 
     fn set_bits(&mut self, first: usize, end: usize) {
@@ -1072,6 +1103,9 @@ impl DynamicSlots {
             self.words[first_word] |= !0u64 << first_bit;
             self.words[first_word + 1..last_word].fill(!0u64);
             self.words[last_word] |= !0u64 >> (63 - last_bit);
+        }
+        for w in first_word..=last_word {
+            self.sync_summary(w);
         }
     }
 
@@ -1101,6 +1135,9 @@ impl DynamicSlots {
             cleared += (self.words[last_word] & m1).count_ones();
             self.words[last_word] &= !m1;
         }
+        for w in first_word..=last_word {
+            self.sync_summary(w);
+        }
         cleared
     }
 
@@ -1110,12 +1147,12 @@ impl DynamicSlots {
             return None;
         }
         let start = (self.next as usize).min(dyn_len);
-        if let Some(found) = scan_free_run(&self.words, start, dyn_len, n) {
+        if let Some(found) = scan_free_run(&self.words, &self.summary, start, dyn_len, n) {
             return Some(found);
         }
         if start > 0 {
             let wrap_end = start.saturating_add(n - 1).min(dyn_len);
-            if let Some(found) = scan_free_run(&self.words, 0, wrap_end, n) {
+            if let Some(found) = scan_free_run(&self.words, &self.summary, 0, wrap_end, n) {
                 return Some(found);
             }
         }
@@ -1123,17 +1160,38 @@ impl DynamicSlots {
     }
 }
 
-fn scan_free_run(words: &[u64], from: usize, to: usize, n: usize) -> Option<usize> {
+fn scan_free_run(words: &[u64], summary: &[u64], from: usize, to: usize, n: usize) -> Option<usize> {
     if to.saturating_sub(from) < n {
         return None;
     }
+    let use_summary = dynamic_slot_summary_on();
     let first_word = from / 64;
     let first_bit = from % 64;
     let last_word = (to - 1) / 64;
     let last_bit = (to - 1) % 64;
     let mut run = 0usize;
     let mut run_start = from;
-    for w_idx in first_word..=last_word {
+    let mut w_idx = first_word;
+    while w_idx <= last_word {
+        if run == 0 && use_summary && (summary[w_idx >> 6] & (1u64 << (w_idx & 63))) == 0 {
+            // Jump directly to the next word that has >= 1 free bit via 64-word summary.
+            let mut sw = w_idx >> 6;
+            let shift = w_idx & 63;
+            let rem = summary[sw] >> shift;
+            if rem != 0 {
+                w_idx += rem.trailing_zeros() as usize;
+                continue;
+            }
+            sw += 1;
+            while sw < summary.len() && summary[sw] == 0 {
+                sw += 1;
+            }
+            if sw >= summary.len() {
+                return None;
+            }
+            w_idx = (sw << 6) + summary[sw].trailing_zeros() as usize;
+            continue;
+        }
         let mut busy = words[w_idx];
         if w_idx == first_word {
             busy |= !(!0u64 << first_bit);
@@ -1149,10 +1207,12 @@ fn scan_free_run(words: &[u64], from: usize, to: usize, n: usize) -> Option<usiz
             if run >= n {
                 return Some(run_start);
             }
+            w_idx += 1;
             continue;
         }
         if busy == !0u64 {
             run = 0;
+            w_idx += 1;
             continue;
         }
         let free = !busy;
@@ -1182,6 +1242,7 @@ fn scan_free_run(words: &[u64], from: usize, to: usize, n: usize) -> Option<usiz
             }
             pos += span;
         }
+        w_idx += 1;
     }
     None
 }
@@ -1270,6 +1331,26 @@ impl DynamicPool {
         let from = (self.dynamic_base + at) as usize;
         let to = from + end.saturating_sub(at as usize);
         Some((from, to))
+    }
+
+    fn release_batch(&self, runs: &[(u32, u32)]) {
+        if runs.is_empty() {
+            return;
+        }
+        let mut slots = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total_given = 0u32;
+        for &(first, n) in runs {
+            if let Some(at) = first.checked_sub(self.dynamic_base) {
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                if (at as usize) < end {
+                    total_given += slots.clear_and_count_bits(at as usize, end);
+                }
+            }
+        }
+        if total_given > 0 {
+            self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -1555,6 +1636,13 @@ impl HostHeap {
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if crate::perf_flags::opt_view_mirror()
+            && self.is_buffer.get(word).is_some_and(|w| w.load(Relaxed) & bit == 0)
+        {
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
@@ -1669,9 +1757,77 @@ impl HostHeap {
                 }
             }
         }
+        if !self.is_buffer.is_empty() && rel_from < rel_to {
+            let abs_from = self.dynamic_pool.dynamic_base as usize + rel_from;
+            let abs_to = self.dynamic_pool.dynamic_base as usize + rel_to;
+            let first_word = abs_from >> 6;
+            let last_word = (abs_to - 1) >> 6;
+            for w in first_word..=last_word {
+                if let Some(word) = self.is_buffer.get(w) {
+                    let lo = if w == first_word { abs_from & 63 } else { 0 };
+                    let hi = if w == last_word { ((abs_to - 1) & 63) + 1 } else { 64 };
+                    let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+                    word.fetch_and(!mask, std::sync::atomic::Ordering::AcqRel);
+                }
+            }
+        }
         let _ = self.dynamic_pool.release(first, n);
         for old in to_retire {
             crate::host::retire(old);
+        }
+    }
+
+    /// Releases multiple `(first, n)` dynamic slot runs under ONE `DynamicPool::next` lock.
+    pub(crate) fn release_batch(&self, runs: &[(u32, u32)]) {
+        if runs.is_empty() {
+            return;
+        }
+        let mut to_retire = Vec::new();
+        for &(first, n) in runs {
+            let Some(at) = first.checked_sub(self.dynamic_pool.dynamic_base) else { continue };
+            let rel_from = at as usize;
+            let rel_to = at.saturating_add(n).min(self.dynamic_pool.dynamic) as usize;
+            if rel_from >= rel_to {
+                continue;
+            }
+            if !self.is_buffer.is_empty() {
+                let abs_from = self.dynamic_pool.dynamic_base as usize + rel_from;
+                let abs_to = self.dynamic_pool.dynamic_base as usize + rel_to;
+                let first_word = abs_from >> 6;
+                let last_word = (abs_to - 1) >> 6;
+                for w in first_word..=last_word {
+                    if let Some(word) = self.is_buffer.get(w) {
+                        let lo = if w == first_word { abs_from & 63 } else { 0 };
+                        let hi = if w == last_word { ((abs_to - 1) & 63) + 1 } else { 64 };
+                        let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+                        word.fetch_and(!mask, std::sync::atomic::Ordering::AcqRel);
+                    }
+                }
+            }
+            if !self.kept.is_empty() && !self.dynamic_kept.is_empty() {
+                let first_word = rel_from >> 6;
+                let last_word = (rel_to - 1) >> 6;
+                for w in first_word..=last_word {
+                    let lo = if w == first_word { rel_from & 63 } else { 0 };
+                    let hi = if w == last_word { ((rel_to - 1) & 63) + 1 } else { 64 };
+                    let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+                    let mut rem = self.dynamic_kept[w].fetch_and(!mask, std::sync::atomic::Ordering::Acquire) & mask;
+                    while rem != 0 {
+                        let bit = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let idx = self.dynamic_pool.dynamic_base + ((w << 6) | bit) as u32;
+                        if let Some(stripe) = self.kept_stripe(idx)
+                            && let Some(old) = stripe.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&idx)
+                        {
+                            to_retire.push(old);
+                        }
+                    }
+                }
+            }
+        }
+        self.dynamic_pool.release_batch(runs);
+        if !to_retire.is_empty() {
+            crate::host::retire(to_retire);
         }
     }
 
@@ -4854,5 +5010,53 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    #[test]
+    fn dynamic_slots_summary_stays_synced_across_50k_random_ops() {
+        let dynamic = 8192 + 37; // non-multiple of 64 to exercise tail bits
+        let mut slots = DynamicSlots::new(dynamic, 13);
+        let mut live: Vec<(usize, usize)> = Vec::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_rand = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let check_summary = |s: &DynamicSlots| {
+            for (w_idx, &word) in s.words.iter().enumerate() {
+                let sw = w_idx >> 6;
+                let bit = 1u64 << (w_idx & 63);
+                let has_free = word != !0u64;
+                let marked = (s.summary[sw] & bit) != 0;
+                assert_eq!(marked, has_free, "summary mismatch at word {w_idx}: word={word:#x}");
+            }
+        };
+        check_summary(&slots);
+        for op in 0..50_000usize {
+            let r = next_rand();
+            if (r & 1) == 0 || live.is_empty() {
+                let n = ((r >> 1) % 33 + 1) as usize;
+                if let Some(first) = slots.find_free_run(n) {
+                    // Verify no bit in [first, first + n) was already set.
+                    for i in first..first + n {
+                        assert_eq!(slots.words[i >> 6] & (1u64 << (i & 63)), 0);
+                    }
+                    slots.set_bits(first, first + n);
+                    slots.next = ((first + n) % (dynamic as usize)) as u32;
+                    live.push((first, n));
+                }
+            } else {
+                let idx = ((r >> 1) as usize) % live.len();
+                let (first, n) = live.swap_remove(idx);
+                let cleared = slots.clear_and_count_bits(first, first + n);
+                assert_eq!(cleared as usize, n);
+            }
+            if (op & 511) == 511 {
+                check_summary(&slots);
+            }
+        }
+        check_summary(&slots);
     }
 }
