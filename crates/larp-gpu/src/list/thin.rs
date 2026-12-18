@@ -2158,6 +2158,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             _ => {}
         }
     }
+    crate::draw::flush_tls_counts();
     (calls, closed)
 }
 

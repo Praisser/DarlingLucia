@@ -377,7 +377,6 @@ impl Drop for FrameSet {
                 heap.owner[slot as usize].store(0, Release);
             }
         }
-        published_now();
         retire(Ended::Set(inner));
     }
 }
@@ -753,16 +752,6 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
-static PUBLISHED: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn published_now() {
-    PUBLISHED.fetch_add(1, Release);
-}
-
-pub(crate) fn published() -> u64 {
-    PUBLISHED.load(Acquire)
-}
-
 /// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
 /// `find` taken while it was this count is what `find` gives while it still
 /// is.
@@ -884,7 +873,6 @@ impl Drop for Kept {
         {
             super::host::null_for_detached(&self.view, self.is_buffer, cpu(heap, self.staged.slot));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
-            published_now();
         }
     }
 }
