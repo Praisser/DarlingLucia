@@ -506,11 +506,51 @@ pub(crate) struct State {
     input_has_uploaded: bool,
     /// L1 open-addressed cache for steady `readable()` calls within the current list epochs.
     read_dedup: ReadDedup,
-    /// Incremented whenever bound heaps, root tables, or root bindings change on this `State`.
-    tables_epoch: u64,
-    /// Per-`State` cache for [`State::table_lists`] across consecutive draws with unchanged
-    /// `(compute, plan_ptr, list_id, heap, tables_epoch, counts)`.
+    /// Bumped only on `set_heaps` or actual `Root::Table` changes (`[graphics, compute]`).
+    table_epoch: [u64; 2],
+    /// Bumped only on actual `Root::Constants` changes (`[graphics, compute]`).
+    const_epoch: [u64; 2],
+    /// Bitmask of root slots (`0..64`) modified since the last successful `State::bind`.
+    dirty_roots: [u64; 2],
+    /// Cached resolved `&'static HostPipeline` for `self.pipeline` (cleared on `set_pipeline`/`clear`/`tables_done`).
+    resolved_pipeline: Option<CachedPipeline>,
+    /// Fast-skip snapshot for consecutive identical `State::bind` calls (`[graphics, compute]`).
+    last_bind: [Option<LastBind>; 2],
+    /// Per-`State` cache for [`State::table_lists`], including persistent tables.
     table_lists_cache: Vec<TableListsCache>,
+}
+
+#[derive(Clone, Copy)]
+struct CachedPipeline(usize, *const HostPipeline);
+// SAFETY: `HostPipeline` is immutable and pinned while `State` holds it (`Front::retain` or live title list).
+unsafe impl Send for CachedPipeline {}
+
+#[derive(Clone, Copy)]
+struct LastBind {
+    p_ptr: usize,
+    list_id: u64,
+    part: u64,
+    frame: u64,
+    quad_bits: u32,
+    refresh_key: (u64, u64),
+    tex_writes: u64,
+    seq: u64,
+    moved: u64,
+    opened: u64,
+    persistent_len: u8,
+    persistent: [(u32, u64); 8],
+}
+
+#[inline]
+fn table_cache_persistent_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TABLE_CACHE_PERSISTENT").as_deref() != Ok("0"))
+}
+
+#[inline]
+fn bind_fast_skip_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_BIND_FAST_SKIP").as_deref() != Ok("0"))
 }
 
 /// Cached [`State::table_lists`] output for a `(compute, plan_ptr)` pair.
@@ -518,30 +558,46 @@ struct TableListsCache {
     compute: bool,
     plan_ptr: usize,
     list_id: u64,
+    part: u64,
+    live_serial: u64,
     heap: usize,
-    tables_epoch: u64,
+    table_epoch: u64,
+    const_epoch: u64,
+    has_indexed: bool,
     counts: Counts,
+    persistent_len: u8,
+    persistent: [(u32, u64); 4],
     handle: D3D12_GPU_DESCRIPTOR_HANDLE,
     made: Vec<(u8, u32)>,
 }
 
 impl TableListsCache {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn matches(
         &self,
         compute: bool,
         plan_ptr: usize,
         list_id: u64,
+        part: u64,
+        live_serial: u64,
         heap: usize,
-        tables_epoch: u64,
+        table_epoch: u64,
+        const_epoch: u64,
         counts: Counts,
     ) -> bool {
         self.compute == compute
             && self.plan_ptr == plan_ptr
             && self.list_id == list_id
+            && self.part == part
+            && self.live_serial == live_serial
             && self.heap == heap
-            && self.tables_epoch == tables_epoch
+            && self.table_epoch == table_epoch
+            && (!self.has_indexed || self.const_epoch == const_epoch)
             && self.counts == counts
+            && self.persistent[..self.persistent_len as usize]
+                .iter()
+                .all(|&(id, w)| crate::tablefill::writes(id) == w)
     }
 }
 
@@ -935,6 +991,9 @@ impl State {
         self.staged_memo.invalidate();
         self.read_dedup.invalidate();
         self.input_has_uploaded = false;
+        self.resolved_pipeline = None;
+        self.last_bind = [None; 2];
+        self.table_lists_cache.clear();
         self.table_const_raw_srv.clear();
         self.table_const_raw_epoch = ((0, 0), 0);
         if self.tables_gone && self.dynamic.is_empty() {
@@ -2940,7 +2999,11 @@ impl State {
             host_ib,
             input_has_uploaded,
             read_dedup,
-            tables_epoch,
+            table_epoch,
+            const_epoch,
+            dirty_roots,
+            resolved_pipeline,
+            last_bind,
             table_lists_cache,
         } = self;
         crate::descriptor::release_dynamic_batch(dynamic);
@@ -3021,7 +3084,13 @@ impl State {
         *host_ib = None;
         *input_has_uploaded = false;
         read_dedup.invalidate();
-        *tables_epoch = tables_epoch.wrapping_add(1);
+        table_epoch[0] = table_epoch[0].wrapping_add(1);
+        table_epoch[1] = table_epoch[1].wrapping_add(1);
+        const_epoch[0] = const_epoch[0].wrapping_add(1);
+        const_epoch[1] = const_epoch[1].wrapping_add(1);
+        *dirty_roots = [u64::MAX; 2];
+        *resolved_pipeline = None;
+        *last_bind = [None; 2];
         table_lists_cache.clear();
     }
 
@@ -3078,7 +3147,11 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.pipeline = pipeline as usize;
+        let next = pipeline as usize;
+        if self.pipeline != next {
+            self.pipeline = next;
+            self.resolved_pipeline = None;
+        }
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -3139,12 +3212,21 @@ impl State {
     }
 
     /// Resolves the bound title pipeline once per draw so `make::ready()` runs at most once.
-    fn resolve_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+    #[inline]
+    fn resolve_pipeline<'a>(&mut self) -> Option<&'a HostPipeline> {
+        if let Some(CachedPipeline(addr, ptr)) = self.resolved_pipeline
+            && addr == self.pipeline
+        {
+            // SAFETY: `HostPipeline` lives in `OnceLock` on the live title pipeline pinned for this list.
+            return Some(unsafe { &*ptr });
+        }
         let _pipe = w5::span(w5::PIPE);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return None;
         }
-        crate::pipeline::host_pipeline(self.pipeline as This)
+        let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        self.resolved_pipeline = Some(CachedPipeline(self.pipeline, std::ptr::from_ref(p)));
+        Some(p)
     }
 
     /// A draw with resolved pipeline `p` whose quad sample mask enables no pixel
@@ -3284,15 +3366,22 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
-        self.heaps = [0; 2];
-        self.heap_tables = Default::default();
-        self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        let mut next = [0usize; 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                next[usize::from(samplers)] = h as usize;
             }
         }
+        if self.heaps == next {
+            return;
+        }
+        self.heaps = next;
+        self.heap_tables = Default::default();
+        self.table_epoch[0] = self.table_epoch[0].wrapping_add(1);
+        self.table_epoch[1] = self.table_epoch[1].wrapping_add(1);
+        self.dirty_roots = [u64::MAX; 2];
+        self.last_bind = [None; 2];
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
@@ -3320,43 +3409,64 @@ impl State {
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
-        let slots = &mut self.table_slots[usize::from(compute)];
+        let c = usize::from(compute);
+        let slots = &mut self.table_slots[c];
         let s = slot as usize;
         if slots.len() <= s {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
         at.used = true;
+        let mut changed = false;
         if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            changed = true;
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            changed = true;
         }
-        set(self.roots(compute), slot, Root::Table(handle));
-        self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        let root_changed = !matches!(self.roots_ref(compute).get(s), Some(&Root::Table(h)) if h == handle);
+        if root_changed {
+            set(self.roots(compute), slot, Root::Table(handle));
+            changed = true;
+        }
+        if changed {
+            self.table_epoch[c] = self.table_epoch[c].wrapping_add(1);
+            self.dirty_roots[c] |= 1u64 << (slot & 63);
+        }
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        let c = usize::from(compute);
+        if matches!(self.roots_ref(compute).get(slot as usize), Some(&Root::View(a, s)) if a == address && s == size) {
+            return;
+        }
         set(self.roots(compute), slot, Root::View(address, size));
-        self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        self.dirty_roots[c] |= 1u64 << (slot & 63);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+        let c = usize::from(compute);
         let roots = self.roots(compute);
         let s = slot as usize;
-        if !matches!(roots.get(s), Some(Root::Constants(_))) {
-            set(roots, slot, Root::Constants(Vec::new()));
-        }
-        if let Root::Constants(c) = &mut roots[s] {
-            let end = offset as usize + values.len();
-            if c.len() < end {
-                c.resize(end, 0);
+        let end = offset as usize + values.len();
+        if let Some(Root::Constants(existing)) = roots.get_mut(s) {
+            if existing.len() >= end && &existing[offset as usize..end] == values {
+                return;
             }
-            c[offset as usize..end].copy_from_slice(values);
+            if existing.len() < end {
+                existing.resize(end, 0);
+            }
+            existing[offset as usize..end].copy_from_slice(values);
+        } else {
+            let mut v = vec![0u32; end];
+            v[offset as usize..end].copy_from_slice(values);
+            set(roots, slot, Root::Constants(v));
         }
-        self.tables_epoch = self.tables_epoch.wrapping_add(1);
+        self.const_epoch[c] = self.const_epoch[c].wrapping_add(1);
+        self.dirty_roots[c] |= 1u64 << (slot & 63);
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -3430,6 +3540,7 @@ impl State {
         if same {
             return;
         }
+        self.last_bind = [None; 2];
         self.target_views.clear();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
@@ -3621,6 +3732,7 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.last_bind[1] = None;
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -3659,6 +3771,7 @@ impl State {
         self.input_index = None;
         self.host_vb_valid = 0;
         self.host_ib = None;
+        self.last_bind = [None; 2];
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -4094,14 +4207,41 @@ impl State {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
         let l = &list.list;
+        let c = usize::from(compute);
+        let p_ptr = std::ptr::from_ref(p) as usize;
+        let root = p.root.as_raw() as usize;
+        let pso_raw = p.pso.as_raw() as usize;
+        #[cfg(not(feature = "diagnostics"))]
+        if bind_fast_skip_on()
+            && self.dirty_roots[c] == 0
+            && self.host_heaps == self.heaps
+            && self.host_roots[c] == root
+            && self.host_pipeline == pso_raw
+            && let Some(lb) = self.last_bind[c]
+            && lb.p_ptr == p_ptr
+            && lb.list_id == list.id()
+            && lb.part == self.part
+            && lb.quad_bits == self.quad_bits
+            && lb.frame == crate::frame::current()
+            && lb.refresh_key == list.refresh_key()
+            && lb.tex_writes == list.texture_writes()
+            && lb.seq == crate::descriptor::stage::seq()
+            && lb.moved == crate::descriptor::stage::moved()
+            && lb.opened == crate::bufobj::opened()
+            && lb.persistent[..lb.persistent_len as usize]
+                .iter()
+                .all(|&(id, w)| crate::tablefill::writes(id) == w)
+        {
+            drop(state_time);
+            return true;
+        }
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         self.sync_heaps(list);
-        let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        if self.host_roots[c] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -4110,25 +4250,37 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.host_roots[c] = root;
             self.sent.begin(compute);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso_raw;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
         }
         drop(state_time);
+        let mut bind_eligible = !cfg!(feature = "diagnostics") && self.upload_blocks.is_empty();
+        let mut bind_persist = [(0u32, 0u64); 8];
+        let mut bind_persist_len = 0usize;
         for stage in &p.stages {
             let table_time = w5::span(w5::TABLE);
             let t = stage.translated();
             let plan = &stage.plan;
+            if plan.memory
+                || plan.structures
+                || stage.walks_listed
+                || stage.heap_structures
+                || !stage.root_uavs.is_empty()
+                || (!plan.lists && !plan.table_used.is_empty())
+            {
+                bind_eligible = false;
+            }
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -4158,7 +4310,23 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                let (list_view_opt, t_safe, t_persist, t_plen) =
+                    self.table_lists(list, t, plan, compute, &mut made);
+                if !t_safe {
+                    bind_eligible = false;
+                } else if bind_eligible {
+                    for &(id, w) in &t_persist[..t_plen as usize] {
+                        if !bind_persist[..bind_persist_len].iter().any(|&(e, _)| e == id) {
+                            if bind_persist_len < 8 {
+                                bind_persist[bind_persist_len] = (id, w);
+                                bind_persist_len += 1;
+                            } else {
+                                bind_eligible = false;
+                            }
+                        }
+                    }
+                }
+                match list_view_opt {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -4424,6 +4592,25 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        self.dirty_roots[c] = 0;
+        self.last_bind[c] = if bind_eligible {
+            Some(LastBind {
+                p_ptr,
+                list_id: list.id(),
+                part: self.part,
+                frame: crate::frame::current(),
+                quad_bits: self.quad_bits,
+                refresh_key: list.refresh_key(),
+                tex_writes: list.texture_writes(),
+                seq: crate::descriptor::stage::seq(),
+                moved: crate::descriptor::stage::moved(),
+                opened: crate::bufobj::opened(),
+                persistent_len: bind_persist_len as u8,
+                persistent: bind_persist,
+            })
+        } else {
+            None
+        };
         true
     }
 
@@ -6835,14 +7022,17 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+    ) -> (Option<D3D12_GPU_DESCRIPTOR_HANDLE>, bool, [(u32, u64); 4], u8) {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let c = usize::from(compute);
         let plan_ptr = std::ptr::from_ref(plan) as usize;
         let list_id = list.id();
+        let part = self.part;
         let view_heap = self.heaps[0];
+        let live_serial = self.live.serial();
         let now_counts = {
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
@@ -6858,13 +7048,23 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         if !self.tables_gone
             && view_heap != 0
-            && let Some(cached) = self
-                .table_lists_cache
-                .iter()
-                .find(|c| c.matches(compute, plan_ptr, list_id, view_heap, self.tables_epoch, now_counts))
+            && live_serial != 0
+            && let Some(cached) = self.table_lists_cache.iter().find(|e| {
+                e.matches(
+                    compute,
+                    plan_ptr,
+                    list_id,
+                    part,
+                    live_serial,
+                    view_heap,
+                    self.table_epoch[c],
+                    self.const_epoch[c],
+                    now_counts,
+                )
+            })
         {
             made.extend_from_slice(&cached.made);
-            return Some(cached.handle);
+            return (Some(cached.handle), true, cached.persistent, cached.persistent_len);
         }
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
@@ -6876,77 +7076,127 @@ impl State {
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected, &mut twins, &mut viewed, &mut kinds);
         let made_start = made.len();
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        let mut cache_safe = true;
+        let handle = self.stage_lists(list, t, plan, compute, made, lists, now_counts, &mut cache_safe);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
         self.scratch.twins = twins;
         self.scratch.viewed = viewed;
         self.scratch.kinds = kinds;
+        let mut persist = [(0u32, 0u64); 4];
+        let mut persist_len = 0u8;
         #[cfg(not(feature = "diagnostics"))]
         if let Some(h) = handle
+            && cache_safe
             && !self.tables_gone
             && view_heap != 0
-            && self.table_lists_cache_eligible(plan, compute, view_heap)
+            && let Some((p_arr, p_len, has_indexed)) = self.table_lists_cache_meta(plan, compute, view_heap)
         {
-            if let Some(slot) = self
-                .table_lists_cache
-                .iter_mut()
-                .find(|c| c.compute == compute && c.plan_ptr == plan_ptr)
-            {
-                slot.list_id = list_id;
-                slot.heap = view_heap;
-                slot.tables_epoch = self.tables_epoch;
-                slot.counts = now_counts;
-                slot.handle = h;
-                slot.made.clear();
-                slot.made.extend_from_slice(&made[made_start..]);
-            } else {
-                if self.table_lists_cache.len() >= 8 {
-                    self.table_lists_cache.remove(0);
+            persist = p_arr;
+            persist_len = p_len;
+            let live_now = self.live.serial();
+            let post_counts = Counts {
+                moved: crate::descriptor::stage::moved(),
+                buffers: self.seen.buffers_emptied,
+                textures: self.seen.textures_emptied,
+                objects: self.seen.objects_emptied,
+            };
+            if post_counts == now_counts {
+                if let Some(slot) = self
+                    .table_lists_cache
+                    .iter_mut()
+                    .find(|e| e.compute == compute && e.plan_ptr == plan_ptr)
+                {
+                    slot.list_id = list_id;
+                    slot.part = part;
+                    slot.live_serial = live_now;
+                    slot.heap = view_heap;
+                    slot.table_epoch = self.table_epoch[c];
+                    slot.const_epoch = self.const_epoch[c];
+                    slot.has_indexed = has_indexed;
+                    slot.counts = post_counts;
+                    slot.persistent = p_arr;
+                    slot.persistent_len = p_len;
+                    slot.handle = h;
+                    slot.made.clear();
+                    slot.made.extend_from_slice(&made[made_start..]);
+                } else {
+                    if self.table_lists_cache.len() >= 16 {
+                        self.table_lists_cache.remove(0);
+                    }
+                    self.table_lists_cache.push(TableListsCache {
+                        compute,
+                        plan_ptr,
+                        list_id,
+                        part,
+                        live_serial: live_now,
+                        heap: view_heap,
+                        table_epoch: self.table_epoch[c],
+                        const_epoch: self.const_epoch[c],
+                        has_indexed,
+                        counts: post_counts,
+                        persistent: p_arr,
+                        persistent_len: p_len,
+                        handle: h,
+                        made: made[made_start..].to_vec(),
+                    });
                 }
-                self.table_lists_cache.push(TableListsCache {
-                    compute,
-                    plan_ptr,
-                    list_id,
-                    heap: view_heap,
-                    tables_epoch: self.tables_epoch,
-                    counts: now_counts,
-                    handle: h,
-                    made: made[made_start..].to_vec(),
-                });
+            } else {
+                cache_safe = false;
             }
+        } else {
+            cache_safe = false;
         }
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
         }
-        handle
+        (handle, cache_safe, persist, persist_len)
     }
 
-    fn table_lists_cache_eligible(
+    fn table_lists_cache_meta(
         &self,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         view_heap: usize,
-    ) -> bool {
+    ) -> Option<([(u32, u64); 4], u8, bool)> {
         let heap = crate::descriptor::heap(view_heap as This);
+        let allow_persistent = table_cache_persistent_on();
+        let mut persist = [(0u32, 0u64); 4];
+        let mut plen = 0usize;
+        let mut has_indexed = false;
         for table_plan in &plan.tables {
+            if !table_plan.indexed.is_empty() {
+                has_indexed = true;
+            }
+            if !table_plan.half_dwords.is_empty() {
+                return None;
+            }
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
             if heap.index(table).is_none() {
-                return false;
+                return None;
             }
             if let Some(s) = self.table_slots[usize::from(compute)].get(usize::from(slot))
                 && s.table == table
-                && matches!(s.described, Described::Persistent(_))
+                && let Described::Persistent(id) = s.described
             {
-                return false;
+                if !allow_persistent {
+                    return None;
+                }
+                if !persist[..plen].iter().any(|&(existing, _)| existing == id) {
+                    if plen >= 4 {
+                        return None;
+                    }
+                    persist[plen] = (id, crate::tablefill::writes(id));
+                    plen += 1;
+                }
             }
         }
-        true
+        Some((persist, plen as u8, has_indexed))
     }
 
     /// [`State::table_lists`], with the bind's vectors: the words of the
@@ -6980,6 +7230,8 @@ impl State {
             &mut Vec<(u32, ResourceType)>,
             &mut Vec<Option<ResourceType>>,
         ),
+        mut now: Counts,
+        cache_safe: &mut bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -7008,18 +7260,21 @@ impl State {
         // loaded: a count that moves after this is found moved at the next
         // bind.
         let epochs = w6::span(0);
-        let now = {
+        if self.seen.buffers_emptied != now.buffers
+            || self.seen.textures_emptied != now.textures
+            || self.seen.objects_emptied != now.objects
+        {
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
             self.seen.objects_now();
-            Counts {
+            now = Counts {
                 moved,
                 buffers: self.seen.buffers_emptied,
                 textures: self.seen.textures_emptied,
                 objects: self.seen.objects_emptied,
-            }
-        };
+            };
+        }
         drop(epochs);
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
@@ -7221,6 +7476,14 @@ impl State {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords, twins);
             }
             let built = self.built_ref(compute, at);
+            if !twins.is_empty()
+                || (built.owed != 0
+                    && ((0..built.owing.len().min(table_plan.named_bits.len()))
+                        .any(|i| built.owing[i] & table_plan.named_bits[i] != 0)
+                        || picks.iter().any(|&k| built.owes(k))))
+            {
+                *cache_safe = false;
+            }
             let len = built.words.len();
             let (built_chunk, built_offset) = (built.chunk, built.offset);
             // The entries named by their bytes' place that the stage reads
@@ -8799,6 +9062,7 @@ impl State {
         count: Option<u64>,
         p: Option<&HostPipeline>,
     ) -> bool {
+        self.last_bind = [None; 2];
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -10590,18 +10854,32 @@ mod view_cut_and_root_zero_tests {
             compute: false,
             plan_ptr: 0x1000,
             list_id: 7,
+            part: 0,
+            live_serial: 1,
             heap: 0x2000,
-            tables_epoch: 10,
+            table_epoch: 10,
+            const_epoch: 5,
+            has_indexed: false,
             counts: base,
+            persistent_len: 0,
+            persistent: [(0, 0); 4],
             handle: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0xABCD },
             made: vec![(0, 64)],
         };
-        assert!(entry.matches(false, 0x1000, 7, 0x2000, 10, base));
-        assert!(!entry.matches(true, 0x1000, 7, 0x2000, 10, base));
-        assert!(!entry.matches(false, 0x1008, 7, 0x2000, 10, base));
-        assert!(!entry.matches(false, 0x1000, 8, 0x2000, 10, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0x2008, 10, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0x2000, 11, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0x2000, 10, Counts { moved: 2, ..base }));
+        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 5, base));
+        // With `has_indexed == false`, `const_epoch` changes do not invalidate.
+        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 99, base));
+        assert!(!entry.matches(true, 0x1000, 7, 0, 1, 0x2000, 10, 5, base));
+        assert!(!entry.matches(false, 0x1008, 7, 0, 1, 0x2000, 10, 5, base));
+        assert!(!entry.matches(false, 0x1000, 8, 0, 1, 0x2000, 10, 5, base));
+        assert!(!entry.matches(false, 0x1000, 7, 1, 1, 0x2000, 10, 5, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0, 2, 0x2000, 10, 5, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2008, 10, 5, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 11, 5, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 5, Counts { moved: 2, ..base }));
+
+        let indexed = TableListsCache { has_indexed: true, ..entry };
+        assert!(indexed.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 5, base));
+        assert!(!indexed.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 6, base));
     }
 }

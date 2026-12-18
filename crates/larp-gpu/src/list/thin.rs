@@ -191,6 +191,74 @@ fn release_refs(refs: Vec<usize>) {
 
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
+#[inline]
+fn dedup_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_THIN_DEDUP").as_deref() != Ok("0"))
+}
+
+#[inline]
+fn batch_lock_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_THIN_BATCH_LOCK").as_deref() != Ok("0"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootShadow {
+    Unknown,
+    /// Transient table filled via `tablefill::noted` (guaranteed `Described::Transient`).
+    TransientTable(u64),
+    View(u64, u64),
+}
+
+struct CaptureShadow {
+    pipeline: Option<usize>,
+    quad_mask: Option<u64>,
+    topology: Option<u32>,
+    stencil_ref: Option<u32>,
+    depth_bounds: Option<(u32, u32)>,
+    blend_factor: Option<[u32; 4]>,
+    viewports_len: u8,
+    viewports: [[u32; 6]; 4],
+    scissors_len: u8,
+    scissors: [[i32; 4]; 4],
+    heaps_len: u8,
+    heaps: [usize; 2],
+    index_buffer: Option<Option<IndexView>>,
+    vertex_valid: u32,
+    vertex: [VertexView; 32],
+    roots: [[RootShadow; 32]; 2],
+}
+
+impl Default for CaptureShadow {
+    fn default() -> Self {
+        Self {
+            pipeline: None,
+            quad_mask: None,
+            topology: None,
+            stencil_ref: None,
+            depth_bounds: None,
+            blend_factor: None,
+            viewports_len: 0,
+            viewports: [[0; 6]; 4],
+            scissors_len: 0,
+            scissors: [[0; 4]; 4],
+            heaps_len: 0,
+            heaps: [0; 2],
+            index_buffer: None,
+            vertex_valid: 0,
+            vertex: [VertexView::default(); 32],
+            roots: [[RootShadow::Unknown; 32]; 2],
+        }
+    }
+}
+
+impl CaptureShadow {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
@@ -201,6 +269,7 @@ pub(super) struct Front {
     /// 64-slot direct-mapped COM pointer dedup table for the lifetime of the
     /// current `Recording` (cleared only in `leave()`/`begin()`, never on `hand_over()`).
     retained_set: [usize; 64],
+    shadow: CaptureShadow,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -215,6 +284,7 @@ impl Default for Front {
             words: Vec::new(),
             refs: Vec::new(),
             retained_set: [0; 64],
+            shadow: CaptureShadow::default(),
             closed: false,
             submitted: false,
             unrecorded: Vec::new(),
@@ -258,6 +328,7 @@ impl Front {
         }
         self.words.clear();
         self.retained_set = [0; 64];
+        self.shadow.clear();
         if !self.refs.is_empty() {
             let refs = std::mem::take(&mut self.refs);
             release_refs(refs);
@@ -275,6 +346,7 @@ impl Front {
         self.unrecorded.clear();
         self.closed = false;
         self.submitted = false;
+        self.shadow.pipeline = Some(pipeline as usize);
         self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
@@ -954,6 +1026,7 @@ pub(crate) fn for_external(this: This) -> This {
         return this;
     }
     let front = front(this);
+    front.shadow.clear();
     front.hand_over();
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
@@ -1560,10 +1633,13 @@ impl Word for f32 {
 /// The methods whose arguments are all plain values: the one the title
 /// calls, and the call made of it later.
 macro_rules! plain {
-    ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
+    (
+        dedup { $($dop:ident $dname:ident = $dwas:path, ($($da:ident: $dt:ty),*);)* }
+        $($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*
+    ) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
-        enum Plain { $($op),* , END }
+        enum Plain { $($dop),* , $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*
@@ -1573,6 +1649,12 @@ macro_rules! plain {
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
             match op {
+                $(n if n == Plain::$dop as u64 => {
+                    let mut words = w.iter();
+                    $(let $da: $dt = Word::unword(words.next().copied().unwrap_or(0));)*
+                    let _ = words;
+                    let _ = $dwas(list $(, $da)*);
+                })*
                 $(n if n == Plain::$op as u64 => {
                     let mut words = w.iter();
                     $(let $a: $t = Word::unword(words.next().copied().unwrap_or(0));)*
@@ -1586,16 +1668,102 @@ macro_rules! plain {
     };
 }
 
+extern "system" fn topology(this: This, v: u32) {
+    let f = front(this);
+    if dedup_on() && f.shadow.topology == Some(v) {
+        return;
+    }
+    f.shadow.topology = Some(v);
+    f.put(Plain::TOPOLOGY as u64, &[u64::from(v)]);
+}
+
+extern "system" fn stencil_ref(this: This, v: u32) {
+    let f = front(this);
+    if dedup_on() && f.shadow.stencil_ref == Some(v) {
+        return;
+    }
+    f.shadow.stencil_ref = Some(v);
+    f.put(Plain::STENCIL_REF as u64, &[u64::from(v)]);
+}
+
+extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+    let f = front(this);
+    let k = (min.to_bits(), max.to_bits());
+    if dedup_on() && f.shadow.depth_bounds == Some(k) {
+        return;
+    }
+    f.shadow.depth_bounds = Some(k);
+    f.put(Plain::DEPTH_BOUNDS as u64, &[Word::word(min), Word::word(max)]);
+}
+
+extern "system" fn quad_mask(this: This, mask: u64) {
+    let f = front(this);
+    if dedup_on() && f.shadow.quad_mask == Some(mask) {
+        return;
+    }
+    f.shadow.quad_mask = Some(mask);
+    f.put(Plain::QUAD_MASK as u64, &[mask]);
+}
+
+extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+    let f = front(this);
+    if (slot as usize) < 32 {
+        f.shadow.roots[1][slot as usize] = RootShadow::Unknown;
+    }
+    f.put(Plain::COMPUTE_CONSTANT as u64, &[u64::from(slot), u64::from(value), u64::from(offset)]);
+}
+
+extern "system" fn graphics_constant(this: This, slot: u32, value: u32, offset: u32) {
+    let f = front(this);
+    if (slot as usize) < 32 {
+        f.shadow.roots[0][slot as usize] = RootShadow::Unknown;
+    }
+    f.put(Plain::GRAPHICS_CONSTANT as u64, &[u64::from(slot), u64::from(value), u64::from(offset)]);
+}
+
+fn cbv_view(this: This, compute: bool, op: u64, slot: u32, address: u64) {
+    let f = front(this);
+    if dedup_on() && (slot as usize) < 32 {
+        let entry = &mut f.shadow.roots[usize::from(compute)][slot as usize];
+        if *entry == RootShadow::View(address, 0) {
+            return;
+        }
+        *entry = RootShadow::View(address, 0);
+    }
+    f.put(op, &[u64::from(slot), address]);
+}
+
+extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+    cbv_view(this, true, Plain::COMPUTE_VIEW as u64, slot, address);
+}
+
+extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+    cbv_view(this, false, Plain::GRAPHICS_VIEW as u64, slot, address);
+}
+
+extern "system" fn set_pipeline(this: This, pipeline: This) {
+    let f = front(this);
+    if dedup_on() && f.shadow.pipeline == Some(pipeline as usize) && f.shadow.quad_mask.is_none() {
+        return;
+    }
+    f.shadow.pipeline = Some(pipeline as usize);
+    f.shadow.quad_mask = None;
+    f.retain(pipeline);
+    f.put(Plain::SET_PIPELINE as u64, &[pipeline as u64]);
+}
+
 plain! {
-    TOPOLOGY topology = state::topology, (v: u32);
-    STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
-    DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
-    QUAD_MASK quad_mask = state::quad_mask, (mask: u64);
-    COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
-    GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
-    COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
-    GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
+    dedup {
+        TOPOLOGY topology = state::topology, (v: u32);
+        STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
+        DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
+        QUAD_MASK quad_mask = state::quad_mask, (mask: u64);
+        COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
+        GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
+        COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
+        GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
+        SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
+    }
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -1836,20 +2004,87 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 }
 
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
+    let f = front(this);
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(VIEWPORTS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    if dedup_on() {
+        if count > 0 && count <= 4 {
+            // SAFETY: title passes `count` viewports.
+            let slice = unsafe { std::slice::from_raw_parts(items, count as usize) };
+            let mut next = [[0u32; 6]; 4];
+            for (i, v) in slice.iter().enumerate() {
+                next[i] = [v.TopLeftX.to_bits(), v.TopLeftY.to_bits(), v.Width.to_bits(), v.Height.to_bits(), v.MinDepth.to_bits(), v.MaxDepth.to_bits()];
+            }
+            if f.shadow.viewports_len as u32 == count && f.shadow.viewports[..count as usize] == next[..count as usize] {
+                return;
+            }
+            f.shadow.viewports_len = count as u8;
+            f.shadow.viewports[..count as usize].copy_from_slice(&next[..count as usize]);
+        } else {
+            f.shadow.viewports_len = 0;
+        }
+    }
+    f.put_with(VIEWPORTS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 extern "system" fn scissors(this: This, count: u32, items: *const RECT) {
+    let f = front(this);
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(SCISSORS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    if dedup_on() {
+        if count > 0 && count <= 4 {
+            // SAFETY: title passes `count` rects.
+            let slice = unsafe { std::slice::from_raw_parts(items, count as usize) };
+            let mut next = [[0i32; 4]; 4];
+            for (i, r) in slice.iter().enumerate() {
+                next[i] = [r.left, r.top, r.right, r.bottom];
+            }
+            if f.shadow.scissors_len as u32 == count && f.shadow.scissors[..count as usize] == next[..count as usize] {
+                return;
+            }
+            f.shadow.scissors_len = count as u8;
+            f.shadow.scissors[..count as usize].copy_from_slice(&next[..count as usize]);
+        } else {
+            f.shadow.scissors_len = 0;
+        }
+    }
+    f.put_with(SCISSORS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+    let f = front(this);
     let given = !factor.is_null();
-    front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
+    if dedup_on() {
+        if given {
+            // SAFETY: non-null factor pointer.
+            let raw = unsafe { *factor };
+            let bits = [raw[0].to_bits(), raw[1].to_bits(), raw[2].to_bits(), raw[3].to_bits()];
+            if f.shadow.blend_factor == Some(bits) {
+                return;
+            }
+            f.shadow.blend_factor = Some(bits);
+        } else {
+            f.shadow.blend_factor = None;
+        }
+    }
+    f.put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
     let f = front(this);
+    if dedup_on() {
+        if count > 0 && count <= 2 {
+            // SAFETY: title passes `count` heap pointers.
+            let slice = unsafe { std::slice::from_raw_parts(items, count as usize) };
+            let mut next = [0usize; 2];
+            for (i, &h) in slice.iter().enumerate() {
+                next[i] = h as usize;
+            }
+            if f.shadow.heaps_len as u32 == count && f.shadow.heaps[..count as usize] == next[..count as usize] {
+                return;
+            }
+            f.shadow.heaps_len = count as u8;
+            f.shadow.heaps = next;
+        } else {
+            f.shadow.heaps_len = 0;
+        }
+    }
     if count > 0 {
         // SAFETY: the title passes `count` descriptor heap pointers.
         for &heap in unsafe { std::slice::from_raw_parts(items, count as usize) } {
@@ -1859,8 +2094,13 @@ extern "system" fn heaps(this: This, count: u32, items: *const This) {
     f.put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
+    let f = front(this);
+    let compute = op == COMPUTE_CONSTANTS;
+    if (slot as usize) < 32 {
+        f.shadow.roots[usize::from(compute)][slot as usize] = RootShadow::Unknown;
+    }
     let count = if values.is_null() { 0 } else { count };
-    front(this).put_with(
+    f.put_with(
         op,
         &[u64::from(slot) | u64::from(offset) << 32, u64::from(count)],
         &[bytes_of(values, count as usize)],
@@ -1877,7 +2117,15 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 /// (`crate::tablefill::noted`, taken now: it is this thread's).
 fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
     let noted = crate::tablefill::noted(handle);
-    front(this).put(
+    let f = front(this);
+    if dedup_on() && (slot as usize) < 32 {
+        let entry = &mut f.shadow.roots[usize::from(compute)][slot as usize];
+        if noted.is_none() && *entry == RootShadow::TransientTable(handle) {
+            return;
+        }
+        *entry = if noted.is_some() { RootShadow::TransientTable(handle) } else { RootShadow::Unknown };
+    }
+    f.put(
         TABLE,
         &[u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32, handle, noted.unwrap_or(0)],
     );
@@ -1893,7 +2141,15 @@ extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
 /// engine's setter stored on this thread (`crate::rootsize`, taken now).
 fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
     let size = state::root_size(compute, uav, slot, address);
-    front(this).put(ROOT_VIEW, &[u64::from(compute) | u64::from(slot) << 32, address, size]);
+    let f = front(this);
+    if dedup_on() && (slot as usize) < 32 {
+        let entry = &mut f.shadow.roots[usize::from(compute)][slot as usize];
+        if *entry == RootShadow::View(address, size) {
+            return;
+        }
+        *entry = RootShadow::View(address, size);
+    }
+    f.put(ROOT_VIEW, &[u64::from(compute) | u64::from(slot) << 32, address, size]);
 }
 extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
     root_view(this, true, false, slot, address);
@@ -1909,12 +2165,71 @@ extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
 }
 
 extern "system" fn index_buffer(this: This, view: *const IndexView) {
+    let f = front(this);
     let given = !view.is_null();
-    front(this).put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
+    if dedup_on() {
+        // SAFETY: checked non-null.
+        let next = if given { Some(unsafe { *view }) } else { None };
+        if f.shadow.index_buffer == Some(next) {
+            return;
+        }
+        f.shadow.index_buffer = Some(next);
+    }
+    f.put_with(INDEX_BUFFER, &[u64::from(given)], &[bytes_of(view, usize::from(given))]);
 }
 extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
+    let f = front(this);
     let given = !views.is_null();
-    front(this).put_with(
+    if dedup_on() && count > 0 && (start as usize) + (count as usize) <= 32 {
+        let s = start as usize;
+        let c = count as usize;
+        if given {
+            // SAFETY: title passes `count` vertex buffer views.
+            let slice = unsafe { std::slice::from_raw_parts(views, c) };
+            let mut lo = c;
+            let mut hi = 0usize;
+            for (i, &v) in slice.iter().enumerate() {
+                let bit = 1u32 << (s + i);
+                if (f.shadow.vertex_valid & bit) == 0 || f.shadow.vertex[s + i] != v {
+                    if lo == c {
+                        lo = i;
+                    }
+                    hi = i + 1;
+                    f.shadow.vertex[s + i] = v;
+                    f.shadow.vertex_valid |= bit;
+                }
+            }
+            if lo == c {
+                return;
+            }
+            let trim_start = start + lo as u32;
+            let trim_count = (hi - lo) as u32;
+            f.put_with(
+                VERTEX_BUFFERS,
+                &[u64::from(trim_start) | u64::from(trim_count) << 32, 1],
+                // SAFETY: `lo < c` and `hi - lo <= c - lo`.
+                &[bytes_of(unsafe { views.add(lo) }, hi - lo)],
+            );
+            return;
+        } else {
+            let zero = VertexView::default();
+            let mut any = false;
+            for i in 0..c {
+                let bit = 1u32 << (s + i);
+                if (f.shadow.vertex_valid & bit) == 0 || f.shadow.vertex[s + i] != zero {
+                    f.shadow.vertex[s + i] = zero;
+                    f.shadow.vertex_valid |= bit;
+                    any = true;
+                }
+            }
+            if !any {
+                return;
+            }
+        }
+    } else if dedup_on() {
+        f.shadow.vertex_valid = 0;
+    }
+    f.put_with(
         VERTEX_BUFFERS,
         &[u64::from(start) | u64::from(count) << 32, u64::from(given)],
         &[bytes_of(views, if given { count as usize } else { 0 })],
@@ -2032,6 +2347,22 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
     let _detail = meter::wave6::sample();
     let deep = meter::wave5::sample();
     let sample = w4::sample_chunk();
+    let batch_lock = batch_lock_on();
+    // SAFETY: `list` is a `Back` `List` exclusively owned by this translator thread for this chunk.
+    let back = unsafe { &*list.cast::<List>() };
+    let mut held_state: Option<std::sync::MutexGuard<'_, crate::draw::State>> = None;
+    macro_rules! drop_state { () => { held_state = None; }; }
+    macro_rules! state_and_host {
+        () => {{
+            if let Some(host) = back.host.as_ref() {
+                back.fresh_state.store(false, Relaxed);
+                let s = held_state.get_or_insert_with(|| back.state.lock().unwrap_or_else(|e| e.into_inner()));
+                Some((host, &mut **s))
+            } else {
+                None
+            }
+        }};
+    }
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     while i < stream.len() {
@@ -2047,17 +2378,106 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
-            // SAFETY: a list of ours, which this thread translates.
-            let back = unsafe { &mut *list.cast_mut().cast::<List>() };
             back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-            if back.host.is_some() && !skip {
-                back.state.lock().unwrap_or_else(|e| e.into_inner()).upload_block(place, size);
+            if !skip && let Some((_, s)) = state_and_host!() {
+                s.upload_block(place, size);
             }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        if batch_lock {
+            let handled = match op {
+                n if n == Plain::TOPOLOGY as u64 => { if let Some((h, s)) = state_and_host!() { s.set_topology(h, w[0] as u32); } true }
+                n if n == Plain::STENCIL_REF as u64 => { if let Some((h, s)) = state_and_host!() { s.set_stencil_ref(h, w[0] as u32); } true }
+                n if n == Plain::DEPTH_BOUNDS as u64 => { if let Some((h, s)) = state_and_host!() { s.set_depth_bounds(h, Word::unword(w[0]), Word::unword(w[1])); } true }
+                n if n == Plain::QUAD_MASK as u64 => { if let Some((_, s)) = state_and_host!() { s.set_quad_mask(w[0]); } true }
+                n if n == Plain::COMPUTE_CONSTANT as u64 => { if let Some((_, s)) = state_and_host!() { s.set_constants(true, w[0] as u32, &[w[1] as u32], w[2] as u32); } true }
+                n if n == Plain::GRAPHICS_CONSTANT as u64 => { if let Some((_, s)) = state_and_host!() { s.set_constants(false, w[0] as u32, &[w[1] as u32], w[2] as u32); } true }
+                n if n == Plain::COMPUTE_VIEW as u64 => { if let Some((_, s)) = state_and_host!() { s.set_view(true, w[0] as u32, w[1], 0); } true }
+                n if n == Plain::GRAPHICS_VIEW as u64 => { if let Some((_, s)) = state_and_host!() { s.set_view(false, w[0] as u32, w[1], 0); } true }
+                TABLE => {
+                    let (compute, noted, slot) = (w[0] & 1 != 0, w[0] & 2 != 0, (w[0] >> 32) as u32);
+                    if let Some((_, s)) = state_and_host!() { s.set_table_noted(compute, slot, w[1], noted.then_some(w[2])); }
+                    true
+                }
+                ROOT_VIEW => {
+                    let (compute, slot) = (w[0] & 1 != 0, (w[0] >> 32) as u32);
+                    if let Some((_, s)) = state_and_host!() { s.set_view(compute, slot, w[1], w[2]); }
+                    true
+                }
+                VIEWPORTS => {
+                    let n = w.first().map_or(0, |&n| n as usize);
+                    let ptr: *const D3D12_VIEWPORT = at(w, 1, n);
+                    if let Some((h, s)) = state_and_host!() {
+                        let slice = if ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ptr, n) } };
+                        s.set_viewports(h, slice);
+                    }
+                    true
+                }
+                SCISSORS => {
+                    let n = w.first().map_or(0, |&n| n as usize);
+                    let ptr: *const RECT = at(w, 1, n);
+                    if let Some((h, s)) = state_and_host!() {
+                        let slice = if ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ptr, n) } };
+                        s.set_scissors(h, slice);
+                    }
+                    true
+                }
+                BLEND_FACTOR => {
+                    let n = w.first().map_or(0, |&n| n as usize);
+                    let ptr: *const [f32; 4] = at(w, 1, n);
+                    if let Some((h, s)) = state_and_host!() {
+                        s.set_blend_factor(h, unsafe { ptr.as_ref() });
+                    }
+                    true
+                }
+                HEAPS => {
+                    let n = w.first().map_or(0, |&n| n as usize);
+                    let ptr: *const This = at(w, 1, n);
+                    if let Some((_, s)) = state_and_host!() {
+                        let slice = if ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ptr, n) } };
+                        s.set_heaps(slice);
+                    }
+                    true
+                }
+                COMPUTE_CONSTANTS | GRAPHICS_CONSTANTS => {
+                    let cnt = w[1] as usize;
+                    let ptr: *const u32 = at(w, 2, cnt);
+                    if let Some((_, s)) = state_and_host!() {
+                        let slice = if ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ptr, cnt) } };
+                        s.set_constants(op == COMPUTE_CONSTANTS, w[0] as u32, slice, (w[0] >> 32) as u32);
+                    }
+                    true
+                }
+                INDEX_BUFFER => {
+                    let n = w.first().map_or(0, |&n| n as usize);
+                    let ptr: *const IndexView = at(w, 1, n);
+                    if let Some((_, s)) = state_and_host!() {
+                        s.set_index_buffer(unsafe { ptr.as_ref() });
+                    }
+                    true
+                }
+                VERTEX_BUFFERS => {
+                    let (start, cnt) = (w[0] as u32, (w[0] >> 32) as u32);
+                    if let Some((_, s)) = state_and_host!() {
+                        if w[1] != 0 {
+                            let ptr: *const VertexView = at_or(w, 2);
+                            s.set_vertex_buffers(start, unsafe { std::slice::from_raw_parts(ptr, cnt as usize) });
+                        } else {
+                            s.clear_vertex_buffers(start, cnt);
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if handled {
+                continue;
+            }
+        }
+        drop_state!();
         if run_plain(op, list, w) {
             continue;
         }
@@ -2158,6 +2578,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             _ => {}
         }
     }
+    drop_state!();
     crate::draw::flush_tls_counts();
     (calls, closed)
 }
