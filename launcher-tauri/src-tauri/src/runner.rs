@@ -561,6 +561,19 @@ pub fn launch_game(
     let log_file = Arc::new(Mutex::new(file));
 
     let launch_exe = resolve_launch_exe(rt);
+    let allow_disk_shaders = std::env::var("LARP_SHADER_REPLACE_DISK").as_deref() == Ok("1")
+        || std::env::var_os("LARP_SHADER_REPLACE_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("LARP_SHADER_REPLACE").is_some_and(|v| !v.is_empty());
+    if !allow_disk_shaders {
+        if let Some(dir) = rt.parent() {
+            let stale = dir.join("shader-replace");
+            if stale.is_dir() {
+                let target = dir.join("shader-replace.stale");
+                let _ = fs::remove_dir_all(&target);
+                let _ = fs::rename(&stale, &target);
+            }
+        }
+    }
     let mut cmd = Command::new(&launch_exe);
     cmd.arg("play").arg(&game_exe);
     if let Some(dir) = rt.parent() {
