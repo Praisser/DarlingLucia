@@ -56,11 +56,36 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 const QUEUE_BYTES: u64 = 64 << 20;
 const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
 const DEFAULT_CAP_GB: u64 = 8;
+/// Minimum store cap required to enable multi-MiB hysteresis eviction windows
+/// (smaller caps in unit tests preserve exact single-record wrap semantics).
+const HYSTERESIS_MIN_CAP: u64 = 32 << 20;
+/// Minimum interval between full `rewrite_index` disk syncs during ring wraps.
+const REWRITE_MIN_INTERVAL: Duration = Duration::from_secs(60);
+/// Frame-time threshold above which background ring overwrites throttle (`42 ms`).
+const HOT_FRAME_US: u64 = 42_000;
 /// Refuse growing `data.bin` when free disk space drops below 20 GiB.
 const MIN_FREE: u64 = 20 << 30;
 const ROOM_EVERY: Duration = Duration::from_secs(5);
 /// Maximum retained thread-local record buffer size in [`Wanted::read`].
 const MAX_RETAINED_RECORD: usize = 4 << 20;
+
+fn hysteresis_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_HYSTERESIS").as_deref() != Ok("0"))
+}
+
+fn throttle_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_THROTTLE").as_deref() != Ok("0"))
+}
+
+fn hysteresis_window(cap: u64) -> u64 {
+    if cap < HYSTERESIS_MIN_CAP || !hysteresis_on() {
+        0
+    } else {
+        (cap / 16).clamp(16 << 20, 128 << 20)
+    }
+}
 
 /// Non-cryptographic hasher for `u64` FNV keys in [`Store::index`].
 #[derive(Default)]
@@ -245,9 +270,11 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
-    let raw = std::env::var("LARP_DSTORAGE_CACHE_GB").ok();
+    let raw = std::env::var("LARP_DSTORAGE_STORE_CAP_GB")
+        .ok()
+        .or_else(|| std::env::var("LARP_DSTORAGE_CACHE_GB").ok());
     let Some(cap) = parse_cap_bytes(raw.as_deref()) else {
-        tracing::info!("dstorage store: disabled (LARP_DSTORAGE_CACHE_GB)");
+        tracing::info!("dstorage store: disabled (LARP_DSTORAGE_STORE_CAP_GB / LARP_DSTORAGE_CACHE_GB)");
         return;
     };
     let store = Store {
@@ -321,6 +348,12 @@ struct Files {
     by_off: BTreeMap<u64, u64>,
     /// Cached free-space check for the drive holding `dir`.
     room: Option<(Instant, bool)>,
+    /// End offset of the pre-evicted hysteresis window ahead of `head` (0: none).
+    cleared_until: u64,
+    /// Last full `rewrite_index` sync timestamp (prevents repeated `sync_all()` bursts).
+    last_rewrite: Option<Instant>,
+    /// Reusable record header buffer avoiding per-write `Vec` heap allocations.
+    head_buf: Vec<u8>,
 }
 
 impl Files {
@@ -409,6 +442,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         index_end: HEADER,
         by_off: BTreeMap::new(),
         room: None,
+        cleared_until: 0,
+        last_rewrite: None,
+        head_buf: Vec::new(),
     };
     if !(ours(&files.data) && ours(&index)) {
         let had = files.data.metadata()?.len();
@@ -505,28 +541,47 @@ fn rewrite_index(store: &Store, files: &mut Files) -> std::io::Result<()> {
     renamed
 }
 
-/// The writer: stores each queued entry.
+/// The writer: drains queued entries in small batches and yields during hot
+/// gameplay frames once the ring buffer is full so disk writes never stall reads.
 fn write(store: &Store, mut files: Files) {
+    let mut batch: Vec<Entry> = Vec::with_capacity(16);
     loop {
-        let entry = {
+        batch.clear();
+        {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                match queue.pop_front() {
-                    Some(entry) => break entry,
-                    None => queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner()),
+                if let Some(entry) = queue.pop_front() {
+                    batch.push(entry);
+                    let mut bytes = batch[0].bytes.0.len();
+                    while batch.len() < 16 && bytes < (4 << 20) {
+                        let Some(next) = queue.pop_front() else { break };
+                        bytes += next.bytes.0.len();
+                        batch.push(next);
+                    }
+                    break;
                 }
+                queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
             }
-        };
-        if let Err(error) = write_one(store, &mut files, &entry) {
-            tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-            stop_writing_with(store, &WRITING);
-            return;
+        }
+        if throttle_on()
+            && files.data_len >= store.cap
+            && larp_gpu::frame::last_frame_us() >= HOT_FRAME_US
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for entry in &batch {
+            if let Err(error) = write_one(store, &mut files, entry) {
+                tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
+                stop_writing_with(store, &WRITING);
+                return;
+            }
         }
     }
 }
 
 /// Stores one entry not already stored: writes at `files.head` or wraps back
-/// to `HEADER` past `store.cap` after evicting overwritten entries.
+/// to `HEADER` past `store.cap`, evicting in hysteresis windows on full stores
+/// to eliminate per-record `index.write()` lock contention.
 fn write_one(store: &Store, files: &mut Files, entry: &Entry) -> std::io::Result<()> {
     let hash = entry.key.hash();
     if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&hash) {
@@ -553,27 +608,45 @@ fn write_one(store: &Store, files: &mut Files, entry: &Entry) -> std::io::Result
         NO_ROOM.fetch_add(1, Relaxed);
         return Ok(());
     }
-    {
+    if turn {
+        files.cleared_until = 0;
+    }
+    let window = hysteresis_window(store.cap);
+    let need_evict = end > files.cleared_until;
+    if need_evict {
+        let evict_end = if window > 0 && files.data_len >= store.cap {
+            end.max(loc.offset.saturating_add(window)).min(store.cap)
+        } else {
+            end
+        };
         let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-        evict(&mut index, &mut files.by_off, loc.offset, end);
+        evict(&mut index, &mut files.by_off, loc.offset, evict_end);
         ENTRIES.store(index.len() as u64, Relaxed);
+        files.cleared_until = evict_end;
     }
     if turn {
         TURNS.fetch_add(1, Relaxed);
-        if let Err(error) = rewrite_index(store, files) {
-            tracing::debug!(%error, "dstorage store: the index was not written anew; it is replayed whole next start");
+        let should_rewrite = window == 0
+            || files.last_rewrite.is_none_or(|t| t.elapsed() >= REWRITE_MIN_INTERVAL);
+        if should_rewrite {
+            if let Err(error) = rewrite_index(store, files) {
+                tracing::debug!(%error, "dstorage store: the index was not written anew; it is replayed whole next start");
+            } else {
+                files.last_rewrite = Some(Instant::now());
+            }
         }
     }
     let Some(index_file) = &files.index else {
         return Err(std::io::ErrorKind::NotFound.into());
     };
-    let mut head = Vec::with_capacity(RECORD_HEAD + entry.path.len());
-    head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
-    head.extend_from_slice(&loc.path_len.to_le_bytes());
-    head.extend_from_slice(&entry.key.0);
-    head.extend_from_slice(entry.path.as_bytes());
-    write_all_at(&files.data, &head, loc.offset)?;
-    write_all_at(&files.data, bytes, loc.offset + head.len() as u64)?;
+    files.head_buf.clear();
+    files.head_buf.reserve(RECORD_HEAD + entry.path.len());
+    files.head_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
+    files.head_buf.extend_from_slice(&loc.path_len.to_le_bytes());
+    files.head_buf.extend_from_slice(&entry.key.0);
+    files.head_buf.extend_from_slice(entry.path.as_bytes());
+    write_all_at(&files.data, &files.head_buf, loc.offset)?;
+    write_all_at(&files.data, bytes, loc.offset + files.head_buf.len() as u64)?;
     write_all_at(index_file, &loc.index_record(), files.index_end)?;
     files.head = end;
     files.data_len = files.data_len.max(end);
@@ -843,13 +916,21 @@ impl Wanted<'_> {
     fn read_into(&self, store: &Store, loc: Loc, out: &mut [u8]) -> Result<usize, Unread> {
         let n = loc.len as usize;
         let out = out.get_mut(..n).ok_or(Unread::NoReader)?;
-        let mut head = vec![0u8; RECORD_HEAD + loc.path_len as usize];
-        let body = loc.offset + head.len() as u64;
+        let head_len = RECORD_HEAD + loc.path_len as usize;
+        let mut stack_head = [0u8; 320];
+        let mut heap_head = Vec::new();
+        let head: &mut [u8] = if head_len <= stack_head.len() {
+            &mut stack_head[..head_len]
+        } else {
+            heap_head.resize(head_len, 0);
+            &mut heap_head
+        };
+        let body = loc.offset + head_len as u64;
         let read = Self::with_reader(store, |f| {
-            read_all_at(f, &mut head, loc.offset).is_ok() && read_all_at(f, out, body).is_ok()
+            read_all_at(f, head, loc.offset).is_ok() && read_all_at(f, out, body).is_ok()
         })
         .ok_or(Unread::NoReader)?;
-        let ok = read && self.head_is_mine(&head, loc) && zlib_rs::crc32::crc32(0, out) == loc.crc;
+        let ok = read && self.head_is_mine(head, loc) && zlib_rs::crc32::crc32(0, out) == loc.crc;
         if ok { Ok(n) } else { Err(Unread::Bad) }
     }
 

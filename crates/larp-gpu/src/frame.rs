@@ -196,11 +196,17 @@ struct Clock {
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
+static LAST_FRAME_US: AtomicU64 = AtomicU64::new(0);
 // Serialize title requests, user changes and clock snapshots under CLOCK.
 // Keep the latest title request even while the user overrides it.
 static TITLE_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 static USER_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 const UNCAPPED: u64 = u64::MAX;
+
+/// Most recent un-paced present-to-present raw frame work duration in microseconds (0 before first present).
+pub fn last_frame_us() -> u64 {
+    LAST_FRAME_US.load(Ordering::Relaxed)
+}
 
 /// The user's selection persists until a new selection or a reset to default.
 pub fn apply_live_fps(fps: Option<u32>) {
@@ -282,6 +288,11 @@ fn pace_smooth_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_PACE_SMOOTH").as_deref() != Ok("0"))
 }
 
+fn pace_fast_decay_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PACE_FAST_DECAY").as_deref() != Ok("0"))
+}
+
 fn pace_floor_max_us() -> u64 {
     static MAX_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MAX_US.get_or_init(|| {
@@ -289,46 +300,56 @@ fn pace_floor_max_us() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|us| us.clamp(16_667, 100_000))
-            .unwrap_or(50_000)
+            .unwrap_or(45_000)
     })
 }
 
-/// Low-latency anti-snap-back adaptive pacing floor: prevents a single fast
-/// drained-queue frame (`14-21 ms`) immediately after a heavy frame (`48-70 ms`)
-/// from creating a violent sawtooth, while decaying smoothly back to the target
-/// interval with zero steady-state latency penalty.
+/// Low-latency anti-snap-back adaptive pacing floor with asymmetric fast-decay:
+/// blocks 1-3 frame drained-queue snap-back dips (`14-21 ms`), while decaying
+/// smoothly back to target in `< 0.6 s` once `>= 4` consecutive raw frames
+/// finish `>= 4 ms` below the active floor.
 #[derive(Clone, Copy, Debug)]
 struct PaceFloor {
     last_present: Option<Instant>,
     ema_us: u64,
+    fast_streak: u8,
 }
 
 impl PaceFloor {
     const fn new() -> Self {
-        Self { last_present: None, ema_us: 0 }
+        Self { last_present: None, ema_us: 0, fast_streak: 0 }
     }
 
-    /// Computes optional target sleep deadline before `Present()`, and updates
-    /// the EMA using the *un-paced* raw work duration clamped to
-    /// `[base_us, max_floor_us]`, resetting on loading/menu gaps (`> 150 ms`).
     fn plan(&mut self, now: Instant, base_us: u64, max_floor_us: u64) -> Option<Instant> {
+        self.plan_with_decay(now, base_us, max_floor_us, pace_fast_decay_on())
+    }
+
+    fn plan_with_decay(&mut self, now: Instant, base_us: u64, max_floor_us: u64, fast_decay: bool) -> Option<Instant> {
         const OUTLIER_US: u64 = 150_000;
+        const FAST_MARGIN_US: u64 = 4_000;
+        const FAST_STREAK_MIN: u8 = 4;
+        const FAST_STEP_MIN_US: u64 = 1_500;
+        const FAST_STEP_MAX_US: u64 = 2_200;
         if base_us == 0 {
             self.last_present = Some(now);
             self.ema_us = 0;
+            self.fast_streak = 0;
             return None;
         }
         let max_floor_us = max_floor_us.max(base_us);
         let Some(prev) = self.last_present else {
             self.last_present = Some(now);
             self.ema_us = base_us;
+            self.fast_streak = 0;
             return None;
         };
         let raw_us = now.saturating_duration_since(prev).as_micros().min(u128::from(u64::MAX)) as u64;
+        LAST_FRAME_US.store(raw_us, Ordering::Relaxed);
         if raw_us > OUTLIER_US {
             // Loading screen / alt-tab pause: do not poison EMA.
             self.last_present = Some(now);
             self.ema_us = base_us;
+            self.fast_streak = 0;
             return None;
         }
         if self.ema_us < base_us {
@@ -337,8 +358,17 @@ impl PaceFloor {
         let floor_us = ((self.ema_us.saturating_mul(92)) / 100).clamp(base_us, max_floor_us);
         let deadline = prev.checked_add(Duration::from_micros(floor_us)).filter(|&dl| dl > now);
         let sample_us = raw_us.clamp(base_us, max_floor_us);
+        if raw_us.saturating_add(FAST_MARGIN_US) <= floor_us && self.ema_us > base_us {
+            self.fast_streak = self.fast_streak.saturating_add(1);
+        } else {
+            self.fast_streak = 0;
+        }
         self.ema_us = if sample_us > self.ema_us {
             (self.ema_us.saturating_mul(3) + sample_us) / 4
+        } else if fast_decay && self.fast_streak >= FAST_STREAK_MIN {
+            let diff = self.ema_us - sample_us;
+            let step = (diff / 4).clamp(FAST_STEP_MIN_US, FAST_STEP_MAX_US).min(diff);
+            self.ema_us - step
         } else {
             (self.ema_us.saturating_mul(15) + sample_us) / 16
         };
@@ -693,5 +723,64 @@ mod tests {
             assert_eq!(elapsed + wait, interval * ((i + 1) as u32));
             last = tick;
         }
+    }
+
+    #[test]
+    fn pace_floor_fast_decay_recovers_in_under_one_second_without_snapback() {
+        let base_us = 33_333;
+        let max_floor_us = 45_000;
+        let mut floor = PaceFloor::new();
+        let mut t = Instant::now();
+        assert!(floor.plan_with_decay(t, base_us, max_floor_us, true).is_none());
+        floor.presented(t);
+        for _ in 0..8 {
+            t += Duration::from_millis(45);
+            let _ = floor.plan_with_decay(t, base_us, max_floor_us, true);
+            floor.presented(t);
+        }
+        assert!(floor.ema_us >= 43_000, "ema_us did not ramp up: {}", floor.ema_us);
+
+        // Single snap-back frame (16 ms) must stay 100% blocked and only set fast_streak == 1.
+        let prev = t;
+        t += Duration::from_millis(16);
+        let dl1 = floor
+            .plan_with_decay(t, base_us, max_floor_us, true)
+            .expect("single snap-back must be paced");
+        assert!(dl1.duration_since(prev) >= Duration::from_millis(39), "got {:?}", dl1.duration_since(prev));
+        assert_eq!(floor.fast_streak, 1);
+        floor.presented(dl1);
+        t = dl1;
+
+        // Second snap-back frame (16 ms) must also remain blocked (fast_streak == 2 < 4).
+        let prev2 = t;
+        t += Duration::from_millis(16);
+        let dl2 = floor
+            .plan_with_decay(t, base_us, max_floor_us, true)
+            .expect("second snap-back must be paced");
+        assert!(dl2.duration_since(prev2) >= Duration::from_millis(38), "got {:?}", dl2.duration_since(prev2));
+        assert_eq!(floor.fast_streak, 2);
+        floor.presented(dl2);
+        t = dl2;
+
+        // A heavy frame must immediately reset fast_streak back to 0.
+        t += Duration::from_millis(45);
+        let _ = floor.plan_with_decay(t, base_us, max_floor_us, true);
+        assert_eq!(floor.fast_streak, 0);
+        floor.presented(t);
+
+        // Now >= 4 consecutive fast frames (>= 4 ms below floor) must decay ema_us cleanly in < 1 s.
+        let mut prev_floor = ((floor.ema_us.saturating_mul(92)) / 100).clamp(base_us, max_floor_us);
+        for _ in 0..25 {
+            t += Duration::from_millis(30);
+            let _ = floor.plan_with_decay(t, base_us, max_floor_us, true);
+            let new_floor = ((floor.ema_us.saturating_mul(92)) / 100).clamp(base_us, max_floor_us);
+            assert!(
+                prev_floor.saturating_sub(new_floor) <= 2_200,
+                "floor drop exceeded 2.2 ms: {prev_floor} -> {new_floor}"
+            );
+            prev_floor = new_floor;
+            floor.presented(t);
+        }
+        assert!(floor.ema_us <= 34_500, "fast decay did not recover: {}", floor.ema_us);
     }
 }
