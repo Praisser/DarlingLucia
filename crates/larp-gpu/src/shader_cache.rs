@@ -53,7 +53,7 @@ pub(crate) fn counts() -> (u64, u64) {
 ///
 /// Bump ONLY when the binary format of `HostShader` changes so editing comments,
 /// telemetry, logging, or unrelated code in this file never invalidates cached shaders.
-const SHADER_CACHE_ENCODE_VERSION: u32 = 3;
+const SHADER_CACHE_ENCODE_VERSION: u32 = 4;
 
 /// Explicit cache epoch for translated shaders.
 ///
@@ -214,6 +214,50 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// A mesh-output pruned translation (`larp_shader::emit::translate_pruned` /
+/// `translate_quad_masked_pruned`), keyed distinctly by `(kept_vtx_mask, kept_prim_mask)`.
+pub(crate) fn host_shader_pruned(
+    container: &[u8],
+    quad_masked: bool,
+    kept_vtx_mask: u64,
+    kept_prim_mask: u64,
+) -> Result<HostShader, String> {
+    let id = if quad_masked {
+        "shader-quad-mask-pruned.dxil"
+    } else {
+        "shader-pruned.dxil"
+    };
+    let translate = move |c: &[u8]| {
+        if quad_masked {
+            larp_shader::emit::translate_quad_masked_pruned(c, kept_vtx_mask, kept_prim_mask)
+        } else {
+            larp_shader::emit::translate_pruned(c, kept_vtx_mask, kept_prim_mask)
+        }
+        .map_err(|e| e.to_string())
+    };
+    match CACHE.get() {
+        Some(cache) => {
+            let mut h = blake3::Hasher::new();
+            h.update(&larp_shader::emit::rules_for(container));
+            h.update(b"mesh_prune_v1");
+            h.update(&kept_vtx_mask.to_le_bytes());
+            h.update(&kept_prim_mask.to_le_bytes());
+            let rules: [u8; 32] = *h.finalize().as_bytes();
+            cached(
+                cache,
+                id,
+                build(),
+                larp_shader::emit::host_uses_wave32(),
+                larp_shader::emit::differs_by_diagnostics(container),
+                &rules,
+                container,
+                translate,
+            )
+        }
+        None => translate(container),
+    }
 }
 
 fn translation(
@@ -426,6 +470,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    let u64w = |out: &mut Vec<u8>, v: u64| out.extend(v.to_le_bytes());
+    u64w(&mut out, s.ps_consumed_vtx);
+    u64w(&mut out, s.ps_consumed_prim);
+    word(&mut out, u32::from(s.ps_mask_known));
+    u64w(&mut out, s.ms_vtx_mask);
+    u64w(&mut out, s.ms_prim_mask);
+    u64w(&mut out, s.ms_output_bytes);
+    word(&mut out, u32::from(s.ms_prune_eligible));
     out
 }
 
@@ -511,6 +563,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let u64r = |r: &mut Reader<'_>| -> Option<u64> {
+        Some(u64::from_le_bytes(r.take(8)?.try_into().ok()?))
+    };
+    let ps_consumed_vtx = u64r(&mut r)?;
+    let ps_consumed_prim = u64r(&mut r)?;
+    let ps_mask_known = r.word()? != 0;
+    let ms_vtx_mask = u64r(&mut r)?;
+    let ms_prim_mask = u64r(&mut r)?;
+    let ms_output_bytes = u64r(&mut r)?;
+    let ms_prune_eligible = r.word()? != 0;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -526,6 +588,13 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        ps_consumed_vtx,
+        ps_consumed_prim,
+        ps_mask_known,
+        ms_vtx_mask,
+        ms_prim_mask,
+        ms_output_bytes,
+        ms_prune_eligible,
     })
 }
 
@@ -687,6 +756,13 @@ mod tests {
             lds_meetings: [3, 1],
             constant_reads: vec![(0, 0, 4, 1)],
             slot_views: vec![(7, 9)],
+            ps_consumed_vtx: 0x05,
+            ps_consumed_prim: 0x01,
+            ps_mask_known: true,
+            ms_vtx_mask: 0,
+            ms_prim_mask: 0,
+            ms_output_bytes: 0,
+            ms_prune_eligible: false,
         }
     }
 
@@ -711,6 +787,13 @@ mod tests {
         assert_eq!(decoded.lds_meetings, shader.lds_meetings);
         assert_eq!(decoded.constant_reads, shader.constant_reads);
         assert_eq!(decoded.slot_views, shader.slot_views);
+        assert_eq!(decoded.ps_consumed_vtx, shader.ps_consumed_vtx);
+        assert_eq!(decoded.ps_consumed_prim, shader.ps_consumed_prim);
+        assert_eq!(decoded.ps_mask_known, shader.ps_mask_known);
+        assert_eq!(decoded.ms_vtx_mask, shader.ms_vtx_mask);
+        assert_eq!(decoded.ms_prim_mask, shader.ms_prim_mask);
+        assert_eq!(decoded.ms_output_bytes, shader.ms_output_bytes);
+        assert_eq!(decoded.ms_prune_eligible, shader.ms_prune_eligible);
     }
 
     #[test]
@@ -760,5 +843,78 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         let _ = cached(&cache, "shader.dxil", &key_v2, true, false, &rules, container, translate).unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn pruned_variants_produce_distinct_cache_and_blob_keys_in_v4() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "darlinglucia-prune-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        )));
+        let cache = Cache::open(&dir.0).expect("temp cache outside repo");
+        let container = b"synthetic-mesh-container";
+        let key = build_key(&sample_inputs(&["translator_v4"], &[("LARP_MESH_PRUNE", None)]));
+
+        let rules_for_mask = |vtx: u64, prim: u64| -> [u8; 32] {
+            let mut h = blake3::Hasher::new();
+            h.update(&[0u8; 32]);
+            h.update(b"mesh_prune_v1");
+            h.update(&vtx.to_le_bytes());
+            h.update(&prim.to_le_bytes());
+            *h.finalize().as_bytes()
+        };
+
+        let (_, kv1, kp1) = larp_shader::emit::mesh_prune::quantize_prune_tier(0xFFFF, 0xF, 0x1, 0);
+        let (_, kv2, kp2) = larp_shader::emit::mesh_prune::quantize_prune_tier(0xFFFF, 0xF, 0x100, 0);
+        assert_ne!((kv1, kp1), (kv2, kp2));
+
+        let r1 = rules_for_mask(kv1, kp1);
+        let r2 = rules_for_mask(kv2, kp2);
+        assert_ne!(r1, r2);
+
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let mut s_t1 = sample_host_shader();
+        s_t1.stage = HwStage::Ms;
+        s_t1.dxil = vec![1, 1, 1, 1];
+        s_t1.ms_vtx_mask = kv1;
+        s_t1.ms_prim_mask = kp1;
+        s_t1.ms_output_bytes = 4096;
+        s_t1.ms_prune_eligible = true;
+
+        let mut s_t2 = s_t1.clone();
+        s_t2.dxil = vec![2, 2, 2, 2];
+        s_t2.ms_vtx_mask = kv2;
+        s_t2.ms_prim_mask = kp2;
+        s_t2.ms_output_bytes = 16384;
+
+        let got1 = cached(&cache, "shader-pruned.dxil", &key, true, false, &r1, container, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(s_t1.clone())
+        })
+        .unwrap();
+        let got2 = cached(&cache, "shader-pruned.dxil", &key, true, false, &r2, container, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(s_t2.clone())
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(got1.dxil, vec![1, 1, 1, 1]);
+        assert_eq!(got2.dxil, vec![2, 2, 2, 2]);
+        assert_eq!(got1.ms_output_bytes, 4096);
+        assert_eq!(got2.ms_output_bytes, 16384);
+
+        // Blob names differ for distinct pruned DXIL payloads sharing the same MS hash.
+        let b1 = crate::pipeline::blobs::name("mesh", b"root", &[&got1.dxil], "");
+        let b2 = crate::pipeline::blobs::name("mesh", b"root", &[&got2.dxil], "");
+        assert_ne!(b1, b2);
     }
 }

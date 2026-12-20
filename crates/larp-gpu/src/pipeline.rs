@@ -517,6 +517,40 @@ impl Shader {
         }
     }
 
+    /// Translates a mesh-output pruned variant of this shader via `shader_cache`.
+    pub(crate) fn translate_pruned_variant(
+        &self,
+        quad: bool,
+        kept_vtx_mask: u64,
+        kept_prim_mask: u64,
+    ) -> Option<Arc<Translated>> {
+        let container = self.bytes_for_translation("mesh prune variant")?;
+        let t = catch_translation(self.stage, &self.hash, quad, || {
+            translate_pruned(&container, quad, kept_vtx_mask, kept_prim_mask)
+        })
+        .ok()?;
+        Some(Arc::new(t))
+    }
+
+    /// Returns DXIL bytes for a `Stage`, using `pruned` (with cache reload) when present.
+    pub(crate) fn dxil_bytes_for_stage(
+        &self,
+        quad: bool,
+        prune: Option<(u64, u64)>,
+        pruned: Option<&Translated>,
+    ) -> Option<Arc<[u8]>> {
+        let Some(t) = pruned else {
+            return self.dxil_bytes(quad);
+        };
+        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(Arc::clone(bytes));
+        }
+        let (kv, kp) = prune?;
+        let container = self.bytes_for_translation("pruned dxil reload")?;
+        let host = crate::shader_cache::host_shader_pruned(&container, quad, kv, kp).ok()?;
+        Some(repin_dxil(&t.dxil, Arc::from(host.dxil)))
+    }
+
     /// Sheds this shader's held DXIL bytes when it can be safely reloaded from
     /// the on-disk shader cache (non-synthetic, non-replaced). Returns bytes freed.
     pub(crate) fn shed_dxil_if_safe(&self, quad: bool) -> Option<u64> {
@@ -680,6 +714,28 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     } else {
         crate::shader_cache::host_shader(container)?
     };
+    Ok(native_half(host, programs))
+}
+
+fn translate_pruned(
+    container: &[u8],
+    quad_masked: bool,
+    kept_vtx_mask: u64,
+    kept_prim_mask: u64,
+) -> Result<Translated, String> {
+    use larp_shader::{Container, FourCC};
+    crate::descriptor::host::probe_view_limit();
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    let programs = match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
+    let host = crate::shader_cache::host_shader_pruned(
+        container,
+        quad_masked,
+        kept_vtx_mask,
+        kept_prim_mask,
+    )?;
     Ok(native_half(host, programs))
 }
 
@@ -1342,7 +1398,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+pub(crate) mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 mod guard;
@@ -1734,6 +1790,13 @@ fn store_dxil_moves_host_dxil_into_sheddable_slot() {
             lds_meetings: [0; 2],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            ps_consumed_vtx: 0,
+            ps_consumed_prim: 0,
+            ps_mask_known: false,
+            ms_vtx_mask: 0,
+            ms_prim_mask: 0,
+            ms_output_bytes: 0,
+            ms_prune_eligible: false,
         },
         used: Vec::new(),
         stores: false,

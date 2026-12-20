@@ -444,9 +444,17 @@ pub(crate) struct Input {
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
+/// Number of mesh+pixel pipelines built with a shrunk pruned mesh shader.
+pub(crate) static MESH_PRUNED_PIPELINES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// Optional mesh-output pruned translation for this pipeline's stage.
+    pub(crate) pruned: Option<Arc<super::Translated>>,
+    /// Keep masks `(kept_vtx_mask, kept_prim_mask)` used to produce `pruned`.
+    pub(crate) prune_masks: Option<(u64, u64)>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -912,6 +920,39 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
         }
+        // Mesh-output pruning for > 32 KiB Mesh+Pixel pairs (`LARP_MESH_PRUNE`).
+        let mut pruned_pair: [Option<(Arc<super::Translated>, (u64, u64))>; 2] = [None, None];
+        if quad_stage.is_none()
+            && let (Some(ms), Some(ps)) = (mesh, find("pixel"))
+            && larp_shader::emit::mesh_prune::mesh_prune_enabled()
+            && let (Some(ms_t), Some(ps_t)) = (ms.translated(), translation(ps, quad))
+            && ms_t.host.ms_output_bytes > 32 * 1024
+            && !ps_t.replaced
+            && larp_shader::emit::mesh_prune::eligible_for_prune(
+                ms_t.replaced,
+                false,
+                !ms_t.host.ms_prune_eligible,
+                ps_t.host.ps_mask_known,
+            )
+        {
+            let (_tier, kept_vtx, kept_prim) = larp_shader::emit::mesh_prune::quantize_prune_tier(
+                ms_t.host.ms_vtx_mask,
+                ms_t.host.ms_prim_mask,
+                ps_t.host.ps_consumed_vtx,
+                ps_t.host.ps_consumed_prim,
+            );
+            if kept_vtx != ms_t.host.ms_vtx_mask || kept_prim != ms_t.host.ms_prim_mask {
+                if let (Some(p_ms), Some(p_ps)) = (
+                    ms.translate_pruned_variant(false, kept_vtx, kept_prim),
+                    ps.translate_pruned_variant(quad, kept_vtx, kept_prim),
+                ) && p_ms.host.ms_output_bytes < ms_t.host.ms_output_bytes
+                {
+                    let masks = (kept_vtx, kept_prim);
+                    pruned_pair = [Some((p_ms, masks)), Some((p_ps, masks))];
+                    MESH_PRUNED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.
@@ -924,10 +965,19 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+            let pruned_entry = match visibility {
+                D3D12_SHADER_VISIBILITY_MESH => pruned_pair[0].as_ref(),
+                D3D12_SHADER_VISIBILITY_PIXEL => pruned_pair[1].as_ref(),
+                _ => None,
+            };
+            let translated = pruned_entry
+                .map(|(t, _)| t.as_ref())
+                .or_else(|| translation(shader, quad))?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
+                pruned: pruned_entry.map(|(t, _)| Arc::clone(t)),
+                prune_masks: pruned_entry.map(|(_, m)| *m),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
@@ -1067,7 +1117,11 @@ impl HostPipeline {
         } else {
             Cow::Owned([&*root_blob, places.as_slice()].concat())
         };
-        let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad)).collect();
+        let dxils: Vec<Option<Arc<[u8]>>> = stages
+            .iter()
+            .zip(bound.iter())
+            .map(|(&(s, _, quad), st)| s.dxil_bytes_for_stage(quad, st.prune_masks, st.pruned.as_deref()))
+            .collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;

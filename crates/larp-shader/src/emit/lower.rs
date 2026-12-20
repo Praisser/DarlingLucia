@@ -320,6 +320,13 @@ pub(crate) struct Lowered {
     pub mesh_shape: Option<super::meshexact::Shape>,
     /// `LARP_F16_NATIVE` active: the 16-bit float narrowings, by producing operation.
     pub f16_sites: super::f16native::Sites,
+    pub ps_consumed_vtx: u64,
+    pub ps_consumed_prim: u64,
+    pub ps_mask_known: bool,
+    pub ms_vtx_mask: u64,
+    pub ms_prim_mask: u64,
+    pub ms_output_bytes: u64,
+    pub ms_prune_eligible: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -4637,6 +4644,11 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        super::mesh_prune::leave_out(&mut self.s).map_err(|why| unsupported(0, why))?;
+        let (ms_vtx_mask, ms_prim_mask, ms_output_bytes, ms_prune_eligible) =
+            super::mesh_prune::ms_output_info(&self.s.outputs, &self.s.prims, self.s.mesh);
+        let (ps_consumed_vtx, ps_consumed_prim, ps_mask_known) =
+            super::mesh_prune::ps_consumed_masks(&self.s.inputs, self.s.pixel);
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4658,6 +4670,13 @@ impl<'a> Lower<'a> {
             mesh_class: self.mesh_class,
             mesh_shape,
             f16_sites: std::mem::take(&mut self.f16_sites),
+            ps_consumed_vtx,
+            ps_consumed_prim,
+            ps_mask_known,
+            ms_vtx_mask,
+            ms_prim_mask,
+            ms_output_bytes,
+            ms_prune_eligible,
         })
     }
 
@@ -7411,9 +7430,20 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when the outputs
         // do not fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let (outputs, prims) = (&self.s.outputs, &self.s.prims);
+        let prune = super::mesh_prune::pruned_outputs();
+        let (outputs, prims) = match prune {
+            Some(mask) if super::mesh_prune::can_prune_mesh(&self.s.outputs, &self.s.prims, self.s.mesh) => {
+                let (fv, _) = super::mesh_prune::filter_signature(&self.s.outputs, mask.kept_vtx_mask);
+                let (fp, _) = super::mesh_prune::filter_signature(&self.s.prims, mask.kept_prim_mask);
+                (std::borrow::Cow::Owned(fv), std::borrow::Cow::Owned(fp))
+            }
+            _ => (
+                std::borrow::Cow::Borrowed(&self.s.outputs),
+                std::borrow::Cow::Borrowed(&self.s.prims),
+            ),
+        };
         let fits = |m: super::shader::Mesh| {
-            mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
+            mesh_output_bytes(&outputs, &prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
         if !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);

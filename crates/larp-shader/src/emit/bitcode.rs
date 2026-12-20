@@ -648,6 +648,57 @@ impl Module {
         }
     }
 
+    /// Renumbers signature IDs (`args[1]`) of `dx.op.*` calls matching `opcodes`,
+    /// dropping store calls whose mapped ID is `None` when `drop_stores` is true.
+    /// Validates every matching call before mutating any instruction or block.
+    pub(crate) fn renumber_sig_ids(
+        &mut self,
+        opcodes: &[i64],
+        map: &[Option<u32>],
+        drop_stores: bool,
+    ) -> Result<usize, &'static str> {
+        let mut updates: Vec<(usize, u32)> = Vec::new();
+        let mut gone: Vec<u32> = Vec::new();
+        for blk in &self.blocks {
+            for &inst_id in &blk.body {
+                let Op::Call(f, ref args) = self.insts[inst_id as usize].op else {
+                    continue;
+                };
+                if !self.funcs[f as usize].name.starts_with("dx.op.") || args.len() < 2 {
+                    continue;
+                }
+                if !self.int_value(args[0]).is_some_and(|op| opcodes.contains(&op)) {
+                    continue;
+                }
+                let id = self
+                    .int_value(args[1])
+                    .ok_or("a signature id that is no constant")?;
+                match usize::try_from(id).ok().and_then(|idx| map.get(idx)) {
+                    Some(Some(new)) => {
+                        if i64::from(*new) != id {
+                            updates.push((inst_id as usize, *new));
+                        }
+                    }
+                    Some(None) if drop_stores => gone.push(inst_id),
+                    Some(None) => return Err("a read of a pruned input"),
+                    None => return Err("a signature id past the signature"),
+                }
+            }
+        }
+        for (inst_idx, new_id) in updates {
+            let c = self.i32(new_id);
+            if let Op::Call(_, ref mut args) = self.insts[inst_idx].op {
+                args[1] = c;
+            }
+        }
+        if !gone.is_empty() {
+            for blk in &mut self.blocks {
+                blk.body.retain(|i| !gone.contains(i));
+            }
+        }
+        Ok(gone.len())
+    }
+
     /// Looks up an already-declared `dx.op.<name>` function without allocating
     /// a `String` or parameter `Vec<Ty>` on hit, verifying its stored signature
     /// matches `(ret, [opcode_ty, args...])` so no type-table side effect is

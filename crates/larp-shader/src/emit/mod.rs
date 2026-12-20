@@ -112,6 +112,7 @@ pub mod host;
 mod interphigh;
 mod lower;
 mod made;
+pub mod mesh_prune;
 mod meshexact;
 mod own_bits;
 mod out_rows;
@@ -393,6 +394,18 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Pixel stage: bitmasks of consumed non-SV vertex and primitive input rows (`0..64`).
+    pub ps_consumed_vtx: u64,
+    pub ps_consumed_prim: u64,
+    /// Pixel stage: whether `ps_consumed_vtx` / `ps_consumed_prim` are statically known.
+    pub ps_mask_known: bool,
+    /// Mesh stage: bitmasks of declared non-SV vertex and primitive output rows (`0..64`).
+    pub ms_vtx_mask: u64,
+    pub ms_prim_mask: u64,
+    /// Mesh stage: D3D12 output payload size in bytes (`mesh_output_bytes`).
+    pub ms_output_bytes: u64,
+    /// Mesh stage: whether output pruning is structurally safe (no clip/cull, rows < 64).
+    pub ms_prune_eligible: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -471,6 +484,36 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// [`translate`] with a deterministic mesh-output prune mask (`(kept_vtx_mask, kept_prim_mask)`).
+pub fn translate_pruned(
+    container: &[u8],
+    kept_vtx_mask: u64,
+    kept_prim_mask: u64,
+) -> Result<HostShader, ShaderError> {
+    mesh_prune::with_pruned_outputs(
+        Some(mesh_prune::OutputPruneMask {
+            kept_vtx_mask,
+            kept_prim_mask,
+        }),
+        || translate(container),
+    )
+}
+
+/// [`translate_quad_masked`] with a deterministic mesh-output prune mask.
+pub fn translate_quad_masked_pruned(
+    container: &[u8],
+    kept_vtx_mask: u64,
+    kept_prim_mask: u64,
+) -> Result<HostShader, ShaderError> {
+    mesh_prune::with_pruned_outputs(
+        Some(mesh_prune::OutputPruneMask {
+            kept_vtx_mask,
+            kept_prim_mask,
+        }),
+        || translate_quad_masked(container),
+    )
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -512,6 +555,13 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        ps_consumed_vtx: 0,
+        ps_consumed_prim: 0,
+        ps_mask_known: false,
+        ms_vtx_mask: 0,
+        ms_prim_mask: 0,
+        ms_output_bytes: 0,
+        ms_prune_eligible: false,
     })
 }
 
@@ -1537,6 +1587,13 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        ps_consumed_vtx: l.ps_consumed_vtx,
+        ps_consumed_prim: l.ps_consumed_prim,
+        ps_mask_known: l.ps_mask_known,
+        ms_vtx_mask: l.ms_vtx_mask,
+        ms_prim_mask: l.ms_prim_mask,
+        ms_output_bytes: l.ms_output_bytes,
+        ms_prune_eligible: l.ms_prune_eligible,
     };
     Ok((shader, wave_size))
 }
