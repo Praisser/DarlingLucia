@@ -438,6 +438,7 @@ impl Shader {
             &self.quad,
             || {
                 if self.stage != "pixel" || (self.translated()?.replaced
+                    && !crate::shader_replace::quad_mask_replaced_on()
                     && !crate::shader_replace::neon_mask(&self.hash)) {
                     if self.stage == "pixel" {
                         tracing::warn!(
@@ -1797,6 +1798,7 @@ fn store_dxil_moves_host_dxil_into_sheddable_slot() {
             ms_prim_mask: 0,
             ms_output_bytes: 0,
             ms_prune_eligible: false,
+            wave32_split: false,
         },
         used: Vec::new(),
         stores: false,

@@ -447,6 +447,8 @@ const QUADS: i32 = 32;
 /// Number of mesh+pixel pipelines built with a shrunk pruned mesh shader.
 pub(crate) static MESH_PRUNED_PIPELINES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WAVE32_SPLIT_PIPELINES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
@@ -987,6 +989,9 @@ impl HostPipeline {
                 .map(|(t, _)| t.as_ref())
                 .or_else(|| translation(shader, quad))?;
             let t = &translated.host;
+            if t.wave32_split {
+                WAVE32_SPLIT_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let mut stage = Stage {
                 shader: shader.clone(),
                 pruned: pruned_entry.map(|(t, _)| Arc::clone(t)),

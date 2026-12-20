@@ -198,6 +198,24 @@ pub(crate) fn neon_mask(hash: &str) -> bool {
     masked_group(hash, neon()).is_some()
 }
 
+/// `LARP_QUAD_MASK_REPLACED=0|off|false|no` disables routing quad-masked draws
+/// on replaced pixel shaders (e.g. `43e24028d4a1faef`, `64ea0f3428db6a24`,
+/// `6539386abadf88c7`) to their cached `shader-quad-mask.dxil` variant (default ON).
+pub(crate) fn quad_mask_replaced_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_QUAD_MASK_REPLACED")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 pub(crate) fn masked_draw(hash: &str, variant: bool) {
     static DRAWS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     if let Some(group) = masked_group(hash, neon()) {
@@ -275,6 +293,7 @@ pub(crate) fn identity() -> [u8; 32] {
     hash.update(&[
         u8::from(switched_off()),
         u8::from(skip_nvidia_shadow_oom_now(false)),
+        u8::from(quad_mask_replaced_on()),
     ]);
     hash.update(&neon().map(u8::from));
     if crate::neon::options()[4] { hash.update(b"neon3-original-gi"); }
@@ -1136,6 +1155,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         ms_prim_mask: 0,
         ms_output_bytes: 0,
         ms_prune_eligible: false,
+        wave32_split: false,
     };
     for p in &native.layout {
         match p.root {

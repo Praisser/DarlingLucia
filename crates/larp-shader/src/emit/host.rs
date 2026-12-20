@@ -685,5 +685,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         ms_prim_mask: 0,
         ms_output_bytes: 0,
         ms_prune_eligible: false,
+        wave32_split: false,
     }
 }

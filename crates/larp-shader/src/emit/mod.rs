@@ -407,6 +407,9 @@ pub struct HostShader {
     pub ms_output_bytes: u64,
     /// Mesh stage: whether output pruning is structurally safe (no clip/cull, rows < 64).
     pub ms_prune_eligible: bool,
+    /// Compute shader lowered from console Wave64 directly to native 2×Wave32
+    /// (`LARP_WAVE32_SPLIT=1`) with zero cross-half LDS exchange.
+    pub wave32_split: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -563,6 +566,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         ms_prim_mask: 0,
         ms_output_bytes: 0,
         ms_prune_eligible: false,
+        wave32_split: false,
     })
 }
 
@@ -1595,6 +1599,7 @@ fn emit_program(
         ms_prim_mask: l.ms_prim_mask,
         ms_output_bytes: l.ms_output_bytes,
         ms_prune_eligible: l.ms_prune_eligible,
+        wave32_split: l.wave32_split,
     };
     Ok((shader, wave_size))
 }

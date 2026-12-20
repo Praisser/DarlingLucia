@@ -772,3 +772,68 @@ pub(super) fn find(p: &Program, st: &Structured) -> OwnBits {
     }
     out
 }
+
+/// Conservatively proves whether every whole-wave operation and wide branch in
+/// `p` is an [`OwnBits`] loop (`WaveActiveBitOr` -> `firstbitlow` -> lane bit
+/// test) with no other cross-half communication, so a Wave64 compute shader can
+/// run as two independent native Wave32 waves with zero LDS exchange.
+pub(super) fn half_independent_split(p: &Program, st: &Structured) -> bool {
+    let own = find(p, st);
+    if own.totals.is_empty() {
+        return false;
+    }
+    for b in 0..p.blocks.len() {
+        let sections = wave::sections(p, b);
+        for (&s, sec) in &sections {
+            for (&t, &shape) in &sec.shapes {
+                let inside = |u: &User| matches!(*u, User::Inst(b2, i) if b2 == b && i > s && i < sec.end);
+                let live_outside = {
+                    let ctx = Ctx::new(p, st);
+                    ctx.users.get(&t).is_some_and(|us| !us.iter().all(inside))
+                };
+                if live_outside {
+                    if !matches!(shape, Shape::Active(Op::Or, _, _, 0)) || !own.totals.contains(&t) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for &b in &st.wide {
+        let LaneExit::Branch { when, .. } = st.exits[b] else {
+            return false;
+        };
+        if !st
+            .bools
+            .support(when)
+            .iter()
+            .all(|atom| matches!(atom, Atom::Uniform(_)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_independent_split_rejects_empty_own_bits() {
+        let p = Program {
+            wave64: true,
+            vgprs: 0,
+            blocks: vec![crate::ir::Block {
+                offset: 0,
+                preds: Vec::new(),
+                phis: Vec::new(),
+                insts: Vec::new(),
+                exit: Exit::End,
+            }],
+            inputs: Vec::new(),
+        };
+        let st = crate::structure::structure(&p).unwrap();
+        assert!(!half_independent_split(&p, &st));
+    }
+}

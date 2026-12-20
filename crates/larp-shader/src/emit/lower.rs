@@ -327,6 +327,19 @@ pub(crate) struct Lowered {
     pub ms_prim_mask: u64,
     pub ms_output_bytes: u64,
     pub ms_prune_eligible: bool,
+    pub wave32_split: bool,
+}
+
+fn wave32_split_on() -> bool {
+    !matches!(
+        std::env::var("LARP_WAVE32_SPLIT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
 }
 
 pub(crate) struct Parts<'a> {
@@ -1146,6 +1159,7 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    wave32_split: bool,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -3505,6 +3519,7 @@ impl<'a> Lower<'a> {
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
         let mut alike: Option<super::alike::Alike> = None;
+        let mut wave32_split = false;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
@@ -3546,14 +3561,19 @@ impl<'a> Lower<'a> {
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
-                let crosses = insts().any(|i| {
+                let explicit_cross = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
                         || reads_mask_as_data(x.st, i)
-                }) || lane_constant_masks(x.st)
-                    || !x.st.wide.is_empty();
+                }) || lane_constant_masks(x.st);
+                let wide_cross = !x.st.wide.is_empty()
+                    && !(wave32_split_on()
+                        && !explicit_cross
+                        && (s.lds_dwords == 0 || group <= 32)
+                        && super::own_bits::half_independent_split(p, x.st));
+                let crosses = explicit_cross || wide_cross;
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
                 } else {
@@ -3678,6 +3698,9 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            }
+            if wave == 32 && x.native.wave64 && exchange.is_none() {
+                wave32_split = true;
             }
         }
         let mut no_barrier = HashSet::new();
@@ -3861,6 +3884,7 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            wave32_split,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -4689,6 +4713,7 @@ impl<'a> Lower<'a> {
             ms_prim_mask,
             ms_output_bytes,
             ms_prune_eligible,
+            wave32_split: self.wave32_split,
         })
     }
 
