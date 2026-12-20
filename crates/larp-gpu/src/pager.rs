@@ -894,6 +894,16 @@ struct Block {
 struct Small {
     gpu: bool,
     used: u16,
+    /// Storage can still write these released slots on a shared page.
+    /// Only `used` is live (VODKA c21b51c / #4232).
+    resting: u16,
+}
+
+impl Small {
+    #[inline]
+    fn occupied(self) -> u16 {
+        self.used | self.resting
+    }
 }
 
 /// The longest run of free slots in a small page's bitmap: its start and
@@ -993,6 +1003,8 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    /// Shared small pages with at least one resting slot (VODKA c21b51c).
+    resting_small: Vec<u32>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -1014,6 +1026,7 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            resting_small: Vec::new(),
             counted: 0,
         }
     }
@@ -1051,6 +1064,43 @@ impl State {
         } else {
             self.decommit(page, committed);
             self.buddy.give(page, order);
+        }
+    }
+
+    /// Releases any resting slots on shared small pages whose storage reads
+    /// have finished (VODKA c21b51c).
+    fn settle_small_slots(&mut self) {
+        if self.resting_small.is_empty() {
+            return;
+        }
+        let check = IN_FLIGHT.get().copied();
+        let pages = std::mem::take(&mut self.resting_small);
+        for page in pages {
+            let Some(mut s) = self.small.get(&page).copied() else {
+                continue;
+            };
+            if s.resting == 0 {
+                continue;
+            }
+            let base = self.address(page);
+            let mut still = 0u16;
+            if let Some(in_flight) = check {
+                let mut bits = s.resting;
+                while bits != 0 {
+                    let i = bits.trailing_zeros();
+                    bits &= bits - 1;
+                    if in_flight(base + i as usize * SLOT, SLOT) {
+                        still |= 1u16 << i;
+                    }
+                }
+            }
+            if still != s.resting {
+                s.resting = still;
+                self.set_small(page, s);
+            }
+            if still != 0 {
+                self.resting_small.push(page);
+            }
         }
     }
 
@@ -1170,7 +1220,8 @@ impl State {
     }
 
     fn index(&mut self, page: u32, s: Small, on: bool) {
-        let run = if s.used == u16::MAX { 0 } else { longest_free(s.used).1 } as usize;
+        let occ = s.occupied();
+        let run = if occ == u16::MAX { 0 } else { longest_free(occ).1 } as usize;
         if run == 0 {
             return;
         }
@@ -1194,15 +1245,22 @@ impl State {
     /// unless it stands at the budget.
     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
         if n <= 15 {
-            let found = (n as usize..=16)
-                .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
-                .min();
-            if let Some(page) = found {
-                let mut s = self.small[&page];
-                let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
-                s.used |= (((1u32 << n) - 1) as u16) << slot;
-                self.set_small(page, s);
-                return Some(self.address(page) + slot as usize * SLOT);
+            for attempt in 0..2 {
+                let found = (n as usize..=16)
+                    .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
+                    .min();
+                if let Some(page) = found {
+                    let mut s = self.small[&page];
+                    let slot = first_fit(s.occupied(), n).expect("a page indexed by its longest free run has it");
+                    s.used |= (((1u32 << n) - 1) as u16) << slot;
+                    self.set_small(page, s);
+                    return Some(self.address(page) + slot as usize * SLOT);
+                }
+                if attempt == 0 && !self.resting_small.is_empty() {
+                    self.settle_small_slots();
+                } else {
+                    break;
+                }
             }
         }
         // At or past it: a budget stepping back from a loan stands at the
@@ -1226,7 +1284,7 @@ impl State {
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
-        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
+        self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16, resting: 0 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
     }
@@ -1254,7 +1312,7 @@ impl State {
                     let gpu = b.kind == Kind::Gpu;
                     self.blocks.remove(&page);
                     // Its 64 KiB stay counted, as the small page's.
-                    self.set_small(page, Small { gpu, used: u16::MAX });
+                    self.set_small(page, Small { gpu, used: u16::MAX, resting: 0 });
                     add(MADE_SMALL, 1);
                 }
                 _ => {
@@ -1281,8 +1339,17 @@ impl State {
         crate::pieces::released(address, (n as usize) << 12);
         crate::rt::released(address, (n as usize) << 12);
         if s.used != 0 {
+            if let Some(in_flight) = IN_FLIGHT.get().copied()
+                && in_flight(address, (n as usize) * SLOT)
+            {
+                let was_resting = s.resting != 0;
+                s.resting |= mask;
+                if !was_resting {
+                    self.resting_small.push(page);
+                }
+            }
             self.set_small(page, s);
-            return FreedSlots::single(s.gpu, longest_free(s.used).1);
+            return FreedSlots::single(s.gpu, longest_free(s.occupied()).1);
         }
         self.index(page, self.small[&page], false);
         self.small.remove(&page);

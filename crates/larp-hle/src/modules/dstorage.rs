@@ -1500,8 +1500,78 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => match inflate(source, out) {
+            Ok(n) => Ok(n),
+            Err(hr) => {
+                if request.options & MEMORY_SOURCE == 0
+                    && let Some(n) = retry_zlib_uncached(request, out)
+                {
+                    tracing::warn!(
+                        size = request.source_size,
+                        offset = request.offset,
+                        "dstorage: zlib read recovered after uncached FILE_FLAG_NO_BUFFERING retry"
+                    );
+                    Ok(n)
+                } else {
+                    Err(fail(request, hr, "zlib"))
+                }
+            }
+        },
     }
+}
+
+/// VODKA `8824de0` (`#8`): reopen the source file with `FILE_FLAG_NO_BUFFERING`
+/// and perform a 4 KiB-aligned read only after a failed zlib decode.
+#[cold]
+fn retry_zlib_uncached(request: &Request, out: &mut [u8]) -> Option<usize> {
+    use std::os::windows::fs::FileExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile,
+    };
+
+    const ALIGN: usize = 4096;
+    let len = request.source_size as usize;
+    if len == 0 || len > (64 << 20) || request.source.is_null() {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open during execution.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let reader_guard = state.reader();
+    let orig = reader_guard.as_ref().unwrap_or(&state.file);
+    // SAFETY: `orig` stays live across `ReOpenFile`.
+    let handle = unsafe {
+        ReOpenFile(
+            orig.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_FLAG_NO_BUFFERING,
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `ReOpenFile` returned a fresh handle owned exclusively by `reader`.
+    let reader = unsafe { std::fs::File::from_raw_handle(handle) };
+    let offset = request.offset;
+    let skip = (offset % ALIGN as u64) as usize;
+    let start = offset - skip as u64;
+    let end = skip.checked_add(len)?;
+    let span = end.checked_next_multiple_of(ALIGN)?;
+    if start.checked_add(span as u64)? > i64::MAX as u64 {
+        return None;
+    }
+    let alloc = span.checked_add(ALIGN - 1)?;
+    let mut buf = Vec::<u8>::new();
+    buf.try_reserve_exact(alloc).ok()?;
+    buf.resize(alloc, 0);
+    let pad = buf.as_ptr().align_offset(ALIGN);
+    let aligned = buf.get_mut(pad..pad.checked_add(span)?)?;
+    if reader.seek_read(aligned, start).ok()? < end {
+        return None;
+    }
+    inflate(&aligned[skip..end], out).ok()
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
