@@ -444,6 +444,71 @@ struct Name {
 type Hashes = BTreeMap<(u32, u32), (u64, Kind, bool)>;
 
 /// A change of a handle's level set ([`hand_out`], [`set_levels`]).
+/// One mask per slice, with a bit set for each detiled mip level (<= 16 levels).
+/// Keeps up to four slices inline with zero heap allocation (VODKA #2764 / a39824e).
+enum PieceMasks {
+    Inline([u16; 4]),
+    Heap(Vec<u16>),
+}
+
+impl PieceMasks {
+    const fn new() -> Self {
+        Self::Inline([0; 4])
+    }
+
+    fn as_slice(&self) -> &[u16] {
+        match self {
+            Self::Inline(a) => a,
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    fn set(&mut self, slice: usize, bit: u16) {
+        match self {
+            Self::Inline(a) if slice < a.len() => a[slice] |= bit,
+            Self::Inline(a) => {
+                let mut v = Vec::with_capacity(slice + 1);
+                v.extend_from_slice(a);
+                v.resize(slice + 1, 0);
+                v[slice] |= bit;
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => {
+                if slice >= v.len() {
+                    v.resize(slice + 1, 0);
+                }
+                v[slice] |= bit;
+            }
+        }
+    }
+}
+
+fn mark_pieces(done: &mut PieceMasks, pieces: impl IntoIterator<Item = (u32, u32)>) {
+    for (level, slice) in pieces {
+        let Some(bit) = 1u16.checked_shl(level) else {
+            continue;
+        };
+        done.set(slice as usize, bit);
+    }
+}
+
+fn level_mask((start, end): (u32, u32)) -> u16 {
+    let from = |level| u16::MAX.checked_shl(level).unwrap_or(0);
+    from(start) & !from(end)
+}
+
+fn missing_in_range(done: &PieceMasks, levels: (u32, u32), slices: u32) -> usize {
+    let mask = level_mask(levels);
+    let expected = levels.1.saturating_sub(levels.0) as usize * slices as usize;
+    let present: usize = done
+        .as_slice()
+        .iter()
+        .take(slices as usize)
+        .map(|bits| (bits & mask).count_ones() as usize)
+        .sum();
+    expected.saturating_sub(present)
+}
+
 struct Change {
     /// Its number in the handle's changes.
     id: u64,
@@ -463,8 +528,8 @@ struct Change {
     /// Its buffers not yet landed and detiled.
     open: u32,
     issued: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    /// The new levels' pieces detiled from its buffers, one bitmask per slice.
+    done: PieceMasks,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -709,7 +774,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32), c
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: PieceMasks::new(),
         name,
         found,
         found_hashes,
@@ -1279,7 +1344,7 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        mark_pieces(&mut c.done, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1767,10 +1832,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let missing = missing_in_range(&c.done, (c.new.0, c.new.1.min(layout.desc.mips)), slices);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -3465,7 +3527,7 @@ mod max_tex_dim_tests {
                 c.new,
                 c.capped
             );
-            c.done.extend(pieces);
+            mark_pieces(&mut c.done, pieces);
         });
     }
 

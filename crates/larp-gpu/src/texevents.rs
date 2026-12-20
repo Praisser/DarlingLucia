@@ -929,6 +929,43 @@ struct Registry {
     cursor: u64,
 }
 
+/// 32,768-bucket atomic filter tracking slots present in `Registry::by_handle`
+/// or `Registry::lingering` so untracked descriptor teardowns skip the registry
+/// lock (VODKA #4088).
+mod shown_filter {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    const BITS: u32 = 15;
+    static BUCKETS: [AtomicU16; 1 << BITS] = [const { AtomicU16::new(0) }; 1 << BITS];
+
+    #[inline]
+    const fn bucket(handle: u64) -> usize {
+        (handle.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - BITS)) as usize
+    }
+
+    #[inline]
+    pub(super) fn inc(handle: u64) {
+        let _ = BUCKETS[bucket(handle)].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |c| {
+            Some(c.saturating_add(1))
+        });
+    }
+
+    #[inline]
+    pub(super) fn dec(handle: u64) {
+        let _ = BUCKETS[bucket(handle)].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |c| {
+            Some(match c {
+                0 | u16::MAX => u16::MAX,
+                n => n - 1,
+            })
+        });
+    }
+
+    #[inline]
+    pub(super) fn may_contain(handle: u64) -> bool {
+        BUCKETS[bucket(handle)].load(Ordering::Acquire) != 0
+    }
+}
+
 impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
@@ -938,13 +975,19 @@ impl Registry {
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
+        // Increment filter BEFORE inserting into `by_handle`.
+        shown_filter::inc(handle);
         self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
     }
 
     fn forget_slot(&mut self, handle: u64) {
-        self.lingering.remove(&handle);
+        let removed_lingering = self.lingering.remove(&handle).is_some();
+        if removed_lingering {
+            shown_filter::dec(handle);
+        }
         let Some(Shown { address: at, .. }) = self.by_handle.remove(&handle) else { return };
+        shown_filter::dec(handle);
         if let Some(slots) = self.by_address.get_mut(&at) {
             slots.retain(|(h, _)| *h != handle);
             if slots.is_empty() {
@@ -1998,12 +2041,17 @@ fn from_level(w: &mut [u32; 10], base: u32, held: u32, levels: u32) -> bool {
 /// judged, was not made of it (the host had no memory for it, or the view
 /// does not fit it): it reads null and shows no texture of the registry.
 pub(crate) fn unshown(handle: u64) {
+    if !shown_filter::may_contain(handle) {
+        return;
+    }
     with_registry(|r| r.forget_slot(handle));
 }
 
 /// The title slot at `handle` shows no texture of the registry any more.
 pub(crate) fn not_shown(handle: u64) {
-    with_registry(|r| r.forget_slot(handle));
+    if shown_filter::may_contain(handle) {
+        with_registry(|r| r.forget_slot(handle));
+    }
     not_held(handle);
 }
 
@@ -2600,6 +2648,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         over.retain(|(handle, hosted)| {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
                 r.lingering.remove(handle);
+                shown_filter::dec(*handle);
             }
             // One made again since shows what the registry records for it:
             // another texture, or this one again (a slot freed and given to
