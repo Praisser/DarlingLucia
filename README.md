@@ -23,7 +23,7 @@
 
 ---
 
-## What's New in v2.4.20
+## What's New in v2.5.0
 
 - **Sub-µs Host CPU & Submission Pipeline (`Cache: NONE`):**
   - `thin.rs` 1536-word command chunks, `CaptureShadow` + batch lock, wake coalescing, per-thread `TLS_BACKS` pool, and `LARP_MERGE_SUBMIT_LISTS=1` coalescing consecutive small thin-recorded lists onto one open `HostList`.
@@ -63,7 +63,7 @@
 
 Measured on **Intel Core i5-12400F (6C/12T) + NVIDIA RTX 3060 12 GB + 24 GB RAM** (1080p DLSS Balanced, 30 FPS cap, `rt_local_shadows=low`, warm cache, active in-world driving `draws > 1500`; latest session `1797797443` on `8472faec` vs. base session `1797524751`):
 
-| Metric | Base (`session-1797524751`) | Latest `v2.4.20` (`session-1797797443`) | Change |
+| Metric | Base (`session-1797524751`) | Latest `v2.5.0` (`session-1797797443`) | Change |
 |---|---|---|---|
 | Median in-world FPS (30 FPS cap) | 21.8 | **26.9** | **+5.1 FPS (+23.4%)** |
 | Mean in-world FPS (30 FPS cap) | 22.22 | **25.47** | **+3.25 FPS (+14.6%)** |
