@@ -72,13 +72,86 @@ fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
-/// this host.
+/// this host, plus verified pre-translation fixes for RT local shadow denoisers (`/9` divisor,
+/// `LARP_RT_SHADOW_FIX`) and sunlit black-square tile dropouts (`LARP_SUN_TILE_FIX`).
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
             code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    apply_sun_tile_fix(code);
+    apply_rt_shadow_denoise_fix(code);
+}
+
+/// VODKA `599d6c4` (`sun_tile_tests.rs`): fixes sunlit black tile dropouts on
+/// FNV `0x7c6d_ae8c_1b0c_607b` (len `7424`) without touching emissive/UI intensity.
+fn apply_sun_tile_fix(code: &mut [u8]) {
+    const LEN: usize = 7424;
+    const FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
+    const EDITS: [(usize, u32); 2] = [(0x1330, 0x8709_8F14), (0x1354, 0x98AE_0809)];
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        !std::env::var("LARP_SUN_TILE_FIX").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    });
+    if !on || code.len() != LEN || code_key(code) != FNV {
+        return;
+    }
+    for (at, word) in EDITS {
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// User-authorized PengVIn RT local shadow denoiser `/9` divisor patch
+/// (`CS_DenoiseShadowMaskPoissonDisc` `0x75e7_806f` and `Packed` `0xc2ba_2d31`).
+/// Redirects the final `v_add_f32` of the gated 3x3 sum into `s_code_end` padding,
+/// multiplies by `1/9` (`0x3DE3_8E39`), and branches back. Verifies exact code length
+/// and all five original instruction words before mutating.
+fn apply_rt_shadow_denoise_fix(code: &mut [u8]) {
+    const NINTH: u32 = 0x3DE3_8E39;
+    const CODE_END: u32 = 0xBF9F_0000;
+    const fn branch(at: usize, to: usize) -> u32 {
+        0xBF82_0000 | (((to as i32 - (at as i32 + 4)) / 4) as u16 as u32)
+    }
+    const fn patch_words(at: usize, add: u32, tail: usize, mul: u32) -> [(usize, u32, u32); 5] {
+        [
+            (at, add, branch(at, tail)),
+            (tail, CODE_END, add),
+            (tail + 4, CODE_END, mul),
+            (tail + 8, CODE_END, NINTH),
+            (tail + 12, CODE_END, branch(tail + 12, at + 4)),
+        ]
+    }
+    const FIXES: [(usize, [(usize, u32, u32); 5]); 2] = [
+        (10496, patch_words(0x27a0, 0x0618_2B16, 0x2808, 0x1018_18FF)),
+        (10624, patch_words(0x2820, 0x060C_2D18, 0x2888, 0x100C_0CFF)),
+    ];
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_SHADOW_FIX").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    });
+    if !on {
+        return;
+    }
+    for (len, words) in FIXES {
+        if code.len() != len {
+            continue;
+        }
+        let matches = words.iter().all(|&(at, old, _)| {
+            at + 4 <= code.len()
+                && u32::from_le_bytes(code[at..at + 4].try_into().unwrap()) == old
+        });
+        if matches {
+            for &(at, _, new) in &words {
+                code[at..at + 4].copy_from_slice(&new.to_le_bytes());
+            }
+            return;
         }
     }
 }

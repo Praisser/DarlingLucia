@@ -687,6 +687,12 @@ impl Module {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
                     changed |= self.prune();
+                    // VODKA 6c80430 / PR #3969: AMD RDNA (`amdxc64.dll`) can miscompile
+                    // `br i1 (xor i1 c, true)`. Rewrite plain negated branch conditions on
+                    // AMD hosts only while keeping NVIDIA and WARP unchanged.
+                    if crate::emit::lower::host_is_amd() {
+                        changed |= self.branch_on_plain_conditions();
+                    }
                     let reached = if passes & DEAD != 0 {
                         let effects = self.effects();
                         Some(self.drop_dead_insts(&effects))
@@ -4554,6 +4560,28 @@ impl Module {
     /// loses the branching block's values at its joins, and so do the joins
     /// of blocks that nothing reaches any more. Returns whether a branch
     /// changed.
+    /// Rewrite `br i1 (xor i1 c, true), t, f` -> `br i1 c, f, t` (VODKA 6c80430).
+    /// Keeps CFG edges and phi predecessors identical.
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            for _ in 0..64 {
+                let Some(inner) = self.bool_not(c) else { break };
+                c = inner;
+                std::mem::swap(&mut t, &mut f);
+                changed = true;
+            }
+            self.blocks[b].term = Some(Term::CondBr(c, t, f));
+        }
+        changed
+    }
+
     fn prune(&mut self) -> bool {
         let mut changed = false;
         for b in 0..self.blocks.len() {
