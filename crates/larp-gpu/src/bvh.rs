@@ -200,10 +200,32 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
 
 /// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
 /// this build, none made yet, or after the device's end).
+#[inline]
 fn arena_entry(slot: u64) -> Option<(u64, u64)> {
+    static CACHED_ARENA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CACHED_48: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CACHED_C0: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
+    if CACHED_ARENA.load(Ordering::Acquire) == arena {
+        let cached = match slot {
+            0x48 => CACHED_48.load(Ordering::Relaxed),
+            0xC0 => CACHED_C0.load(Ordering::Relaxed),
+            _ => 0,
+        };
+        if cached != 0 {
+            return Some((arena, cached));
+        }
+    }
+    let vtable = read::<u64>(arena)?;
+    let entry = read::<u64>(vtable + slot).filter(|&f| f != 0)?;
+    if slot == 0x48 || slot == 0xC0 {
+        let e48 = if slot == 0x48 { entry } else { read::<u64>(vtable + 0x48).unwrap_or(0) };
+        let ec0 = if slot == 0xC0 { entry } else { read::<u64>(vtable + 0xC0).unwrap_or(0) };
+        CACHED_48.store(e48, Ordering::Relaxed);
+        CACHED_C0.store(ec0, Ordering::Relaxed);
+        CACHED_ARENA.store(arena, Ordering::Release);
+    }
     Some((arena, entry))
 }
 

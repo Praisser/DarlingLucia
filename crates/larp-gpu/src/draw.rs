@@ -912,6 +912,7 @@ struct Scratch {
     twins: Vec<(u32, View, View)>,
     viewed: Vec<(u32, ResourceType)>,
     kinds: Vec<Option<ResourceType>>,
+    own_pending: Vec<(usize, (usize, u64, usize))>,
     heap_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
 }
 
@@ -930,6 +931,7 @@ impl Scratch {
             twins,
             viewed,
             kinds,
+            own_pending,
             heap_spans,
         } = self;
         values.reuse();
@@ -943,6 +945,7 @@ impl Scratch {
         twins.reuse();
         viewed.reuse();
         kinds.reuse();
+        own_pending.reuse();
         heap_spans.reuse();
     }
 }
@@ -7080,9 +7083,11 @@ impl State {
         let mut twins = std::mem::take(&mut self.scratch.twins);
         let mut viewed = std::mem::take(&mut self.scratch.viewed);
         let mut kinds = std::mem::take(&mut self.scratch.kinds);
+        let mut own_pending = std::mem::take(&mut self.scratch.own_pending);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected, &mut twins, &mut viewed, &mut kinds);
+        own_pending.clear();
+        let lists = (&mut words, &mut starts, &mut selected, &mut twins, &mut viewed, &mut kinds, &mut own_pending);
         let made_start = made.len();
         let mut cache_safe = true;
         let handle = self.stage_lists(list, t, plan, compute, made, lists, now_counts, &mut cache_safe);
@@ -7092,6 +7097,7 @@ impl State {
         self.scratch.twins = twins;
         self.scratch.viewed = viewed;
         self.scratch.kinds = kinds;
+        self.scratch.own_pending = own_pending;
         let mut persist = [(0u32, 0u64); 4];
         let mut persist_len = 0u8;
         #[cfg(not(feature = "diagnostics"))]
@@ -7230,13 +7236,14 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected, twins, viewed, kinds): (
+        (words, starts, selected, twins, viewed, kinds, own_pending): (
             &mut Vec<u32>,
             &mut Vec<Placed>,
             &mut Vec<u32>,
             &mut Vec<(u32, View, View)>,
             &mut Vec<(u32, ResourceType)>,
             &mut Vec<Option<ResourceType>>,
+            &mut Vec<(usize, (usize, u64, usize))>,
         ),
         mut now: Counts,
         cache_safe: &mut bool,
@@ -7292,7 +7299,8 @@ impl State {
             self.own_cache_list = list_id;
             self.own_table_cache.clear();
         }
-        let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        let multi_own = multi_own_cache_enabled();
+        own_pending.clear();
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let lookup = w6::span(1);
@@ -7406,7 +7414,7 @@ impl State {
                 Some((built.chunk, built.offset, built.words.len(), built.owed, needs_byte_views, built.counts == now && built.found.is_empty()))
             });
             let fast_hit = if let Some((b_chunk, b_offset, b_len, b_owed, needs_byte_views, clean)) = standing_info {
-                let cached_own = if needs_byte_views && single_table_stage {
+                let cached_own = if needs_byte_views && (single_table_stage || multi_own) {
                     let key = (b_chunk, b_offset, table_plan_ptr);
                     self.own_table_cache.get(&key).copied()
                 } else {
@@ -7560,8 +7568,8 @@ impl State {
                         *w = word;
                     }
                 }
-                if single_table_stage && twins.is_empty() && !viewed.is_empty() && reach as usize <= len {
-                    last_own_cache_key = Some((built_chunk, built_offset, table_plan_ptr));
+                if (single_table_stage || multi_own) && twins.is_empty() && !viewed.is_empty() && reach as usize <= len {
+                    own_pending.push((starts.len(), (built_chunk, built_offset, table_plan_ptr)));
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
@@ -7599,11 +7607,7 @@ impl State {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
                 }
             }
-            if starts.len() == 1
-                && let Some(key) = last_own_cache_key
-            {
-                self.own_table_cache.insert(key, (starts[0].chunk, starts[0].offset, starts[0].len));
-            }
+            commit_own_pending(&mut self.own_table_cache, starts, own_pending);
         }
         // One already-validated list cannot need relocation. Preserve the
         // diagnostics path and never retain a view across binds.
@@ -8498,7 +8502,10 @@ impl State {
             _ => 3,
         };
         let key = (heap_key, words, kind_tag);
-        if let Some(&cached) = self.byte_views.get(&key) {
+        let cache_bytes = byte_view_cache_enabled();
+        if cache_bytes
+            && let Some(&cached) = self.byte_views.get(&key)
+        {
             return Some(cached);
         }
         let Some(view) = crate::descriptor::view(handle) else {
@@ -8510,7 +8517,9 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        self.byte_views.insert(key, index);
+        if cache_bytes {
+            self.byte_views.insert(key, index);
+        }
         Some(index)
     }
 
@@ -8586,7 +8595,8 @@ impl State {
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
         if self.singles.0 != heap_key {
-            self.singles = (heap_key, Vec::new());
+            self.singles.0 = heap_key;
+            self.singles.1.clear();
         }
         if let Some(index) = self.singles.1.pop() {
             return Some(index);
@@ -10889,5 +10899,70 @@ mod view_cut_and_root_zero_tests {
         let indexed = TableListsCache { has_indexed: true, ..entry };
         assert!(indexed.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 5, base));
         assert!(!indexed.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 6, base));
+    }
+
+    #[test]
+    fn multi_own_cache_records_distinct_post_put_offsets() {
+        let mut cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)> = Default::default();
+        let mut starts = vec![
+            Placed { slot: 0, source: Source::Own(0), len: 4, chunk: 0, offset: 0 },
+            Placed { slot: 1, source: Source::Own(4), len: 6, chunk: 0, offset: 0 },
+        ];
+        let chunk = 9;
+        let base_offset = 0x100u64;
+        for p in starts.iter_mut() {
+            if let Source::Own(start) = p.source {
+                (p.chunk, p.offset) = (chunk, base_offset + start as u64 * 4);
+            }
+        }
+        let k0 = (1, 0x20, 0xAAAA);
+        let k1 = (1, 0x40, 0xBBBB);
+        let pending = vec![(0, k0), (1, k1)];
+        commit_own_pending(&mut cache, &starts, &pending);
+        assert_eq!(cache.get(&k0), Some(&(9, 0x100, 4)));
+        assert_eq!(cache.get(&k1), Some(&(9, 0x110, 6)));
+        cache.clear();
+        assert!(cache.is_empty());
+    }
+}
+
+/// `LARP_MULTI_OWN_CACHE=1` (default ON): cache multi-table `Source::Own`
+/// placements in `State::own_table_cache` using each table's post-`put` offset.
+#[inline]
+fn multi_own_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let off = std::env::var("LARP_MULTI_OWN_CACHE").is_ok_and(|v| {
+            let v = v.trim();
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+        });
+        !off
+    })
+}
+
+/// `LARP_BYTE_VIEW_CACHE=1` (default ON): reuse single-slot SRV/UAV views in
+/// `State::byte_views` within a command list.
+#[inline]
+fn byte_view_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let off = std::env::var("LARP_BYTE_VIEW_CACHE").is_ok_and(|v| {
+            let v = v.trim();
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+        });
+        !off
+    })
+}
+
+#[inline]
+fn commit_own_pending(
+    cache: &mut crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    starts: &[Placed],
+    own_pending: &[(usize, (usize, u64, usize))],
+) {
+    for &(placed_idx, key) in own_pending {
+        if let Some(p) = starts.get(placed_idx) {
+            cache.insert(key, (p.chunk, p.offset, p.len));
+        }
     }
 }
