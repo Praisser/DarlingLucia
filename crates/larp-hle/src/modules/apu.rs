@@ -30,6 +30,64 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use opus_pure::OpusDecoder;
+
+mod short;
+
+/// Runtime switch for Opus backend: `LARP_OPUS=pure` forces `opus-pure`;
+/// default (`lib`) uses the AVX2/FMA RTCD `libopus 1.5.2` C library.
+fn use_libopus() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_OPUS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "pure" | "opus-pure" | "rust" | "0")
+        })
+    })
+}
+
+pub(super) enum Decoder {
+    Lib(larp_opus::Decoder),
+    Pure(OpusDecoder),
+}
+
+impl Decoder {
+    fn new(rate: u32, channels: usize) -> Result<Self, ()> {
+        if use_libopus() {
+            if let Ok(d) = larp_opus::Decoder::new(rate, channels) {
+                return Ok(Self::Lib(d));
+            }
+        }
+        OpusDecoder::new(rate as i32, channels).map(Self::Pure).map_err(|_| ())
+    }
+
+    pub(super) fn channels(&self) -> usize {
+        match self {
+            Self::Lib(d) => d.channels(),
+            Self::Pure(d) => d.channels(),
+        }
+    }
+
+    pub(super) fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, ()> {
+        match self {
+            Self::Lib(d) => d.decode(packet, max_frames, pcm).map_err(|_| ()),
+            Self::Pure(d) => d.decode(packet, max_frames, pcm).map_err(|_| ()),
+        }
+    }
+
+    fn reset_state(&mut self) {
+        match self {
+            Self::Lib(d) => {
+                let _ = d.reset_state();
+            }
+            Self::Pure(d) => {
+                let _ = d.reset_state();
+            }
+        }
+    }
+}
+
+thread_local! {
+    static SHORT_CLIPS: std::cell::RefCell<short::Clips> = std::cell::RefCell::new(short::Clips::new());
+}
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
@@ -510,10 +568,11 @@ fn run_job(job: Job) {
                     Some(Stream {
                         decoder: Some(d),
                         converter: None,
-                        ..
+                        short_history,
+                        short_tid,
                     }) => {
                         with_pcm_scratch(|pcm| {
-                            process(d, options, &command, pcm, &mut result);
+                            process(d, short_history, short_tid, options, &command, pcm, &mut result);
                         });
                     }
                     Some(s) => {
@@ -827,8 +886,10 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 /// An active stream: its Opus decoder (decoding kinds) and its converter
 /// (converting kinds).
 struct Stream {
-    decoder: Option<OpusDecoder>,
+    decoder: Option<Decoder>,
     converter: Option<Converter>,
+    short_history: short::History,
+    short_tid: Option<std::thread::ThreadId>,
 }
 
 impl Stream {
@@ -839,17 +900,31 @@ impl Stream {
         let channels = channels as usize;
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
+            _ => Some(Decoder::new(48_000, channels).ok()?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter })
+        Some(Stream {
+            decoder,
+            converter,
+            short_history: short::History::Start,
+            short_tid: None,
+        })
     }
 
     /// Back to as activated: the decoder and the converter, or with
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
         if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
+            d.reset_state();
+        }
+        if short::enabled() {
+            let tid = std::thread::current().id();
+            if self.short_tid == Some(tid) {
+                SHORT_CLIPS.with_borrow_mut(|clips| clips.finish(&mut self.short_history));
+            } else {
+                self.short_history = short::History::Start;
+            }
+            self.short_tid = None;
         }
         if let Some(c) = &mut self.converter
             && !decoder_only
@@ -888,6 +963,8 @@ impl Stream {
             Some(decoder) => {
                 let Some(kept) = decode_into_scratch(
                     decoder,
+                    &mut self.short_history,
+                    &mut self.short_tid,
                     bytes,
                     pcm,
                     command.first_frame,
@@ -1096,7 +1173,9 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
 /// Decodes one Opus packet into `pcm`, returning the requested frame slice
 /// (`first_frame..`, at most `max_frames` frames), or `None` on a bad packet.
 fn decode_into_scratch<'a>(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
+    history: &mut short::History,
+    short_tid: &mut Option<std::thread::ThreadId>,
     packet: &[u8],
     pcm: &'a mut Vec<f32>,
     first_frame: u32,
@@ -1107,7 +1186,18 @@ fn decode_into_scratch<'a>(
     if pcm.len() < needed {
         pcm.resize(needed, 0.0);
     }
-    let decoded = decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]).ok()?;
+    let decoded = if short::enabled() {
+        let tid = std::thread::current().id();
+        if *short_tid != Some(tid) {
+            *history = short::History::Start;
+            *short_tid = Some(tid);
+        }
+        SHORT_CLIPS
+            .with_borrow_mut(|clips| clips.decode(history, decoder, packet, MAX_FRAMES, &mut pcm[..needed]))
+            .ok()?
+    } else {
+        decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]).ok()?
+    };
     let first = (first_frame as usize).min(decoded);
     let count = (decoded - first).min(max_frames);
     Some(&pcm[first * channels..(first + count) * channels])
@@ -1116,7 +1206,9 @@ fn decode_into_scratch<'a>(
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
+    history: &mut short::History,
+    short_tid: &mut Option<std::thread::ThreadId>,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,
@@ -1135,7 +1227,7 @@ fn process(
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     let max_frames = (command.frame_count as usize).min(output_length as usize / (4 * channels));
-    let Some(kept) = decode_into_scratch(decoder, packet, pcm, command.first_frame, max_frames) else {
+    let Some(kept) = decode_into_scratch(decoder, history, short_tid, packet, pcm, command.first_frame, max_frames) else {
         result.error = BAD_PACKET;
         return;
     };
@@ -1305,9 +1397,11 @@ mod tests {
         let mut packet = [0u8; 1500];
         let n = encoder.encode(&tone, 960, &mut packet).unwrap();
 
-        let mut decoder = OpusDecoder::new(48_000, 1).unwrap();
+        let mut decoder = Decoder::new(48_000, 1).unwrap();
         let mut scratch = Vec::new();
-        let first_len = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 0, 960)
+        let mut history = short::History::Start;
+        let mut short_tid = None;
+        let first_len = decode_into_scratch(&mut decoder, &mut history, &mut short_tid, &packet[..n], &mut scratch, 0, 960)
             .expect("first decode")
             .len();
         assert_eq!(first_len, 960);
@@ -1315,7 +1409,7 @@ mod tests {
         let ptr = scratch.as_ptr();
         assert!(cap >= MAX_FRAMES);
 
-        let second = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 10, 100)
+        let second = decode_into_scratch(&mut decoder, &mut history, &mut short_tid, &packet[..n], &mut scratch, 10, 100)
             .expect("second decode");
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);

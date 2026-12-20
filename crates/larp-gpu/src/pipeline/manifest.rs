@@ -132,6 +132,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_STORE_CAP_GB",
     "LARP_DSTORAGE_STORE_HYSTERESIS",
     "LARP_DSTORAGE_STORE_THROTTLE",
+    // Final Boss Stage 1 (Cache: NONE)
+    "LARP_INFLATE",
+    "LARP_OPUS",
+    "LARP_OPUS_AVX2_SILK",
+    "LARP_APU_SHORT_CACHE",
+    "LARP_FAST_BCPACK",
+    "LARP_COUNTER_POLL_SLEEP",
+    "LARP_AT_POOL_EXPAND",
+    "LARP_DLSS_INT8_FG",
+    "LARP_HDR_CAS",
+    "LARP_RT_SHADOW_FIX",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

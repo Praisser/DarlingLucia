@@ -109,6 +109,7 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    fast: Option<fast_bcpack::Tables>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -275,8 +276,31 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            fast: fast_bcpack::Tables::parse(bytes).ok(),
         })
     }
+}
+
+static FAST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Controls whether `fast-bcpack` (AVX2 with scalar fallback, MIT OR Apache-2.0)
+/// is used for BC1/BC3-BC7 streams (`LARP_FAST_BCPACK`, default `1`).
+pub fn fast_bcpack_enabled() -> bool {
+    parse_fast_bcpack_flag(std::env::var_os("LARP_FAST_BCPACK").as_deref())
+}
+
+fn parse_fast_bcpack_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = value.and_then(|v| v.to_str()) else {
+        return FAST.load(std::sync::atomic::Ordering::Relaxed);
+    };
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+pub fn use_fast(on: bool) {
+    FAST.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `LARP_BCPACK_OLD_BC7`: defaults to `1` (known-good `v1.1.2` BC7 dictionary
@@ -308,6 +332,13 @@ thread_local! {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    if bc != 2
+        && fast_bcpack_enabled()
+        && let Some(fast) = &tables.fast
+        && fast_bcpack::decode(bc, src, dst, fast).is_ok()
+    {
+        return Ok(());
+    }
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,

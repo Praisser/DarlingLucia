@@ -931,6 +931,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fast-bcpack"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36114b8e8d6cb7ce2321b4374279e3d2f4160b83ddd597f693a46bfa581bd75f"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1493,8 +1499,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-deflate"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "larp-formats"
 version = "0.1.0"
+dependencies = [
+ "fast-bcpack",
+]
 
 [[package]]
 name = "larp-game"
@@ -1534,10 +1550,12 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "larp-core",
+ "larp-deflate",
  "larp-formats",
  "larp-game",
  "larp-gpu",
  "larp-loader",
+ "larp-opus",
  "larp-pe",
  "larp-tracy",
  "opus-pure",
@@ -1560,6 +1578,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "larp-opus"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

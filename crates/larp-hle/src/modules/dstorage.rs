@@ -1355,6 +1355,20 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
             return Err(fail(E_INVALIDARG, "copying"));
         }
+        // A mip hold pins private, unguarded memory until landed(). A
+        // failed read may write a prefix, but landed(false) discards the
+        // entire buffer. Skip the scratch buffer and read straight in.
+        if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    if !out.is_empty() {
+                        read_into(request, out).map_err(|hr| fail(hr, "reading the plain source"))?;
+                    }
+                    Ok(size)
+                })
+            })
+            .map(|()| Served::Plain);
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
@@ -1498,7 +1512,39 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+fn use_libdeflate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_INFLATE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "zlib" | "zlib-rs" | "0" | "off")
+        })
+    })
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if use_libdeflate() {
+        thread_local! {
+            static DECOMPRESSOR: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+                std::cell::RefCell::new(larp_deflate::Decompressor::new());
+        }
+        let fast = DECOMPRESSOR.with_borrow_mut(|slot| {
+            let d = slot.as_mut()?;
+            match d.zlib(source, out) {
+                Ok(n) => Some(Ok(n)),
+                Err(e) => {
+                    tracing::debug!(?e, "dstorage: libdeflate zlib stream");
+                    Some(Err(INVALID_DATA))
+                }
+            }
+        });
+        if let Some(res) = fast {
+            return res;
+        }
+    }
+    inflate_into_zlib_rs(source, out)
+}
+
+fn inflate_into_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));

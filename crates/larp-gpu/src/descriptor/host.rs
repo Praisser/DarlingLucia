@@ -1318,6 +1318,7 @@ impl DynamicPool {
         Some(self.dynamic_base + first as u32)
     }
 
+    #[cfg(test)]
     fn release(&self, first: u32, n: u32) -> Option<(usize, usize)> {
         let at = first.checked_sub(self.dynamic_base)?;
         let end = at.saturating_add(n).min(self.dynamic) as usize;
@@ -1726,6 +1727,7 @@ impl HostHeap {
     /// returned).
     ///
     /// [`dynamic`]: HostHeap::dynamic
+    #[cfg(test)]
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.dynamic_pool.dynamic_base) else {
             return;
