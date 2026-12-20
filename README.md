@@ -23,21 +23,32 @@
 
 ---
 
-## What's New in v2.4.18
+## What's New in v2.4.20
 
-- **Intel XeSS 3.0.2 SDK, Optional Reflex 2 Frame Warp & SDKs Panel (#20, v2.4.18):**
-  - Full **Intel XeSS 3.0.2** support (`XeSS-SR`, `XeSS-FG 2x–4x`, `XeLL 1.3.2.10`) with automatic NVAPI Reflex pause while XeSS-FG runs its own XeLL pacer.
-  - Optional **NVIDIA Reflex 2 Frame Warp** (default `off`, zero cost when disabled).
-  - Dedicated **SDKs & Runtimes** launcher tab with 1-click SHA-256-verified XeSS 3.0.2 install, DLSS/FSR/SDL3 status, `nvngx_latewarp.dll` import, and automatic `settings.ini` sanitization.
-- **Runtime Pacing & VRAM Relief (#21, v2.4.18):**
-  - `LARP_HEAP_DIRECT` (direct ReBAR `GPU_UPLOAD` graphics heap writes), `LARP_WATCH_FAST_FILTER` (lock-free TLS fast path), `LARP_SUBMIT_MERGE` (consecutive direct-queue command-list coalescing), VODKA `v0.7.6` prep/VRAM-RR relief, and WDDM tiered residency priorities — all independently kill-switched.
-- **LLVM PGO Release Builds & Launcher Polish (v2.4.17):**
-  - Official releases are compiled with **LLVM Profile-Guided Optimization (PGO) + Fat LTO (`x86-64-v3`)** from real gameplay traces (see [`docs/PGO.md`](docs/PGO.md)), with automatic Fat LTO fallback.
-  - Hardware-aware **Auto / Low-Spec / Balanced / High 1440p** presets, native Windows file/folder pickers for paths and persistent custom wallpapers, working **Export Support Zip**, `stream_budget = auto` fix, and hardened in-place NSIS self-updates.
-- **Warm-Manifest Fast Boot & Redesigned Launcher (v2.4.13 → v2.4.16):**
-  - Warm-manifest startup skips `77,000+` cached pipelines for ~12–14 s cold-to-menu boot, non-blocking async cache scans, instant local SHA-256 preflight, and a frameless Tauri v2 UI with collapsible sidebar, `Ctrl+K` command palette, 113-lever **Game Tuning (F10)** two-way sync, **DualSense & Input** panel, and **Performance & PortWatch 4K** capture suite (`F11`).
-- **Core Stability Fixes (v2.4.11 → v2.4.12):**
-  - Fixed the NVIDIA 30 FPS / MVFG half-rate Reflex lock (#14) and ported the Neon3 water-fringe & pooled-texture barrier fix.
+- **Sub-µs Host CPU & Submission Pipeline (`Cache: NONE`):**
+  - `thin.rs` 1536-word command chunks, `CaptureShadow` + batch lock, wake coalescing, and per-thread `TLS_BACKS` pool.
+  - `stage.rs` `Order` ring + 2-way `StagedMemo`, `ReadDedup` L1, `TableListsCache` (`MadeInline`), `LastBind` fast-skip, `LARP_INPUT_SHADOW` (`host_vb`/`host_ib`), inline `RootConst`, single-read `State::stand` decode, multi-table `own_table_cache`, `LARP_BYTE_VIEW_CACHE`, and direct `DispatchMesh` (`list7`).
+  - 4× unrolled AVX2 `safecopy` (zero-`vzeroupper`), `LARP_UPLOADED_SLAB`, `LARP_OFFLOCK_REAP`, 2-level `DynamicPool` slot summary + `is_buffer` bitmap, and atomic `bvh::arena_entry` cache.
+- **Stutter Elimination & Frame Pacing (`Cache: NONE`):**
+  - In-world driver shader-compiler thread throttler (`LARP_THROTTLE_D3D_BG=1`, lowers `D3D Background Thread 0..5` to `BELOW_NORMAL` after warmup) and `LARP_MMCSS_WAIT_GUARD=1`.
+  - High-res waitable timer (`LARP_PACE_HIRES_TIMER`), adaptive `PaceFloor` with asymmetric fast-decay, and thread priority isolation (`LARP_THREAD_PRIORITY_ISO`).
+  - Targeted UAV & copy buffer barriers (`LARP_TARGETED_UAV_BARRIERS`, `LARP_TARGETED_COPY_BARRIERS`), `LARP_BARRIER_NOOP_READ`, TLS barrier scratch reuse (`LARP_BARRIER_SCRATCH_REUSE`), and transitive `copy_fence` waits.
+- **Audio & DirectStorage Acceleration:**
+  - Vendored **`libdeflate 1.27`**, **AVX2 `libopus 1.5.2`**, **`fast-bcpack 0.2.0`**, persistent `FORMAT=2` ZLIB DirectStorage store with 128 MiB hysteresis + uncached retry, lock-free APU worker pool with Dekker `SeqCst`, and `apu/short.rs` short-clip cache.
+- **Real `mesh_prune` DXIL Lowering & Visual Parity (`Cache v4`):**
+  - Real `4 KiB`+ Mesh Shader DXIL output pruning + DCE (including `ps == None` shadow/depth pipelines; `mesh_pruned=5,492` pipelines in-game) with superset-only 4-tier quantization.
+  - 14 VODKA `v0.8.1` ray-query replacement shaders, Wave32 `shadow_tile.hlsli` LDS fix, `LARP_SECOND_LOD_BIAS`, `LARP_MIP_PUBLISH_COMPLETE`, `LARP_INTERP_ROWS`, `LARP_RT_SHADOW_FIX` (`/9` denoiser divisor), subnormal RayQuery `tmin` clamp, and RDNA 4 `LARP_COMPILER_GUARD` / `LARP_BVH_FENCES`.
+
+<details>
+<summary>Previous Releases (v2.4.11 – v2.4.18)</summary>
+
+- **Intel XeSS 3.0.2 SDK, Optional Reflex 2 Frame Warp & SDKs Panel (#20, v2.4.18):** Full Intel XeSS 3.0.2 (`XeSS-SR`, `XeSS-FG 2x–4x`, `XeLL 1.3.2.10`), optional Reflex 2 Frame Warp (default `off`), dedicated **SDKs & Runtimes** tab, and `settings.ini` sanitization.
+- **Runtime Pacing & VRAM Relief (#21, v2.4.18):** `LARP_HEAP_DIRECT`, `LARP_WATCH_FAST_FILTER`, `LARP_SUBMIT_MERGE`, VODKA `v0.7.6` prep/VRAM-RR relief, and WDDM tiered residency priorities.
+- **LLVM PGO Release Builds & Launcher Polish (v2.4.17):** LLVM PGO + Fat LTO (`x86-64-v3`), hardware-aware presets, native file/folder pickers, Export Support Zip, and hardened NSIS self-updates.
+- **Warm-Manifest Fast Boot & Redesigned Launcher (v2.4.13 → v2.4.16):** Warm-manifest startup (`warm-manifest-v2`), frameless Tauri v2 UI, 113-lever F10 sync, DualSense & Input panel, and PortWatch 4K capture (`F11`).
+- **Core Stability Fixes (v2.4.11 → v2.4.12):** Fixed NVIDIA 30 FPS / MVFG half-rate Reflex lock (#14) and ported Neon3 water-fringe & pooled-texture barrier fix.
+
+</details>
 
 > [!IMPORTANT]
 > **From v2.4.6 on, DarlingLucia needs a CPU with AVX2** (Intel 4th gen Core / Haswell or newer, AMD Ryzen or newer). On older CPUs, stay on v2.4.5.
@@ -45,6 +56,16 @@
 ---
 
 ## Performance
+
+Measured on **Intel Core i5-12400F (6C/12T) + NVIDIA RTX 3060 12 GB + 24 GB RAM** (1080p DLSS Balanced, 30 FPS cap, `draw_scale=50%`, `rt_local_shadows=low`, warm cache, active in-world driving; highest in-world average FPS session `1797782878` on `159b996f` vs. earlier `v2.4.20` baselines `0291380f` / `9164d7a4`):
+
+| Metric | Earlier `v2.4.20` (`0291380` / `9164d7a`) | `v2.4.20` (`159b996f`) | Change |
+|---|---|---|---|
+| Average in-world FPS (30 FPS cap) | 21.31–24.30 | **25.91** | **+1.61 to +4.60 FPS (+6.6% to +21.6%)** |
+| Median frame time | 40.3–51.6 ms | **37.6 ms** | **−2.7 to −14.0 ms (−6.7% to −27.1%)** |
+| p95 frame time | 56.0–61.7 ms | **51.2 ms** | **−4.8 to −10.5 ms (−8.6% to −17.0%)** |
+| Average CPU frame preparation | 7.75–9.76 ms | **6.28 ms** | **−1.47 to −3.48 ms (−19.0% to −35.7%)** |
+| Pruned mesh pipelines (`LARP_MESH_PRUNE`) | 0 | **5,492** | **live >4 KiB & null-PS DCE** |
 
 Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM, 1080p DLSS Balanced, RT ON, Series S profile), warm cache (2nd+ run), in-world medians:
 
