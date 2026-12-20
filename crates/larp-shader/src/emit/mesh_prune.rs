@@ -19,7 +19,10 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use super::container::{MESH_OUTPUT_LIMIT, SigElement, mesh_output_bytes};
+use super::container::{SigElement, mesh_output_bytes};
+
+/// Default minimum mesh-shader output payload size (bytes) eligible for pruning.
+pub const DEFAULT_MESH_PRUNE_MIN_BYTES: u64 = 4096;
 
 /// Maximum discrete prune tiers per mesh shader hash.
 pub const MAX_PRUNE_TIERS: u8 = 4;
@@ -71,6 +74,18 @@ pub fn mesh_prune_enabled() -> bool {
             v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
         });
         !off
+    })
+}
+
+/// Returns the minimum mesh-shader output payload size (bytes) eligible for pruning,
+/// configurable via `LARP_MESH_PRUNE_MIN_BYTES` (default `4096`; `0` prunes all eligible).
+pub fn mesh_prune_min_bytes() -> u64 {
+    static MIN: OnceLock<u64> = OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LARP_MESH_PRUNE_MIN_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_MESH_PRUNE_MIN_BYTES)
     })
 }
 
@@ -269,7 +284,7 @@ pub(crate) fn leave_out(s: &mut super::shader::Shader) -> Result<usize, &'static
     if !can_prune_mesh(&s.outputs, &s.prims, Some(m)) {
         return Ok(0);
     }
-    if mesh_output_bytes(&s.outputs, &s.prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT {
+    if mesh_output_bytes(&s.outputs, &s.prims, m.max_vertices, m.max_primitives) < mesh_prune_min_bytes() {
         return Ok(0);
     }
     let v_map = new_ids(&s.outputs, mask.kept_vtx_mask, false);
@@ -387,17 +402,15 @@ mod tests {
         let build_mesh = |prune: Option<OutputPruneMask>| -> Vec<u8> {
             let mut s = Shader::new(false);
             s.threads = Some([32, 1, 1]);
+            // 128 vertices * 6 vec4s (24 scalars * 4B = 12,288B) + 64 prims * 1 vec4 (1,024B)
+            // = 13,312 B (strictly between 4 KiB threshold and 32 KiB D3D12 limit).
             s.mesh = Some(Mesh {
                 max_vertices: 128,
-                max_primitives: 128,
+                max_primitives: 64,
                 topology: 2,
             });
-            // SV_Position (row 0, 4 comps) + 6 TEXCOORD vec4s (rows 1..=6) => 28 scalars * 128 * 4 = 14336?
-            // Wait: 10 rows * 4 comps = 40 scalars * 256 * 4 = 40,960 B > 32,768 B!
-            s.mesh.as_mut().unwrap().max_vertices = 256;
-            s.mesh.as_mut().unwrap().max_primitives = 128;
             s.outputs.push(sig("SV_Position", 0, 3, 4, 0, 4));
-            for r in 1..=9u32 {
+            for r in 1..=5u32 {
                 s.outputs.push(sig("TEXCOORD", r - 1, 0, 2, r, 4));
             }
             s.prims.push(sig("COLOR", 0, 0, 1, 0, 4));
@@ -406,9 +419,9 @@ mod tests {
             let zero_i = s.m.i32(0);
             let one_i = s.m.i32(1);
             let two_i = s.m.i32(2);
-            let v256 = s.m.i32(256);
-            let p128 = s.m.i32(128);
-            s.op(b, "setMeshOutputCounts", Attr::NoUnwind, s.t.void, 168, &[v256, p128]);
+            let v128 = s.m.i32(128);
+            let p64 = s.m.i32(64);
+            s.op(b, "setMeshOutputCounts", Attr::NoUnwind, s.t.void, 168, &[v128, p64]);
             s.op(b, "emitIndices", Attr::NoUnwind, s.t.void, 169, &[zero_i, zero_i, one_i, two_i]);
 
             let tid = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[zero_i]);
@@ -455,7 +468,7 @@ mod tests {
         let unpruned_dxil = build_mesh(None);
         // PS consumes row 1 and row 3 only -> quantize_prune_tier keeps rows 0..4 (0x000F)
         let ps_consumed_vtx = (1u64 << 1) | (1u64 << 3);
-        let (tier, kept_vtx, kept_prim) = quantize_prune_tier(0x3FE, 0x1, ps_consumed_vtx, 0);
+        let (tier, kept_vtx, kept_prim) = quantize_prune_tier(0x3E, 0x1, ps_consumed_vtx, 0);
         assert_eq!(tier, 1);
         assert_eq!(kept_vtx & ps_consumed_vtx, ps_consumed_vtx);
 
@@ -470,7 +483,7 @@ mod tests {
         let osg_unpruned = crate::emit::signature(c_unpruned.part(FourCC::OSG1).unwrap().data).unwrap();
         let osg_pruned = crate::emit::signature(c_pruned.part(FourCC::OSG1).unwrap().data).unwrap();
 
-        assert_eq!(osg_unpruned.len(), 10);
+        assert_eq!(osg_unpruned.len(), 6);
         // Kept: SV_Position + rows 1, 2, 3 (within 0x000F).
         assert_eq!(osg_pruned.len(), 4);
         assert!(osg_pruned.iter().any(|e| e.kind == 3));
@@ -478,12 +491,29 @@ mod tests {
         assert!(osg_pruned.iter().any(|e| e.kind == 0 && e.row == Some(3)));
         assert!(pruned_dxil.len() < unpruned_dxil.len());
 
-        // Validate via dxil.dll if available on the machine.
+        // Null-PS (depth/shadow) strips all non-SV vertex and primitive outputs while keeping SV_Position.
+        let (_, null_kv, null_kp) = quantize_prune_tier(0x3E, 0x1, 0, 0);
+        assert_eq!((null_kv, null_kp), (0, 0));
+        let mut null_ps_dxil = build_mesh(Some(OutputPruneMask {
+            kept_vtx_mask: null_kv,
+            kept_prim_mask: null_kp,
+        }));
+        let c_null = Container::parse(&null_ps_dxil).expect("null-PS pruned DXIL container");
+        let osg_null = crate::emit::signature(c_null.part(FourCC::OSG1).unwrap().data).unwrap();
+        assert_eq!(osg_null.len(), 1);
+        assert_eq!(osg_null[0].kind, 3);
+        assert!(c_null.part(FourCC::PSG1).is_none_or(|p| crate::emit::signature(p.data).unwrap().is_empty()));
+        assert!(null_ps_dxil.len() < pruned_dxil.len());
+
+        // Validate both pruned DXIL containers via dxil.dll if available on the machine.
         if let Ok(mut validator) = crate::emit::validator::Validator::load(None) {
             let mut copy = pruned_dxil.clone();
             validator
                 .validate(&mut copy)
                 .expect("pruned DXIL should pass dxil.dll validation");
+            validator
+                .validate(&mut null_ps_dxil)
+                .expect("null-PS pruned DXIL should pass dxil.dll validation");
         }
     }
 }

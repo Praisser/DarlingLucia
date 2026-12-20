@@ -920,36 +920,49 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
         }
-        // Mesh-output pruning for > 32 KiB Mesh+Pixel pairs (`LARP_MESH_PRUNE`).
+        // Mesh-output pruning for eligible Mesh+Pixel and depth/shadow-only (`ps == None`) pipelines (`LARP_MESH_PRUNE`).
         let mut pruned_pair: [Option<(Arc<super::Translated>, (u64, u64))>; 2] = [None, None];
+        let min_bytes = larp_shader::emit::mesh_prune::mesh_prune_min_bytes();
         if quad_stage.is_none()
-            && let (Some(ms), Some(ps)) = (mesh, find("pixel"))
+            && let Some(ms) = mesh
             && larp_shader::emit::mesh_prune::mesh_prune_enabled()
-            && let (Some(ms_t), Some(ps_t)) = (ms.translated(), translation(ps, quad))
-            && ms_t.host.ms_output_bytes > 32 * 1024
-            && !ps_t.replaced
-            && larp_shader::emit::mesh_prune::eligible_for_prune(
-                ms_t.replaced,
-                false,
-                !ms_t.host.ms_prune_eligible,
-                ps_t.host.ps_mask_known,
-            )
+            && let Some(ms_t) = ms.translated()
+            && ms_t.host.ms_output_bytes >= min_bytes
         {
-            let (_tier, kept_vtx, kept_prim) = larp_shader::emit::mesh_prune::quantize_prune_tier(
-                ms_t.host.ms_vtx_mask,
-                ms_t.host.ms_prim_mask,
-                ps_t.host.ps_consumed_vtx,
-                ps_t.host.ps_consumed_prim,
-            );
-            if kept_vtx != ms_t.host.ms_vtx_mask || kept_prim != ms_t.host.ms_prim_mask {
-                if let (Some(p_ms), Some(p_ps)) = (
-                    ms.translate_pruned_variant(false, kept_vtx, kept_prim),
-                    ps.translate_pruned_variant(quad, kept_vtx, kept_prim),
-                ) && p_ms.host.ms_output_bytes < ms_t.host.ms_output_bytes
-                {
-                    let masks = (kept_vtx, kept_prim);
-                    pruned_pair = [Some((p_ms, masks)), Some((p_ps, masks))];
-                    MESH_PRUNED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ps = find("pixel");
+            let ps_t = ps.and_then(|p| translation(p, quad));
+            let (ps_ok, ps_vtx, ps_prim, ps_mask_known) = match ps_t {
+                Some(t) => (!t.replaced, t.host.ps_consumed_vtx, t.host.ps_consumed_prim, t.host.ps_mask_known),
+                None => (ps.is_none(), 0, 0, true),
+            };
+            if ps_ok
+                && larp_shader::emit::mesh_prune::eligible_for_prune(
+                    ms_t.replaced,
+                    false,
+                    !ms_t.host.ms_prune_eligible,
+                    ps_mask_known,
+                )
+            {
+                let (_tier, kept_vtx, kept_prim) = larp_shader::emit::mesh_prune::quantize_prune_tier(
+                    ms_t.host.ms_vtx_mask,
+                    ms_t.host.ms_prim_mask,
+                    ps_vtx,
+                    ps_prim,
+                );
+                if kept_vtx != ms_t.host.ms_vtx_mask || kept_prim != ms_t.host.ms_prim_mask {
+                    let p_ms = ms.translate_pruned_variant(false, kept_vtx, kept_prim);
+                    let p_ps = match ps {
+                        Some(p) => p.translate_pruned_variant(quad, kept_vtx, kept_prim),
+                        None => None,
+                    };
+                    if let Some(p_ms) = p_ms
+                        && (ps.is_none() || p_ps.is_some())
+                        && p_ms.host.ms_output_bytes < ms_t.host.ms_output_bytes
+                    {
+                        let masks = (kept_vtx, kept_prim);
+                        pruned_pair = [Some((p_ms, masks)), p_ps.map(|t| (t, masks))];
+                        MESH_PRUNED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         }
