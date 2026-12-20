@@ -229,6 +229,8 @@ pub fn run(
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // SAFETY: image stays mapped for the process lifetime and no title thread is running yet.
+    unsafe { larp_recomp::install(&hash, image.base(), image.info().size_of_image as usize) };
     if std::env::var("LARP_HW_RT").as_deref() != Ok("0") {
         bvh_builder(&image, &hash)?;
     } else {
