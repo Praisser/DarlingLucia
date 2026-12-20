@@ -114,6 +114,7 @@ mod lower;
 mod made;
 mod meshexact;
 mod own_bits;
+mod out_rows;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
@@ -1458,6 +1459,9 @@ fn emit_program(
             (0, _) => 1,
             _ => 0,
         });
+    }
+    if !pixel && out_rows::interp_rows() {
+        out_rows::one_mode_per_row(&mut outputs);
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.

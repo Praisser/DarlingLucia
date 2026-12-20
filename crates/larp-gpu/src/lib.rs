@@ -118,6 +118,7 @@ mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod fp16_exports;
 mod rt;
 mod rt_shadow_denoise;
 mod prep_meter;
