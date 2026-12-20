@@ -61,6 +61,19 @@ const CALLER_READS: u64 = 15;
 /// The emulated count from which every power of two is reported.
 const REPORT_FROM: u64 = 1 << 16;
 
+/// The switch that turns the in-place patch of `monitorx` and `mwaitx` off,
+/// so that each is emulated at every execution.
+const PATCH_WAITS: &str = "LARP_PATCH_WAITS";
+/// The plain encodings of `monitorx` and `mwaitx`, the only ones patched.
+const MONITORX: [u8; 3] = [0x0f, 0x01, 0xfa];
+const MWAITX: [u8; 3] = [0x0f, 0x01, 0xfb];
+/// What a patched `monitorx` becomes: `nop dword [rax]`, which reads nothing.
+const MONITORX_PATCHED: [u8; 3] = [0x0f, 0x1f, 0x00];
+/// What a patched `mwaitx` becomes: `pause`, `nop`.
+const MWAITX_PATCHED: [u8; 3] = [0xf3, 0x90, 0x90];
+/// The wait sites remembered; once they are all taken, no more are patched.
+const SITES: usize = 64;
+
 /// The arithmetic flags in RFLAGS.
 const CF: u32 = 1 << 0;
 const PF: u32 = 1 << 2;
@@ -111,6 +124,10 @@ enum Op {
     /// resumes at the same address. Only the jump that function writes
     /// counts: two bytes, to the end of an instruction a `clwb` can be.
     Replaced,
+    /// A `monitorx` or `mwaitx` patched in place (`patch_wait`).
+    Patched {
+        mwaitx: bool,
+    },
 }
 
 /// Where an `extrq` or `insertq` takes its field's length and index from.
@@ -137,6 +154,7 @@ impl Op {
             Op::Extrq { .. } => ("extrq", 1 << 7),
             Op::Insertq { .. } => ("insertq", 1 << 8),
             Op::Replaced => ("replaced clwb", 1 << 9),
+            Op::Patched { .. } => ("patched wait", 1 << 10),
         }
     }
 }
@@ -227,6 +245,8 @@ fn classify(bytes: &[u8], ip: u64) -> Decoded {
         {
             Some(Op::Replaced)
         }
+        _ if bytes.starts_with(&MONITORX_PATCHED) => Some(Op::Patched { mwaitx: false }),
+        _ if bytes.starts_with(&MWAITX_PATCHED) => Some(Op::Patched { mwaitx: true }),
         _ => None,
     };
     Decoded { op, next, short }
@@ -482,9 +502,116 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]).
+/// A thread is replacing a `clwb` (see [`jump_over`]) or patching a wait.
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static WAIT_SITES: Sites = Sites::new();
+#[cfg(windows)]
+static SITES_PATCHED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static SITES_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Span {
+    at: u64,
+    width: usize,
+    offset: usize,
+}
+
+fn span(at: u64, len: usize) -> Option<Span> {
+    [8, 16].into_iter().find_map(|width| {
+        let offset = (at % width as u64) as usize;
+        (offset + len <= width).then_some(Span {
+            at: at - offset as u64,
+            width,
+            offset,
+        })
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Splice {
+    Write(u128),
+    Done,
+    Changed,
+}
+
+fn splice(now: u128, offset: usize, old: &[u8], new: &[u8]) -> Splice {
+    let mut bytes = now.to_le_bytes();
+    let Some(here) = bytes.get_mut(offset..offset + new.len()) else {
+        return Splice::Changed;
+    };
+    if here == new {
+        Splice::Done
+    } else if here == old {
+        here.copy_from_slice(new);
+        Splice::Write(u128::from_le_bytes(bytes))
+    } else {
+        Splice::Changed
+    }
+}
+
+fn wait_patch(op: Op) -> Option<([u8; 3], [u8; 3])> {
+    match op {
+        Op::Monitorx => Some((MONITORX, MONITORX_PATCHED)),
+        Op::Mwaitx => Some((MWAITX, MWAITX_PATCHED)),
+        _ => None,
+    }
+}
+
+fn patch_waits_enabled_raw(raw: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = raw else {
+        return true;
+    };
+    let Some(s) = raw.to_str() else {
+        return true;
+    };
+    !matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "0" | "off" | "false" | "no"
+    )
+}
+
+#[cfg(windows)]
+fn patch_waits_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| patch_waits_enabled_raw(std::env::var_os(PATCH_WAITS).as_deref()))
+}
+
+#[cfg(windows)]
+struct Sites {
+    slots: [AtomicU64; SITES],
+}
+
+#[cfg(windows)]
+impl Sites {
+    const fn new() -> Sites {
+        Sites {
+            slots: [const { AtomicU64::new(0) }; SITES],
+        }
+    }
+
+    fn find(&self, at: u64) -> Option<bool> {
+        self.slots
+            .iter()
+            .map(|s| s.load(Relaxed))
+            .take_while(|&v| v != 0)
+            .find(|v| v >> 1 == at)
+            .map(|v| v & 1 == 1)
+    }
+
+    fn put(&self, at: u64, patched: bool) -> bool {
+        let value = (at << 1) | u64::from(patched);
+        self.slots
+            .iter()
+            .any(|s| s.compare_exchange(0, value, Relaxed, Relaxed).is_ok())
+    }
+
+    fn full(&self) -> bool {
+        self.slots.last().is_some_and(|s| s.load(Relaxed) != 0)
+    }
+}
 
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. Returns -1
@@ -510,6 +637,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         decoded = classify(&bytes, rip);
     }
     let Some(op) = decoded.op else { return 0 };
+    if matches!(op, Op::Monitorx | Op::Mwaitx) && patch_waits_enabled() {
+        // SAFETY: `rip` is the faulting instruction's address in executable process code.
+        unsafe { patch_wait(rip, op) };
+    }
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
@@ -631,6 +762,7 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Replaced => return true,
+        Op::Patched { .. } => return patch_waits_enabled(),
     }
     ctx.Rip = next;
     true
@@ -818,4 +950,121 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     };
     REPLACING.store(false, std::sync::atomic::Ordering::Release);
     replaced
+}
+
+#[cfg(windows)]
+unsafe fn patch_wait(at: u64, op: Op) {
+    if !patch_waits_enabled() || WAIT_SITES.find(at).is_some() || WAIT_SITES.full() {
+        return;
+    }
+    let Some((old, new)) = wait_patch(op) else {
+        return;
+    };
+    if REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if WAIT_SITES.find(at).is_none() {
+        let tried = match span(at, new.len()) {
+            None => Err("crosses a 16-byte boundary"),
+            Some(span) => unsafe { exchange(span, &old, &new) }.map(|()| true),
+        };
+        match tried {
+            Ok(false) => {}
+            Ok(true) => {
+                WAIT_SITES.put(at, true);
+                let total = SITES_PATCHED.fetch_add(1, Relaxed) + 1;
+                if total == 1 {
+                    tracing::info!(
+                        at = format_args!("{at:#x}"),
+                        "console instruction: in-place monitorx/mwaitx patching active (LARP_PATCH_WAITS=0 to disable)"
+                    );
+                }
+            }
+            Err(why) => {
+                WAIT_SITES.put(at, false);
+                SITES_REFUSED.fetch_add(1, Relaxed);
+                tracing::debug!(
+                    at = format_args!("{at:#x}"),
+                    "console instruction: wait left to emulation: {why}"
+                );
+            }
+        }
+    }
+    REPLACING.store(false, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+unsafe fn exchange(span: Span, old: &[u8], new: &[u8]) -> Result<(), &'static str> {
+    use std::sync::atomic::Ordering::SeqCst;
+    if span.width == 16 && !std::arch::is_x86_feature_detected!("cmpxchg16b") {
+        return Err("no 16-byte compare-exchange");
+    }
+    let word = span.at as *mut u8;
+    let mut was = 0;
+    // SAFETY: `span` lies in executable code of the process (whole pages are protected).
+    if unsafe { VirtualProtect(word.cast(), span.width, PAGE_EXECUTE_READWRITE, &mut was) } == 0 {
+        return Err("its protection cannot be changed");
+    }
+    let swap = |now: u128, next: u128| -> u128 {
+        if span.width == 8 {
+            // SAFETY: `word` is 8-byte aligned and writable.
+            let cell = unsafe { AtomicU64::from_ptr(word.cast()) };
+            let found = cell.compare_exchange(now as u64, next as u64, SeqCst, SeqCst);
+            u128::from(found.unwrap_or_else(|found| found))
+        } else {
+            // SAFETY: `word` is 16-byte aligned and writable.
+            unsafe { std::arch::x86_64::cmpxchg16b(word.cast(), now, next, SeqCst, SeqCst) }
+        }
+    };
+    let mut now = swap(0, 0);
+    let mut done = Err("its bytes kept changing");
+    for _ in 0..4 {
+        match splice(now, span.offset, old, new) {
+            Splice::Done => done = Ok(()),
+            Splice::Changed => done = Err("its bytes are not the instruction's"),
+            Splice::Write(next) => {
+                let found = swap(now, next);
+                if found != now {
+                    now = found;
+                    continue;
+                }
+                done = Ok(());
+            }
+        }
+        break;
+    }
+    // SAFETY: restores original page protection and flushes instruction cache.
+    unsafe {
+        VirtualProtect(word.cast(), span.width, was, &mut was);
+        FlushInstructionCache(GetCurrentProcess(), word.cast(), span.width);
+    }
+    done
+}
+
+#[cfg(test)]
+mod wait_patch_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn monitorx_and_mwaitx_patch_bytes_and_lengths_match() {
+        assert_eq!(MONITORX, [0x0f, 0x01, 0xfa]);
+        assert_eq!(MWAITX, [0x0f, 0x01, 0xfb]);
+        assert_eq!(MONITORX_PATCHED, [0x0f, 0x1f, 0x00]);
+        assert_eq!(MWAITX_PATCHED, [0xf3, 0x90, 0x90]);
+        assert_eq!(wait_patch(Op::Monitorx), Some((MONITORX, MONITORX_PATCHED)));
+        assert_eq!(wait_patch(Op::Mwaitx), Some((MWAITX, MWAITX_PATCHED)));
+        assert_eq!(classify(&MONITORX, 0x1000).op, Some(Op::Monitorx));
+        assert_eq!(classify(&MWAITX, 0x1000).op, Some(Op::Mwaitx));
+        assert_eq!(classify(&MONITORX_PATCHED, 0x1000).op, Some(Op::Patched { mwaitx: false }));
+        assert_eq!(classify(&MWAITX_PATCHED, 0x1000).op, Some(Op::Patched { mwaitx: true }));
+    }
+
+    #[test]
+    fn patch_waits_switch_defaults_to_on_and_disables_cleanly() {
+        assert!(patch_waits_enabled_raw(None));
+        assert!(patch_waits_enabled_raw(Some(OsStr::new("1"))));
+        assert!(!patch_waits_enabled_raw(Some(OsStr::new("0"))));
+        assert!(!patch_waits_enabled_raw(Some(OsStr::new("off"))));
+    }
 }

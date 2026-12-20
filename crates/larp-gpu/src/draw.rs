@@ -26,6 +26,11 @@ use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
 /// Small-vector inline storage for root constants (zero heap alloc for <= 16 DWORDs).
+fn pipelines_held_dedup_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PIPELINES_HELD_DEDUP").ok().as_deref() != Some("0"))
+}
+
 #[derive(Debug, Clone)]
 enum RootConst {
     Inline { len: u8, data: [u32; 16] },
@@ -523,6 +528,8 @@ pub(crate) struct State {
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
     heap_tables: [(u64, [usize; 2], u64); 2],
+    /// Per-list deduplication set `(list_id, held_ptrs)` for `list.keep(&p.pso)` / `list.keep(&p.root)`.
+    pipelines_held: (u64, crate::host::FastSet<usize>),
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -3078,6 +3085,7 @@ impl State {
             sent: _,
             host_heaps,
             heap_tables,
+            pipelines_held,
             dynamic,
             held,
             live,
@@ -3159,6 +3167,8 @@ impl State {
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
+        pipelines_held.0 = 0;
+        pipelines_held.1.clear();
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -4368,8 +4378,22 @@ impl State {
             self.host_pipeline = pso_raw;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            if pipelines_held_dedup_on() {
+                let lid = list.id();
+                if self.pipelines_held.0 != lid {
+                    self.pipelines_held.0 = lid;
+                    self.pipelines_held.1.clear();
+                }
+                if self.pipelines_held.1.insert(p.pso.as_raw() as usize) {
+                    list.keep(&p.pso);
+                }
+                if self.pipelines_held.1.insert(p.root.as_raw() as usize) {
+                    list.keep(&p.root);
+                }
+            } else {
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
         }
         drop(state_time);
         let mut bind_eligible = !cfg!(feature = "diagnostics") && self.upload_blocks.is_empty();
