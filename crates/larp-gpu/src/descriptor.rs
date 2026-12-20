@@ -1471,8 +1471,41 @@ pub(crate) struct Record {
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    staged_record_from_words(read_record::<8>(handle))
+}
+
+/// Decodes a 32-byte guest descriptor record (`[u64; 4]`) into 8 `u32` words
+/// in registers without re-reading guest memory.
+#[inline]
+pub(crate) fn words_from_u64x4(raw: [u64; 4]) -> [u32; 8] {
+    [
+        raw[0] as u32,
+        (raw[0] >> 32) as u32,
+        raw[1] as u32,
+        (raw[1] >> 32) as u32,
+        raw[2] as u32,
+        (raw[2] >> 32) as u32,
+        raw[3] as u32,
+        (raw[3] >> 32) as u32,
+    ]
+}
+
+/// Pure in-register equivalent of [`staged_record`].
+#[inline]
+pub(crate) fn staged_record_from_words(w: [u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = w;
+    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT)
+        .then_some(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Pure in-register equivalent of [`view`].
+#[inline]
+pub(crate) fn view_from_words(w: [u32; 8]) -> Option<View> {
+    let [tag, i, generation, ..] = w;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1935,5 +1968,36 @@ mod tests {
         let slot3 = heap.handle(3).expect("slot 3 handle");
         remake(slot3, super::host::By::Drain);
         assert_eq!(*heap.pending.lock().unwrap(), vec![3]);
+    }
+
+    #[test]
+    fn in_register_record_decode_matches_live_helpers() {
+        use super::{
+            CONSTANT, KIND_SHIFT, VIEW_TAG, staged_record_from_words, view_from_words,
+            words_from_u64x4,
+        };
+        let raw = [
+            u64::from(VIEW_TAG) | (u64::from(0x1234_5678u32) << 32),
+            u64::from((2u32 << KIND_SHIFT) | 7) | (u64::from(11u32) << 32),
+            u64::from(22u32) | (u64::from(33u32) << 32),
+            u64::from(44u32) | (u64::from(55u32) << 32),
+        ];
+        let w = words_from_u64x4(raw);
+        let r = staged_record_from_words(w).expect("non-CBV VIEW_TAG record");
+        assert_eq!(r.i, 0x1234_5678);
+        assert_eq!(r.generation, (2u32 << KIND_SHIFT) | 7);
+        assert_eq!(r.carried, [11, 22, 33, 44, 55]);
+
+        let cbv_raw = [
+            u64::from(VIEW_TAG) | (u64::from(9u32) << 32),
+            u64::from((CONSTANT << KIND_SHIFT) | 1),
+            0,
+            0,
+        ];
+        assert!(staged_record_from_words(words_from_u64x4(cbv_raw)).is_none());
+
+        let bad_tag = [u64::from(VIEW_TAG ^ 1), 0, 0, 0];
+        assert!(staged_record_from_words(words_from_u64x4(bad_tag)).is_none());
+        assert!(view_from_words(words_from_u64x4(bad_tag)).is_none());
     }
 }

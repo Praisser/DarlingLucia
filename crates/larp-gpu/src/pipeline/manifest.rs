@@ -147,6 +147,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MMCSS_WAIT_GUARD",
     "LARP_MULTI_OWN_CACHE",
     "LARP_BYTE_VIEW_CACHE",
+    // Commit N1 (Cache: NONE)
+    "LARP_STAND_SINGLE_READ",
+    "LARP_INLINE_TABLE_CACHE",
+    "LARP_INLINE_ROOT_CONSTS",
+    "LARP_DIRECT_DISPATCH_MESH",
+    "LARP_BARRIER_SCRATCH_REUSE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

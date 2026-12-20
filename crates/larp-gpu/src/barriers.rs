@@ -1611,37 +1611,71 @@ fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, 
     Cow::Owned(runs)
 }
 
-/// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let textures = transition_runs(textures, transition_runs_enabled());
-    let on_compute = crate::queues::async_compute_enabled()
-        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    if on_compute {
-        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
-        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
-        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
-        let mut count = 0;
-        if !g.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: g.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        if !t.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_TEXTURE,
-                NumBarriers: t.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        // SAFETY: an open compute list; `g` and `t` outlive the call.
-        unsafe { list7.Barrier(&groups[..count]) };
-        return;
+fn barrier_scratch_reuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_BARRIER_SCRATCH_REUSE").is_ok_and(|v| {
+            let v = v.trim();
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+        });
+        !off
+    })
+}
+
+fn fill_transition_runs(textures: &[Texture], out: &mut Vec<Texture>) {
+    out.clear();
+    if out.capacity() < textures.len() {
+        out.reserve(textures.len() - out.capacity());
     }
+    for &texture in textures {
+        let mut next = texture;
+        loop {
+            let mut merged_idx = None;
+            for j in (0..out.len()).rev() {
+                if out[j].resource != next.resource {
+                    continue;
+                }
+                if let Some(joined) = adjacent_transition(&out[j], &next) {
+                    merged_idx = Some((j, joined));
+                    break;
+                }
+                // Stop scanning past an overlapping barrier on the same resource to preserve order.
+                if ranges_overlap(out[j].sub, next.sub) {
+                    break;
+                }
+            }
+            if let Some((j, joined)) = merged_idx {
+                out.remove(j);
+                next = joined;
+            } else {
+                break;
+            }
+        }
+        out.push(next);
+    }
+}
+
+fn has_adjacent_transition(textures: &[Texture]) -> bool {
+    if textures.len() < 2 {
+        return false;
+    }
+    for (i, cur) in textures.iter().enumerate() {
+        for j in (0..i).rev() {
+            if textures[j].resource != cur.resource {
+                continue;
+            }
+            if adjacent_transition(&textures[j], cur).is_some() {
+                return true;
+            }
+            if ranges_overlap(textures[j].sub, cur.sub) {
+                break;
+            }
+        }
+    }
+    false
+}
+
+fn record_groups(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1660,10 +1694,56 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
-    unsafe { list7.Barrier(&groups[..count]) };
+    if count > 0 {
+        // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
+        // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
+        // call, and the textures they borrow are held by the caller.
+        unsafe { list7.Barrier(&groups[..count]) };
+    }
+}
+
+/// One `Barrier` call of the global barriers `globals` and the texture
+/// barriers `textures` (not both empty), a group of each kind there is.
+fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if barrier_scratch_reuse_on() {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<Texture>, Vec<Global>, Vec<Texture>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+        }
+        SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let (runs, comp_g, comp_t) = &mut *guard;
+            let use_runs = transition_runs_enabled() && has_adjacent_transition(textures);
+            let tex_slice: &[Texture] = if use_runs {
+                fill_transition_runs(textures, runs);
+                runs.as_slice()
+            } else {
+                textures
+            };
+            let on_compute = crate::queues::async_compute_enabled()
+                && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            if on_compute {
+                comp_g.clear();
+                comp_g.extend(globals.iter().map(sanitize_compute_global));
+                comp_t.clear();
+                comp_t.extend(tex_slice.iter().map(sanitize_compute_texture));
+                record_groups(list7, comp_g.as_slice(), comp_t.as_slice());
+            } else {
+                record_groups(list7, globals, tex_slice);
+            }
+        });
+        return;
+    }
+    let textures = transition_runs(textures, transition_runs_enabled());
+    let on_compute = crate::queues::async_compute_enabled()
+        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if on_compute {
+        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
+        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
+        record_groups(list7, &g, &t);
+        return;
+    }
+    record_groups(list7, globals, &textures);
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one

@@ -25,6 +25,112 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+/// Small-vector inline storage for root constants (zero heap alloc for <= 16 DWORDs).
+#[derive(Debug, Clone)]
+enum RootConst {
+    Inline { len: u8, data: [u32; 16] },
+    Heap(Vec<u32>),
+}
+
+impl RootConst {
+    fn from_offset_values(offset: usize, values: &[u32]) -> Self {
+        let end = offset + values.len();
+        if inline_root_consts_on() && end <= 16 {
+            let mut data = [0u32; 16];
+            data[offset..end].copy_from_slice(values);
+            Self::Inline { len: end as u8, data }
+        } else {
+            let mut v = vec![0u32; end];
+            v[offset..end].copy_from_slice(values);
+            Self::Heap(v)
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { len, data } => &data[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    fn write_at(&mut self, offset: usize, values: &[u32]) -> bool {
+        let end = offset + values.len();
+        {
+            let cur = self.as_slice();
+            if cur.len() >= end && &cur[offset..end] == values {
+                return false;
+            }
+        }
+        match self {
+            Self::Inline { len, data } if end <= 16 => {
+                if end > *len as usize {
+                    data[*len as usize..end].fill(0);
+                    *len = end as u8;
+                }
+                data[offset..end].copy_from_slice(values);
+            }
+            Self::Inline { len, data } => {
+                let mut v = Vec::with_capacity(end);
+                v.extend_from_slice(&data[..*len as usize]);
+                v.resize(end, 0);
+                v[offset..end].copy_from_slice(values);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => {
+                if v.len() < end {
+                    v.resize(end, 0);
+                }
+                v[offset..end].copy_from_slice(values);
+            }
+        }
+        true
+    }
+}
+
+impl std::ops::Deref for RootConst {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+/// Inline storage for `TableListsCache::made` (zero heap alloc for <= 8 entries).
+struct MadeInline {
+    len: u8,
+    inline: [(u8, u32); 8],
+    spill: Vec<(u8, u32)>,
+}
+
+impl MadeInline {
+    fn from_slice(src: &[(u8, u32)]) -> Self {
+        let mut out = Self { len: 0, inline: [(0, 0); 8], spill: Vec::new() };
+        out.set(src);
+        out
+    }
+
+    fn set(&mut self, src: &[(u8, u32)]) {
+        if inline_table_cache_on() && src.len() <= 8 {
+            self.inline[..src.len()].copy_from_slice(src);
+            self.len = src.len() as u8;
+            self.spill.clear();
+        } else {
+            self.len = u8::MAX;
+            self.spill.clear();
+            self.spill.extend_from_slice(src);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u8, u32)] {
+        if self.len == u8::MAX {
+            &self.spill
+        } else {
+            &self.inline[..self.len as usize]
+        }
+    }
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -32,7 +138,7 @@ enum Root {
     None,
     /// A descriptor table's first descriptor (an address in a heap).
     Table(u64),
-    Constants(Vec<u32>),
+    Constants(RootConst),
     /// A root view's GPU address, and the size the engine's setter stored
     /// for it right before the bind (`crate::rootsize`; 0: none).
     View(u64, u64),
@@ -474,6 +580,8 @@ pub(crate) struct State {
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
     own_cache_list: u64,
     own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    /// Cached `(heap_key, stage::region_in(&host.heap))` to avoid calling `region_in` every bind.
+    staged_here_cache: (usize, bool),
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -568,7 +676,7 @@ struct TableListsCache {
     persistent_len: u8,
     persistent: [(u32, u64); 4],
     handle: D3D12_GPU_DESCRIPTOR_HANDLE,
-    made: Vec<(u8, u32)>,
+    made: MadeInline,
 }
 
 impl TableListsCache {
@@ -2987,6 +3095,7 @@ impl State {
             byte_views,
             own_cache_list,
             own_table_cache,
+            staged_here_cache,
             tables_gone,
             upload_blocks,
             part,
@@ -3023,6 +3132,7 @@ impl State {
         *depth_state = 0;
         *targets_noted = None;
         *table_const_raw_epoch = ((0, 0), 0);
+        *staged_here_cache = (0, false);
         table_const_raw_srv.reuse();
         *topology = 0;
         *topology_set = false;
@@ -3454,19 +3564,12 @@ impl State {
         let c = usize::from(compute);
         let roots = self.roots(compute);
         let s = slot as usize;
-        let end = offset as usize + values.len();
         if let Some(Root::Constants(existing)) = roots.get_mut(s) {
-            if existing.len() >= end && &existing[offset as usize..end] == values {
+            if !existing.write_at(offset as usize, values) {
                 return;
             }
-            if existing.len() < end {
-                existing.resize(end, 0);
-            }
-            existing[offset as usize..end].copy_from_slice(values);
         } else {
-            let mut v = vec![0u32; end];
-            v[offset as usize..end].copy_from_slice(values);
-            set(roots, slot, Root::Constants(v));
+            set(roots, slot, Root::Constants(RootConst::from_offset_values(offset as usize, values)));
         }
         self.const_epoch[c] = self.const_epoch[c].wrapping_add(1);
         self.dirty_roots[c] |= 1u64 << (slot & 63);
@@ -3543,7 +3646,8 @@ impl State {
         if same {
             return;
         }
-        self.last_bind = [None; 2];
+        // `set_targets` only updates graphics RTV/DSV bindings; compute `LastBind` is independent.
+        self.last_bind[0] = None;
         self.target_views.clear();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
@@ -6897,32 +7001,57 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = p.is_some_and(|p| self.prepare_for_with(list, false, true, p))
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    let n3 = if crate::neon::active() { p.map(|p| self.neon_before(list,p,false)) } else { None };
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    bump_drawn();
-                    true
+            && if direct_dispatch_mesh_on() {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                #[cfg(not(feature = "diagnostics"))]
+                list.note_program(|| self.program_text("mesh"));
+                #[cfg(feature = "diagnostics")]
+                self.draw_bytes(list, None);
+                #[cfg(feature = "diagnostics")]
+                let cells = self.cells_before(list);
+                #[cfg(feature = "diagnostics")]
+                let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                let n3 = if crate::neon::active() { p.map(|p| self.neon_before(list,p,false)) } else { None };
+                // SAFETY: an open list with everything set; `ID3D12GraphicsCommandList7` inherits `DispatchMesh` from `List6`.
+                unsafe { list.list7.DispatchMesh(x, 1, 1) };
+                if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
+                #[cfg(feature = "diagnostics")]
+                crate::passrec::after(list, recorded);
+                #[cfg(feature = "diagnostics")]
+                self.cells_after(list, cells);
+                #[cfg(feature = "diagnostics")]
+                self.note_views(list, false, None);
+                bump_drawn();
+                true
+            } else {
+                match list.list.cast::<ID3D12GraphicsCommandList6>() {
+                    Ok(l6) => {
+                        #[cfg(feature = "diagnostics")]
+                        list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                        #[cfg(not(feature = "diagnostics"))]
+                        list.note_program(|| self.program_text("mesh"));
+                        #[cfg(feature = "diagnostics")]
+                        self.draw_bytes(list, None);
+                        #[cfg(feature = "diagnostics")]
+                        let cells = self.cells_before(list);
+                        #[cfg(feature = "diagnostics")]
+                        let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                        let n3 = if crate::neon::active() { p.map(|p| self.neon_before(list,p,false)) } else { None };
+                        // SAFETY: an open list with everything set.
+                        unsafe { l6.DispatchMesh(x, 1, 1) };
+                        if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
+                        #[cfg(feature = "diagnostics")]
+                        crate::passrec::after(list, recorded);
+                        #[cfg(feature = "diagnostics")]
+                        self.cells_after(list, cells);
+                        #[cfg(feature = "diagnostics")]
+                        self.note_views(list, false, None);
+                        bump_drawn();
+                        true
+                    }
+                    Err(_) => false,
                 }
-                Err(_) => false,
             };
         self.queried_with(list, ran, p);
         if !ran {
@@ -7074,7 +7203,7 @@ impl State {
                 )
             })
         {
-            made.extend_from_slice(&cached.made);
+            made.extend_from_slice(cached.made.as_slice());
             return (Some(cached.handle), true, cached.persistent, cached.persistent_len);
         }
         let mut words = std::mem::take(&mut self.scratch.words);
@@ -7133,8 +7262,7 @@ impl State {
                     slot.persistent = p_arr;
                     slot.persistent_len = p_len;
                     slot.handle = h;
-                    slot.made.clear();
-                    slot.made.extend_from_slice(&made[made_start..]);
+                    slot.made.set(&made[made_start..]);
                 } else {
                     if self.table_lists_cache.len() >= 16 {
                         self.table_lists_cache.remove(0);
@@ -7153,7 +7281,7 @@ impl State {
                         persistent: p_arr,
                         persistent_len: p_len,
                         handle: h,
-                        made: made[made_start..].to_vec(),
+                        made: MadeInline::from_slice(&made[made_start..]),
                     });
                 }
             } else {
@@ -7259,7 +7387,13 @@ impl State {
         };
         let host = heap.host()?;
         let heap_key = std::ptr::from_ref(heap) as usize;
-        let staged_here = crate::descriptor::stage::region_in(&host.heap);
+        let staged_here = if self.staged_here_cache.0 == heap_key && heap_key != 0 {
+            self.staged_here_cache.1
+        } else {
+            let v = crate::descriptor::stage::region_in(&host.heap);
+            self.staged_here_cache = (heap_key, v);
+            v
+        };
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
         // readable stands while the state stays live.
@@ -7269,7 +7403,7 @@ impl State {
             heap_key,
             list_id: list.id(),
             live_serial: live,
-            moved: crate::descriptor::stage::moved(),
+            moved: now.moved,
         });
         // The counts the lists stand under, before any record's slot is
         // loaded: a count that moves after this is found moved at the next
@@ -7833,15 +7967,51 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let (entry, is_bytes) = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
-                    Some(word) => {
-                        built.bytes.push(slot);
-                        (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
+                let (entry, is_bytes) = if stand_single_read_on() {
+                    let kind = entry_kind(e);
+                    let decoded = record.map(|raw| {
+                        let w = crate::descriptor::words_from_u64x4(raw);
+                        (w, crate::descriptor::staged_record_from_words(w))
+                    });
+                    let bytes = if kind == ResourceType::Srv {
+                        decoded.and_then(|(_, parsed)| {
+                            bytes_word_from_record(list, host, parsed.as_ref()?)
+                        })
+                    } else {
+                        None
+                    };
+                    match bytes {
+                        Some(word) => {
+                            built.bytes.push(slot);
+                            (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
+                        }
+                        None => (
+                            self.list_entry_with_record(
+                                list,
+                                title(k),
+                                host,
+                                heap_key,
+                                staged_here,
+                                handle(k),
+                                kind,
+                                reads.has(k),
+                                kept,
+                                decoded,
+                            )?,
+                            false,
+                        ),
                     }
-                    None => (
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?,
-                        false,
-                    ),
+                } else {
+                    match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                        Some(word) => {
+                            built.bytes.push(slot);
+                            (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, true)
+                        }
+                        None => (
+                            self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?,
+                            false,
+                        ),
+                    }
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
@@ -7944,7 +8114,14 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            if let Some(lasts) = state.read_entry(
+                list,
+                title(k),
+                built.words[k as usize],
+                handle(k),
+                entry_kind(e),
+                if stand_single_read_on() { built.records.get(i).copied().flatten() } else { None },
+            ) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts_mask |= 1u8 << (lasts as u8);
                 built.owed -= 1;
@@ -8010,7 +8187,10 @@ impl State {
         // frame began, or the set was full): a build makes the view again
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
-        let record = crate::descriptor::staged_record(handle);
+        let record = match predecoded {
+            Some((_, r)) => r,
+            None => crate::descriptor::staged_record(handle),
+        };
         if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
             tablefill::add(N::CarrySetEnded, 1);
             return;
@@ -8047,12 +8227,21 @@ impl State {
         word: u32,
         handle: u64,
         kind: ResourceType,
+        preloaded: Option<[u64; 4]>,
     ) -> Option<Lasts> {
         use crate::descriptor::stage;
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle) {
+        let decoded = preloaded.map(|raw| {
+            let w = crate::descriptor::words_from_u64x4(raw);
+            (w, crate::descriptor::staged_record_from_words(w))
+        });
+        let staged = match decoded {
+            Some((_, r)) => r,
+            None => crate::descriptor::staged_record(handle),
+        };
+        if let Some(r) = staged {
             let key = StagedMemo::key(&r);
             if let Some((e, Some(lasts))) = self.staged_memo.repeat(key, &mut self.seen, true, |seen, n, tex| {
                 seen.ready(list, n, kind, tex)
@@ -8094,7 +8283,11 @@ impl State {
                 }
             }
         }
-        match crate::descriptor::view(handle) {
+        let view_opt = match decoded {
+            Some((w, _)) => crate::descriptor::view_from_words(w),
+            None => crate::descriptor::view(handle),
+        };
+        match view_opt {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => {
                 let dkey = (handle ^ (u64::from(word) << 32)) | 1;
@@ -8226,6 +8419,23 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
+        self.list_entry_with_record(list, title, host, heap_key, staged_here, handle, kind, read, kept, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_entry_with_record(
+        &mut self,
+        list: &HostList,
+        title: Option<u32>,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        staged_here: bool,
+        handle: u64,
+        kind: ResourceType,
+        read: bool,
+        kept: Option<(Own, u32)>,
+        predecoded: Option<([u32; 8], Option<crate::descriptor::Record>)>,
+    ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -8253,7 +8463,10 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
+        let record = match predecoded {
+            Some((_, r)) => r,
+            None => crate::descriptor::staged_record(handle),
+        };
         if staged_here
             && let Some(r) = &record
             && let Some((e, ready)) = self.staged_memo.repeat(
@@ -8379,7 +8592,10 @@ impl State {
                 Got::Gone => None,
             },
             _ => {
-                let view = crate::descriptor::view(handle);
+                let view = match predecoded {
+                    Some((w, _)) => crate::descriptor::view_from_words(w),
+                    None => crate::descriptor::view(handle),
+                };
                 if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
                     count(elsewhere_kind);
                 }
@@ -9604,7 +9820,15 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// is a view like any other.
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+    bytes_word_from_record(list, host, &r)
+}
+
+fn bytes_word_from_record(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    r: &crate::descriptor::Record,
+) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
@@ -10882,7 +11106,7 @@ mod view_cut_and_root_zero_tests {
             persistent_len: 0,
             persistent: [(0, 0); 4],
             handle: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0xABCD },
-            made: vec![(0, 64)],
+            made: MadeInline::from_slice(&[(0, 64)]),
         };
         assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 5, base));
         // With `has_indexed == false`, `const_epoch` changes do not invalidate.
@@ -10965,4 +11189,37 @@ fn commit_own_pending(
             cache.insert(key, (p.chunk, p.offset, p.len));
         }
     }
+}
+
+#[inline]
+fn env_on_by_default(name: &str) -> bool {
+    let off = std::env::var(name).is_ok_and(|v| {
+        let v = v.trim();
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+    });
+    !off
+}
+
+#[inline]
+fn stand_single_read_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_by_default("LARP_STAND_SINGLE_READ"))
+}
+
+#[inline]
+fn inline_table_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_by_default("LARP_INLINE_TABLE_CACHE"))
+}
+
+#[inline]
+fn inline_root_consts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_by_default("LARP_INLINE_ROOT_CONSTS"))
+}
+
+#[inline]
+fn direct_dispatch_mesh_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_by_default("LARP_DIRECT_DISPATCH_MESH"))
 }
