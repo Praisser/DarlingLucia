@@ -20,16 +20,64 @@ pub enum PipelineDesc<'a> {
     Stream(&'a ID3D12Device2, &'a D3D12_PIPELINE_STATE_STREAM_DESC),
 }
 
+#[cfg(windows)]
+unsafe extern "C" {
+    fn larp_seh_create_pso(
+        f: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
+        ctx: *mut std::ffi::c_void,
+        out_code: *mut u32,
+    ) -> i32;
+}
+
 /// # Safety
 /// All pointers in the descriptor must be valid for the D3D12 call.
 pub unsafe fn create_pipeline(desc: PipelineDesc<'_>) -> windows::core::Result<ID3D12PipelineState> {
-    // SAFETY: the caller keeps the referenced data alive.
-    unsafe {
-        match desc {
-            PipelineDesc::Compute(device, d) => device.CreateComputePipelineState(d),
-            PipelineDesc::Graphics(device, d) => device.CreateGraphicsPipelineState(d),
-            PipelineDesc::Stream(device, d) => device.CreatePipelineState(d),
+    struct Ctx<'a> {
+        desc: PipelineDesc<'a>,
+        out: Result<ID3D12PipelineState, windows::core::Error>,
+    }
+    unsafe extern "C" fn call(raw: *mut std::ffi::c_void) -> i32 {
+        // SAFETY: `raw` points to the stack-pinned `Ctx` for the duration of `larp_seh_create_pso`.
+        let ctx = unsafe { &mut *raw.cast::<Ctx<'_>>() };
+        let res = unsafe {
+            match ctx.desc {
+                PipelineDesc::Compute(device, d) => device.CreateComputePipelineState(d),
+                PipelineDesc::Graphics(device, d) => device.CreateGraphicsPipelineState(d),
+                PipelineDesc::Stream(device, d) => device.CreatePipelineState(d),
+            }
+        };
+        match res {
+            Ok(pso) => {
+                ctx.out = Ok(pso);
+                0
+            }
+            Err(e) => {
+                let hr = e.code().0;
+                ctx.out = Err(e);
+                hr
+            }
         }
+    }
+    let mut ctx = Ctx {
+        desc,
+        out: Err(windows::core::Error::empty()),
+    };
+    #[cfg(windows)]
+    {
+        let mut code: u32 = 0;
+        // SAFETY: `call` and `ctx` are valid for the synchronous SEH call.
+        let hr = unsafe { larp_seh_create_pso(call, (&raw mut ctx).cast(), &raw mut code) };
+        if code != 0 {
+            let exception_code = format!("0x{code:08x}");
+            eprintln!("WARN larp-shader: CreatePipelineState caught SEH exception {exception_code}");
+            return Err(windows::core::Error::from(windows::core::HRESULT(hr)));
+        }
+        ctx.out
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = call((&raw mut ctx).cast());
+        ctx.out
     }
 }
 

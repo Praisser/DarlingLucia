@@ -1398,7 +1398,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-pub(crate) mod blobs;
+pub mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 mod guard;

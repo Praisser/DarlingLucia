@@ -1191,6 +1191,20 @@ pub(crate) fn flush_and_stop(timeout: Duration) {
     }
 }
 
+/// Drains queued pipeline blob writes up to `timeout` and joins writer shards,
+/// logging if any entries remained at timeout.
+pub fn flush_and_join(timeout: Duration) {
+    flush_and_stop(timeout);
+    let remaining = COUNTS.queue.load(Relaxed);
+    if remaining > 0 {
+        tracing::warn!(
+            remaining,
+            timeout_ms = timeout.as_millis() as u64,
+            "pipeline blobs: pending write queue did not fully drain before exit"
+        );
+    }
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {

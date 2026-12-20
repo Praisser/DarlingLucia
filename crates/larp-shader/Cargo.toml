@@ -28,5 +28,8 @@ host = ["dep:windows"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
 
+[target.'cfg(windows)'.build-dependencies]
+cc = "1"
+
 [lints]
 workspace = true

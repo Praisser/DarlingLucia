@@ -72,6 +72,7 @@ struct BuildInputs<'a> {
     host_uses_wave32: bool,
     host_nvidia: bool,
     host_amd: bool,
+    host_rdna4: bool,
     mesh_ls32: u8,
     host_wave64: bool,
     bvh_fences: bool,
@@ -120,6 +121,9 @@ fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
         u8::from(inputs.loop_limit_keep),
     ]);
     hash.update(&inputs.host_rdna_float.to_le_bytes());
+    if inputs.host_amd {
+        hash.update(&[u8::from(inputs.host_rdna4)]);
+    }
     hash.update(&(inputs.heap_first_lane.len() as u32).to_le_bytes());
     hash.update(inputs.heap_first_lane.as_bytes());
     hash.update(&(inputs.heap_nonuniform.len() as u32).to_le_bytes());
@@ -173,6 +177,7 @@ fn build_with(sources: &[&str], encode_version: u32, epoch: u32) -> [u8; 32] {
         host_uses_wave32: larp_shader::emit::host_uses_wave32(),
         host_nvidia: larp_shader::emit::host_nvidia(),
         host_amd: larp_shader::emit::host_amd(),
+        host_rdna4: larp_shader::emit::host_amd() && larp_shader::emit::host_rdna4(),
         mesh_ls32: larp_shader::emit::mesh_ls32() as u8,
         host_wave64: larp_shader::emit::host_wave64(),
         bvh_fences: larp_shader::emit::bvh_fences_enabled(),
@@ -183,7 +188,7 @@ fn build_with(sources: &[&str], encode_version: u32, epoch: u32) -> [u8; 32] {
         join_edges: larp_shader::emit::join_edges(),
         early_depth: larp_shader::emit::early_depth_on(),
         loop_limit_keep: larp_shader::emit::loop_limit_keep(),
-        host_rdna_float: larp_shader::emit::host_rdna_float(),
+        host_rdna_float: 0,
         heap_nonuniform: &nonuniform,
         switches: &switches,
         shader_opt: larp_shader::emit::shader_opt(),
@@ -616,6 +621,7 @@ mod tests {
             host_uses_wave32: true,
             host_nvidia: false,
             host_amd: false,
+            host_rdna4: false,
             mesh_ls32: 1,
             host_wave64: false,
             bvh_fences: false,

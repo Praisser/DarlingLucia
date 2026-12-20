@@ -81,6 +81,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HDR",
     "LARP_NO_MODS",
     "LARP_CONSOLE",
+    "LARP_D3D_BG_WORK",
     "LARP_FRAME_RATE",
     "LARP_PROMPTS",
     "LARP_SKIP_PIPELINE_PREBUILD",
@@ -661,7 +662,7 @@ fn translation_settings() -> [u8; 32] {
         u8::from(larp_shader::emit::early_depth_on()),
         u8::from(larp_shader::emit::loop_limit_keep()),
     ]);
-    hash.update(&larp_shader::emit::host_rdna_float().to_le_bytes());
+    hash.update(&0u32.to_le_bytes());
     let first_lane = larp_shader::emit::heap_first_lane().describe();
     hash.update(&(first_lane.len() as u32).to_le_bytes());
     hash.update(first_lane.as_bytes());

@@ -396,7 +396,7 @@ pub extern "system" fn XMemVirtualAlloc(
     };
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = kept.unwrap_or_else(|| unsafe {
+    let mut at = kept.unwrap_or_else(|| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -411,6 +411,20 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     });
+    if at.is_null() && base.is_null() && constrained && highest < LOW_END && give_back_low_guard() {
+        // SAFETY: retry once after releasing the low-4GiB ASLR cushion.
+        at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                &mut parameter,
+                1,
+            )
+        };
+    }
     if at.is_null() {
         failed(base, size, kind, flags, protect, constrained && highest < LOW_END);
     }
@@ -512,6 +526,63 @@ fn kept() -> MutexGuard<'static, BTreeMap<usize, usize>> {
 /// keeps it whatever the reservation's place, `leave` never. Call first
 /// thing in a run, before the host's big allocations (the title's file and
 /// its patched copy are read next).
+/// Virtual address space reserved below 4 GiB when bottom-up ASLR is ON,
+/// so drivers cannot exhaust the low 4 GiB before the title's 32-bit
+/// allocations run.
+static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
+
+fn reserve_low4g_cushion() {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return;
+    }
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    for mb in [512usize, 384, 256] {
+        // SAFETY: reserves virtual address space only (zero commit).
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                mb * MIB,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        if !at.is_null() {
+            *slot = Some(at as usize);
+            tracing::info!(
+                at = format_args!("{at:p}"),
+                size_mb = mb,
+                "low memory: reserved {mb} MiB low-4GiB safety cushion for 32-bit title allocations"
+            );
+            return;
+        }
+    }
+}
+
+fn give_back_low_guard() -> bool {
+    let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = slot.take() else {
+        return false;
+    };
+    // SAFETY: address returned by `VirtualAlloc2(..., MEM_RESERVE, ...)` in `reserve_low4g_cushion`.
+    unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        "low memory: released low-4GiB safety cushion for 32-bit title allocation"
+    );
+    true
+}
+
 pub fn keep_low_memory() {
     let asked = std::env::var("LARP_LOW_MEMORY").ok();
     let asked = asked.as_deref().map(str::trim);
@@ -532,6 +603,9 @@ pub fn keep_low_memory() {
             probe = format_args!("{probe:#x}"),
             "low memory: left to the system (the host's memory lands above 4 GiB, or LARP_LOW_MEMORY=leave)"
         );
+        if asked != Some("leave") && !on_wine() {
+            reserve_low4g_cushion();
+        }
         return;
     }
     let (bytes, ranges) = keep_free(&mut kept());

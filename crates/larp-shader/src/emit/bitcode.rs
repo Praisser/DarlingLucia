@@ -477,6 +477,34 @@ impl Module {
         }
     }
 
+    /// Test helper: returns `(cond_br_block_ops, non_cond_br_block_ops)` for committed
+    /// ray-query `dx.op.rayQuery_State*` opcodes (`192`, `194`, `200`, `207..=215`).
+    #[cfg(test)]
+    pub(crate) fn committed_rayquery_ops_by_branch(&self) -> (Vec<u32>, Vec<u32>) {
+        let mut cond_ops = Vec::new();
+        let mut body_ops = Vec::new();
+        for blk in &self.blocks {
+            let is_cond = matches!(blk.term, Some(Term::CondBr(..)));
+            for &inst_id in &blk.body {
+                if let Op::Call(f, ref args) = self.insts[inst_id as usize].op {
+                    let name = self.funcs[f as usize].name.as_str();
+                    if name.starts_with("dx.op.rayQuery_State")
+                        && let Some(op) = args.first().and_then(|&v| self.int_value(v))
+                        && let Ok(op) = u32::try_from(op)
+                        && matches!(op, 192 | 194 | 200 | 207..=215)
+                    {
+                        if is_cond {
+                            cond_ops.push(op);
+                        } else {
+                            body_ops.push(op);
+                        }
+                    }
+                }
+            }
+        }
+        (cond_ops, body_ops)
+    }
+
     /// Enables LLVM/DXIL `fast` math flags on non-position/non-depth f32 binary
     /// instructions and fast-math algebraic folding in [`Module::optimise`].
     pub fn set_fast_fp(&mut self, on: bool) {

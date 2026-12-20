@@ -183,11 +183,8 @@ pub fn run(
         larp_shader::emit::set_host_max_wave(n);
     }
     if std::env::var_os("LARP_HOST_RDNA").is_some_and(|v| v == "1") {
-        larp_shader::emit::set_host_rdna(true);
-        println!(
-            "host         as an AMD RDNA card: float forms {:#x} of 0xf (LARP_RDNA_FLOAT)",
-            larp_shader::emit::host_rdna_float()
-        );
+        larp_shader::emit::set_host_amd(true);
+        println!("host         as an AMD RDNA card");
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {

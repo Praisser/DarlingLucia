@@ -1,3 +1,5 @@
+mod cpu_guard;
+
 #[cfg(all(windows, not(feature = "diagnostics")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -19,11 +21,29 @@ unsafe extern "C" {
     fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
 }
 
+#[cfg(windows)]
+fn mimalloc_purge_delay_ms() -> std::ffi::c_long {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` initialized to struct size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0
+        && mem.ullTotalPhys <= 16u64 * 1024 * 1024 * 1024
+    {
+        10
+    } else {
+        200
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    cpu_guard::require_x86_64_v3();
     #[cfg(windows)]
     // SAFETY: updates mimalloc's default option table; `MIMALLOC_*` env vars still override.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, mimalloc_purge_delay_ms());
         mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
     }
     #[cfg(all(windows, feature = "diagnostics"))]

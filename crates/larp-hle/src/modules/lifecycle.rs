@@ -421,6 +421,7 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    larp_gpu::pipeline::blobs::flush_and_join(std::time::Duration::from_secs(3));
     // TerminateProcess skips CRT atexit() handlers, so flush LLVM PGO counters explicitly
     // when compiled with `-Cprofile-generate` (`scripts/build-pgo.ps1 -Stage Instrument`).
     #[allow(unexpected_cfgs)]

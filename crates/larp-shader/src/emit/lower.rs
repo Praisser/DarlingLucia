@@ -2812,6 +2812,8 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known â€“ no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// [`set_host_min_wave`].
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -2964,6 +2966,11 @@ thread_local! {
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's `WaveLaneCountMin`.
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The host GPU's `WaveLaneCountMax` (`0` when unknown).
@@ -3184,6 +3191,11 @@ pub fn host_uses_wave32() -> bool {
         return wave32;
     }
     FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+/// Whether graphics stages (notably Pixel Shaders on AMD RDNA) may execute in wave32.
+pub fn graphics_may_run_wave32() -> bool {
+    host_uses_wave32() || (host_is_amd() && HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32)
 }
 
 thread_local! {
@@ -12105,6 +12117,12 @@ impl<'a> Lower<'a> {
                     self.group_sync(c2);
                     return int(self, r);
                 }
+                let lane = if self.x.native.stage == HwStage::Ps && host_is_amd() && graphics_may_run_wave32() {
+                    let k31 = self.s.m.i32(31);
+                    self.s.m.bin(self.cur, Bin::And, lane, k31)
+                } else {
+                    lane
+                };
                 let r = self.read_lane(a, lane);
                 int(self, r)
             }

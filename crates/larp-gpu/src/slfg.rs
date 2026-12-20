@@ -128,6 +128,12 @@ static FG_READY: AtomicBool = AtomicBool::new(false);
 static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 /// Our swap chain is Streamline's proxy.
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
+/// Adapter has `< 10 GiB` dedicated VRAM: drop `eRetainResourcesWhenOff` to save ~400+ MiB.
+static LOW_VRAM: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_low_vram(low: bool) {
+    LOW_VRAM.store(low, Release);
+}
 /// Why Streamline is not in, for the menu's status.
 static WHY_NOT: OnceLock<String> = OnceLock::new();
 
@@ -779,7 +785,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     }
     let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
     options.num_frames_to_generate = generated.max(1);
-    options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+    options.flags = if LOW_VRAM.load(Acquire) { 0 } else { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF };
     options.num_back_buffers = buffers();
     options.color_width = size[0];
     options.color_height = size[1];

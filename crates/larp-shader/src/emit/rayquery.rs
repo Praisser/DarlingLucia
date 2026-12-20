@@ -155,16 +155,34 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
-        // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
+        let (t, t_blocks) = if site.needs_t() && crate::emit::host_rdna4() {
+            let read_t = self.s.m.new_block();
+            self.s.m.terminate(done, Term::CondBr(hit, read_t, join));
+            let t_hit = self.s.op(read_t, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            self.s.m.terminate(read_t, Term::Br(join));
+            (Some(t_hit), Some((read_t, done)))
+        } else {
+            // (CommittedRayT)
+            let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+            self.s.m.terminate(done, Term::Br(join));
+            (t, None)
+        };
         self.cur = join;
         let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+        let mut phi_hit = vec![(hit, done), (fls, c)];
+        if let Some((read_t, _)) = t_blocks {
+            phi_hit.push((hit, read_t));
+        }
+        self.s.m.set_phi(phi, phi_hit);
         let mut values = vec![(phi, fls)];
         if let Some(t) = t {
             let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            let incoming = if let Some((read_t, miss_blk)) = t_blocks {
+                vec![(t, read_t), (no_t, miss_blk), (no_t, c)]
+            } else {
+                vec![(t, done), (no_t, c)]
+            };
+            self.s.m.set_phi(phi_t, incoming);
             values.push((phi_t, no_t));
         }
         let out = self.end_guarded(gate, &values);
@@ -380,15 +398,22 @@ impl Shader {
         let status = self.op(test, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         let one = self.m.i32(1); // COMMITTED_TRIANGLE_HIT
         let hit = self.m.cmp(test, pred::EQ, status, one);
-        let t = self.op(test, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let rdna4 = crate::emit::host_rdna4();
+        let t_test = (!rdna4).then(|| self.op(test, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
         self.m.terminate(test, Term::CondBr(hit, read, join));
 
+        let t_read = rdna4.then(|| self.op(read, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
         let front = self.op(read, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
         let geometry = self.op(read, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
         let (fls, zero, no_t) = (self.m.bool(false), self.m.i32(0), self.m.f32(0));
+        let (t_hit, t_miss) = match (t_read, t_test) {
+            (Some(t), _) => (t, no_t),
+            (None, Some(t)) => (t, t),
+            (None, None) => (no_t, no_t),
+        };
         // Values on a triangle hit, on a traced miss and in an untraced lane.
         let mut values = vec![
-            (hit, fls, fls), (t, t, no_t), (front, fls, fls), (geometry, zero, zero),
+            (hit, fls, fls), (t_hit, t_miss, no_t), (front, fls, fls), (geometry, zero, zero),
         ];
         if needs_bary {
             values.extend(self.query_barycentrics(read, rq, true).map(|v| (v, no_t, no_t)));
@@ -603,5 +628,43 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rdna4_gates_committed_rayquery_getters_behind_hit_branch() {
+        let was = crate::emit::host_rdna4();
+        let make = |rdna4: bool| {
+            crate::emit::set_host_rdna4(rdna4);
+            let mut s = Shader::new(false);
+            let entry = s.entry;
+            let run = s.m.bool(true);
+            let rq = s.m.i32(1);
+            let (_join, _out) = s.committed_record(entry, run, rq, true);
+            s.m.committed_rayquery_ops_by_branch()
+        };
+
+        let (test_off, read_off) = make(false);
+        assert!(test_off.contains(&200));
+        assert!(read_off.contains(&192));
+        assert!(read_off.contains(&194));
+        assert!(read_off.contains(&207));
+
+        let (test_on, read_on) = make(true);
+        assert!(test_on.is_empty(), "RDNA 4 must not issue Committed* before hit branch: {test_on:?}");
+        assert!(read_on.contains(&200));
+        assert!(read_on.contains(&192));
+        assert!(read_on.contains(&194));
+        assert!(read_on.contains(&207));
+        assert!(read_on.contains(&208));
+        assert!(read_on.contains(&209));
+        assert!(read_on.contains(&210));
+        assert!(read_on.contains(&215));
+
+        crate::emit::set_host_rdna4(was);
     }
 }

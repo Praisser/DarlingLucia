@@ -130,7 +130,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
+pub use lower::{
+    graphics_may_run_wave32, host_float_bits, host_max_wave, host_nvidia, host_uses_wave32,
+    set_host_max_wave, set_host_min_wave, set_host_nvidia,
+};
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, host_is_amd as host_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
 
@@ -146,8 +149,6 @@ impl SwitchDesc {
     }
 }
 
-pub fn set_host_rdna(_: bool) {}
-pub fn host_rdna_float() -> u32 { 0 }
 pub fn set_host_rdna4(rdna4: bool) {
     HOST_RDNA4.store(rdna4, std::sync::atomic::Ordering::Relaxed);
 }

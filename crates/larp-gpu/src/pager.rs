@@ -630,6 +630,10 @@ fn lower_budget() {
     ) else {
         return;
     };
+    // SAFETY: the title's live pool usage, eight bytes in its mapped image.
+    let live_used = unsafe { (t.used as *const u64).read_volatile() };
+    let live_floor = live_used.saturating_add(192 * 1024 * 1024).min(own);
+    let effective = effective.max(live_floor);
     if auto_marked && asked_raw != 0 && effective != asked_raw {
         tracing::info!(
             estimate_mb = asked_raw >> 20,
