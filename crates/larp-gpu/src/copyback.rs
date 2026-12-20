@@ -60,6 +60,23 @@ macro_rules! once {
     }};
 }
 
+/// `LARP_FOLD_COPYBACK=0|off|false|no` disables zero-byte copyback skipping and
+/// targeted per-buffer UAV barriers in `copyback::behind` (default ON).
+pub(super) fn fold_copyback_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_FOLD_COPYBACK")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 /// Whether host state `state` writes the texture: render target,
 /// unordered access, depth write, copy or resolve destination.
 pub(crate) fn writes(state: u32) -> bool {
@@ -235,7 +252,9 @@ pub(crate) fn behind(
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
-    if kept.is_empty() && buffer_copies.is_empty() {
+    let no_buffer_work = buffer_copies.is_empty()
+        || (fold_copyback_on() && buffer_copies.iter().all(|c| c.is_empty()));
+    if kept.is_empty() && no_buffer_work {
         return None;
     }
     let frame = crate::frame::current();

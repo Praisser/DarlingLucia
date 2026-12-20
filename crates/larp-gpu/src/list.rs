@@ -1038,6 +1038,14 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     S_OK
 }
 
+/// Resets tracked D3D12X per-list state and binds `pipeline` on an already-open
+/// host command list when consecutive small thin-recorded lists are coalesced.
+pub(super) fn reset_state(this: This, pipeline: This) {
+    with_state(this, |_, state| {
+        state.reset_clean(pipeline);
+    });
+}
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.

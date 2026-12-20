@@ -440,6 +440,12 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
+        if merge_submit_lists_on()
+            && self.recording.as_ref().is_some_and(|r| r.handed.load(Acquire) == 0)
+            && !self.words.is_empty()
+        {
+            return;
+        }
         self.hand_over();
     }
 }
@@ -1269,6 +1275,127 @@ fn wait_for_progress(target: &Recording, stats: &mut meter::Completion) -> bool 
     advanced || idle
 }
 
+/// `LARP_MERGE_SUBMIT_LISTS=0|off|false|no` disables coalescing consecutive
+/// small thin-recorded lists onto a single host command list (default ON).
+fn merge_submit_lists_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| meter::switch("LARP_MERGE_SUBMIT_LISTS", true))
+}
+
+const MERGE_MAX_DRAWS: usize = 32;
+
+/// Scans `words` of an un-handed single-chunk `Front` (`handed == 0`).
+/// Returns `Some(draw_count)` if it contains no wait, bottom-of-pipe write,
+/// query, or sync op that requires a separate `HostList` boundary.
+fn small_merge_draws(words: &[u64]) -> Option<usize> {
+    let mut i = 0;
+    let mut draws = 0usize;
+    while i < words.len() {
+        let head = words[i];
+        let op = head & 0xffff;
+        let argc = (head >> 16) as usize;
+        if op == Plain::WAIT_VALUE as u64
+            || op == Plain::WAIT_VALUE64 as u64
+            || op == Plain::WRITE32 as u64
+            || op == Plain::WRITE64 as u64
+            || op == Plain::BEGIN_QUERY as u64
+            || op == Plain::END_QUERY as u64
+            || op == Plain::RESOLVE_QUERIES as u64
+            || op == Plain::SYNC_CACHE as u64
+            || op == Plain::SYNC_WAIT as u64
+        {
+            return None;
+        }
+        if category(op) == 0 {
+            draws += 1;
+            if draws > MERGE_MAX_DRAWS {
+                return None;
+            }
+        }
+        i += 1 + argc;
+    }
+    Some(draws)
+}
+
+/// Coalesces consecutive small closed `Front`s in `lists` onto the first
+/// `Front` in each run (`RESET_STATE` replaces subsequent `RESET`s, intermediate
+/// `CLOSE`s are stripped). Returns a boolean mask of indices absorbed into an
+/// earlier `Front`.
+fn coalesce_small_fronts(lists: &[This]) -> Vec<bool> {
+    let mut absorbed = vec![false; lists.len()];
+    if !merge_submit_lists_on() || lists.len() < 2 {
+        return absorbed;
+    }
+    let max_words = chunk().saturating_mul(4);
+    let mut i = 0;
+    while i < lists.len() {
+        let l0 = lists[i];
+        if !is_front(l0) {
+            i += 1;
+            continue;
+        }
+        let f0 = front(l0);
+        let Some(rec0) = f0.recording.as_ref().cloned() else {
+            i += 1;
+            continue;
+        };
+        if !f0.closed || f0.words.is_empty() || rec0.handed.load(Acquire) != 0 {
+            i += 1;
+            continue;
+        }
+        let Some(mut total_draws) = small_merge_draws(&f0.words) else {
+            i += 1;
+            continue;
+        };
+        let kind0 = rec0.kind;
+        let mut j = i + 1;
+        while j < lists.len() {
+            let lj = lists[j];
+            if !is_front(lj) {
+                break;
+            }
+            let fj = front(lj);
+            let Some(recj) = fj.recording.as_ref() else {
+                break;
+            };
+            if !fj.closed
+                || fj.words.is_empty()
+                || recj.kind != kind0
+                || recj.handed.load(Acquire) != 0
+                || f0.words.len() + fj.words.len() > max_words
+            {
+                break;
+            }
+            let Some(d) = small_merge_draws(&fj.words) else {
+                break;
+            };
+            if total_draws + d > MERGE_MAX_DRAWS {
+                break;
+            }
+            // Strip trailing CLOSE from f0.words.
+            if f0.words.last().is_some_and(|&w| (w & 0xffff) == CLOSE) {
+                f0.words.pop();
+            }
+            // Replace leading RESET with RESET_STATE in fj.words.
+            if fj.words.first().is_some_and(|&w| (w & 0xffff) == RESET) {
+                let argc = (fj.words[0] >> 16) as usize;
+                fj.words[0] = RESET_STATE | ((argc as u64) << 16);
+            }
+            f0.words.extend_from_slice(&fj.words);
+            f0.refs.extend(fj.refs.drain(..));
+            fj.words.clear();
+            fj.retained_set = [0; 64];
+            fj.submitted = true;
+            fj.recording = Some(rec0.clone());
+            absorbed[j] = true;
+            total_draws += d;
+            j += 1;
+        }
+        i = j;
+    }
+    absorbed
+}
+
 fn close_submitted(lists: &[This]) -> SubmittedBatch {
     let mut slots = Vec::with_capacity(lists.len());
     let mut has_direct = false;
@@ -1284,17 +1411,28 @@ fn close_submitted(lists: &[This]) -> SubmittedBatch {
         }
     }
     for &l in lists {
+        if is_front(l) {
+            front(l).close();
+        }
+    }
+    let absorbed = coalesce_small_fronts(lists);
+    for (idx, &l) in lists.iter().enumerate() {
+        if absorbed[idx] {
+            continue;
+        }
         if !is_front(l) {
             has_direct = true;
             slots.push(SubmittedSlot::Direct(l as usize));
             continue;
         }
         let front = front(l);
+        if !front.words.is_empty() {
+            front.hand_over();
+        }
         let cfg = w4::options();
         if !pre && (cfg.priority || cfg.distribution || cfg.profile) && let Some(rec) = &front.recording {
             rec.critical.store(if cfg.profile { w4::now() } else { 1 }, Release);
         }
-        front.close();
         front.submitted = true;
         if let Some(recording) = front.recording.clone() {
             slots.push(SubmittedSlot::Recording(recording));
@@ -1809,6 +1947,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+const RESET_STATE: u64 = after(22);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -2488,6 +2627,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
             }
+            RESET_STATE => {
+                super::reset_state(list, w[0] as This);
+            }
             CLOSE => {
                 super::close(list);
                 closed = true;
@@ -2921,6 +3063,9 @@ mod upload_tests {
         super::thin::compute_srv(front_this, 1, 0);
         super::thin::dispatch_x(front_this, 8, 8, 1, 0);
         super::thin::list_close(front_this);
+        if !front.thin.words.is_empty() {
+            front.thin.hand_over();
+        }
         let chunks: Vec<Vec<u64>> = front
             .thin
             .recording
@@ -2943,5 +3088,53 @@ mod upload_tests {
         assert!(closed, "CLOSE must replay at the end of the stream");
         assert_eq!(total_calls, 4, "RESET + compute_srv + dispatch_x + CLOSE must replay in order");
         front.thin.leave();
+    }
+
+    #[test]
+    fn merge_submit_lists_coalesces_consecutive_small_fronts_and_respects_boundaries() {
+        use super::thin::{CLOSE, Plain, RESET, RESET_STATE, front};
+        let mut f1 = closed_list();
+        let mut f2 = closed_list();
+        let mut f3 = closed_list();
+        let mut f4 = closed_list();
+        for f in [&mut f1, &mut f2, &mut f3, &mut f4] {
+            f.object = Object::new(&super::THIN_FUNCTIONS);
+        }
+        let t1: This = (&*f1 as *const List).cast();
+        let t2: This = (&*f2 as *const List).cast();
+        let t3: This = (&*f3 as *const List).cast();
+        let t4: This = (&*f4 as *const List).cast();
+        f1.thin.begin(0, std::ptr::null());
+        super::thin::draw(t1, 3, 1, 0, 0);
+        super::thin::list_close(t1);
+        front(t2).begin(0, std::ptr::null());
+        super::thin::draw(t2, 6, 1, 0, 0);
+        super::thin::list_close(t2);
+        // f3 contains a WAIT_VALUE boundary: must not be merged into f1/f2.
+        front(t3).begin(0, std::ptr::null());
+        super::thin::wait_value(t3, 0x1000, 0, 1, 1, 0);
+        super::thin::list_close(t3);
+        // f4 is a different kind (1 = compute): must not merge with f3.
+        front(t4).begin(1, std::ptr::null());
+        super::thin::dispatch_x(t4, 1, 1, 1, 0);
+        super::thin::list_close(t4);
+
+        let absorbed = super::thin::coalesce_small_fronts(&[t1, t2, t3, t4]);
+        assert_eq!(absorbed, vec![false, true, false, false]);
+        // Coalesced stream in f1: RESET, DRAW, RESET_STATE, DRAW, CLOSE.
+        let mut ops = Vec::new();
+        let mut idx = 0;
+        let words = &front(t1).words;
+        while idx < words.len() {
+            ops.push(words[idx] & 0xffff);
+            idx += 1 + ((words[idx] >> 16) as usize);
+        }
+        assert_eq!(
+            ops,
+            vec![RESET, Plain::DRAW as u64, RESET_STATE, Plain::DRAW as u64, CLOSE]
+        );
+        for t in [t1, t2, t3, t4] {
+            front(t).leave();
+        }
     }
 }
