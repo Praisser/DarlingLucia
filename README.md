@@ -26,18 +26,22 @@
 ## What's New in v2.4.20
 
 - **Sub-µs Host CPU & Submission Pipeline (`Cache: NONE`):**
-  - `thin.rs` 1536-word command chunks, `CaptureShadow` + batch lock, wake coalescing, and per-thread `TLS_BACKS` pool.
-  - `stage.rs` `Order` ring + 2-way `StagedMemo`, `ReadDedup` L1, `TableListsCache` (`MadeInline`), `LastBind` fast-skip, `LARP_INPUT_SHADOW` (`host_vb`/`host_ib`), inline `RootConst`, single-read `State::stand` decode, multi-table `own_table_cache`, `LARP_BYTE_VIEW_CACHE`, and direct `DispatchMesh` (`list7`).
+  - `thin.rs` 1536-word command chunks, `CaptureShadow` + batch lock, wake coalescing, per-thread `TLS_BACKS` pool, and `LARP_MERGE_SUBMIT_LISTS=1` coalescing consecutive small thin-recorded lists onto one open `HostList`.
+  - `stage.rs` `Order` ring + 2-way `StagedMemo`, `ReadDedup` L1, `TableListsCache` (`MadeInline`), `LastBind` fast-skip, `LARP_INPUT_SHADOW` (`host_vb`/`host_ib`), inline `RootConst`, single-read `State::stand` decode, multi-table `own_table_cache`, `LARP_BYTE_VIEW_CACHE`, `pipelines_held` per-list PSO/root hold dedup (`LARP_PIPELINES_HELD_DEDUP`), and direct `DispatchMesh` (`list7`).
   - 4× unrolled AVX2 `safecopy` (zero-`vzeroupper`), `LARP_UPLOADED_SLAB`, `LARP_OFFLOCK_REAP`, 2-level `DynamicPool` slot summary + `is_buffer` bitmap, and atomic `bvh::arena_entry` cache.
-- **Stutter Elimination & Frame Pacing (`Cache: NONE`):**
-  - In-world driver shader-compiler thread throttler (`LARP_THROTTLE_D3D_BG=1`, lowers `D3D Background Thread 0..5` to `BELOW_NORMAL` after warmup) and `LARP_MMCSS_WAIT_GUARD=1`.
+  - `crates/larp-recomp` (`LARP_RECOMP=1`): 7 prologue-verified AVX2+FMA / AVX-512 detours for `ClearBoundDescriptorSlots`, `CriticalSectionLock*`, `MarkStreamingBit*`, and `Spatial*Cull`, plus in-place `monitorx`/`mwaitx` patching (`LARP_PATCH_WAITS=1`).
+- **Stutter Elimination, GPU Bubble Cuts & Frame Pacing (`Cache: NONE`):**
+  - `LARP_FOLD_COPYBACK=1`: replaces global `pResource = NULL` UAV barriers in `copyback::behind` with targeted per-buffer UAV barriers and skips empty copybacks.
+  - In-world driver shader-compiler thread throttler (`LARP_THROTTLE_D3D_BG=1`), `ID3D12Device6::SetBackgroundProcessingMode(DISABLE)` (`LARP_D3D_BG_WORK`), and `LARP_MMCSS_WAIT_GUARD=1`.
   - High-res waitable timer (`LARP_PACE_HIRES_TIMER`), adaptive `PaceFloor` with asymmetric fast-decay, and thread priority isolation (`LARP_THREAD_PRIORITY_ISO`).
   - Targeted UAV & copy buffer barriers (`LARP_TARGETED_UAV_BARRIERS`, `LARP_TARGETED_COPY_BARRIERS`), `LARP_BARRIER_NOOP_READ`, TLS barrier scratch reuse (`LARP_BARRIER_SCRATCH_REUSE`), and transitive `copy_fence` waits.
 - **Audio & DirectStorage Acceleration:**
   - Vendored **`libdeflate 1.27`**, **AVX2 `libopus 1.5.2`**, **`fast-bcpack 0.2.0`**, persistent `FORMAT=2` ZLIB DirectStorage store with 128 MiB hysteresis + uncached retry, lock-free APU worker pool with Dekker `SeqCst`, and `apu/short.rs` short-clip cache.
-- **Real `mesh_prune` DXIL Lowering & Visual Parity (`Cache v4`):**
-  - Real `4 KiB`+ Mesh Shader DXIL output pruning + DCE (including `ps == None` shadow/depth pipelines; `mesh_pruned=5,492` pipelines in-game) with superset-only 4-tier quantization.
-  - 14 VODKA `v0.8.1` ray-query replacement shaders, Wave32 `shadow_tile.hlsli` LDS fix, `LARP_SECOND_LOD_BIAS`, `LARP_MIP_PUBLISH_COMPLETE`, `LARP_INTERP_ROWS`, `LARP_RT_SHADOW_FIX` (`/9` denoiser divisor), subnormal RayQuery `tmin` clamp, and RDNA 4 `LARP_COMPILER_GUARD` / `LARP_BVH_FENCES`.
+- **Wave32 Split, Real `mesh_prune`, Visual Parity & Public-Release Safety (`Cache v5`):**
+  - **Static Wave64 → 2×Wave32 Split (`LARP_WAVE32_SPLIT=1`):** proves `own_bits` loops + `Atom::Uniform` exits with zero cross-half exchange (`wave32_split=147` compute pipelines in-game).
+  - **Real `4 KiB`+ Mesh Shader Pruning (`LARP_MESH_PRUNE=1`):** DXIL output pruning + DCE including `ps == None` shadow/depth pipelines (`mesh_pruned=704` pipelines in-game) with superset-only 4-tier quantization.
+  - **Quad-Masked Replaced Shaders (`LARP_QUAD_MASK_REPLACED=1`):** routes quad-masked draws on replaced pixel shaders (`43e24028d4a1faef`, `64ea0f3428db6a24`, `6539386abadf88c7`) to cached `shader-quad-mask.dxil`.
+  - **Visual & Platform Safety:** 14 VODKA `v0.8.1` ray-query replacement shaders, Wave32 `shadow_tile.hlsli` LDS fix, `LARP_SECOND_LOD_BIAS`, `LARP_MIP_PUBLISH_COMPLETE`, `LARP_INTERP_ROWS`, `LARP_RT_SHADOW_FIX` (`/9` denoiser divisor), subnormal RayQuery `tmin` clamp, MSVC SEH `Create*PipelineState` guard, AMD RDNA 3/4 `CommittedRayT` & Wave32 PS guards, 8 GB VRAM / 16 GB RAM ASLR & purge guards, and `blobs::flush_and_join` clean exit.
 
 <details>
 <summary>Previous Releases (v2.4.11 – v2.4.18)</summary>
@@ -57,15 +61,18 @@
 
 ## Performance
 
-Measured on **Intel Core i5-12400F (6C/12T) + NVIDIA RTX 3060 12 GB + 24 GB RAM** (1080p DLSS Balanced, 30 FPS cap, `draw_scale=50%`, `rt_local_shadows=low`, warm cache, active in-world driving; highest in-world average FPS session `1797782878` on `159b996f` vs. earlier `v2.4.20` baselines `0291380f` / `9164d7a4`):
+Measured on **Intel Core i5-12400F (6C/12T) + NVIDIA RTX 3060 12 GB + 24 GB RAM** (1080p DLSS Balanced, 30 FPS cap, `rt_local_shadows=low`, warm cache, active in-world driving `draws > 1500`; latest session `1797797443` on `8472faec` vs. base session `1797524751`):
 
-| Metric | Earlier `v2.4.20` (`0291380` / `9164d7a`) | `v2.4.20` (`159b996f`) | Change |
+| Metric | Base (`session-1797524751`) | Latest `v2.4.20` (`session-1797797443`) | Change |
 |---|---|---|---|
-| Average in-world FPS (30 FPS cap) | 21.31–24.30 | **25.91** | **+1.61 to +4.60 FPS (+6.6% to +21.6%)** |
-| Median frame time | 40.3–51.6 ms | **37.6 ms** | **−2.7 to −14.0 ms (−6.7% to −27.1%)** |
-| p95 frame time | 56.0–61.7 ms | **51.2 ms** | **−4.8 to −10.5 ms (−8.6% to −17.0%)** |
-| Average CPU frame preparation | 7.75–9.76 ms | **6.28 ms** | **−1.47 to −3.48 ms (−19.0% to −35.7%)** |
-| Pruned mesh pipelines (`LARP_MESH_PRUNE`) | 0 | **5,492** | **live >4 KiB & null-PS DCE** |
+| Median in-world FPS (30 FPS cap) | 21.8 | **26.9** | **+5.1 FPS (+23.4%)** |
+| Mean in-world FPS (30 FPS cap) | 22.22 | **25.47** | **+3.25 FPS (+14.6%)** |
+| Median frame time | 45.9 ms | **39.6 ms** | **−6.3 ms (−13.7%)** |
+| Mean frame time | 46.80 ms | **39.93 ms** | **−6.87 ms (−14.7%)** |
+| p95 / p99 frame time | 56.1 / 63.9 ms | **49.8 / 51.4 ms** | **−6.3 / −12.5 ms (−11.2% / −19.6%)** |
+| Max frame time / Hitches (`>=150 ms`) | 698.7 ms (2 hitches) | **51.4 ms (0 hitches)** | **−647.3 ms (−92.6%, zero hitches)** |
+| Warmup translation thread-time | 94.3 s (`manifest_skipped=0`) | **20.9 s (`manifest_skipped=96,173`)** | **−73.4 s (−77.8%)** |
+| Shader optimizations active | 0 | **704 `mesh_pruned`, 147 `wave32_split`, 7/7 `larp-recomp`** | **live in-game** |
 
 Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM, 1080p DLSS Balanced, RT ON, Series S profile), warm cache (2nd+ run), in-world medians:
 

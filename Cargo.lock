@@ -1478,6 +1478,7 @@ dependencies = [
  "larp-hle",
  "larp-loader",
  "larp-pe",
+ "larp-recomp",
  "larp-shader",
  "larp-tracy",
  "memchr",
@@ -1607,10 +1608,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-recomp"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "larp-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cc",
  "larp-tracy",
  "thiserror 2.0.21",
  "windows",
