@@ -142,6 +142,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AT_POOL_EXPAND",
     "LARP_DLSS_INT8_FG",
     "LARP_HDR_CAS",
+    // Commit M1/M2 (Cache: NONE)
+    "LARP_THROTTLE_D3D_BG",
+    "LARP_MMCSS_WAIT_GUARD",
+    "LARP_MULTI_OWN_CACHE",
+    "LARP_BYTE_VIEW_CACHE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

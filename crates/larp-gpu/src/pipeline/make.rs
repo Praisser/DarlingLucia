@@ -2263,6 +2263,7 @@ fn progress() {
                                 created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                                 "pipelines: every queued one is made, finishing preload"
                             );
+                            crate::bg_throttle::mark_warmup_done();
                             if hide {
                                 crate::overlay::hide_top();
                             }
@@ -2298,6 +2299,7 @@ fn progress() {
                             worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                             "pipelines: every queued one is made, the title gets its input"
                         );
+                        crate::bg_throttle::mark_warmup_done();
                     }
                     if hide {
                         crate::overlay::hide_top();

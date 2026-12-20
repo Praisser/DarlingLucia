@@ -15152,6 +15152,7 @@ impl Host {
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         ensure_submit_thread_boost();
+        crate::bg_throttle::tick_present();
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };

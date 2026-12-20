@@ -56,6 +56,24 @@ static PACERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 /// slept 1 or 2 ms 600 times and worked under 30 % of the time between its
 /// 100th and 600th such sleep is taken for one of them: up to three are put
 /// in Windows' class for sound threads (`LARP_SOUND_THREADS=0`: none).
+/// `LARP_MMCSS_WAIT_GUARD=1` (default ON): only promote truly low-CPU periodic
+/// audio sleepers (`busy_percent <= 2`) so high-CPU worker threads (`>= 3%`)
+/// are not elevated into Windows Pro Audio class above `larp-list-*`.
+fn mmcss_wait_guard() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let off = std::env::var("LARP_MMCSS_WAIT_GUARD").is_ok_and(|v| {
+            let v = v.trim();
+            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+        });
+        !off
+    })
+}
+
+fn pacer_eligible(busy: u64, guard: bool) -> bool {
+    if guard { busy <= 2 } else { busy < 30 }
+}
+
 fn pacer() {
     let (n, cpu, at) = SHORT.get();
     if n > 600 {
@@ -73,7 +91,7 @@ fn pacer() {
     let Some(at) = at else { return };
     let wall = (at.elapsed().as_nanos() / 100) as u64;
     let busy = thread_cpu().saturating_sub(cpu) * 100 / wall.max(1);
-    let class = busy < 30
+    let class = pacer_eligible(busy, mmcss_wait_guard())
         && PACERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
         && super::audio::sound_class();
     // SAFETY: the current thread's id.
@@ -414,5 +432,15 @@ mod tests {
 
         // SAFETY: close the handle created above after the signaler has joined.
         assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
+
+    #[test]
+    fn mmcss_wait_guard_blocks_busy_workers() {
+        assert!(pacer_eligible(0, true));
+        assert!(pacer_eligible(2, true));
+        assert!(!pacer_eligible(3, true));
+        assert!(!pacer_eligible(4, true));
+        assert!(pacer_eligible(4, false));
+        assert!(!pacer_eligible(30, false));
     }
 }

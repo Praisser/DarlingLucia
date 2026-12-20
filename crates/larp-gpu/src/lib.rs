@@ -27,6 +27,7 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod barriers;
+mod bg_throttle;
 mod byteviews;
 mod cold_skip;
 mod pix;
