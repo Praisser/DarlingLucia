@@ -119,6 +119,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+mod rt_shadow_denoise;
 mod prep_meter;
 mod sampler;
 pub mod shader_cache;

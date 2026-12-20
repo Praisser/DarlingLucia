@@ -142,7 +142,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AT_POOL_EXPAND",
     "LARP_DLSS_INT8_FG",
     "LARP_HDR_CAS",
-    "LARP_RT_SHADOW_FIX",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
