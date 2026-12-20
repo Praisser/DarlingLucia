@@ -1597,6 +1597,51 @@ fn detile(
         add(NO_UPLOAD, 1);
         return d;
     };
+/// A CPU reader needs tight element rows (block rows for BC). Detile once
+/// into cached memory, then copy the same rows into the upload footprint.
+/// Leaves volumes and incompatible footprints to the regular detile path.
+fn cpu_mip0(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [std::mem::MaybeUninit<u8>],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = m.width as usize * layout.desc.element_bytes as usize;
+    if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1
+        || f.Depth != 1
+        || part.rows != m.height
+        || row_bytes != row as u64
+        || pitch < row
+    {
+        return None;
+    }
+    let rows = m.height as usize;
+    let span = rows.checked_sub(1)?.checked_mul(pitch)?.checked_add(row)?;
+    let dst = upload.get_mut(..span)?;
+    let len = row.checked_mul(rows)?;
+    let mut image = vec![0u8; len];
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        // SAFETY: MaybeUninit<u8> has the same layout as u8.
+        dst.copy_from_slice(unsafe {
+            std::slice::from_raw_parts(image.as_ptr().cast(), image.len())
+        });
+    } else {
+        for (out, src) in dst.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            // SAFETY: MaybeUninit<u8> has the same layout as u8.
+            out[..row].copy_from_slice(unsafe {
+                std::slice::from_raw_parts(src.as_ptr().cast(), row)
+            });
+        }
+    }
+    Some(image)
+}
+
     let mut copies = Vec::with_capacity(parts.len());
     // Reuse per-slice scratch vectors for the whole read.
     let mut these = Vec::new();
@@ -1608,11 +1653,25 @@ fn detile(
         let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
         these.clear();
         these.extend(parts.iter().filter(|p| p.1 == slice));
+        let mut cpu_image = None;
         detile_parts.clear();
-        detile_parts.extend(these.iter().map(|&&(mip, _, _, footprint, rows, _)| {
-            crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows }
-        }));
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        for &&(level, _, _, footprint, rows, row_bytes) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 && shift == 0 {
+                if let Some(avail) = (total as usize).checked_sub(footprint.Offset as usize) {
+                    // SAFETY: `upload_memory(total)` returned `total` writable bytes starting at `data`.
+                    let upload = unsafe {
+                        std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize).cast(), avail)
+                    };
+                    cpu_image = cpu_mip0(&r, bytes, &part, row_bytes, upload);
+                    if cpu_image.is_some() {
+                        continue;
+                    }
+                }
+            }
+            detile_parts.push(part);
+        }
+        if !detile_parts.is_empty() && !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -1628,8 +1687,10 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // Publish only after all the other levels in this slice succeeded.
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
