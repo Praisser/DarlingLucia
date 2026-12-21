@@ -73,7 +73,7 @@ fn pq(format: DXGI_FORMAT) -> bool {
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
-        let Ok(list) = std::env::var("LARP_MVFG_OFF") else { return 0 };
+        let list = std::env::var("LARP_MVFG_OFF").unwrap_or_default();
         let mut flags = 0;
         for name in list.split(',').map(str::trim) {
             flags |= match name {
@@ -87,8 +87,11 @@ fn switches() -> u32 {
                 _ => 0,
             };
         }
+        if std::env::var("LARP_MVFG_CLEAN_RESOLVE").as_deref() == Ok("0") {
+            flags |= 1024;
+        }
         if flags != 0 {
-            tracing::info!(flags = format_args!("{flags:#x}"), "MVFG frame generation: rules off by LARP_MVFG_OFF={list}");
+            tracing::info!(flags = format_args!("{flags:#x}"), "MVFG frame generation: flags={list}");
         }
         flags
     })

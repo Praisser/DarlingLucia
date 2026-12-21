@@ -1233,7 +1233,13 @@ const READ_RECORD_YIELD: u32 = 64;
 const READ_RECORD_SPINS: u32 = 128;
 
 fn read_yield_enabled(value: Option<&str>) -> bool {
-    value.map(str::trim) != Some("0")
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => std::thread::available_parallelism()
+            .map(|n| n.get() > 12)
+            .unwrap_or(false),
+    }
 }
 
 #[inline]
@@ -1286,8 +1292,9 @@ mod desc_read_yield_tests {
     use super::read_yield_enabled;
 
     #[test]
-    fn desc_read_yield_defaults_on_and_honors_zero_kill_switch() {
-        assert!(read_yield_enabled(None));
+    fn desc_read_yield_defaults_by_core_count_and_honors_overrides() {
+        let expected_default = std::thread::available_parallelism().map(|n| n.get() > 12).unwrap_or(false);
+        assert_eq!(read_yield_enabled(None), expected_default);
         assert!(read_yield_enabled(Some("1")));
         assert!(!read_yield_enabled(Some("0")));
         assert!(!read_yield_enabled(Some(" 0 ")));

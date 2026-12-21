@@ -225,47 +225,108 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+fn isolate_fmt26() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_POOLHEAP_ISOLATE_FMT26").as_deref() != Ok("0"))
+}
+
+fn alias_overlap_limit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ALIAS_OVERLAP_LIMIT").as_deref() != Ok("0"))
+}
+
+/// Max host bytes `(a, b)` may overlap, scaled conservatively from shared console bytes.
+fn max_host_overlap_bytes(
+    shared_console_bytes: u64,
+    a_console_bytes: u64,
+    b_console_bytes: u64,
+    a_host_bytes: u64,
+    b_host_bytes: u64,
+) -> u64 {
+    if shared_console_bytes == 0 || a_console_bytes == 0 || b_console_bytes == 0 {
+        return 0;
+    }
+    let lim_a = (shared_console_bytes as u128 * a_host_bytes as u128 / a_console_bytes as u128) as u64;
+    let lim_b = (shared_console_bytes as u128 * b_host_bytes as u128 / b_console_bytes as u128) as u64;
+    lim_a.min(lim_b)
+}
+
+fn fmt26_conflicts(a_format: i32, b_format: i32, isolate: bool) -> bool {
+    const DXGI_FORMAT_R11G11B10_FLOAT: i32 = 26;
+    isolate && (a_format == DXGI_FORMAT_R11G11B10_FLOAT || b_format == DXGI_FORMAT_R11G11B10_FLOAT) && a_format != b_format
+}
+
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
     }
     let placement = crate::regions::pool_placements();
+    let mut stale_to_retire: Vec<Layout> = Vec::new();
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
+        // Retire superseded layouts after the current GPU fence settles (#367)
+        // instead of dropping or leaking old alias-pool heaps on live resets.
         let live = crate::regions::pool_ranges();
-        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
+        let mut keep = Vec::with_capacity(s.layouts.len());
+        for l in s.layouts.drain(..) {
+            if l.placement == placement && live.contains(&l.range) {
+                keep.push(l);
+            } else {
+                stale_to_retire.push(l);
+            }
+        }
+        s.layouts = keep;
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
+            drop(g);
+            if !stale_to_retire.is_empty() {
+                crate::host::retire(stale_to_retire);
+            }
             return None;
         }
         match lay_out(&s.members, range, placement) {
             Ok(layout) => s.layouts.push(layout),
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
+                drop(g);
+                if !stale_to_retire.is_empty() {
+                    crate::host::retire(stale_to_retire);
+                }
                 return None;
             }
             Err(Why::NoHeap) => {
                 COUNT[NO_HEAP].fetch_add(1, Relaxed);
                 s.refused.push((range.0, range.1, placement));
+                drop(g);
+                if !stale_to_retire.is_empty() {
+                    crate::host::retire(stale_to_retire);
+                }
                 return None;
             }
         }
     }
-    let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
-    let Some(place) = layout.places.get(&address) else {
-        COUNT[LATE].fetch_add(1, Relaxed);
-        return None;
-    };
-    if !same(&place.desc, desc) {
-        COUNT[UNLIKE].fetch_add(1, Relaxed);
-        return None;
+    let result = s
+        .layouts
+        .iter()
+        .find(|l| l.range == range && l.placement == placement)
+        .and_then(|layout| {
+            let Some(place) = layout.places.get(&address) else {
+                COUNT[LATE].fetch_add(1, Relaxed);
+                return None;
+            };
+            if !same(&place.desc, desc) {
+                COUNT[UNLIKE].fetch_add(1, Relaxed);
+                return None;
+            }
+            Some((layout.heaps[place.heap].clone(), place.offset))
+        });
+    drop(g);
+    if !stale_to_retire.is_empty() {
+        crate::host::retire(stale_to_retire);
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    result
 }
 
 /// Drops layouts (and their `ID3D12Heap` references) from earlier pool placements or freed
@@ -329,6 +390,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         address: usize,
         desc: D3D12_RESOURCE_DESC,
         size: u64,
+        console_bytes: u64,
         alignment: u64,
         heap: usize,
     }
@@ -347,14 +409,15 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
-        let mut any = false;
+        let mut page_count = 0u64;
         for page in under(address, m.end) {
             by_page.entry(page).or_default().push(ones.len());
-            any = true;
+            page_count += 1;
         }
-        if !any {
+        if page_count == 0 {
             continue;
         }
+        let console_bytes = page_count * PAGE as u64;
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
         } else {
@@ -372,14 +435,50 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            console_bytes,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+        });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
+    let mut shared_bytes: Vec<Vec<u64>> = vec![vec![0; ones.len()]; ones.len()];
     for there in by_page.values() {
         for &i in there {
             for &j in there {
-                shares[i][j] = i != j;
+                if i != j {
+                    shares[i][j] = true;
+                    shared_bytes[i][j] += PAGE as u64;
+                }
             }
+        }
+    }
+    let isolate = isolate_fmt26();
+    let limit_overlap = alias_overlap_limit_on();
+    let mut max_overlap: Vec<Vec<u64>> = vec![vec![0; ones.len()]; ones.len()];
+    for i in 0..ones.len() {
+        for j in (i + 1)..ones.len() {
+            if !shares[i][j] || fmt26_conflicts(ones[i].desc.Format.0, ones[j].desc.Format.0, isolate) {
+                shares[i][j] = false;
+                shares[j][i] = false;
+                continue;
+            }
+            let cap = if limit_overlap {
+                max_host_overlap_bytes(
+                    shared_bytes[i][j],
+                    ones[i].console_bytes,
+                    ones[j].console_bytes,
+                    ones[i].size,
+                    ones[j].size,
+                )
+            } else {
+                u64::MAX
+            };
+            max_overlap[i][j] = cap;
+            max_overlap[j][i] = cap;
         }
     }
     let heaps_n = if one_heap { 1 } else { 3 };
@@ -387,7 +486,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .iter()
         .map(|o| (o.size, o.alignment, o.heap, o.address))
         .collect();
-    let (offsets, placed, baseline_held) = pack_alias_heaps(&items, &shares, heaps_n);
+    let (offsets, placed, baseline_held) = pack_alias_heaps(&items, &shares, &max_overlap, heaps_n);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -464,6 +563,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
 fn pack_one_order(
     items: &[(u64, u64, usize, usize)],
     shares: &[Vec<bool>],
+    max_overlap: &[Vec<u64>],
     heaps_n: usize,
     order: &[usize],
     max_overlap_fit: bool,
@@ -480,7 +580,14 @@ fn pack_one_order(
             ends[heap]
                 .iter()
                 .map(|&end| end.next_multiple_of(alignment))
-                .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + size || shares[i][j]))
+                .find(|&at| {
+                    let end_at = at + size;
+                    there.iter().all(|&(from, to, j)| {
+                        to <= at
+                            || from >= end_at
+                            || (shares[i][j] && (to.min(end_at) - from.max(at)) <= max_overlap[i][j])
+                    })
+                })
                 .unwrap_or(0)
         } else {
             // Prefer valid placements that keep the heap top minimal and maximize
@@ -505,7 +612,12 @@ fn pack_one_order(
                         valid = false;
                         break;
                     }
-                    overlap += to.min(end_at) - from.max(at);
+                    let ov = to.min(end_at) - from.max(at);
+                    if ov > max_overlap[i][j] {
+                        valid = false;
+                        break;
+                    }
+                    overlap += ov;
                 }
                 if !valid {
                     continue;
@@ -560,13 +672,14 @@ fn pack_one_order(
 fn pack_alias_heaps(
     items: &[(u64, u64, usize, usize)],
     shares: &[Vec<bool>],
+    max_overlap: &[Vec<u64>],
     heaps_n: usize,
 ) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>, u64) {
     let n = items.len();
     let mut size_order: Vec<usize> = (0..n).collect();
     size_order.sort_by_key(|&i| (std::cmp::Reverse(items[i].0), items[i].3));
 
-    let baseline = pack_one_order(items, shares, heaps_n, &size_order, false);
+    let baseline = pack_one_order(items, shares, max_overlap, heaps_n, &size_order, false);
     let baseline_bytes = baseline.2;
     if n <= 2 {
         return (baseline.0, baseline.1, baseline_bytes);
@@ -613,7 +726,7 @@ fn pack_alias_heaps(
         (&pinned_order, true),
         (&prod_order, true),
     ] {
-        let cand = pack_one_order(items, shares, heaps_n, order, max_ov);
+        let cand = pack_one_order(items, shares, max_overlap, heaps_n, order, max_ov);
         if cand.2 < best.2 {
             best = cand;
         }
@@ -692,15 +805,11 @@ fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PAGE, pack_alias_heaps};
+    use super::{PAGE, fmt26_conflicts, max_host_overlap_bytes, pack_alias_heaps};
 
     #[test]
     fn multi_order_packer_respects_sharing_alignment_and_beats_or_matches_greedy() {
         let m = PAGE as u64;
-        // Item 0 (4 pages) shares with 1 (3 pages) and 2 (3 pages); 1 and 2 do NOT share.
-        // Item 3 (3 pages) shares ONLY with 1; item 4 (3 pages) shares ONLY with 2.
-        // Greedy largest-first places 0 at 0, then 1 at 0 (overlaps 0), then 2 at 3*m (overlaps 0),
-        // then 3 at 0 (overlaps 0? no -> pushed past 2 to 6*m!). Reordering or max-overlap packs tighter.
         let items = vec![
             (4 * m, m, 0, 0x1000),
             (3 * m, m, 0, 0x2000),
@@ -713,7 +822,8 @@ mod tests {
             shares[a][b] = true;
             shares[b][a] = true;
         }
-        let (offsets, placed, baseline) = pack_alias_heaps(&items, &shares, 1);
+        let max_overlap = vec![vec![u64::MAX; 5]; 5];
+        let (offsets, placed, baseline) = pack_alias_heaps(&items, &shares, &max_overlap, 1);
         let packed_top = placed[0].iter().map(|p| p.1).max().unwrap_or(0);
         assert!(packed_top <= baseline, "packed {packed_top} exceeded baseline {baseline}");
         for &(a_from, a_to, i) in &placed[0] {
@@ -725,5 +835,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fmt26_conflicts_with_other_formats_when_enabled() {
+        assert!(fmt26_conflicts(26, 87, true));
+        assert!(fmt26_conflicts(87, 26, true));
+        assert!(!fmt26_conflicts(26, 26, true));
+        assert!(!fmt26_conflicts(87, 87, true));
+        assert!(!fmt26_conflicts(26, 87, false));
+    }
+
+    #[test]
+    fn overlap_limit_bounds_host_bytes() {
+        let m = PAGE as u64;
+        assert_eq!(max_host_overlap_bytes(0, 4 * m, 4 * m, 8 * m, 8 * m), 0);
+        // 2 shared console pages out of 4 pages (50%) on a 4M/8M host pair caps overlap at 2M.
+        assert_eq!(max_host_overlap_bytes(2 * m, 4 * m, 4 * m, 4 * m, 8 * m), 2 * m);
+        let items = vec![(4 * m, m, 0, 0x1000), (8 * m, m, 0, 0x2000)];
+        let shares = vec![vec![false, true], vec![true, false]];
+        let max_overlap = vec![vec![0, 2 * m], vec![2 * m, 0]];
+        let (_offsets, placed, _) = pack_alias_heaps(&items, &shares, &max_overlap, 1);
+        let (a_from, a_to, _) = placed[0][0];
+        let (b_from, b_to, _) = placed[0][1];
+        let ov = a_to.min(b_to).saturating_sub(a_from.max(b_from));
+        assert!(ov <= 2 * m, "overlap {ov} exceeded bound {}", 2 * m);
     }
 }

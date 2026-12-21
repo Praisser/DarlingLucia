@@ -2400,10 +2400,13 @@ const HEAP_PASS_MIN_PARALLEL: usize = 192;
 const HEAP_PASS_CHUNK: usize = 32;
 
 fn parse_parallel_heap_pass(value: Option<&str>) -> bool {
-    !matches!(
-        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false" | "no")
-    )
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => std::thread::available_parallelism()
+            .map(|n| n.get() > 12)
+            .unwrap_or(false),
+    }
 }
 
 fn parallel_heap_pass() -> bool {
@@ -2650,7 +2653,8 @@ mod heap_pass_pool_tests {
 
     #[test]
     fn heap_pass_pool_maps_disjoint_chunks_and_honors_toggle() {
-        assert!(parse_parallel_heap_pass(None));
+        let expected_default = std::thread::available_parallelism().map(|n| n.get() > 12).unwrap_or(false);
+        assert_eq!(parse_parallel_heap_pass(None), expected_default);
         assert!(parse_parallel_heap_pass(Some("1")));
         assert!(!parse_parallel_heap_pass(Some("0")));
         assert!(!parse_parallel_heap_pass(Some("off")));
@@ -5838,6 +5842,9 @@ impl State {
     }
 
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        if x == 0 || y == 0 || z == 0 {
+            return;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -7420,6 +7427,9 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if x == 0 {
+            return;
+        }
         let p = self.resolve_pipeline();
         if p.is_some_and(|p| self.masked_out_with(p)) {
             return;
@@ -9357,6 +9367,9 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        if vertices == 0 || instances == 0 {
+            return;
+        }
         let p = self.resolve_pipeline();
         if p.is_some_and(|p| self.masked_out_with(p)) {
             return;
@@ -9618,6 +9631,9 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        if indices == 0 || instances == 0 {
+            return;
+        }
         let p = self.resolve_pipeline();
         if p.is_some_and(|p| self.masked_out_with(p)) {
             return;

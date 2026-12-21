@@ -179,6 +179,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PARALLEL_HEAP_PASS",
     "LARP_DESC_READ_YIELD",
     "LARP_DSTORAGE_LOW_IO_PRIO",
+    // Commit W6 (Cache: NONE)
+    "LARP_POOLHEAP_ISOLATE_FMT26",
+    "LARP_ALIAS_OVERLAP_LIMIT",
+    "LARP_MVFG_CLEAN_RESOLVE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

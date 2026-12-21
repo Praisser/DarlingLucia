@@ -37,6 +37,7 @@ cbuffer Constants : register(b0)
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
 #define F_PQ 512u      // the picture is HDR10 PQ (R10G10B10A2_UNORM)
+#define F_NOCLEAN_RESOLVE 1024u
 #define F_NOFRINGE 0x80000000u
 
 Texture2D<float4> frameA : register(t0);
@@ -398,15 +399,182 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float few = (flags & F_NOCORE) == 0u ? 200.0 : 48.0;
     const float fA = saturate(min(min(qA.x, lim.x - qA.x), min(qA.y, lim.y - qA.y)) / few);
     const float fB = saturate(min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y)) / few);
+    const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
+    const float3 a0rgb = a0.rgb, b0rgb = b0.rgb;
+    const bool clean_resolve = (flags & F_NOCLEAN_RESOLVE) == 0u;
+    // Fix 1: out-of-bounds brown foliage fallback before generic zero-weight fallback.
+    if (clean_resolve && hole && !inA && !inB)
+    {
+        const float4 oob = a0 * (1.0 - t) + b0 * t;
+        outImg[p] = out_of(oob.rgb, b0.a);
+        return;
+    }
     const float shA = visA ? (1.0 - t) * softA * max(fA, 0.02) : 0.0;
     const float shB = visB ? t * max(fB, 0.02) : 0.0;
     // neither usable: if only one of the two samples is inside the frame, take that one
     const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : 1.0 - t;
     const float wA = (shA + shB) > 0.0 ? shA / (shA + shB) : wNone;
     float4 o = cA * wA + cB * (1.0 - wA);
-    const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
-    const float3 dd = abs(a0.rgb - b0.rgb);
+    const float3 dd = abs(a0rgb - b0rgb);
     const float du = max(dd.r, max(dd.g, dd.b));
+
+    // Fix 2 & Fix 3: Praisser MVFG clean resolve passes (A-only outlier, pillar 8-dir, rear-window, palm-frond 4-tap).
+    if (clean_resolve)
+    {
+        const int2 rbq = clamp(int2(qB / sc), int2(0, 0), int2(rsz) - 1);
+        const int2 raq = clamp(int2(qA / scA), int2(0, 0), int2(rszA) - 1);
+        const float fillZ = meters(v.z);
+        const float zA_land = meters(rzA(raq));
+        const float zQB = meters(rzB(rbq));
+        const float fillMotionPx = length(m);
+        // (2a) A-only outlier envelope
+        if (hole && visA && inB && fillMotionPx > 4.0
+            && abs(zA_land - fillZ) <= 0.06 * fillZ
+            && zQB < 0.90 * fillZ
+            && length((mA_land - v.xy) * scA) > 4.0
+            && length((mB(rbq) - v.xy) * sc) > 8.0)
+        {
+            const float3 envMin = min(a0rgb, min(b0rgb, cB.rgb));
+            const float3 envMax = max(a0rgb, max(b0rgb, cB.rgb));
+            const float3 sp3 = envMax - envMin;
+            const float span = max(sp3.r, max(sp3.g, sp3.b));
+            const float3 ex3 = max(cA.rgb - envMax, envMin - cA.rgb);
+            const float excess = max(ex3.r, max(ex3.g, ex3.b));
+            if (excess > max(40.0, 2.0 * span))
+                o = a0 * (1.0 - t) + b0 * t;
+        }
+        // (2b) Stationary pillar 8-direction search
+        if (hole && visA && !visB && inB && fillMotionPx < 3.0
+            && du > 32.0 && abs(zA_land - fillZ) <= 0.05 * fillZ && zQB > 1.12 * fillZ)
+        {
+            static const int2 dirs8[8] = {
+                int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+                int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)
+            };
+            bool foundPillar = false;
+            for (int radStep = 0; radStep < 2 && !foundPillar; ++radStep)
+            {
+                const int rad = radStep == 0 ? 4 : 8;
+                for (int d = 0; d < 8; ++d)
+                {
+                    const int2 cand = clamp(rbq + dirs8[d] * rad, int2(0, 0), int2(rsz) - 1);
+                    const float zCand = meters(rzB(cand));
+                    if (abs(zCand - zA_land) <= 0.05 * zA_land)
+                    {
+                        const float2 cm = mB(cand);
+                        if (length(cm * sc) >= 4.0)
+                        {
+                            const float2 qLand = c + t * (cm * sc);
+                            const int2 rLand = clamp(int2(qLand / scA), int2(0, 0), int2(rszA) - 1);
+                            const float zLand = meters(rzA(rLand));
+                            const float3 cLand = bilinear(frameA, qLand).rgb;
+                            const float3 dc = abs(cLand - cA.rgb);
+                            if (abs(zLand - zA_land) <= 0.05 * zA_land
+                                && length((mA(rLand) - cm) * scA) <= 2.0
+                                && max(dc.r, max(dc.g, dc.b)) <= 16.0)
+                            {
+                                const float2 pA2 = c + t * (cm * sc);
+                                const float2 pB2 = c - (1.0 - t) * (cm * sc);
+                                const float zA2 = meters(rzA(clamp(int2(pA2 / scA), int2(0, 0), int2(rszA) - 1)));
+                                const float zB2 = meters(rzB(clamp(int2(pB2 / sc), int2(0, 0), int2(rsz) - 1)));
+                                if (zA2 > 1.08 * zA_land && zB2 > 1.08 * zA_land)
+                                {
+                                    o = cB;
+                                    foundPillar = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // (2c) Rear-window non-hole B-only local search
+        const float zA0m = meters(dA0), zB0m = meters(rzB(r));
+        if (!hole && !visA && visB && fillMotionPx > 16.0
+            && zA_land < 0.75 * fillZ
+            && length(mA_land * scA) < 0.20 * fillMotionPx
+            && abs(zA0m - zB0m) <= 0.15 * max(zA0m, zB0m))
+        {
+            static const float steps3[3] = { 6.0, 3.0, 1.0 };
+            static const int2 dirs8r[8] = {
+                int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1),
+                int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1)
+            };
+            const float3 bgDiff = abs(cA.rgb - cB.rgb);
+            const float bgErr = max(bgDiff.r, max(bgDiff.g, bgDiff.b));
+            float bestErr = 1e9;
+            float4 bestLoc = o;
+            for (int si = 0; si < 3; ++si)
+            {
+                const float st = steps3[si];
+                for (int d = 0; d < 8; ++d)
+                {
+                    const float2 off = float2(dirs8r[d]) * st;
+                    const float4 lA = bilinear(frameA, c + off);
+                    const float4 lB = bilinear(frameB, c + off);
+                    const float3 df = abs(lA.rgb - lB.rgb);
+                    const float err = max(df.r, max(df.g, df.b));
+                    if (err < bestErr)
+                    {
+                        bestErr = err;
+                        bestLoc = lA * (1.0 - t) + lB * t;
+                    }
+                }
+            }
+            if (bestErr < 10.0 && bestErr + 8.0 < bgErr)
+                o = bestLoc;
+        }
+        // (3) Thin palm-frond 4-tap bilinear depth check
+        if (hole && visA && !visB && fillMotionPx < 4.0 && fillZ > 100.0 && zQB > 100.0)
+        {
+            const float2 fApos = qA / scA - 0.5;
+            const int2 baseTap = int2(floor(fApos));
+            float bestLeafZ = 1e9;
+            int2 bestTap = baseTap;
+            for (int ty = 0; ty <= 1; ++ty)
+            {
+                for (int tx = 0; tx <= 1; ++tx)
+                {
+                    const int2 tp = clamp(baseTap + int2(tx, ty), int2(0, 0), int2(rszA) - 1);
+                    const float tz = meters(rzA(tp));
+                    if (tz < bestLeafZ)
+                    {
+                        bestLeafZ = tz;
+                        bestTap = tp;
+                    }
+                }
+            }
+            if (bestLeafZ < 80.0)
+            {
+                const float2 leafMot = mA(bestTap);
+                if (length((mA_land - v.xy) * scA) < 3.0 && length((leafMot - mA_land) * scA) > 8.0)
+                {
+                    const float2 pAs = c + t * (leafMot * scA);
+                    const float2 pBs = c - (1.0 - t) * (leafMot * scA);
+                    if (all(pAs >= float2(0.0, 0.0)) && all(pAs < lim)
+                        && all(pBs >= float2(0.0, 0.0)) && all(pBs < lim))
+                    {
+                        const float zAs = meters(rzA(clamp(int2(pAs / scA), int2(0, 0), int2(rszA) - 1)));
+                        const float zBs = meters(rzB(clamp(int2(pBs / sc), int2(0, 0), int2(rsz) - 1)));
+                        if (zAs > 100.0 && zBs > 100.0)
+                        {
+                            const float4 skyA = bilinear(frameA, pAs);
+                            const float4 skyB = bilinear(frameB, pBs);
+                            const float3 sd = abs(skyA.rgb - skyB.rgb);
+                            if (max(sd.r, max(sd.g, sd.b)) <= 32.0)
+                            {
+                                const float3 sMin = min(skyA.rgb, skyB.rgb), sMax = max(skyA.rgb, skyB.rgb);
+                                const float3 outEnv = max(cA.rgb - sMax, sMin - cA.rgb);
+                                if (max(outEnv.r, max(outEnv.g, outEnv.b)) > 24.0)
+                                    o = skyA * (1.0 - t) + skyB * t;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     // Shading that stays in place on screen while the ground under it moves (the car's shadow, its contact strip): the
     // title's motion is the ground's, so the warp carries lit road into the shadow and the dark strip down the road.
     // Where only one frame gives the sample, or the two disagree, and the same place is about equally bright in both
@@ -451,6 +619,58 @@ bool near_edge(bool inA_, int2 q, float zP)
             {
                 const float3 Aw = lp5(frameA, qA), Bw = lp5(frameB, qB);
                 o.rgb = clamp(o.rgb + kst * ((A0 * (1.0 - t) + B0 * t) - (Aw * wA + Bw * (1.0 - wA))), 0.0, 255.0);
+            }
+        }
+        // Fix 4: Detached bumper shadows (brightGap + darkRim smooth confidence ramp).
+        if (clean_resolve)
+        {
+            const float groundZ = meters(dA0);
+            const float fillZ4 = meters(v.z);
+            const bool brightGap = hole && visA && !visB && (fillZ4 < 0.98 * groundZ);
+            const bool darkRim = !hole && !visA && visB && (fillZ4 > 1.02 * groundZ);
+            const bool inBounds4 = inB && (!brightGap || inA);
+            const float2 rszF = float2(rsz);
+            const float2 localMotA = mA(clamp(int2(float2(p) / scA), int2(0, 0), int2(rszA) - 1));
+            const float2 localMotB = mB(r);
+            const float fillMotGrid = length(v.xy);
+            if ((brightGap || darkRim) && inBounds4 && groundZ < 12.0
+                && abs(groundZ - meters(rzB(r))) <= 0.015 * groundZ
+                && length(localMotA) > 0.5 * fillMotGrid && length(localMotB) > 0.5 * fillMotGrid
+                && length(m / float2(osz)) > 0.035)
+            {
+                const float3 reference = a0.rgb * (1.0 - t) + b0.rgb * t;
+                const float sgn = brightGap ? 1.0 : -1.0;
+                const float3 c3 = sgn * (o.rgb - reference);
+                const float contrast = min(c3.r, min(c3.g, c3.b));
+                const float3 e3 = sgn * (o.rgb - reference);
+                const float evidence = min(e3.r, min(e3.g, e3.b)) - du;
+                const float maxRatio = brightGap ? 0.45 : 0.55;
+                if (contrast > 24.0 && (du / contrast) < maxRatio)
+                {
+                    const float2 p1uv = clamp((qB / sc) / rszF - float2(0.0, 1.0 / 16.0), 0.0, 1.0);
+                    const float2 p2uv = clamp(((2.0 * qB - float2(p)) / sc) / rszF - float2(0.0, 1.0 / 12.0), 0.0, 1.0);
+                    const float sp1 = length(mB(int2(p1uv * (rszF - 1.0))));
+                    const float sp2 = length(mB(int2(p2uv * (rszF - 1.0))));
+                    const float relMot = min(sp1, sp2) / max(fillMotGrid, 1e-5);
+                    float strength = saturate((evidence - 14.0) / 22.0);
+                    if (darkRim)
+                    {
+                        const float colorErr = du / contrast;
+                        const float centerConf = (1.0 - smoothstep(0.12, 0.32, colorErr))
+                                               * (1.0 - smoothstep(0.12, 0.18, relMot));
+                        strength = max(strength, centerConf * smoothstep(-6.0, 15.0, evidence));
+                        const float agree = smoothstep(8.0, 25.0, evidence)
+                                          * (1.0 - smoothstep(0.30, 0.55, colorErr));
+                        const float limit = lerp(0.18, 0.34, agree);
+                        strength *= (1.0 - smoothstep(limit, limit + 0.04, relMot))
+                                  * (1.0 - smoothstep(0.45, 0.55, colorErr));
+                    }
+                    else if (relMot >= 0.18)
+                    {
+                        strength = 0.0;
+                    }
+                    o.rgb = lerp(o.rgb, reference, strength);
+                }
             }
         }
     }

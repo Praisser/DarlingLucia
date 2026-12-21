@@ -28,7 +28,7 @@ const LIVE: u8 = 2;
 /// `<= 12T` CPUs (fits typical mid-frame 200-450 weight batches cleanly) and
 /// 256 on wider CPUs.
 const fn default_min_weight_for_threads(logical: usize) -> u64 {
-    if logical <= 12 { 160 } else { 256 }
+    if logical <= 12 { 80 } else { 256 }
 }
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
@@ -862,13 +862,13 @@ mod tests {
     #[test]
     fn mid_frame_batches_split_under_12t_default_threshold() {
         let threshold_12t = default_min_weight_for_threads(12);
-        assert_eq!(threshold_12t, 160);
+        assert_eq!(threshold_12t, 80);
         assert_eq!(default_min_weight_for_threads(16), 256);
 
         let mid = [80, 80, 80, 70].map(|weight| Summary { weight, ..Summary::default() });
         assert_eq!(cut_bounds_with(&mid, 2, threshold_12t), [0, 2, 4]);
 
-        let tiny = [30, 40, 40].map(|weight| Summary { weight, ..Summary::default() });
+        let tiny = [20, 20, 20].map(|weight| Summary { weight, ..Summary::default() });
         assert_eq!(cut_bounds_with(&tiny, 2, threshold_12t), [0, 3]);
     }
 
@@ -901,7 +901,7 @@ mod tests {
     #[test]
     fn deferred_12t_batch_hits_split_calls_above_160() {
         let threshold_12t = default_min_weight_for_threads(12);
-        assert_eq!(threshold_12t, 160);
+        assert_eq!(threshold_12t, 80);
         // Simulate 4 independent deferred lists totaling weight 320 (> 160).
         let deferred_batch: Vec<Summary> = (0..4)
             .map(|i| Summary {
