@@ -6,7 +6,13 @@
 //! - `SpatialRadiusCull` (`+0x54c03e0`) & `SpatialSegmentCull` (`+0x2987e60`)
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod alloc;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod clear_slots;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod lod;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod lookup;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -431,7 +437,12 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> usize {
         tracing::warn!(hash, "larp-recomp: title hash mismatch, skipping detours");
         return 0;
     }
-    let total = spatial::targets().len() + sync::targets().len() + clear_slots::targets().len();
+    let total = alloc::targets().len()
+        + lod::targets().len()
+        + lookup::targets().len()
+        + spatial::targets().len()
+        + sync::targets().len()
+        + clear_slots::targets().len();
     let simd = detect_simd_tier();
     #[cfg(windows)]
     {
@@ -441,6 +452,9 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> usize {
         };
         let tls_verified = probe_title_tls_index(base, size).is_some();
         let mut installed = 0usize;
+        installed += unsafe { alloc::apply(base, size, tls_verified, &mut pool) };
+        installed += unsafe { lod::apply(base, size, tls_verified, &mut pool) };
+        installed += unsafe { lookup::apply(base, size, &mut pool) };
         installed += unsafe { clear_slots::apply(base, size, &mut pool) };
         installed += unsafe { sync::apply(base, size, tls_verified, &mut pool) };
         installed += unsafe { spatial::apply(base, size, &mut pool) };

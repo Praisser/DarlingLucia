@@ -302,6 +302,7 @@ pub fn run(
     }
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
+    unsafe { larp_loader::console_rewrite::apply(image.base(), image.info().size_of_image as usize) };
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
