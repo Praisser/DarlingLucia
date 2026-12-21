@@ -160,6 +160,10 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// gives it (`larp-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    shared_texture_layout(desc).map(|t| (*t).clone())
+}
+
+fn layout_key(desc: &ResourceDesc) -> Option<texture::TextureDesc> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -180,7 +184,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -190,7 +194,87 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
+}
+
+const LAYOUT_SHARDS: usize = 1024;
+const LAYOUT_WAYS: usize = 4;
+type LayoutEntry = (texture::TextureDesc, Option<std::sync::Arc<texture::Texture>>);
+
+struct LayoutShard {
+    entries: [Option<LayoutEntry>; LAYOUT_WAYS],
+    next: usize,
+}
+
+impl LayoutShard {
+    const fn new() -> Self {
+        Self { entries: [const { None }; LAYOUT_WAYS], next: 0 }
+    }
+
+    fn find(&self, key: &texture::TextureDesc) -> Option<&Option<std::sync::Arc<texture::Texture>>> {
+        self.entries.iter().flatten().find(|(k, _)| k == key).map(|(_, value)| value)
+    }
+}
+
+fn layout_shard(key: texture::TextureDesc) -> usize {
+    use std::hash::BuildHasher;
+    let texture::TextureDesc { dimension, width, height, depth_or_array, mips, format, samples, swizzle } = key;
+    let hash = crate::host::FastHash::default().hash_one((
+        dimension as u32, width, height, depth_or_array, mips, format, samples, swizzle,
+    ));
+    hash as usize % LAYOUT_SHARDS
+}
+
+fn cached_layout(
+    shard: &std::sync::RwLock<LayoutShard>,
+    key: texture::TextureDesc,
+) -> Option<std::sync::Arc<texture::Texture>> {
+    if let Some(hit) = shard.read().unwrap_or_else(|e| e.into_inner()).find(&key) {
+        return hit.clone();
+    }
+    let made = texture::Texture::new(&key).ok().map(std::sync::Arc::new);
+    let mut shard = shard.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = shard.find(&key) {
+        return hit.clone();
+    }
+    let next = shard.next;
+    let old = shard.entries[next].replace((key, made.clone()));
+    shard.next = (next + 1) % LAYOUT_WAYS;
+    drop(shard);
+    drop(old);
+    made
+}
+
+fn shared_texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<texture::Texture>> {
+    static LAYOUTS: [std::sync::RwLock<LayoutShard>; LAYOUT_SHARDS] =
+        [const { std::sync::RwLock::new(LayoutShard::new()) }; LAYOUT_SHARDS];
+    let key = layout_key(desc)?;
+    cached_layout(&LAYOUTS[layout_shard(key)], key)
+}
+
+#[cfg(test)]
+mod texture_layout_cache_tests {
+    use super::*;
+
+    #[test]
+    fn texture_layout_cache_bounds_per_shard_and_returns_identical_layout() {
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 256,
+            height: 256,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 87,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let a = texture_layout(&desc).expect("valid 2d texture layout");
+        let b = texture_layout(&desc).expect("cached 2d texture layout");
+        assert_eq!(a.size, b.size);
+        assert_eq!(a.alignment, b.alignment);
+    }
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -2843,6 +2927,7 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(

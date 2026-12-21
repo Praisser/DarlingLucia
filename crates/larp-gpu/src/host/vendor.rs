@@ -730,6 +730,24 @@ pub(super) fn handle_presenter_window_proc(
     if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
         return true;
     }
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_DISPLAYCHANGE, WM_DPICHANGED, WM_WINDOWPOSCHANGED};
+        let shown = SHOWN_IN.load(Ordering::Acquire);
+        if shown != 0 && hwnd as usize == shown {
+            if matches!(message, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+                crate::outputrate::display_changed();
+            } else if message == WM_WINDOWPOSCHANGED {
+                use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+                static LAST_MONITOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                // SAFETY: live window handle on its own message thread.
+                let monitor = unsafe { MonitorFromWindow(HWND(hwnd), MONITOR_DEFAULTTONEAREST).0 as usize };
+                let previous = LAST_MONITOR.swap(monitor, Ordering::Relaxed);
+                if previous != 0 && previous != monitor {
+                    crate::outputrate::display_changed();
+                }
+            }
+        }
+    }
     if alt_enter(hwnd, message, wparam, lparam) {
         return true;
     }

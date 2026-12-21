@@ -197,6 +197,8 @@ static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_US: AtomicU64 = AtomicU64::new(0);
+static VBLANK_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+static ADAPTIVE_HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // Serialize title requests, user changes and clock snapshots under CLOCK.
 // Keep the latest title request even while the user overrides it.
 static TITLE_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
@@ -281,6 +283,19 @@ fn interval_us_to_fps(us: u64) -> Option<f32> {
 /// Active frame-rate cap in frames per second (`None` before pacing begins or when uncapped).
 pub(crate) fn cap_fps() -> Option<f32> {
     interval_us_to_fps(INTERVAL_US.load(Ordering::Relaxed))
+}
+
+pub(crate) fn hold_to_vblanks(hold: Option<Duration>) {
+    let ns = hold.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    VBLANK_HOLD_NS.store(ns, Ordering::Relaxed);
+}
+
+pub(crate) fn adaptive_holding() -> bool {
+    ADAPTIVE_HOLDING.load(Ordering::Relaxed)
+}
+
+pub(crate) fn interval_us() -> u32 {
+    INTERVAL_US.load(Ordering::Relaxed).min(u64::from(u32::MAX)) as u32
 }
 
 fn pace_smooth_on() -> bool {
@@ -409,16 +424,19 @@ static PACE_FLOOR: Mutex<PaceFloor> = Mutex::new(PaceFloor::new());
 /// No-op when `LARP_PACE_SMOOTH=0`, uncapped, or an external pacer (Streamline/FSR/XeFG) is active.
 pub(crate) fn pace_present(external_pacer: bool) {
     if !pace_smooth_on() || external_pacer || USER_INTERVAL_US.load(Ordering::Relaxed) == UNCAPPED {
+        ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
         return;
     }
     let base_us = INTERVAL_US.load(Ordering::Relaxed);
     if base_us == 0 {
+        ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
         return;
     }
     let deadline = {
         let mut floor = PACE_FLOOR.lock().unwrap_or_else(|e| e.into_inner());
         floor.plan(Instant::now(), base_us, pace_floor_max_us())
     };
+    ADAPTIVE_HOLDING.store(deadline.is_some(), Ordering::Relaxed);
     if let Some(dl) = deadline {
         sleep_until_deadline(dl);
     }

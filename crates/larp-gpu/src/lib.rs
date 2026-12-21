@@ -18,6 +18,8 @@
 mod submitzones;
 mod submitahead;
 mod foldsends;
+mod hairtables;
+mod outputrate;
 pub mod framewaits;
 mod adapter;
 mod ambient;

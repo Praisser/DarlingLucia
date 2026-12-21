@@ -481,12 +481,20 @@ pub fn tick_end() {
 }
 
 /// The update thread flips the frame heaps: the tick it is in has a frame
-/// for the render thread. Outside a tick (the title's start and end) and at
-/// a tick's second flip, nothing.
+/// for the render thread. End Reflex simulation at the first frame-heap flip
+/// (with `tick_end` as fallback) so simulation latency reflects game work
+/// rather than post-flip wait.
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
-        NOT_BEGUN.fetch_add(1, Relaxed);
+    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame {
+        if TICK.compare_exchange(frame, 0, Relaxed, Relaxed).is_ok()
+            && let Some(api) = api()
+        {
+            mark(api, frame, Kind::SimulationEnd);
+        }
+        if BUILT.swap(frame, Relaxed) != 0 {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
     }
 }
 

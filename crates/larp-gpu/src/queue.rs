@@ -942,6 +942,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 }
 
 fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
+    crate::fence::asked(fence, value);
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;

@@ -1127,12 +1127,8 @@ fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
-        let (abi_wide_fused, lighting_gates_applied, gfx_reg_sunk) = larp_shader::pass_telemetry();
         tracing::info!(
             on,
-            abi_wide_fused,
-            lighting_gates_applied,
-            gfx_reg_sunk,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
              watchdog is fed)"
         );
@@ -2287,6 +2283,7 @@ fn progress() {
                         // made" line: they run past the wall time with workers
                         // side by side.
                         let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+                        let (abi_wide_fused, lighting_gates_applied, gfx_reg_sunk) = larp_shader::pass_telemetry();
                         tracing::info!(
                             made,
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
@@ -2303,6 +2300,9 @@ fn progress() {
                             mesh_pruned = super::host::MESH_PRUNED_PIPELINES.load(Ordering::Relaxed),
                             wave32_split = super::host::WAVE32_SPLIT_PIPELINES.load(Ordering::Relaxed),
                             early_depth = super::host::EARLY_DEPTH_PIPELINES.load(Ordering::Relaxed),
+                            abi_wide_fused,
+                            lighting_gates_applied,
+                            gfx_reg_sunk,
                             worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                             "pipelines: every queued one is made, the title gets its input"
                         );

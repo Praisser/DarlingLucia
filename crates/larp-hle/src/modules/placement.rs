@@ -76,7 +76,7 @@ pub struct GroupAffinity {
 const CONSOLE_PROCESSORS: usize = 14;
 
 /// Why the host has no core for each console processor.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum NoCores {
     /// The host would not describe its cores.
     NotTold,
@@ -285,20 +285,31 @@ impl Drop for PriorityInheritGuard {
     }
 }
 
-fn better() -> Option<u64> {
-    let cores = classed_cores().ok()?;
-    let caches = l3_caches();
-    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-    let (mut allowed, mut system) = (0usize, 0usize);
-    if get(process, &mut allowed, &mut system) == 0 {
-        return None;
+fn resolve_better(
+    cores: Result<&[(u8, u64)], NoCores>,
+    caches: &[(u64, u64)],
+    allowed: u64,
+) -> Result<(u64, usize), NoCores> {
+    let cores = cores?;
+    if cores.is_empty() {
+        return Err(NoCores::NotTold);
     }
-    let (title, _submit, bg) = select_zones(&cores, &caches, allowed as u64)?;
+    if let Some((title, _submit, bg)) = select_zones(cores, caches, allowed) {
+        Ok((title as u64, bg))
+    } else {
+        // Single-group uniform cores (e.g., 6C/12T): all cores are alike.
+        Ok((allowed, 0))
+    }
+}
+
+fn better(allowed: u64) -> Result<u64, NoCores> {
+    let cores = classed_cores()?;
+    let caches = l3_caches();
+    let (title, bg) = resolve_better(Ok(&cores), &caches, allowed)?;
     if bg != 0 {
         larp_gpu::set_bg_mask(bg);
     }
-    Some(title as u64)
+    Ok(title)
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -357,7 +368,7 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Ok(better) = better(allowed as u64) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
@@ -859,5 +870,17 @@ mod ftz_daz_tests {
         assert_eq!(bg as u64, ccd1_mask & !(0b1111 << 12));
         assert_eq!(title & submit, 0);
         assert_eq!(submit & bg, 0);
+
+        // Uniform 1-group 6C/12T (12 logical processors): resolves to `allowed` (all alike), never Err(Groups).
+        let all_12 = (1u64 << 12) - 1;
+        assert_eq!(resolve_better(Ok(&uniform_6c), &uniform_l3, all_12).ok(), Some((all_12, 0)));
+
+        // Hybrid (P-cores class 1 on LPs 0..11 + E-cores class 0 on LPs 12..15): binds to P-cores.
+        let mut hybrid: Vec<(u8, u64)> = (0..6).map(|c| (1, 0b11u64 << (c * 2))).collect();
+        hybrid.extend((12..16).map(|lp| (0, 1u64 << lp)));
+        let all_16 = (1u64 << 16) - 1;
+        let (hyb_title, hyb_bg) = resolve_better(Ok(&hybrid), &[(24 << 20, all_16)], all_16).unwrap();
+        assert_eq!(hyb_title, all_12);
+        assert_eq!(hyb_bg as u64, all_16 & !all_12);
     }
 }

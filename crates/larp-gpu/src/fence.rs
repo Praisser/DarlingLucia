@@ -27,6 +27,8 @@ struct Fence {
     /// Titles also read it straight from memory, at the fence's GPU
     /// address.
     value: AtomicU64,
+    /// Highest fence value for which a queue signal has already been requested.
+    asked: AtomicU64,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
@@ -48,6 +50,7 @@ pub(crate) extern "system" fn create(
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
+        asked: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
     });
@@ -165,10 +168,14 @@ extern "system" fn completed(this: This) -> u64 {
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
+/// Notes that a queue signal for `value` is in flight so null-event CPU waits
+/// do not drain unrelated frames when a covering signal is already coming.
+pub(crate) fn asked(this: This, value: u64) {
+    fence(this).asked.fetch_max(value, Ordering::AcqRel);
+}
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             set_event(event as usize);
@@ -176,23 +183,27 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return S_OK;
     }
     if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
+        // Non-draining null-event wait: if a covering queue signal is already
+        // in flight (`asked >= value`), only settle the target fence without
+        // draining unrelated frames (`Tequila v0.5.0` scope/binoculars fix).
         if crate::host::late() {
-            drop(waiters);
-            crate::submitahead::drain(crate::submitahead::Drain::Fence);
-            crate::host::settle_for_fence();
+            if fence.asked.load(Ordering::Acquire) < value {
+                crate::submitahead::drain(crate::submitahead::Drain::Fence);
+            }
+            crate::host::settle_for_fence(|| fence.value.load(Ordering::Acquire) >= value);
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
             }
             tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
             return E_NOTIMPL;
         }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
         tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
         return E_NOTIMPL;
+    }
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    if fence.value.load(Ordering::Acquire) >= value {
+        set_event(event as usize);
+        return S_OK;
     }
     waiters.push((value, event as usize));
     #[cfg(feature = "diagnostics")]

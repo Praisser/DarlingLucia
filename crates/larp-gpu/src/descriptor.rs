@@ -117,6 +117,11 @@ impl Heap {
         (index < self.desc.count).then(|| self.start + u64::from(index) * step)
     }
 
+    pub(crate) fn slot_geometry(&self) -> Option<(u64, u64, u32)> {
+        let step = u64::from(increment(self.desc.kind)?);
+        Some((self.start, step, self.desc.count))
+    }
+
     /// The descriptor index of `handle` in this heap, if it lies in it.
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
         let step = u64::from(increment(self.desc.kind)?);
@@ -1224,6 +1229,22 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+const READ_RECORD_YIELD: u32 = 64;
+const READ_RECORD_SPINS: u32 = 128;
+
+fn read_yield_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+#[inline]
+fn yield_on_retry(spins: u32) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        read_yield_enabled(std::env::var("LARP_DESC_READ_YIELD").ok().as_deref())
+    });
+    enabled && (READ_RECORD_YIELD..READ_RECORD_SPINS).contains(&spins) && spins.is_multiple_of(16)
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1232,6 +1253,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
+    let mut spins: u32 = 0;
     loop {
         let before = stripe.load(Ordering::Acquire);
         if before.is_multiple_of(STRIPE_DONE) {
@@ -1250,7 +1272,25 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        if yield_on_retry(spins) {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+        spins = spins.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod desc_read_yield_tests {
+    use super::read_yield_enabled;
+
+    #[test]
+    fn desc_read_yield_defaults_on_and_honors_zero_kill_switch() {
+        assert!(read_yield_enabled(None));
+        assert!(read_yield_enabled(Some("1")));
+        assert!(!read_yield_enabled(Some("0")));
+        assert!(!read_yield_enabled(Some(" 0 ")));
     }
 }
 

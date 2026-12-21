@@ -59,8 +59,26 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// Frames the submit thread must have begun since a free before its stamp
-/// is taken (module comment).
+/// is taken (aligned with swap-chain buffer count; default 3).
+#[cfg(test)]
 const FRAMES: u64 = 3;
+
+fn parse_swap_buffers_override(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<i64>().ok()).map(|n| n.clamp(2, 4) as u64)
+}
+
+fn plain_swap_buffers(chain: u64, explicit: Option<u64>) -> u64 {
+    chain.max(explicit.unwrap_or(0))
+}
+
+pub(crate) fn swap_buffers() -> u64 {
+    let chain = u64::from(crate::host::swap_chain_buffers());
+    static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let explicit = *OVERRIDE.get_or_init(|| {
+        parse_swap_buffers_override(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref())
+    });
+    plain_swap_buffers(chain, explicit)
+}
 
 /// Slots waiting at most. The pool holds 327,680; a driven run frees up to
 /// some 2,800 a frame.
@@ -96,16 +114,20 @@ impl Queue {
         self.entries.push_back(Waiting { slot, frame, stamp: 0 });
     }
 
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+        self.take_ready_with(frame, started, finished, swap_buffers())
+    }
+
     /// Stamps newly eligible entries starting at `self.stamped` and drains all
     /// entries whose wait is over (or that exceed `LIMIT`).
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+    fn take_ready_with(&mut self, frame: u64, started: u64, finished: u64, frames: u64) -> (Vec<u64>, u64, u64) {
         if self.entries.is_empty() {
             return (Vec::new(), 0, 0);
         }
         // Oldest first, so the frames and the stamps rise along the queue.
         let stamp_value = started.max(1);
         while let Some(w) = self.entries.get_mut(self.stamped) {
-            if frame < w.frame.saturating_add(FRAMES) {
+            if frame < w.frame.saturating_add(frames) {
                 break;
             }
             w.stamp = stamp_value;
@@ -487,6 +509,11 @@ mod tests {
         assert_eq!(got.1, 5);
         assert_eq!(fast.stamped, LIMIT - 5);
         check_invariant(&fast, &reference);
+
+        assert_eq!(plain_swap_buffers(3, None), 3);
+        assert_eq!(plain_swap_buffers(4, None), 4);
+        assert_eq!(plain_swap_buffers(2, parse_swap_buffers_override(Some("4"))), 4);
+        assert_eq!(plain_swap_buffers(4, parse_swap_buffers_override(Some("2"))), 4);
     }
 
     #[test]

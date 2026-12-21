@@ -2366,6 +2366,7 @@ struct Picks {
     /// the slot again.
     stale_taken_skipped: std::collections::HashSet<u32>,
     scratch_slots: Vec<u32>,
+    scratch_out: Vec<(u32, Option<Picked>, bool)>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -2389,8 +2390,280 @@ impl Default for Picks {
             spans_dirty: true,
             stale_taken_skipped: Default::default(),
             scratch_slots: Vec::new(),
+            scratch_out: Vec::new(),
             views: 0,
         }
+    }
+}
+
+const HEAP_PASS_MIN_PARALLEL: usize = 192;
+const HEAP_PASS_CHUNK: usize = 32;
+
+fn parse_parallel_heap_pass(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn parallel_heap_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_parallel_heap_pass(std::env::var("LARP_PARALLEL_HEAP_PASS").ok().as_deref()))
+}
+
+fn heap_pass_worker_count() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    (cpus / 3).clamp(3, 6)
+}
+
+#[derive(Clone, Copy)]
+struct HeapPoolJob {
+    call: unsafe fn(*const ()),
+    data: *const (),
+    workers: usize,
+}
+
+// SAFETY: `HeapPassPool::map_chunks` builds `HeapPoolJob` only from `F: Fn() + Sync`
+// and waits until every active worker exits `call` before returning.
+unsafe impl Send for HeapPoolJob {}
+unsafe impl Sync for HeapPoolJob {}
+
+struct DisjointMut<T>(*mut T);
+
+impl<T> DisjointMut<T> {
+    #[inline]
+    fn ptr(&self) -> *mut T {
+        self.0
+    }
+}
+
+// SAFETY: `HeapPassPool::map_chunks` assigns disjoint `[start, end)` sub-ranges
+// via `AtomicUsize::fetch_add` and joins all workers before releasing `&mut [T]`.
+unsafe impl<T: Send> Send for DisjointMut<T> {}
+unsafe impl<T: Send> Sync for DisjointMut<T> {}
+
+struct HeapPoolState {
+    epoch: u64,
+    job: Option<HeapPoolJob>,
+    active_workers: usize,
+    panicked: Option<Box<dyn std::any::Any + Send + 'static>>,
+    #[cfg(test)]
+    stop: bool,
+}
+
+struct HeapPassPool {
+    dispatch: std::sync::Mutex<()>,
+    state: std::sync::Mutex<HeapPoolState>,
+    work_cv: std::sync::Condvar,
+    done_cv: std::sync::Condvar,
+    workers: std::sync::atomic::AtomicUsize,
+}
+
+impl HeapPassPool {
+    fn new(requested: usize) -> std::sync::Arc<Self> {
+        let pool = std::sync::Arc::new(Self {
+            dispatch: std::sync::Mutex::new(()),
+            state: std::sync::Mutex::new(HeapPoolState {
+                epoch: 0,
+                job: None,
+                active_workers: 0,
+                panicked: None,
+                #[cfg(test)]
+                stop: false,
+            }),
+            work_cv: std::sync::Condvar::new(),
+            done_cv: std::sync::Condvar::new(),
+            workers: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut spawned = 0usize;
+        for id in 0..requested {
+            let shared = std::sync::Arc::clone(&pool);
+            let built = std::thread::Builder::new()
+                .name(format!("larp-heap-pass-{spawned}"))
+                .spawn(move || shared.worker_loop(spawned));
+            if built.is_ok() {
+                spawned += 1;
+            } else {
+                tracing::warn!(worker = id, "heap_pass: failed to spawn worker thread");
+            }
+        }
+        pool.workers.store(spawned, Ordering::Release);
+        pool
+    }
+
+    fn worker_loop(&self, worker_id: usize) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
+                THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            // Keep parallel heap-pass workers off EcoQoS and above normal so a
+            // preempted worker never stalls the owner.
+            // SAFETY: current thread handle and valid Win32 power-throttling struct.
+            unsafe {
+                let thread = GetCurrentThread();
+                let _ = SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+                let mut throttle = THREAD_POWER_THROTTLING_STATE {
+                    Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                    StateMask: 0,
+                };
+                let _ = SetThreadInformation(
+                    thread,
+                    ThreadPowerThrottling,
+                    std::ptr::addr_of_mut!(throttle).cast(),
+                    std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+                );
+            }
+        }
+        let mut seen_epoch = 0u64;
+        loop {
+            let (epoch, job) = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    #[cfg(test)]
+                    if state.stop {
+                        return;
+                    }
+                    if state.epoch != seen_epoch && state.job.is_some() {
+                        break;
+                    }
+                    state = self.work_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                let job = state.job.expect("checked Some above");
+                (state.epoch, job)
+            };
+            seen_epoch = epoch;
+            if worker_id >= job.workers {
+                continue;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `job.data` remains valid until `active_workers` reaches 0.
+                unsafe { (job.call)(job.data) };
+            }));
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(payload) = result
+                && state.panicked.is_none()
+            {
+                state.panicked = Some(payload);
+            }
+            state.active_workers -= 1;
+            if state.active_workers == 0 {
+                self.done_cv.notify_one();
+            }
+        }
+    }
+
+    fn map_chunks<T: Send>(
+        &self,
+        len: usize,
+        chunk_size: usize,
+        out: &mut [T],
+        work: impl Fn(usize) -> T + Sync,
+    ) -> bool {
+        assert!(len <= out.len());
+        assert!(chunk_size > 0);
+        if len == 0 {
+            return false;
+        }
+        let workers = self.workers.load(Ordering::Acquire);
+        let chunks = len.div_ceil(chunk_size);
+        let use_workers = workers.min(chunks.saturating_sub(1));
+        if use_workers == 0 {
+            for (i, dst) in out[..len].iter_mut().enumerate() {
+                *dst = work(i);
+            }
+            return false;
+        }
+        let _dispatch = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let base = DisjointMut(out.as_mut_ptr());
+        let run_thread = || loop {
+            let start = next.fetch_add(chunk_size, Ordering::Relaxed);
+            if start >= len {
+                break;
+            }
+            let end = (start + chunk_size).min(len);
+            // SAFETY: `fetch_add` assigns strictly disjoint `[start, end)` ranges.
+            let slice = unsafe { std::slice::from_raw_parts_mut(base.ptr().add(start), end - start) };
+            for (offset, dst) in slice.iter_mut().enumerate() {
+                *dst = work(start + offset);
+            }
+        };
+        fn make_job<F: Fn() + Sync>(f: &F, workers: usize) -> HeapPoolJob {
+            unsafe fn call<F: Fn() + Sync>(data: *const ()) {
+                // SAFETY: `WaitGuard` keeps `data` alive until all workers exit `call`.
+                unsafe { (&*data.cast::<F>())() };
+            }
+            HeapPoolJob { call: call::<F>, data: std::ptr::from_ref(f).cast::<()>(), workers }
+        }
+        struct WaitGuard<'a>(&'a HeapPassPool);
+        impl Drop for WaitGuard<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                while state.active_workers > 0 {
+                    state = self.0.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+                }
+                state.job = None;
+            }
+        }
+        let run_ref = &run_thread;
+        let guard = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.panicked = None;
+            state.active_workers = use_workers;
+            state.job = Some(make_job(run_ref, use_workers));
+            state.epoch = state.epoch.wrapping_add(1);
+            self.work_cv.notify_all();
+            WaitGuard(self)
+        };
+        let owner_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_ref));
+        drop(guard);
+        let worker_panic = self.state.lock().unwrap_or_else(|e| e.into_inner()).panicked.take();
+        if let Err(payload) = owner_result {
+            std::panic::resume_unwind(payload);
+        }
+        if let Some(payload) = worker_panic {
+            std::panic::resume_unwind(payload);
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.stop = true;
+        self.work_cv.notify_all();
+    }
+}
+
+fn heap_pass_pool() -> &'static HeapPassPool {
+    static POOL: std::sync::OnceLock<std::sync::Arc<HeapPassPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| HeapPassPool::new(heap_pass_worker_count())).as_ref()
+}
+
+#[cfg(test)]
+mod heap_pass_pool_tests {
+    use super::*;
+
+    #[test]
+    fn heap_pass_pool_maps_disjoint_chunks_and_honors_toggle() {
+        assert!(parse_parallel_heap_pass(None));
+        assert!(parse_parallel_heap_pass(Some("1")));
+        assert!(!parse_parallel_heap_pass(Some("0")));
+        assert!(!parse_parallel_heap_pass(Some("off")));
+
+        let pool = HeapPassPool::new(3);
+        for &len in &[0usize, 1, 63, 64, 192, 2048] {
+            let mut out = vec![u64::MAX; len];
+            let _ = pool.map_chunks(len, HEAP_PASS_CHUNK, &mut out, |i| (i as u64).wrapping_mul(3) ^ 0x55aa);
+            for (i, &val) in out.iter().enumerate() {
+                assert_eq!(val, (i as u64).wrapping_mul(3) ^ 0x55aa);
+            }
+        }
+        pool.shutdown();
     }
 }
 
@@ -5117,6 +5390,129 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        #[cfg(not(feature = "diagnostics"))]
+        if parallel_heap_pass() && slots.len() >= HEAP_PASS_MIN_PARALLEL {
+            let mut out = std::mem::take(&mut picks.scratch_out);
+            out.clear();
+            out.resize_with(slots.len(), || (0, None, false));
+            {
+                let slots_ref = &slots;
+                let written_ref = &written_slots;
+                let picks_slots_ref = &picks.slots;
+                let stale_ref = &picks.stale_taken_skipped;
+                let heap_geom = heap.slot_geometry();
+                heap_pass_pool().map_chunks(slots_ref.len(), HEAP_PASS_CHUNK, &mut out, |pos| {
+                    let index = slots_ref[pos];
+                    let was_written = written_ref.binary_search(&index).is_ok();
+                    let skip_stale_taken = !was_written
+                        && stale_ref.contains(&index)
+                        && picks_slots_ref.get(&index).is_some_and(|p| {
+                            let (from, to) = p.watch;
+                            let len = to.saturating_sub(from);
+                            len > 0
+                                && crate::regions::touches_taken(from as usize, len as usize)
+                                && !crate::shadow::has_registered(from, len)
+                        });
+                    if skip_stale_taken {
+                        return (index, None, true);
+                    }
+                    let handle = heap_geom.and_then(|(start, step, count)| {
+                        (index < count).then(|| start + u64::from(index) * step)
+                    });
+                    let view = handle.and_then(|h| host.mirror(index, h, true));
+                    let now = match (&view, handle) {
+                        (Some(view), Some(handle)) => crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                            let copy = found.map(|((shadow, address, len), _)| {
+                                (shadow.shared(), address, address + len)
+                            });
+                            Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+                        }),
+                        _ => None,
+                    };
+                    (index, now, false)
+                });
+            }
+            if alive && let Some(why) = crate::descriptor::host::device_removed() {
+                GONE.store(true, Ordering::Relaxed);
+                tracing::error!(why, slots = slots.len(), "host device: removed while parallel buffer views of the heap were made");
+                crate::host::log_removal_context();
+            }
+            for (index, now, skipped) in out.drain(..) {
+                if skipped {
+                    picks.stale_taken_skipped.insert(index);
+                } else {
+                    picks.stale_taken_skipped.remove(&index);
+                }
+                match (picks.slots.get(&index), now) {
+                    (Some(was), Some(now)) if was.same(&now) => {}
+                    (_, Some(now)) => {
+                        picks.take(index);
+                        picks.put(index, now);
+                    }
+                    (Some(_), None) => {
+                        picks.take(index);
+                    }
+                    (None, None) => {}
+                }
+            }
+            picks.scratch_out = out;
+        } else {
+            for (n, &index) in slots.iter().enumerate() {
+                let handle = heap.handle(index);
+                let was_written = written_slots.binary_search(&index).is_ok();
+                let prev_watch = picks.slots.get(&index).map(|p| p.watch);
+                let skip_stale_taken = resolve_stale_taken_skip(
+                    &mut picks.stale_taken_skipped,
+                    index,
+                    was_written,
+                    prev_watch,
+                    |from, to| crate::regions::touches_taken(from as usize, to.saturating_sub(from) as usize),
+                    |from, to| crate::shadow::has_registered(from, to.saturating_sub(from)),
+                );
+                let view = if skip_stale_taken {
+                    None
+                } else {
+                    handle.and_then(|handle| host.mirror(index, handle, true))
+                };
+                let now = match (&view, handle) {
+                    (Some(view), Some(handle)) => {
+                        if alive
+                            && n % 64 == 63
+                            && let Some(why) = crate::descriptor::host::device_removed()
+                        {
+                            alive = false;
+                            GONE.store(true, Ordering::Relaxed);
+                            let last: Vec<String> = slots[n - 63..=n]
+                                .iter()
+                                .filter_map(|&i| crate::descriptor::view(heap.handle(i)?).map(|v| format!("{i}: {v:?}")))
+                                .map(|s| s.chars().take(200).collect())
+                                .collect();
+                            tracing::error!(why, slot = index, "host device: removed while buffer views of the heap were made; one of: {last:#?}");
+                            crate::host::log_removal_context();
+                        }
+                        crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                            let copy = found.map(|((shadow, address, len), _)| {
+                                (shadow.shared(), address, address + len)
+                            });
+                            Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
+                        })
+                    }
+                    _ => None,
+                };
+                match (picks.slots.get(&index), now) {
+                    (Some(was), Some(now)) if was.same(&now) => {}
+                    (_, Some(now)) => {
+                        picks.take(index);
+                        picks.put(index, now);
+                    }
+                    (Some(_), None) => {
+                        picks.take(index);
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -5429,6 +5825,18 @@ impl State {
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
+    fn note_hair_tables(&self) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
+        }
+    }
+
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5472,6 +5880,9 @@ impl State {
         drop(dispatch_pipe);
         if self.sky_miss_left_out(p) {
             return;
+        }
+        if p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            self.note_hair_tables();
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -9305,6 +9716,12 @@ impl State {
             return false;
         }
         let p = crate::pipeline::host_pipeline(self.pipeline as This);
+        if kind == DISPATCH
+            && let Some(pipe) = p
+            && pipe.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash))
+        {
+            self.note_hair_tables();
+        }
         let ran = self.execute_indirect_with(list, (kind, stride, max), arguments, count, p);
         if kind != DISPATCH {
             self.queried_with(list, ran, p);

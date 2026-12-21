@@ -28,6 +28,7 @@ use crate::hostmem::Pool;
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
 mod vendor;
+mod vblanks;
 pub(crate) use vendor::{is_amd_rdna2_adapter, is_amd_rdna3_adapter};
 #[cfg(test)]
 pub(crate) use vendor::{is_amd_rdna4_adapter, is_pre_ada_nvidia_adapter};
@@ -6820,9 +6821,23 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
-/// [`settle_now`] for a fence the title blocks on.
-pub(crate) fn settle_for_fence() {
-    settle_now(WHY_FENCE);
+/// [`settle_now`] for a fence the title blocks on: waits only until the
+/// flights already submitted when the wait began land, or `reached()` is true.
+pub(crate) fn settle_for_fence(reached: impl Fn() -> bool) {
+    if !late() {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    let through = {
+        let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
+        let _submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        drop(locking);
+        started()
+    };
+    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+    relay_wait(WHY_FENCE, |line| (line.line.is_empty() && !line.settling) || finished() >= through || reached());
 }
 
 /// [`settle_now`] for a queue the title suspends (`crate::queue`): what it
@@ -14452,19 +14467,35 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 3;
-
-/// The swap chain's back buffers: [`BUFFERS`] (3 to prevent 2-buffer flip-queue
-/// starvation when `LARP_REFLEX_SLEEP=0`), 4 when non-Streamline frame generation
-/// (`MVFG` / `FSR FG`) is requested, or Streamline's count (`crate::slfg::buffers`).
+/// The swap chain's back buffers: `LARP_SWAPCHAIN_BUFFERS` (default 3 to prevent
+/// 2-buffer flip-queue starvation; `=2` kill-switch, clamped 2..=4), 4 when
+/// non-Streamline frame generation (`MVFG` / `FSR FG`) is requested, or Streamline's count.
 fn buffers() -> u32 {
     if crate::slfg::ready() {
         crate::slfg::buffers()
     } else if crate::dlssfg::asked() > 0 {
         4
     } else {
-        BUFFERS
+        vblanks::native_swapchain_buffers()
     }
+}
+
+/// Effective swap-chain buffer depth shared with descriptor retirement.
+pub(crate) fn swap_chain_buffers() -> u32 {
+    buffers()
+}
+
+fn frame_generation_off() -> bool {
+    crate::dlssfg::asked() == 0 && !crate::xefg::on()
+}
+
+fn present_max_inflight() -> usize {
+    vblanks::present_max_inflight(
+        crate::slfg::ready(),
+        frame_generation_off(),
+        crate::reflex::presenting(),
+        buffers(),
+    )
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -15310,7 +15341,12 @@ impl Host {
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                let mut finished = FINISHED.load(Ordering::Acquire);
+                let limit = present_max_inflight();
+                while let Some(oldest) = vblanks::oldest_excess_flight(&p.ahead, finished, limit) {
+                    relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                    finished = FINISHED.load(Ordering::Acquire);
+                }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -15497,7 +15533,14 @@ impl Host {
                 } else if xefg {
                     crate::xefg::before_present();
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (base, flags) = vblanks::present_params(present_flags());
+                let held = vblanks::present_vblanks(p.hwnd, base, flags, xefg || !frame_generation_off());
+                let sync_interval = vblanks::effective_sync(base, held);
+                let hr = p.swap_chain.Present(sync_interval, flags);
+                presented(hr);
+                if held > 1 && hr.0 == 0 && !crate::frame::adaptive_holding() {
+                    vblanks::drain_flips(&p.swap_chain, held);
+                }
                 if streamline {
                     crate::slfg::after_present();
                 } else if xefg {
@@ -15751,8 +15794,9 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
+    vblanks::set_last_present_accepted(result.0 == 0);
     if result.0 == 0 {
+        crate::overlay::perf::presented();
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());

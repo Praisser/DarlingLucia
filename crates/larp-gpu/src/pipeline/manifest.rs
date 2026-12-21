@@ -172,6 +172,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INLINE_ROOT_CONSTS",
     "LARP_DIRECT_DISPATCH_MESH",
     "LARP_BARRIER_SCRATCH_REUSE",
+    // Commit W5 (Cache: NONE)
+    "LARP_SWAPCHAIN_BUFFERS",
+    "LARP_PRESENT_MAX_INFLIGHT",
+    "LARP_VSYNC",
+    "LARP_PARALLEL_HEAP_PASS",
+    "LARP_DESC_READ_YIELD",
+    "LARP_DSTORAGE_LOW_IO_PRIO",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

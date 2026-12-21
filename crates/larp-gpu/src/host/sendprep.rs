@@ -52,11 +52,25 @@ fn min_weight() -> u64 {
 const MAX_TRIES: usize = 4;
 
 /// The switch's value, read once.
+fn split_max_inflight() -> u64 {
+    static MAX: OnceLock<u64> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_SEND_AS_PREPARED_MAX_INFLIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2)
+    })
+}
+
+fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -> bool {
+    max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
+}
+
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
         let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "off" => OFF,
+            "0" | "off" => OFF,
             "report" => REPORT,
             _ => LIVE,
         };
@@ -91,15 +105,10 @@ fn name(m: u8) -> &'static str {
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        let default = if std::thread::available_parallelism().map_or(8, |n| n.get()) <= 12 {
-            2usize
-        } else {
-            3usize
-        };
         std::env::var("LARP_SEND_AS_PREPARED_PARTS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(default)
+            .unwrap_or(GROUPS)
             .clamp(2, 3)
     })
 }
@@ -563,7 +572,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
-    if should_skip_cooldown() {
+    if should_skip_cooldown() || !should_split(crate::host::started(), split_max_inflight(), crate::host::finished) {
         add(SMALL, 1);
         return false;
     }
