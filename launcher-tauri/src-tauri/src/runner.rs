@@ -431,6 +431,35 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     } else {
         cmd.env("LARP_NO_MODS", "1");
     }
+    if settings.developer_mode {
+        for key in &settings.env_removed {
+            let k = key.trim();
+            if !k.is_empty() {
+                cmd.env_remove(k);
+            }
+        }
+        for (key, val) in &settings.env_overrides {
+            let k = key.trim();
+            let v = val.trim();
+            if !k.is_empty() && !v.is_empty() {
+                cmd.env(k, v);
+            }
+        }
+    }
+}
+
+fn crashed_txt_entry_count(cache_dir: &Path) -> usize {
+    let path = cache_dir.join("crashed.txt");
+    let Ok(contents) = fs::read_to_string(path) else {
+        return 0;
+    };
+    contents
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#')
+        })
+        .count()
 }
 
 fn is_error_line(line: &str, lower: &str) -> bool {
@@ -643,14 +672,75 @@ pub fn launch_game(
     let stop_sampler = Arc::new(std::sync::atomic::AtomicBool::new(false));
     crate::sampler::spawn_hardware_sampler(log_path.clone(), Arc::clone(&stop_sampler));
     let started = Instant::now();
+    let cache_dir = crate::config::effective_cache_dir(&settings);
+    let initial_crashed_count = crashed_txt_entry_count(&cache_dir);
+    let restart_settings = settings.clone();
     std::thread::spawn(move || {
-        let code = child
-            .wait()
-            .ok()
-            .and_then(|s| s.code())
-            .unwrap_or(-1);
-        for handle in reader_handles {
-            let _ = handle.join();
+        const MAX_COMPILE_RESTARTS: u32 = 5;
+        let mut restarts = 0u32;
+        let mut prev_crashed_count = initial_crashed_count;
+        let mut current_child = child;
+        let mut current_readers = reader_handles;
+        let mut code;
+        loop {
+            code = current_child
+                .wait()
+                .ok()
+                .and_then(|s| s.code())
+                .unwrap_or(-1);
+            for handle in current_readers {
+                let _ = handle.join();
+            }
+            let new_crashed_count = crashed_txt_entry_count(&cache_dir);
+            if code != 0 && new_crashed_count > prev_crashed_count && restarts < MAX_COMPILE_RESTARTS {
+                let added = new_crashed_count - prev_crashed_count;
+                restarts += 1;
+                prev_crashed_count = new_crashed_count;
+                let _ = app.emit(
+                    "log-line",
+                    format!(
+                        "INFO: PSO quarantine added {added} new entry(s); auto-restarting ({restarts}/{MAX_COMPILE_RESTARTS})"
+                    ),
+                );
+                let mut retry_cmd = Command::new(&launch_exe);
+                retry_cmd.arg("play").arg(&game_exe);
+                if let Some(dir) = Path::new(&restart_settings.runtime_exe).parent() {
+                    retry_cmd.current_dir(dir);
+                }
+                apply_settings_to_command(&mut retry_cmd, &restart_settings, preload_only);
+                retry_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                #[cfg(windows)]
+                retry_cmd.creation_flags(0x0800_0000);
+                if let Ok(mut spawned) = retry_cmd.spawn() {
+                    if let Ok(mut guard) = active_pid.lock() {
+                        *guard = Some(spawned.id());
+                    }
+                    current_readers = Vec::new();
+                    if let Some(stdout) = spawned.stdout.take() {
+                        current_readers.push(spawn_stream_reader(stdout, app.clone(), StreamContext {
+                            log_file: Arc::clone(&log_file),
+                            device_removed: Arc::clone(&device_removed),
+                            nv_heap_warned: Arc::clone(&nv_heap_warned),
+                            last_error: Arc::clone(&last_error),
+                            last_line: Arc::clone(&last_line),
+                            stats: Arc::clone(&stats),
+                        }));
+                    }
+                    if let Some(stderr) = spawned.stderr.take() {
+                        current_readers.push(spawn_stream_reader(stderr, app.clone(), StreamContext {
+                            log_file: Arc::clone(&log_file),
+                            device_removed: Arc::clone(&device_removed),
+                            nv_heap_warned: Arc::clone(&nv_heap_warned),
+                            last_error: Arc::clone(&last_error),
+                            last_line: Arc::clone(&last_line),
+                            stats: Arc::clone(&stats),
+                        }));
+                    }
+                    current_child = spawned;
+                    continue;
+                }
+            }
+            break;
         }
         stop_sampler.store(true, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut guard) = active_pid.lock() {

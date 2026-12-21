@@ -1,0 +1,360 @@
+import { useState } from 'react'
+import { Copy, Plus, RotateCcw, Search, Terminal, Trash2 } from 'lucide-react'
+import { isTauriRuntime } from '@/lib/tauriBridge'
+import type { LauncherSettings } from '@/types/launcher'
+
+type Category =
+  | 'All'
+  | 'CPU & Pacing'
+  | 'GPU & Shaders'
+  | 'Memory & VRAM'
+  | 'AMD & Compat'
+  | 'Diagnostics'
+  | 'Custom'
+
+interface EnvEntry {
+  key: string
+  category: Exclude<Category, 'All' | 'Custom'>
+  cache: 'NONE' | 'FULL'
+  description: string
+  placeholder: string
+  options?: string[]
+  warnPath?: boolean
+}
+
+const ENV_CATALOG: EnvEntry[] = [
+  { key: 'LARP_THIN_THREADS', category: 'CPU & Pacing', cache: 'NONE', description: 'Deferred command-list translator worker count.', placeholder: 'auto', options: ['', '2', '4', '6', '8'] },
+  { key: 'LARP_SMOOTH_PACING', category: 'CPU & Pacing', cache: 'NONE', description: 'Adaptive blocking-flip frame pacer (auto-yields on FG/Frame Warp).', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_PACE_HIRES_TIMER', category: 'CPU & Pacing', cache: 'NONE', description: 'High-resolution waitable timer for frame pacing.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_PACE_SMOOTH', category: 'CPU & Pacing', cache: 'NONE', description: 'EMA pace floor smoothing against micro-spikes.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_FLIP_REBASE', category: 'CPU & Pacing', cache: 'NONE', description: 'Rebase pacing deadline after late flips.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_FRAME_CATCH_UP', category: 'CPU & Pacing', cache: 'NONE', description: 'Allow frame catch-up after hitches.', placeholder: '0', options: ['', '0', '1'] },
+  { key: 'LARP_THREAD_PRIORITY_ISO', category: 'CPU & Pacing', cache: 'NONE', description: 'Isolate submit/worker thread priorities.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_CORES', category: 'CPU & Pacing', cache: 'NONE', description: 'CPU affinity policy (set "free" to disable pinning).', placeholder: 'auto', options: ['', 'free'] },
+  { key: 'LARP_DEFER_LISTS', category: 'CPU & Pacing', cache: 'NONE', description: 'Parallel deferred command-list recording.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_SEND_AS_PREPARED', category: 'CPU & Pacing', cache: 'NONE', description: 'Submit prepared command lists directly.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_CONSOLE_REWRITE', category: 'CPU & Pacing', cache: 'NONE', description: 'Static load-time .pdata Zen 2 instruction rewriter.', placeholder: 'auto', options: ['', 'auto', 'off'] },
+  { key: 'LARP_PATCH_INSERTQ', category: 'CPU & Pacing', cache: 'NONE', description: 'Rewrite SSE4a extrq/insertq instructions statically.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_FOLD_COPYBACK', category: 'GPU & Shaders', cache: 'NONE', description: 'Targeted per-buffer UAV barriers on copyback readbacks.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_MERGE_SUBMIT_LISTS', category: 'GPU & Shaders', cache: 'NONE', description: 'Coalesce consecutive small closed command lists.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_HEAP_DIRECT', category: 'GPU & Shaders', cache: 'NONE', description: 'Direct GPU_UPLOAD ring for graphics heap feeds.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_WAVE32_SPLIT', category: 'GPU & Shaders', cache: 'FULL', description: 'Split half-independent Wave64 shaders to 2xWave32.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_MESH_PRUNE', category: 'GPU & Shaders', cache: 'FULL', description: 'Prune dead mesh shader output attributes.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_QUAD_MASK_REPLACED', category: 'GPU & Shaders', cache: 'FULL', description: 'Route quad-masked foliage draws on replaced pixel shaders.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_LIGHTING_GATES', category: 'GPU & Shaders', cache: 'FULL', description: 'Skip lighting work no active lane needs.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_EARLY_DEPTH_RECOVER', category: 'GPU & Shaders', cache: 'FULL', description: 'Restore hardware early-Z on eligible pixel shaders.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_LIGHTING_SPLIT', category: 'CPU & Pacing', cache: 'NONE', description: 'Experimental lighting split (default OFF; opt-in only).', placeholder: '0', options: ['', '0', '1'] },
+  { key: 'LARP_PLACED_UNMAP_EVICT', category: 'Memory & VRAM', cache: 'NONE', description: 'Evict placed textures when guest virtual memory unmaps.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_KEPT_MIPS_MB', category: 'Memory & VRAM', cache: 'NONE', description: 'Optional cap on kept streamed mip memory (MiB).', placeholder: 'auto' },
+  { key: 'LARP_DSTORAGE_LOW_IO_PRIO', category: 'Memory & VRAM', cache: 'NONE', description: 'Demote non-urgent DirectStorage I/O priority.', placeholder: '0', options: ['', '0', '1'] },
+  { key: 'LARP_CACHE_DIR', category: 'Memory & VRAM', cache: 'NONE', description: 'Override shader/pipeline cache directory.', placeholder: 'default', warnPath: true },
+  { key: 'LARP_DATA_DIR', category: 'Memory & VRAM', cache: 'NONE', description: 'Override title saves/data directory.', placeholder: 'default', warnPath: true },
+  { key: 'LARP_COMPILER_GUARD', category: 'AMD & Compat', cache: 'NONE', description: 'SEH guard around D3D12 PSO compilation.', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_NO_LIVE_QUADS', category: 'AMD & Compat', cache: 'FULL', description: 'Force kill-exit instead of live-quad continuation.', placeholder: 'auto', options: ['', '1', '0'] },
+  { key: 'LARP_HEAP_FIRST_LANE', category: 'AMD & Compat', cache: 'FULL', description: 'Windows AMD PS WaveReadFirstLane heap indexing.', placeholder: 'auto', options: ['', '1', '0'] },
+  { key: 'LARP_GUARDED_SHADERS', category: 'AMD & Compat', cache: 'FULL', description: 'Guarded ray-query replacement shaders on AMD.', placeholder: 'auto', options: ['', '1', '0'] },
+  { key: 'LARP_ANTILAG2', category: 'AMD & Compat', cache: 'NONE', description: 'AMD Anti-Lag 2 latency reduction (auto-paused with XeLL).', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_HANG_FALLBACK', category: 'Diagnostics', cache: 'NONE', description: 'Arm last-64 submitted shader fallback after TDR.', placeholder: '0', options: ['', '0', '1'] },
+  { key: 'LARP_D3D12_DRED', category: 'Diagnostics', cache: 'NONE', description: 'Enable D3D12 DRED breadcrumbs on device removal.', placeholder: '0', options: ['', '0', '1'] },
+  { key: 'LARP_CARD_TIMES', category: 'Diagnostics', cache: 'NONE', description: 'Log per-pass GPU timing breakdown.', placeholder: '0', options: ['', '0', '1'] },
+]
+
+const CATEGORIES: Category[] = [
+  'All',
+  'CPU & Pacing',
+  'GPU & Shaders',
+  'Memory & VRAM',
+  'AMD & Compat',
+  'Diagnostics',
+  'Custom',
+]
+
+export default function DevEnvTab({
+  settings,
+  onUpdateSettings,
+}: {
+  settings: LauncherSettings
+  onUpdateSettings: (patch: Partial<LauncherSettings>) => void
+}) {
+  const [query, setQuery] = useState('')
+  const [category, setCategory] = useState<Category>('All')
+  const [customKey, setCustomKey] = useState('')
+  const [customVal, setCustomVal] = useState('')
+  const [sysEnvOpen, setSysEnvOpen] = useState(false)
+  const [sysEnv, setSysEnv] = useState<Record<string, string> | null>(null)
+  const [copied, setCopied] = useState(false)
+
+  const catalogKeys = new Set(ENV_CATALOG.map((e) => e.key))
+  const customKeys = Object.keys(settings.envOverrides).filter((k) => !catalogKeys.has(k))
+  const q = query.trim().toLowerCase()
+
+  const setOverride = (key: string, val: string) => {
+    const nextOverrides = { ...settings.envOverrides }
+    if (val === '') {
+      delete nextOverrides[key]
+    } else {
+      nextOverrides[key] = val
+    }
+    onUpdateSettings({ envOverrides: nextOverrides })
+  }
+
+  const toggleRemoved = (key: string) => {
+    const has = settings.envRemoved.includes(key)
+    const nextRemoved = has
+      ? settings.envRemoved.filter((k) => k !== key)
+      : [...settings.envRemoved, key]
+    onUpdateSettings({ envRemoved: nextRemoved })
+  }
+
+  const validCustomKey = /^[A-Z0-9_]+$/.test(customKey)
+  const addCustom = () => {
+    if (!validCustomKey || !customVal.trim()) return
+    setOverride(customKey, customVal.trim())
+    setCustomKey('')
+    setCustomVal('')
+  }
+
+  const copyPowerShell = () => {
+    const lines = [
+      ...settings.envRemoved.map((k) => `Remove-Item Env:${k} -ErrorAction SilentlyContinue`),
+      ...Object.entries(settings.envOverrides).map(([k, v]) => `$env:${k}="${v}"`),
+    ]
+    navigator.clipboard?.writeText(lines.join('\n'))
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1500)
+  }
+
+  const loadSysEnv = async () => {
+    const next = !sysEnvOpen
+    setSysEnvOpen(next)
+    if (next && isTauriRuntime()) {
+      const { invoke } = await import('@tauri-apps/api/core')
+      const res = await invoke<Record<string, string>>('get_system_larp_env').catch(() => ({}))
+      setSysEnv(res)
+    }
+  }
+
+  const filteredCatalog = ENV_CATALOG.filter((e) => {
+    if (category === 'Custom') return false
+    if (category !== 'All' && e.category !== category) return false
+    if (!q) return true
+    return e.key.toLowerCase().includes(q) || e.description.toLowerCase().includes(q)
+  })
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="w-3.5 h-3.5 text-[#7c7c7c] absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter LARP_* variables..."
+            className="w-full h-8.5 pl-8.5 pr-3 rounded-lg bg-[#0b0b0b] border border-[#262626] text-[12px] text-white placeholder-[#666666]"
+          />
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {CATEGORIES.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setCategory(cat)}
+              className={`h-7 px-2.5 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                category === cat
+                  ? 'bg-[#181818] text-white border-[#383838]'
+                  : 'bg-[#0b0b0b] text-[#888888] border-[#222222] hover:text-white'
+              }`}
+            >
+              {cat}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <section className="rounded-xl bg-[#141414] border border-[#222222] divide-y divide-[#1f1f1f]">
+        {filteredCatalog.map((item) => {
+          const val = settings.envOverrides[item.key] ?? ''
+          const removed = settings.envRemoved.includes(item.key)
+          return (
+            <div key={item.key} className="px-4 py-2.5 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <code className="text-[12px] font-mono text-white">{item.key}</code>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                      item.cache === 'FULL'
+                        ? 'bg-[#2a1d10] text-[#f59e0b] border-[#4d3319]'
+                        : 'bg-[#0f2419] text-[#10b981] border-[#1d402c]'
+                    }`}
+                  >
+                    Cache: {item.cache}
+                  </span>
+                  {item.warnPath && (
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#261616] text-[#f87171] border border-[#452222]">
+                      Path override
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-[#7c7c7c] mt-0.5">{item.description}</div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {item.options ? (
+                  <select
+                    value={val}
+                    disabled={removed}
+                    onChange={(e) => setOverride(item.key, e.target.value)}
+                    className="h-7.5 px-2 rounded-lg bg-[#0b0b0b] border border-[#262626] text-[11.5px] text-white cursor-pointer disabled:opacity-40"
+                  >
+                    {item.options.map((opt) => (
+                      <option key={opt || 'default'} value={opt}>
+                        {opt === '' ? `Default (${item.placeholder})` : opt}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={val}
+                    disabled={removed}
+                    placeholder={item.placeholder}
+                    onChange={(e) => setOverride(item.key, e.target.value)}
+                    className="w-28 h-7.5 px-2 rounded-lg bg-[#0b0b0b] border border-[#262626] text-[11.5px] text-white placeholder-[#555555] disabled:opacity-40"
+                  />
+                )}
+                <button
+                  type="button"
+                  title="Remove from child environment"
+                  onClick={() => toggleRemoved(item.key)}
+                  className={`h-7.5 px-2 rounded-lg border text-[11px] cursor-pointer ${
+                    removed
+                      ? 'bg-[#2a1515] text-[#f87171] border-[#4d2424]'
+                      : 'bg-[#0b0b0b] text-[#7c7c7c] border-[#222222] hover:text-white'
+                  }`}
+                >
+                  Unset
+                </button>
+                {(val !== '' || removed) && (
+                  <button
+                    type="button"
+                    title="Reset row"
+                    onClick={() => {
+                      setOverride(item.key, '')
+                      if (removed) toggleRemoved(item.key)
+                    }}
+                    className="h-7.5 w-7.5 rounded-lg bg-[#0b0b0b] border border-[#222222] text-[#888888] hover:text-white flex items-center justify-center cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )
+        })}
+
+        {(category === 'All' || category === 'Custom') &&
+          customKeys
+            .filter((k) => !q || k.toLowerCase().includes(q))
+            .map((key) => (
+              <div key={key} className="px-4 py-2.5 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <code className="text-[12px] font-mono text-white">{key}</code>
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[#181818] text-[#a3a3a3] border border-[#2a2a2a]">
+                    Custom
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={settings.envOverrides[key] ?? ''}
+                    onChange={(e) => setOverride(key, e.target.value)}
+                    className="w-32 h-7.5 px-2 rounded-lg bg-[#0b0b0b] border border-[#262626] text-[11.5px] text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setOverride(key, '')}
+                    className="h-7.5 w-7.5 rounded-lg bg-[#0b0b0b] border border-[#222222] text-[#888888] hover:text-[#f87171] flex items-center justify-center cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+      </section>
+
+      <section className="rounded-xl bg-[#141414] border border-[#222222] p-3.5 space-y-2.5">
+        <div className="text-[12px] font-medium text-white flex items-center gap-1.5">
+          <Terminal className="w-3.5 h-3.5 text-[#888888]" />
+          Add Custom Child-Process Override
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            value={customKey}
+            onChange={(e) => setCustomKey(e.target.value.toUpperCase())}
+            placeholder="LARP_CUSTOM_KEY"
+            className="flex-1 min-w-[160px] h-8 px-2.5 rounded-lg bg-[#0b0b0b] border border-[#262626] font-mono text-[11.5px] text-white placeholder-[#555555]"
+          />
+          <input
+            type="text"
+            value={customVal}
+            onChange={(e) => setCustomVal(e.target.value)}
+            placeholder="value"
+            className="w-36 h-8 px-2.5 rounded-lg bg-[#0b0b0b] border border-[#262626] font-mono text-[11.5px] text-white placeholder-[#555555]"
+          />
+          <button
+            type="button"
+            disabled={!validCustomKey || !customVal.trim()}
+            onClick={addCustom}
+            className="h-8 px-3 rounded-lg bg-[#ededed] text-[#0a0a0a] text-[12px] font-medium inline-flex items-center gap-1 disabled:opacity-40 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add
+          </button>
+        </div>
+      </section>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={copyPowerShell}
+            className="h-8 px-3 rounded-lg bg-[#0d0d0d] hover:bg-[#1a1a1a] border border-[#262626] text-[12px] text-[#cccccc] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            {copied ? 'Copied!' : 'Copy as PowerShell'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onUpdateSettings({ envOverrides: {}, envRemoved: [] })}
+            className="h-8 px-3 rounded-lg bg-[#0d0d0d] hover:bg-[#1a1a1a] border border-[#262626] text-[12px] text-[#cccccc] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset All Overrides
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={loadSysEnv}
+          className="h-8 px-3 rounded-lg bg-[#0d0d0d] hover:bg-[#1a1a1a] border border-[#262626] text-[12px] text-[#888888] hover:text-white cursor-pointer"
+        >
+          {sysEnvOpen ? 'Hide' : 'Active'} Windows User Env (LARP_*)
+        </button>
+      </div>
+
+      {sysEnvOpen && (
+        <section className="rounded-xl bg-[#0b0b0b] border border-[#222222] p-3 text-[11px] font-mono text-[#a3a3a3] space-y-1">
+          {sysEnv && Object.keys(sysEnv).length > 0 ? (
+            Object.entries(sysEnv).map(([k, v]) => (
+              <div key={k} className="truncate">
+                <span className="text-white">{k}</span>={v}
+              </div>
+            ))
+          ) : (
+            <div className="text-[#666666]">No persistent LARP_* variables in current environment.</div>
+          )}
+        </section>
+      )}
+    </div>
+  )
+}

@@ -10,6 +10,11 @@ use anyhow::{Context, Result, bail};
 
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
+/// NVIDIA global shader cache cap (MiB / DWORD setting).
+pub const SHADER_CACHE_SIZE_SETTING: u32 = 0x00AC_8497;
+/// NVIDIA Resizable BAR enablement & size limit flags (applied only with `--rebar`).
+pub const REBAR_ENABLE_SETTING: u32 = 0x000F_00BA;
+pub const REBAR_SIZE_LIMIT_SETTING: u32 = 0x000F_00FF;
 /// Our profile's name.
 pub const PROFILE: &str = "Larp (shader heap)";
 /// The sizes offered, MiB.
@@ -343,17 +348,21 @@ impl Drs {
         }
     }
 
-    fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
+    fn set_dword(&self, profile: Handle, id: u32, value: u32) -> Result<()> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
-        setting.id = SHADER_HEAP_SETTING;
+        setting.id = id;
         setting.kind = 0; // NVDRS_DWORD_TYPE
-        setting.current[..4].copy_from_slice(&bytes.to_le_bytes());
+        setting.current[..4].copy_from_slice(&value.to_le_bytes());
         let status = unsafe { (self.api.set_setting)(self.session, profile, &mut *setting) };
         if status != OK {
             return Err(write_failed("NvAPI_DRS_SetSetting", status));
         }
         Ok(())
+    }
+
+    fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
+        self.set_dword(profile, SHADER_HEAP_SETTING, bytes)
     }
 
     fn create_profile(&self, name: &str) -> Result<Handle> {
@@ -442,22 +451,53 @@ pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
     }
 }
 
+fn recommended_shader_cache_mb() -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut mem = MEMORYSTATUSEX {
+            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+            let gib = mem.ullTotalPhys >> 30;
+            return if gib <= 16 { 4096 } else { 10240 };
+        }
+    }
+    4096
+}
+
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
+    install_with_options(mb, exes, false)
+}
+
+pub fn install_with_options(mb: u32, exes: &[String], rebar: bool) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
     }
     let bytes = bytes_of(mb);
+    let cache_mb = recommended_shader_cache_mb();
     let drs = Drs::open()?;
     let ours = match drs.find_profile(PROFILE)? {
         Some(handle) => handle,
         None => drs.create_profile(PROFILE)?,
     };
     drs.set_heap(ours, bytes)?;
+    let _ = drs.set_dword(ours, SHADER_CACHE_SIZE_SETTING, cache_mb);
+    if rebar {
+        let _ = drs.set_dword(ours, REBAR_ENABLE_SETTING, 1);
+        let _ = drs.set_dword(ours, REBAR_SIZE_LIMIT_SETTING, 0x4000_0000);
+    }
     for exe in exes {
         match drs.profile_of(exe)? {
             Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
             Some((handle, name)) => {
                 drs.set_heap(handle, bytes)?;
+                let _ = drs.set_dword(handle, SHADER_CACHE_SIZE_SETTING, cache_mb);
+                if rebar {
+                    let _ = drs.set_dword(handle, REBAR_ENABLE_SETTING, 1);
+                    let _ = drs.set_dword(handle, REBAR_SIZE_LIMIT_SETTING, 0x4000_0000);
+                }
                 println!(
                     "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
                 );
@@ -470,7 +510,8 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     }
     drs.save()?;
     println!(
-        "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
+        "shader heap set to {mb} MiB, shader cache cap {cache_mb} MiB{}. Start the game again for it to apply; `larp nv-profile --remove` takes it away.",
+        if rebar { ", ReBAR enabled" } else { "" }
     );
     Ok(())
 }

@@ -398,27 +398,52 @@ fn downsample_buckets(raw: Vec<TelemetrySample>, cap: usize) -> Vec<TelemetrySam
         }
         let slice = &inner[start..end];
         let mid = &slice[slice.len() / 2];
-        let fps = slice.iter().map(|s| s.fps).sum::<f32>() / slice.len() as f32;
-        let vram_mb = (slice.iter().map(|s| s.vram_mb as u64).sum::<u64>() / slice.len() as u64) as u32;
 
-        let cpu_vals: Vec<f32> = slice.iter().filter_map(|s| s.cpu_pct).collect();
-        let cpu_pct = (!cpu_vals.is_empty()).then(|| cpu_vals.iter().sum::<f32>() / cpu_vals.len() as f32);
+        let mut fps_sum = 0.0f64;
+        let mut vram_sum = 0u64;
+        let mut cpu_sum = 0.0f64;
+        let mut cpu_cnt = 0usize;
+        let mut gpu_sum = 0.0f64;
+        let mut gpu_cnt = 0usize;
+        let mut commit_sum = 0u64;
+        let mut commit_cnt = 0usize;
+        let mut wait_sum = 0.0f64;
+        let mut wait_cnt = 0usize;
 
-        let gpu_vals: Vec<f32> = slice.iter().filter_map(|s| s.gpu_pct).collect();
-        let gpu_pct = (!gpu_vals.is_empty()).then(|| gpu_vals.iter().sum::<f32>() / gpu_vals.len() as f32);
+        for s in slice {
+            fps_sum += s.fps as f64;
+            vram_sum += s.vram_mb as u64;
+            if let Some(v) = s.cpu_pct {
+                cpu_sum += v as f64;
+                cpu_cnt += 1;
+            }
+            if let Some(v) = s.gpu_pct {
+                gpu_sum += v as f64;
+                gpu_cnt += 1;
+            }
+            if let Some(v) = s.commit_mb {
+                commit_sum += v as u64;
+                commit_cnt += 1;
+            }
+            if let Some(v) = s.gpu_wait_ms {
+                wait_sum += v as f64;
+                wait_cnt += 1;
+            }
+        }
 
-        let commit_vals: Vec<u32> = slice.iter().filter_map(|s| s.commit_mb).collect();
-        let commit_mb = (!commit_vals.is_empty())
-            .then(|| (commit_vals.iter().map(|&v| v as u64).sum::<u64>() / commit_vals.len() as u64) as u32);
-
-        let wait_vals: Vec<f32> = slice.iter().filter_map(|s| s.gpu_wait_ms).collect();
-        let gpu_wait_ms = (!wait_vals.is_empty()).then(|| wait_vals.iter().sum::<f32>() / wait_vals.len() as f32);
+        let n = slice.len() as f64;
+        let fps = (fps_sum / n) as f32;
+        let vram_mb = (vram_sum / slice.len() as u64) as u32;
+        let cpu_pct = (cpu_cnt > 0).then(|| ((cpu_sum / cpu_cnt as f64) as f32 * 10.0).round() / 10.0);
+        let gpu_pct = (gpu_cnt > 0).then(|| ((gpu_sum / gpu_cnt as f64) as f32 * 10.0).round() / 10.0);
+        let commit_mb = (commit_cnt > 0).then(|| (commit_sum / commit_cnt as u64) as u32);
+        let gpu_wait_ms = (wait_cnt > 0).then(|| (wait_sum / wait_cnt as f64) as f32);
 
         out.push(TelemetrySample {
             t_sec: mid.t_sec,
             fps: (fps * 10.0).round() / 10.0,
-            cpu_pct: cpu_pct.map(|v| (v * 10.0).round() / 10.0),
-            gpu_pct: gpu_pct.map(|v| (v * 10.0).round() / 10.0),
+            cpu_pct,
+            gpu_pct,
             vram_mb,
             commit_mb,
             gpu_wait_ms,
@@ -731,5 +756,35 @@ mod tests {
         // Second sample outside tolerance stays None, never fake 0%
         assert_eq!(samples[1].cpu_pct, None);
         assert_eq!(samples[1].gpu_pct, None);
+    }
+
+    #[test]
+    fn downsample_buckets_handles_dense_sparse_all_absent_and_boundaries() {
+        let make = |t: u32, cpu: Option<f32>, gpu: Option<f32>, commit: Option<u32>, wait: Option<f32>| TelemetrySample {
+            t_sec: t,
+            fps: 30.0 + (t % 7) as f32 * 0.25,
+            cpu_pct: cpu,
+            gpu_pct: gpu,
+            vram_mb: 4000 + t,
+            commit_mb: commit,
+            gpu_wait_ms: wait,
+        };
+        // Dense
+        let dense: Vec<_> = (0..400).map(|t| make(t, Some(50.0), Some(80.0), Some(8000), Some(1.5))).collect();
+        for cap in [20usize, 180, 200] {
+            let out = downsample_buckets(dense.clone(), cap);
+            assert!(out.len() <= cap && out.len() >= 2);
+            assert_eq!(out.first().unwrap().t_sec, 0);
+            assert_eq!(out.last().unwrap().t_sec, 399);
+            assert!(out.iter().all(|s| s.cpu_pct == Some(50.0) && s.gpu_pct == Some(80.0)));
+        }
+        // Sparse + all-absent
+        let sparse: Vec<_> = (0..250)
+            .map(|t| make(t, (t % 10 == 0).then_some(40.0), None, (t % 5 == 0).then_some(9000), None))
+            .collect();
+        let out_sparse = downsample_buckets(sparse, 20);
+        assert_eq!(out_sparse.len(), 20);
+        assert!(out_sparse.iter().all(|s| s.gpu_pct.is_none() && s.gpu_wait_ms.is_none()));
+        assert!(out_sparse.iter().any(|s| s.cpu_pct == Some(40.0)));
     }
 }

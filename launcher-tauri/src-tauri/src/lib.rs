@@ -52,6 +52,7 @@ pub fn run() {
             config::save_settings,
             config::get_app_paths,
             config::import_backdrop,
+            config::get_system_larp_env,
             f10sync::load_f10_menu,
             f10sync::save_f10_menu,
             f10sync::get_f10_schema,

@@ -1401,8 +1401,10 @@ static FUNCTIONS: Table<24> = {
 
 pub mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) mod crashed;
 mod created;
 mod guard;
+pub(crate) mod hang_fallback;
 pub(crate) mod host;
 mod make;
 mod manifest;
@@ -1417,6 +1419,7 @@ pub(crate) fn save_lists_soon() {
 /// The pipelines' part of the report when the host device is removed
 /// (`blobs::removal_note`).
 pub(crate) fn removal_note() -> String {
+    hang_fallback::on_device_removed();
     blobs::removal_note()
 }
 

@@ -102,6 +102,14 @@ unsafe fn call(
     if !name.is_empty() && quarantine().lock().unwrap_or_else(|e| e.into_inner()).contains(name) {
         return Err(E_FAIL.into());
     }
+    let key_hash = super::crashed::key_hash_of(name);
+    if !name.is_empty() && super::crashed::is_quarantined(key_hash) {
+        return Err(E_FAIL.into());
+    }
+    let _compile_guard = (!name.is_empty()).then(|| super::crashed::CompileGuard::enter(key_hash, 0));
+    if !name.is_empty() {
+        super::hang_fallback::record_submitted(key_hash);
+    }
     let strict = strict_amd && is_windows_amd();
     let mut fault = Fault::default();
     let mut out = std::ptr::null_mut();
@@ -127,6 +135,7 @@ unsafe fn call(
         );
         if !name.is_empty() {
             quarantine().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned());
+            super::crashed::record_current_thread_crash(key_hash, 0);
         }
         return Err(E_FAIL.into());
     }

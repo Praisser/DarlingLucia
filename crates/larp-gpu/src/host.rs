@@ -2495,6 +2495,7 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
         .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
         .ok()? as u64;
+    vendor::log_host_policy(&desc, driver);
     adapter_identity(&desc, &name.adapterDevicePath, driver, pix)
 }
 
@@ -15658,12 +15659,20 @@ fn title_window() -> Option<HWND> {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_TOOLWINDOW};
             GetWindowThreadProcessId(hwnd, Some(&mut process));
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+                    return true.into();
+                }
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() && (rc.right - rc.left) > 0 && (rc.bottom - rc.top) > 0 {
+                    *(found.0 as *mut Option<HWND>) = Some(hwnd);
+                    return false.into();
+                }
             }
         }
         true.into()

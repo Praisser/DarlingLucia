@@ -322,6 +322,50 @@ pub fn resolve_game_exe(game_input: &str) -> Option<PathBuf> {
     None
 }
 
+fn rtss_running() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        };
+        let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+            return false;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = false;
+        if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                if name.eq_ignore_ascii_case("RTSS.exe") {
+                    found = true;
+                    break;
+                }
+                if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                    break;
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+        return found;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[tauri::command]
 pub async fn run_preflight(runtime_exe: String, game_dir: String) -> PreflightReport {
     tauri::async_runtime::spawn_blocking(move || run_preflight_sync(runtime_exe, game_dir))
@@ -479,6 +523,12 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
     }
 
     let s = crate::config::load_settings();
+    if s.graphics.fg_enabled && rtss_running() {
+        issues.push(
+            "RivaTuner Statistics Server (RTSS.exe) is running while Frame Generation is enabled — RTSS can cause DXGI/FG stutters or crashes."
+                .into(),
+        );
+    }
     let root = crate::config::effective_data_dir(&s);
     let cache_dir = crate::config::effective_cache_dir(&s);
     let sizes = cached_cache_sizes_mb(&cache_dir);

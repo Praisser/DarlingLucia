@@ -1560,6 +1560,9 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
 /// Makes NGX's feature on `list` for pictures of `picture` and inputs of
 /// `render`.
 fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: [u32; 2]) -> Option<NgxFeature> {
+    if unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("RTSSHooks64.dll")) }.is_ok_and(|h| !h.is_invalid()) {
+        tracing::warn!("DLSS frame generation: RTSSHooks64.dll is loaded in-process; RivaTuner Statistics Server can cause DXGI/FG stutters or crashes (disable RTSS hooking if unstable)");
+    }
     let ngx = crate::dlss::ngx()?;
     let _held = crate::dlss::lock();
     let mut params = std::ptr::null_mut();

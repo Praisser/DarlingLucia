@@ -83,6 +83,22 @@ static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
 
 /// Called once the native device and its capture mode have been selected.
 pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
+    let id_str = match &identity {
+        Some(id) => format!(
+            "{:02x}{:02x}{:02x}{:02x}:{:016x}:pix={}:{}",
+            id.adapter[0],
+            id.adapter[1],
+            id.adapter[2],
+            id.adapter[3],
+            id.driver,
+            u8::from(id.pix),
+            env!("CARGO_PKG_VERSION")
+        ),
+        None => format!("none:{}", env!("CARGO_PKG_VERSION")),
+    };
+    let cache_dir = dir().map(|p| p.parent().unwrap_or(p.as_path()));
+    super::crashed::init(cache_dir, &id_str);
+    super::hang_fallback::init(cache_dir);
     let _ = WINDOWS_IDENTITY.set(identity);
 }
 

@@ -14,12 +14,14 @@ import {
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
+  Terminal,
   Trash2,
   Upload,
   Video,
   X,
 } from 'lucide-react'
 import { DEFAULT_PATHS, formatBytes, pickPathDialog } from '@/lib/tauriBridge'
+import DevEnvTab from '@/components/DevEnvTab'
 import type {
   AppPaths,
   BackdropPresetId,
@@ -191,7 +193,12 @@ export default function LauncherSettingsModal({
                 </div>
 
                 <nav className="space-y-1">
-                  {NAV_ITEMS.map((item) => {
+                  {[
+                    ...NAV_ITEMS,
+                    ...(settings.developerMode
+                      ? [{ id: 'env' as SettingsSubTabId, label: 'Environment Variables', icon: Terminal }]
+                      : []),
+                  ].map((item) => {
                     const Icon = item.icon
                     const active = subTab === item.id
                     return (
@@ -222,7 +229,12 @@ export default function LauncherSettingsModal({
             <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
               <div className="px-6 py-4 border-b border-[#1e1e1e] flex items-center justify-between shrink-0">
                 <h3 className="text-[16px] font-semibold text-white">
-                  {NAV_ITEMS.find((i) => i.id === subTab)?.label}
+                  {[
+                    ...NAV_ITEMS,
+                    ...(settings.developerMode
+                      ? [{ id: 'env' as SettingsSubTabId, label: 'Environment Variables', icon: Terminal }]
+                      : []),
+                  ].find((i) => i.id === subTab)?.label}
                 </h3>
                 <button
                   type="button"
@@ -1013,7 +1025,19 @@ export default function LauncherSettingsModal({
                         </select>
                       </ModalSettingRow>
                     </CollapsibleCard>
+
+                    <div className="pt-2 px-1 flex items-center justify-between text-[11px] text-[#5c5c5c]">
+                      <span>Developer Mode (child-process env overrides)</span>
+                      <ModalSwitch
+                        checked={settings.developerMode}
+                        onChange={(v) => onUpdateSettings({ developerMode: v })}
+                      />
+                    </div>
                   </>
+                )}
+
+                {subTab === 'env' && settings.developerMode && (
+                  <DevEnvTab settings={settings} onUpdateSettings={onUpdateSettings} />
                 )}
 
                 {/* 4. STORAGE */}

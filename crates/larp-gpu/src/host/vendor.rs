@@ -1188,3 +1188,160 @@ pub(super) fn merge_ask_spans(ranges: &mut Vec<(usize, usize)>) {
     }
     ranges.truncate(write + 1);
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendorKind {
+    Amd,
+    Nvidia,
+    Intel,
+    Other(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuArch {
+    Rdna2,
+    Rdna3,
+    Rdna4,
+    Turing,
+    Ampere,
+    Ada,
+    Blackwell,
+    Arc,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPolicy {
+    pub vendor: VendorKind,
+    pub arch: GpuArch,
+    pub driver_version: u64,
+    pub on_wine: bool,
+    pub amd_view_heap_cap: Option<u32>,
+    pub blackwell_616_620_fast_shadow: bool,
+}
+
+impl HostPolicy {
+    pub fn resolve(
+        vendor_id: u32,
+        device_id: u32,
+        description: &str,
+        driver_version: u64,
+        on_wine: bool,
+    ) -> Self {
+        let vendor = match vendor_id {
+            0x1002 => VendorKind::Amd,
+            0x10de => VendorKind::Nvidia,
+            0x8086 => VendorKind::Intel,
+            other => VendorKind::Other(other),
+        };
+        let upper = description.to_ascii_uppercase();
+        let arch = match vendor {
+            VendorKind::Amd => {
+                if is_amd_rdna4_adapter(vendor_id, device_id, description) {
+                    GpuArch::Rdna4
+                } else if is_amd_rdna3_adapter(vendor_id, device_id) {
+                    GpuArch::Rdna3
+                } else if is_amd_rdna2_adapter(vendor_id, device_id) {
+                    GpuArch::Rdna2
+                } else {
+                    GpuArch::Other
+                }
+            }
+            VendorKind::Nvidia => {
+                if matches!(device_id, 0x2b00..=0x2fff) || upper.contains("RTX 50") || upper.contains("BLACKWELL") {
+                    GpuArch::Blackwell
+                } else if matches!(device_id, 0x2600..=0x28ff) || upper.contains("RTX 40") {
+                    GpuArch::Ada
+                } else if matches!(device_id, 0x2200..=0x25ff) || upper.contains("RTX 30") {
+                    GpuArch::Ampere
+                } else if matches!(device_id, 0x1e00..=0x21ff) || upper.contains("RTX 20") {
+                    GpuArch::Turing
+                } else {
+                    GpuArch::Other
+                }
+            }
+            VendorKind::Intel => {
+                if matches!(device_id, 0x5690..=0x56cf | 0xe200..=0xe2ff) || upper.contains("ARC") {
+                    GpuArch::Arc
+                } else {
+                    GpuArch::Other
+                }
+            }
+            VendorKind::Other(_) => GpuArch::Other,
+        };
+        let amd_view_heap_cap = if vendor == VendorKind::Amd && !on_wine {
+            Some(999_936)
+        } else {
+            None
+        };
+        let blackwell_616_620_fast_shadow = true;
+        Self {
+            vendor,
+            arch,
+            driver_version,
+            on_wine,
+            amd_view_heap_cap,
+            blackwell_616_620_fast_shadow,
+        }
+    }
+
+    pub fn log_once(&self) {
+        tracing::info!(
+            vendor = ?self.vendor,
+            arch = ?self.arch,
+            driver = format_args!("0x{:016x}", self.driver_version),
+            on_wine = self.on_wine,
+            amd_view_heap_cap = ?self.amd_view_heap_cap,
+            blackwell_616_620_fast_shadow = self.blackwell_616_620_fast_shadow,
+            "host policy resolved"
+        );
+    }
+}
+
+pub(crate) fn log_host_policy(
+    desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1,
+    driver: u64,
+) {
+    let end = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..end]);
+    HostPolicy::resolve(desc.VendorId, desc.DeviceId, &name, driver, on_wine()).log_once();
+}
+
+#[cfg(test)]
+mod host_policy_tests {
+    use super::*;
+
+    #[test]
+    fn host_policy_matrix_from_mocked_pci_ids() {
+        let rdna2 = HostPolicy::resolve(0x1002, 0x73bf, "AMD Radeon RX 6800 XT", 1, false);
+        assert_eq!((rdna2.vendor, rdna2.arch, rdna2.amd_view_heap_cap), (VendorKind::Amd, GpuArch::Rdna2, Some(999_936)));
+
+        let rdna3 = HostPolicy::resolve(0x1002, 0x744c, "AMD Radeon RX 7900 XTX", 1, false);
+        assert_eq!((rdna3.vendor, rdna3.arch), (VendorKind::Amd, GpuArch::Rdna3));
+
+        let rdna4 = HostPolicy::resolve(0x1002, 0x7550, "AMD Radeon RX 9060 XT", 1, false);
+        assert_eq!((rdna4.vendor, rdna4.arch), (VendorKind::Amd, GpuArch::Rdna4));
+
+        let turing = HostPolicy::resolve(0x10de, 0x1e84, "NVIDIA GeForce RTX 2070 SUPER", 1, false);
+        assert_eq!((turing.vendor, turing.arch), (VendorKind::Nvidia, GpuArch::Turing));
+
+        let ampere = HostPolicy::resolve(0x10de, 0x2504, "NVIDIA GeForce RTX 3060", 1, false);
+        assert_eq!((ampere.vendor, ampere.arch), (VendorKind::Nvidia, GpuArch::Ampere));
+
+        let ada = HostPolicy::resolve(0x10de, 0x2684, "NVIDIA GeForce RTX 4090", 1, false);
+        assert_eq!((ada.vendor, ada.arch), (VendorKind::Nvidia, GpuArch::Ada));
+
+        let blackwell = HostPolicy::resolve(0x10de, 0x2c02, "NVIDIA GeForce RTX 5070", 616, false);
+        assert_eq!((blackwell.vendor, blackwell.arch, blackwell.blackwell_616_620_fast_shadow), (VendorKind::Nvidia, GpuArch::Blackwell, true));
+
+        let arc = HostPolicy::resolve(0x8086, 0x56a0, "Intel(R) Arc(TM) A770 Graphics", 1, false);
+        assert_eq!((arc.vendor, arc.arch), (VendorKind::Intel, GpuArch::Arc));
+
+        let wine = HostPolicy::resolve(0x1002, 0x7550, "AMD Radeon RX 9060 XT", 1, true);
+        assert_eq!((wine.on_wine, wine.amd_view_heap_cap), (true, None));
+    }
+}

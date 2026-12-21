@@ -117,6 +117,9 @@ interface BackendLauncherSettings {
   graphics: BackendGraphicsConfig
   appearance: BackendAppearanceConfig
   f10Overrides: Record<string, string>
+  developerMode?: boolean
+  envOverrides?: Record<string, string>
+  envRemoved?: string[]
 }
 
 interface BackendAppPaths {
@@ -324,6 +327,10 @@ export const DEFAULT_SETTINGS: LauncherSettings = {
   dlssPreset: 'K',
   dlssRayReconstruction: false,
   fgBackend: 'auto',
+
+  developerMode: false,
+  envOverrides: {},
+  envRemoved: [],
 }
 
 export const DEFAULT_CONTROLS: ControlsConfig = {
@@ -656,6 +663,9 @@ function mapBackendSettingsToUi(
     fgBackend: (['auto', 'dlss', 'fsr', 'mvfg'].includes(g.fgBackend)
       ? g.fgBackend
       : 'auto') as FgBackendId,
+    developerMode: !!s.developerMode,
+    envOverrides: s.envOverrides ?? {},
+    envRemoved: s.envRemoved ?? [],
   }
 }
 
@@ -686,6 +696,9 @@ function mergeUiSettingsIntoBackend(
 
   return {
     ...base,
+    developerMode: ui.developerMode,
+    envOverrides: ui.envOverrides,
+    envRemoved: ui.envRemoved,
     runtimeExe: ui.paths.runtimeExe || base.runtimeExe,
     gameDir: ui.paths.titleFolder || base.gameDir,
     dataDir: ui.paths.dataFolder || base.dataDir,

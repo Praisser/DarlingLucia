@@ -9,6 +9,7 @@ export type SettingsSubTabId =
   | 'builds'
   | 'device'
   | 'storage'
+  | 'env'
 
 export type ThemePresetId = 'pitch-black' | 'twilight-plum' | 'coastal-teal'
 export type BackdropPresetId = 'studio-matte' | 'vice-twilight' | 'coastal-night' | 'custom'
@@ -78,6 +79,11 @@ export interface LauncherSettings {
   dlssPreset: DlssPresetLetter
   dlssRayReconstruction: boolean
   fgBackend: FgBackendId
+
+  // Developer Mode & Child-Process Environment Overrides
+  developerMode: boolean
+  envOverrides: Record<string, string>
+  envRemoved: string[]
 }
 
 export interface HardwareInfo {

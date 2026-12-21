@@ -136,6 +136,12 @@ pub struct LauncherSettings {
     pub appearance: AppearanceConfig,
     #[serde(default)]
     pub f10_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub developer_mode: bool,
+    #[serde(default)]
+    pub env_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_removed: Vec<String>,
 }
 
 /// The only folder the launcher window may read files from (the asset
@@ -255,8 +261,18 @@ impl Default for LauncherSettings {
             graphics: GraphicsConfig::default(),
             appearance: AppearanceConfig::default(),
             f10_overrides: BTreeMap::new(),
+            developer_mode: false,
+            env_overrides: BTreeMap::new(),
+            env_removed: Vec::new(),
         }
     }
+}
+
+#[tauri::command]
+pub fn get_system_larp_env() -> BTreeMap<String, String> {
+    std::env::vars()
+        .filter(|(k, _)| k.starts_with("LARP_"))
+        .collect()
 }
 
 pub fn effective_data_dir(settings: &LauncherSettings) -> PathBuf {

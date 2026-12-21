@@ -224,6 +224,9 @@ enum Command {
         /// Remove the "Larp (shader heap)" profile (requires Administrator).
         #[arg(long)]
         remove: bool,
+        /// Also enable driver ReBAR flags (`0x000F00BA=1`, `0x000F00FF=0x40000000`).
+        #[arg(long)]
+        rebar: bool,
         /// Extra executables to check by name or full path; --mb installs by basename.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
@@ -579,12 +582,12 @@ pub fn run_cli() -> Result<()> {
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::NvProfile { mb, remove, rebar, exes } => {
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
                 let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
-                nvprofile::install(mb, &names)
+                nvprofile::install_with_options(mb, &names, rebar)
             } else {
                 nvprofile::status(&exes)
             }
