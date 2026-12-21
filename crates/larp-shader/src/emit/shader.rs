@@ -864,7 +864,11 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_flags().0
+    }
+
+    pub fn finish_with_flags(mut self) -> (Vec<u8>, u64) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -900,6 +904,9 @@ impl Shader {
             }
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
+            }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH;
             }
         }
         let mut resources = None;
@@ -1291,10 +1298,22 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), self.flags)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
+    pub(crate) fn early_depth(&self) -> bool {
+        self.flags & flags::EARLY_DEPTH != 0
+    }
+
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
         let old = self.m.aggregate(self.t.props, &old);
@@ -1468,5 +1487,28 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+}
+
+fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_EARLY_DEPTH_RECOVER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[cfg(test)]
+mod w4_shader_tests {
+    #[test]
+    fn translator_digest_is_64_hex_chars() {
+        assert_eq!(crate::TRANSLATOR_DIGEST.len(), 64);
+        assert!(crate::TRANSLATOR_DIGEST.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn early_depth_recover_defaults_on() {
+        assert!(super::early_depth_recover());
     }
 }

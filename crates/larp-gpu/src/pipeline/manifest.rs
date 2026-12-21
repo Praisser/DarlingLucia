@@ -103,6 +103,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEPT_MIPS_MB",
     "LARP_CONSOLE_REWRITE",
     "LARP_PATCH_INSERTQ",
+    "LARP_ANTILAG2",
     "LARP_WATCH_FAST_FILTER",
     "LARP_SUBMIT_MERGE",
     "LARP_DRIVER_CACHE_WARM",
@@ -712,6 +713,7 @@ const RELEASE_STAMP: &str = include_str!("../../../../apps/larp/src/version.rs")
 fn pipeline_code_hash(sources: &[&str], pkg_version: &str) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(PIPELINE_FORMAT_VERSION);
+    hash.update(larp_shader::TRANSLATOR_DIGEST.as_bytes());
     hash.update(&(pkg_version.len() as u64).to_le_bytes());
     hash.update(pkg_version.as_bytes());
     hash.update(&(sources.len() as u64).to_le_bytes());

@@ -328,6 +328,7 @@ pub(crate) struct Lowered {
     pub ms_output_bytes: u64,
     pub ms_prune_eligible: bool,
     pub wave32_split: bool,
+    pub early_depth: bool,
 }
 
 fn wave32_split_on() -> bool {
@@ -4685,10 +4686,11 @@ impl<'a> Lower<'a> {
             super::mesh_prune::ms_output_info(&self.s.outputs, &self.s.prims, self.s.mesh);
         let (ps_consumed_vtx, ps_consumed_prim, ps_mask_known) =
             super::mesh_prune::ps_consumed_masks(&self.s.inputs, self.s.pixel);
-        let dxil = {
+        let (dxil, out_flags) = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            self.s.finish_with_flags()
         };
+        let early_depth = (out_flags & super::shader::flags::EARLY_DEPTH) != 0;
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -4714,6 +4716,7 @@ impl<'a> Lower<'a> {
             ms_output_bytes,
             ms_prune_eligible,
             wave32_split: self.wave32_split,
+            early_depth,
         })
     }
 

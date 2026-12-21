@@ -1409,6 +1409,7 @@ pub(crate) mod host;
 mod make;
 mod manifest;
 pub(crate) mod samplers;
+pub(crate) mod standin;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1802,6 +1803,7 @@ fn store_dxil_moves_host_dxil_into_sheddable_slot() {
             ms_output_bytes: 0,
             ms_prune_eligible: false,
             wave32_split: false,
+            early_depth: false,
         },
         used: Vec::new(),
         stores: false,

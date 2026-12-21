@@ -449,6 +449,8 @@ pub(crate) static MESH_PRUNED_PIPELINES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 pub(crate) static WAVE32_SPLIT_PIPELINES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+pub(crate) static EARLY_DEPTH_PIPELINES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
@@ -992,6 +994,9 @@ impl HostPipeline {
             if t.wave32_split {
                 WAVE32_SPLIT_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            if t.early_depth {
+                EARLY_DEPTH_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             let mut stage = Stage {
                 shader: shader.clone(),
                 pruned: pruned_entry.map(|(t, _)| Arc::clone(t)),
@@ -1185,7 +1190,11 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
-                    return None;
+                    if let Some(standin) = super::standin::compute_standin(&host.device, &root, &name) {
+                        standin
+                    } else {
+                        return None;
+                    }
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
@@ -1419,7 +1428,11 @@ impl HostPipeline {
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
-                return None;
+                if let Some(standin) = super::standin::graphics_standin(&host.device, &root, &name(rect_gs.as_ref())) {
+                    standin
+                } else {
+                    return None;
+                }
             }
         };
         tracing::trace!(?shaders, "host pipeline: made");

@@ -26,6 +26,7 @@ mod aftermath;
 mod allocators;
 mod askwhy;
 mod texheap;
+mod antilag;
 mod barriers;
 mod bg_throttle;
 mod byteviews;

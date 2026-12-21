@@ -115,6 +115,100 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// A pixel discard (`dx.op.discard`).
+    pub discard: bool,
+    /// Any UAV store or atomic write.
+    pub uav_writes: bool,
+}
+
+#[allow(dead_code)]
+fn env_on_default(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => false,
+            "1" | "on" | "true" | "yes" => true,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn abi_wide_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_ABI_WIDE_LOADS", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn nextgen_codegen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_NEXTGEN_CODEGEN", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn wave32_intrinsics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_WAVE32_INTRINSICS", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn gfx_reg_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_GFX_REG_OPT", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn wave_uniform_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_WAVE_UNIFORM_OPT", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn rematerialize_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_REMATERIALIZE", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn sched_loads_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_SCHED_LOADS", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn lighting_gates_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_LIGHTING_GATES", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn wave_fast_skip_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_WAVE_FAST_SKIP", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn loop_lighting_gates_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_LOOP_LIGHTING_GATES", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn shader_profiles_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_SHADER_PROFILES", true))
+}
+
+#[allow(dead_code)]
+pub(crate) fn promote_bindings_on() -> bool {
+    // Hard-banned default OFF.
+    env_on_default("LARP_PROMOTE_BINDINGS", false)
+}
+
+#[allow(dead_code)]
+pub(crate) fn pingpong_exchange_on() -> bool {
+    // Hard-banned default OFF.
+    env_on_default("LARP_PINGPONG_EXCHANGE", false)
 }
 
 /// What makes two instructions without an effect the same value.
@@ -7970,6 +8064,17 @@ impl Module {
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
+                let fname = self.funcs[*f as usize].name.as_str();
+                let short = fname.strip_prefix("dx.op.").unwrap_or(fname);
+                if short == "discard" {
+                    u.discard = true;
+                } else if short.starts_with("textureStore")
+                    || short.starts_with("bufferStore")
+                    || short.starts_with("rawBufferStore")
+                    || short.starts_with("atomic")
+                {
+                    u.uav_writes = true;
+                }
                 match call_kind[*f as usize] {
                     UsageCall::Wave => u.wave_ops = true,
                     UsageCall::Heap => match args.get(2).and_then(|&s| self.int_k(s)) {

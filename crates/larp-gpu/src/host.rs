@@ -2836,6 +2836,7 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::set_host_nvidia(card.is_some_and(|(vendor, _)| vendor == 0x10de));
         let is_amd = card.is_some_and(|(vendor, _)| vendor == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        crate::antilag::init(&device, is_amd);
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -15488,6 +15489,7 @@ impl Host {
                     || xefg
                     || crate::dlssfg::active_or_wanted_generated_each() > 0
                     || crate::framewarp::active();
+                crate::antilag::update(crate::frame::cap_fps().map_or(0, |f| f.round() as u32));
                 crate::frame::pace_present(fg_pacing);
                 let called = std::time::Instant::now();
                 if streamline {

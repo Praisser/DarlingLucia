@@ -410,6 +410,8 @@ pub struct HostShader {
     /// Compute shader lowered from console Wave64 directly to native 2×Wave32
     /// (`LARP_WAVE32_SPLIT=1`) with zero cross-half LDS exchange.
     pub wave32_split: bool,
+    /// Pixel shader recovered `ForceEarlyDepthStencil` (`LARP_EARLY_DEPTH_RECOVER=1`).
+    pub early_depth: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -567,6 +569,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         ms_output_bytes: 0,
         ms_prune_eligible: false,
         wave32_split: false,
+        early_depth: false,
     })
 }
 
@@ -1600,6 +1603,7 @@ fn emit_program(
         ms_output_bytes: l.ms_output_bytes,
         ms_prune_eligible: l.ms_prune_eligible,
         wave32_split: l.wave32_split,
+        early_depth: l.early_depth,
     };
     Ok((shader, wave_size))
 }

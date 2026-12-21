@@ -98,13 +98,23 @@ pub fn sources() -> &'static [&'static str] {
 /// rows) are not among them: the translator reads none of them, `larp-gpu`'s
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]).
+pub const TRANSLATOR_DIGEST: &str = env!("LARP_TRANSLATOR_DIGEST");
+
 pub const SWITCHES: &[&str] = &[
+    "LARP_ABI_WIDE_LOADS",
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",
+    "LARP_CUBE_ARRAYS",
+    "LARP_EARLY_DEPTH_RECOVER",
     "LARP_F16_NATIVE",
+    "LARP_GFX_REG_OPT",
+    "LARP_GUARDED_SHADERS",
     "LARP_HEAP_FIRST_LANE",
     "LARP_INTERP_HIGH_HALF",
+    "LARP_LIGHTING_GATES",
+    "LARP_LOOP_EXIT",
+    "LARP_LOOP_LIGHTING_GATES",
     "LARP_LOOP_REPORT",
     "LARP_LOOP_SHAPE",
     "LARP_LOOP_SHAPE_DEMOTE",
@@ -112,9 +122,22 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
     "LARP_MESH_PRUNE",
+    "LARP_NEXTGEN_CODEGEN",
     "LARP_NO_LIVE_QUADS",
+    "LARP_PINGPONG_EXCHANGE",
     "LARP_PLAIN_INTS",
+    "LARP_PROMOTE_BINDINGS",
+    "LARP_QUAD_MASK_REPLACED",
+    "LARP_REMATERIALIZE",
+    "LARP_ROUNDED_POINT_SAMPLES",
+    "LARP_SCHED_LOADS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SHADER_PROFILES",
+    "LARP_SUN_TILE_PACK",
+    "LARP_UNIFORM_FIRST_LANE",
+    "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE32_SPLIT",
+    "LARP_WAVE_FAST_SKIP",
+    "LARP_WAVE_UNIFORM_OPT",
 ];

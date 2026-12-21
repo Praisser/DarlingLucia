@@ -1156,6 +1156,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         ms_output_bytes: 0,
         ms_prune_eligible: false,
         wave32_split: false,
+        early_depth: false,
     };
     for p in &native.layout {
         match p.root {

@@ -2298,6 +2298,7 @@ fn progress() {
                             shader_cache_misses,
                             mesh_pruned = super::host::MESH_PRUNED_PIPELINES.load(Ordering::Relaxed),
                             wave32_split = super::host::WAVE32_SPLIT_PIPELINES.load(Ordering::Relaxed),
+                            early_depth = super::host::EARLY_DEPTH_PIPELINES.load(Ordering::Relaxed),
                             worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                             "pipelines: every queued one is made, the title gets its input"
                         );

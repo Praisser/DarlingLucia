@@ -53,7 +53,7 @@ pub(crate) fn counts() -> (u64, u64) {
 ///
 /// Bump ONLY when the binary format of `HostShader` changes so editing comments,
 /// telemetry, logging, or unrelated code in this file never invalidates cached shaders.
-const SHADER_CACHE_ENCODE_VERSION: u32 = 5;
+const SHADER_CACHE_ENCODE_VERSION: u32 = 6;
 
 /// Explicit cache epoch for translated shaders.
 ///
@@ -484,6 +484,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
     u64w(&mut out, s.ms_output_bytes);
     word(&mut out, u32::from(s.ms_prune_eligible));
     word(&mut out, u32::from(s.wave32_split));
+    word(&mut out, u32::from(s.early_depth));
     out
 }
 
@@ -580,6 +581,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let ms_output_bytes = u64r(&mut r)?;
     let ms_prune_eligible = r.word()? != 0;
     let wave32_split = r.word()? != 0;
+    let early_depth = r.word()? != 0;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -603,6 +605,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         ms_output_bytes,
         ms_prune_eligible,
         wave32_split,
+        early_depth,
     })
 }
 
@@ -773,6 +776,7 @@ mod tests {
             ms_output_bytes: 0,
             ms_prune_eligible: false,
             wave32_split: true,
+            early_depth: true,
         }
     }
 
@@ -805,6 +809,7 @@ mod tests {
         assert_eq!(decoded.ms_output_bytes, shader.ms_output_bytes);
         assert_eq!(decoded.ms_prune_eligible, shader.ms_prune_eligible);
         assert_eq!(decoded.wave32_split, shader.wave32_split);
+        assert_eq!(decoded.early_depth, shader.early_depth);
     }
 
     #[test]
