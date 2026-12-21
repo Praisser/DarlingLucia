@@ -3381,6 +3381,55 @@ static PLACED_RAW: std::sync::Mutex<std::collections::BTreeSet<(u64, [u32; 14])>
 #[cfg(feature = "diagnostics")]
 static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn parse_placed_unmap_evict(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn placed_unmap_evict_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_placed_unmap_evict(std::env::var("LARP_PLACED_UNMAP_EVICT").ok().as_deref()))
+}
+
+fn take_placed_in_map(
+    map: &mut std::collections::BTreeMap<(u64, [u32; 14]), usize>,
+    at: u64,
+    len: u64,
+) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len);
+    let keys: Vec<(u64, [u32; 14])> = map
+        .range((at, [0; 14])..(end, [0; 14]))
+        .map(|(&k, _)| k)
+        .collect();
+    let mut removed = Vec::with_capacity(keys.len());
+    for k in keys {
+        if let Some(ptr) = map.remove(&k) {
+            removed.push(ptr);
+        }
+    }
+    removed
+}
+
+/// Evicts placed-texture cache entries in `[at, at + len)` when virtual pages unmap
+/// (`LARP_PLACED_UNMAP_EVICT`, default ON), retiring removed handles after the host fence.
+pub(crate) fn evict_placed_in_range(at: u64, len: u64) -> usize {
+    if len == 0 || !placed_unmap_evict_enabled() {
+        return 0;
+    }
+    let removed = {
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        take_placed_in_map(&mut map, at, len)
+    };
+    let count = removed.len();
+    if count > 0 {
+        let held: Vec<Held> = removed.into_iter().map(|ptr| Held(ptr as This)).collect();
+        crate::host::retire(held);
+    }
+    count
+}
+
 /// See [`PLACED_TWINS`]. Read by the memory line (`crate::copystat`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn placed_filler_twins() -> u64 {
@@ -4401,5 +4450,34 @@ mod clearable_desc_tests {
             false
         });
         assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
+    }
+
+    #[test]
+    fn placed_unmap_evict_removes_in_range_and_respects_toggle() {
+        assert!(super::parse_placed_unmap_evict(None));
+        assert!(super::parse_placed_unmap_evict(Some("1")));
+        assert!(!super::parse_placed_unmap_evict(Some("0")));
+        assert!(!super::parse_placed_unmap_evict(Some("off")));
+
+        let mut map = std::collections::BTreeMap::new();
+        map.insert((0x1000_0000, [1; 14]), 0xaausize);
+        map.insert((0x2000_0000, [2; 14]), 0xbbusize);
+        map.insert((0x2000_4000, [3; 14]), 0xccusize);
+        map.insert((0x3000_0000, [4; 14]), 0xddusize);
+
+        // When disabled, nothing is evicted.
+        if super::parse_placed_unmap_evict(Some("0")) {
+            let _ = super::take_placed_in_map(&mut map, 0x2000_0000, 0x1000_0000);
+        }
+        assert_eq!(map.len(), 4);
+
+        // When enabled, only entries in [0x2000_0000, 0x3000_0000) are evicted.
+        if super::parse_placed_unmap_evict(Some("1")) {
+            let evicted = super::take_placed_in_map(&mut map, 0x2000_0000, 0x1000_0000);
+            assert_eq!(evicted, vec![0xbbusize, 0xccusize]);
+        }
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(&(0x1000_0000, [1; 14])));
+        assert!(map.contains_key(&(0x3000_0000, [4; 14])));
     }
 }

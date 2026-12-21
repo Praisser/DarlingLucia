@@ -2866,6 +2866,13 @@ fn amd_switch(name: &str) -> bool {
     }
 }
 
+/// A switch that defaults to on unless `name` is `"0"`, `"off"`, `"false"`, or `"no"`.
+pub(crate) fn env_switch_on(name: &str) -> bool {
+    !std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// `LARP_PLAIN_INTS`: bit fields, 24-bit multiply-adds and high products as shifts, masks and
 /// 64-bit multiplies (as larp writes them), not as `Ubfe`, `Ibfe`, `UMad`, `IMad`, `UMul`
 /// and `IMul`: with those, `amdxc64` crashed compiling the ray tracing resolve programs

@@ -1127,8 +1127,12 @@ fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
+        let (abi_wide_fused, lighting_gates_applied, gfx_reg_sunk) = larp_shader::pass_telemetry();
         tracing::info!(
             on,
+            abi_wide_fused,
+            lighting_gates_applied,
+            gfx_reg_sunk,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
              watchdog is fed)"
         );

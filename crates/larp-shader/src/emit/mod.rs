@@ -97,7 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
-mod bitcode;
+pub(crate) mod bitcode;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;

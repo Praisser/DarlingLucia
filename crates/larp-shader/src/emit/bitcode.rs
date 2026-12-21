@@ -309,6 +309,10 @@ pub(crate) struct Module {
     allow_fmad_contract: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
+    /// True when lowering a pixel shader (`LARP_GFX_REG_OPT`, `guarded`).
+    pixel_stage: bool,
+    /// True when lowering a mesh shader (`LARP_ABI_WIDE_LOADS` RDNA 2 guard).
+    mesh_stage: bool,
 }
 
 impl Module {
@@ -667,6 +671,14 @@ impl Module {
 
     pub fn mark_whole_quad(&mut self, block: usize) {
         self.whole_quad.insert(block);
+    }
+
+    pub fn set_pixel_stage(&mut self, pixel: bool) {
+        self.pixel_stage = pixel;
+    }
+
+    pub fn set_mesh_stage(&mut self, mesh: bool) {
+        self.mesh_stage = mesh;
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).

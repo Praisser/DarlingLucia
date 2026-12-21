@@ -885,6 +885,8 @@ impl Shader {
             .collect();
         self.m.set_strict_outputs(strict_outputs);
         self.m.set_allow_fmad_contract(fast_fp);
+        self.m.set_pixel_stage(self.pixel);
+        self.m.set_mesh_stage(self.mesh.is_some());
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
@@ -1310,6 +1312,7 @@ impl Shader {
             && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
     }
 
+    #[cfg(test)]
     pub(crate) fn early_depth(&self) -> bool {
         self.flags & flags::EARLY_DEPTH != 0
     }
@@ -1510,5 +1513,67 @@ mod w4_shader_tests {
     #[test]
     fn early_depth_recover_defaults_on() {
         assert!(super::early_depth_recover());
+    }
+
+    #[test]
+    fn early_depth_recover_validated_by_dxil() {
+        use super::super::bitcode::Attr;
+        use super::super::container::SigElement;
+        use super::super::validator::Validator;
+        use super::Shader;
+
+        let make_ps = |with_discard: bool, with_uav: bool| -> (Vec<u8>, bool) {
+            let mut s = Shader::new(true);
+            let i32t = s.t.i32;
+            let voidt = s.t.void;
+            s.outputs.push(SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0xf,
+                half: false,
+            });
+            let b = s.entry;
+            if with_discard {
+                let c = s.m.bool(true);
+                s.op(b, "discard", Attr::NoUnwind, voidt, 82, &[c]);
+            }
+            if with_uav {
+                let h = s.root_uav_handle(0);
+                let zero_i = s.m.i32(0);
+                let undef = s.m.undef(i32t);
+                let mask = s.m.i8(1);
+                let four = s.m.i32(4);
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h, zero_i, undef, zero_i, zero_i, zero_i, zero_i, mask, four]);
+            }
+            let one = s.m.f32(1.0f32.to_bits());
+            let zero_i = s.m.i32(0);
+            for col in 0..4u8 {
+                let col_c = s.m.i8(col);
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[zero_i, zero_i, col_c, one]);
+            }
+            s.m.terminate(b, super::super::bitcode::Term::Ret);
+            let (dxil, flags) = s.finish_with_flags();
+            let ed = flags & super::super::shader::flags::EARLY_DEPTH != 0;
+            (dxil, ed)
+        };
+
+        let (mut clean_dxil, clean_ed) = make_ps(false, false);
+        assert!(clean_ed, "clean PS must recover EARLY_DEPTH");
+        let (_, discard_ed) = make_ps(true, false);
+        assert!(!discard_ed, "discard PS must reject EARLY_DEPTH");
+        let (_, uav_ed) = make_ps(false, true);
+        assert!(!uav_ed, "UAV write PS must reject EARLY_DEPTH");
+
+        if let Some(path) = Validator::default_path()
+            && let Ok(mut v) = Validator::load(Some(&path))
+        {
+            v.validate(&mut clean_dxil).expect("dxil.dll validate clean PS with EARLY_DEPTH");
+        }
     }
 }

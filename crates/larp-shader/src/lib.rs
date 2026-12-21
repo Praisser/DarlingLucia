@@ -100,6 +100,15 @@ pub fn sources() -> &'static [&'static str] {
 /// ([`emit::with_postfx_strips`]).
 pub const TRANSLATOR_DIGEST: &str = env!("LARP_TRANSLATOR_DIGEST");
 
+pub fn pass_telemetry() -> (u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        emit::bitcode::opt::ABI_WIDE_FUSED.load(Relaxed),
+        emit::bitcode::opt::LIGHTING_GATES_APPLIED.load(Relaxed),
+        emit::bitcode::opt::GFX_REG_SUNK.load(Relaxed),
+    )
+}
+
 pub const SWITCHES: &[&str] = &[
     "LARP_ABI_WIDE_LOADS",
     "LARP_BVH_FENCES",
@@ -109,7 +118,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_EARLY_DEPTH_RECOVER",
     "LARP_F16_NATIVE",
     "LARP_GFX_REG_OPT",
-    "LARP_GUARDED_SHADERS",
     "LARP_HEAP_FIRST_LANE",
     "LARP_INTERP_HIGH_HALF",
     "LARP_LIGHTING_GATES",
@@ -122,21 +130,15 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
     "LARP_MESH_PRUNE",
-    "LARP_NEXTGEN_CODEGEN",
     "LARP_NO_LIVE_QUADS",
-    "LARP_PINGPONG_EXCHANGE",
+    "LARP_PIXEL_WAVE_SKIP",
     "LARP_PLAIN_INTS",
-    "LARP_PROMOTE_BINDINGS",
     "LARP_QUAD_MASK_REPLACED",
-    "LARP_REMATERIALIZE",
     "LARP_ROUNDED_POINT_SAMPLES",
-    "LARP_SCHED_LOADS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
-    "LARP_SHADER_PROFILES",
     "LARP_SUN_TILE_PACK",
     "LARP_UNIFORM_FIRST_LANE",
-    "LARP_WAVE32_INTRINSICS",
     "LARP_WAVE32_SPLIT",
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",

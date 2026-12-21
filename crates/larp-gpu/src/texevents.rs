@@ -2729,6 +2729,7 @@ pub(crate) fn released(start: usize, len: usize) {
 /// else.
 pub fn unmapped(at: usize, len: usize) {
     let _ = release(at as u64, len as u64, UNMAPS);
+    crate::resource::evict_placed_in_range(at as u64, len as u64);
 }
 
 /// The title is giving the view slot at `handle` back to its pool of

@@ -107,8 +107,135 @@ fn pdata_functions(base: usize, image_size: usize) -> &'static [RuntimeFunction]
     }
 }
 
+#[cfg(windows)]
+extern "win64" fn sse4a_trampoline_helper(dst_lo: u64, src_lo: u64, packed: u32) -> u64 {
+    let len = (packed & 0xff) as u8;
+    let idx = ((packed >> 8) & 0xff) as u8;
+    if (packed & 0x1_0000) != 0 {
+        insertq_u64(dst_lo, src_lo, len, idx)
+    } else {
+        extrq_u64(dst_lo, len, idx)
+    }
+}
+
+#[cfg(windows)]
+struct NearTrampolinePool {
+    base: *mut u8,
+    cap: usize,
+    used: usize,
+}
+
+#[cfg(windows)]
+impl NearTrampolinePool {
+    unsafe fn alloc_near(anchor: usize, size: usize) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        };
+        let mut off = 0x10_000usize;
+        while off < 0x7000_0000 {
+            for cand in [anchor.wrapping_sub(off), anchor.wrapping_add(off)] {
+                if cand < 0x10000 {
+                    continue;
+                }
+                let p = unsafe {
+                    VirtualAlloc(
+                        cand as *const _,
+                        size,
+                        MEM_RESERVE | MEM_COMMIT,
+                        PAGE_EXECUTE_READWRITE,
+                    )
+                };
+                if !p.is_null() {
+                    let diff = (p as isize).wrapping_sub(anchor as isize);
+                    if (-0x7fff_0000..=0x7fff_0000).contains(&diff) {
+                        return Some(Self { base: p.cast(), cap: size, used: 0 });
+                    }
+                    unsafe {
+                        windows_sys::Win32::System::Memory::VirtualFree(
+                            p,
+                            0,
+                            windows_sys::Win32::System::Memory::MEM_RELEASE,
+                        );
+                    }
+                }
+            }
+            off += 0x10_0000;
+        }
+        None
+    }
+
+    fn emit_sse4a_thunk(
+        &mut self,
+        dst_xmm: u8,
+        src_xmm: Option<u8>,
+        len: u8,
+        idx: u8,
+    ) -> Option<usize> {
+        if self.used + 192 > self.cap {
+            return None;
+        }
+        let start = unsafe { self.base.add(self.used) };
+        let mut c = Vec::with_capacity(160);
+        // pushfq; push rax, rcx, rdx, r8, r9, r10, r11 (8 pushes -> rsp % 16 == 8)
+        c.extend_from_slice(&[0x9c, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53]);
+        // sub rsp, 136 (8 align + 96 xmm0..5 + 32 shadow -> rsp % 16 == 0)
+        c.extend_from_slice(&[0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00]);
+        // Save xmm0..xmm5 at [rsp + 32 + 16*i]
+        for i in 0..6u8 {
+            // movdqu [rsp + disp8], xmm_i: F3 0F 7F 44 24 disp8 (for i=0..5, disp = 32 + 16*i <= 112 < 128)
+            c.extend_from_slice(&[0xf3, 0x0f, 0x7f, 0x44 | (i << 3), 0x24, 32 + i * 16]);
+        }
+        // pextrq rcx, xmm<dst>, 0: 66 [48|4C] 0F 3A 16 modrm 00 (reg=dst, rm=rcx=1)
+        let rex_dst = 0x48 | ((dst_xmm >> 3) << 2);
+        let modrm_dst_rcx = 0xc1 | ((dst_xmm & 7) << 3);
+        c.extend_from_slice(&[0x66, rex_dst, 0x0f, 0x3a, 0x16, modrm_dst_rcx, 0x00]);
+        if let Some(src) = src_xmm {
+            // pextrq rdx, xmm<src>, 0 (rm=rdx=2)
+            let rex_src = 0x48 | ((src >> 3) << 2);
+            let modrm_src_rdx = 0xc2 | ((src & 7) << 3);
+            c.extend_from_slice(&[0x66, rex_src, 0x0f, 0x3a, 0x16, modrm_src_rdx, 0x00]);
+        } else {
+            // xor edx, edx
+            c.extend_from_slice(&[0x31, 0xd2]);
+        }
+        // mov r8d, packed
+        let packed = u32::from(len) | (u32::from(idx) << 8) | if src_xmm.is_some() { 0x1_0000 } else { 0 };
+        c.extend_from_slice(&[0x41, 0xb8]);
+        c.extend_from_slice(&packed.to_le_bytes());
+        // mov rax, sse4a_trampoline_helper; call rax
+        let helper = sse4a_trampoline_helper as *const () as usize as u64;
+        c.extend_from_slice(&[0x48, 0xb8]);
+        c.extend_from_slice(&helper.to_le_bytes());
+        c.extend_from_slice(&[0xff, 0xd0]);
+        // Restore xmm0..xmm5
+        for i in 0..6u8 {
+            c.extend_from_slice(&[0xf3, 0x0f, 0x6f, 0x44 | (i << 3), 0x24, 32 + i * 16]);
+        }
+        // pinsrq xmm<dst>, rax, 0: 66 [48|4C] 0F 3A 22 modrm 00 (reg=dst, rm=rax=0)
+        let modrm_dst_rax = 0xc0 | ((dst_xmm & 7) << 3);
+        c.extend_from_slice(&[0x66, rex_dst, 0x0f, 0x3a, 0x22, modrm_dst_rax, 0x00]);
+        // add rsp, 136
+        c.extend_from_slice(&[0x48, 0x81, 0xc4, 0x88, 0x00, 0x00, 0x00]);
+        // pop r11, r10, r9, r8, rdx, rcx, rax; popfq; ret
+        c.extend_from_slice(&[0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x5a, 0x59, 0x58, 0x9d, 0xc3]);
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(c.as_ptr(), start, c.len());
+        }
+        self.used += (c.len() + 15) & !15;
+        Some(start as usize)
+    }
+}
+
+#[cfg(windows)]
+fn xmm_index(reg: iced_x86::Register) -> Option<u8> {
+    use iced_x86::Register;
+    let idx = (reg as u32).checked_sub(Register::XMM0 as u32)?;
+    (idx < 16).then_some(idx as u8)
+}
+
 /// Scans `.pdata` functions in `[base, base + image_size)` and applies static
-/// Zen 2 rewrites (`monitorx`/`mwaitx`) safely without touching detoured `E9` prologues.
+/// Zen 2 rewrites (`monitorx`/`mwaitx`/`extrq`/`insertq`) safely without touching detoured `E9` prologues.
 ///
 /// # Safety
 /// Must be called strictly after all prologues/detours are installed and before
@@ -132,6 +259,12 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
         use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+        let mut pool = if want_insertq {
+            unsafe { NearTrampolinePool::alloc_near(base, 64 * 1024) }
+        } else {
+            None
+        };
+
         for rf in funcs {
             let begin = rf.begin_rva as usize;
             let end = rf.end_rva as usize;
@@ -152,7 +285,7 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
             stats.functions_scanned += 1;
 
             let mut decoder = Decoder::with_ip(64, bytes, (base + begin) as u64, DecoderOptions::NONE);
-            let mut patches: Vec<(usize, [u8; 3])> = Vec::new();
+            let mut patches: Vec<(usize, Vec<u8>)> = Vec::new();
             while decoder.can_decode() {
                 let insn = decoder.decode();
                 let off = (insn.ip() as usize).saturating_sub(base + begin);
@@ -161,15 +294,57 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
                 }
                 match insn.code() {
                     Code::Monitorxq | Code::Monitorxd => {
-                        patches.push((off, [0x0f, 0x1f, 0x00])); // nop dword [rax]
+                        patches.push((off, vec![0x0f, 0x1f, 0x00])); // nop dword [rax]
                         stats.monitorx_patched += 1;
                     }
                     Code::Mwaitx => {
-                        patches.push((off, [0xf3, 0x90, 0x90])); // pause; nop
+                        patches.push((off, vec![0xf3, 0x90, 0x90])); // pause; nop
                         stats.mwaitx_patched += 1;
                     }
-                    Code::Extrq_xmm_imm8_imm8 | Code::Insertq_xmm_xmm_imm8_imm8 if want_insertq => {
-                        stats.insertq_extrq_patched += 1;
+                    Code::Extrq_xmm_imm8_imm8 if want_insertq && insn.len() >= 5 => {
+                        if let Some(ref mut p) = pool
+                            && let Some(dst) = xmm_index(insn.op0_register())
+                            && let Some(target) = p.emit_sse4a_thunk(
+                                dst,
+                                None,
+                                insn.immediate8(),
+                                insn.immediate8_2nd(),
+                            )
+                        {
+                            let site_end = base + begin + off + 5;
+                            let rel = (target as isize).wrapping_sub(site_end as isize);
+                            if let Ok(rel32) = i32::try_from(rel) {
+                                let mut repl = Vec::with_capacity(insn.len());
+                                repl.push(0xe8);
+                                repl.extend_from_slice(&rel32.to_le_bytes());
+                                repl.resize(insn.len(), 0x90);
+                                patches.push((off, repl));
+                                stats.insertq_extrq_patched += 1;
+                            }
+                        }
+                    }
+                    Code::Insertq_xmm_xmm_imm8_imm8 if want_insertq && insn.len() >= 5 => {
+                        if let Some(ref mut p) = pool
+                            && let Some(dst) = xmm_index(insn.op0_register())
+                            && let Some(src) = xmm_index(insn.op1_register())
+                            && let Some(target) = p.emit_sse4a_thunk(
+                                dst,
+                                Some(src),
+                                insn.immediate8(),
+                                insn.immediate8_2nd(),
+                            )
+                        {
+                            let site_end = base + begin + off + 5;
+                            let rel = (target as isize).wrapping_sub(site_end as isize);
+                            if let Ok(rel32) = i32::try_from(rel) {
+                                let mut repl = Vec::with_capacity(insn.len());
+                                repl.push(0xe8);
+                                repl.extend_from_slice(&rel32.to_le_bytes());
+                                repl.resize(insn.len(), 0x90);
+                                patches.push((off, repl));
+                                stats.insertq_extrq_patched += 1;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -179,7 +354,7 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
                 if unsafe { VirtualProtect(ptr.cast(), len, PAGE_EXECUTE_READWRITE, &mut old) } != 0 {
                     for (off, repl) in patches {
                         unsafe {
-                            std::ptr::copy_nonoverlapping(repl.as_ptr(), ptr.add(off), 3);
+                            std::ptr::copy_nonoverlapping(repl.as_ptr(), ptr.add(off), repl.len());
                         }
                     }
                     let mut ignored = 0u32;
@@ -190,13 +365,18 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
                 }
             }
         }
+        if let Some(p) = pool {
+            unsafe {
+                FlushInstructionCache(GetCurrentProcess(), p.base.cast(), p.used);
+            }
+        }
     }
 
     tracing::info!(
         functions_scanned = stats.functions_scanned,
         monitorx = stats.monitorx_patched,
         mwaitx = stats.mwaitx_patched,
-        insertq_extrq_seen = stats.insertq_extrq_patched,
+        insertq_extrq_patched = stats.insertq_extrq_patched,
         skipped_detoured = stats.skipped_detoured,
         waitpkg,
         sse4a,
@@ -234,5 +414,101 @@ mod tests {
         let mut dummy = [0u8; 64];
         assert!(pdata_functions(dummy.as_mut_ptr() as usize, dummy.len()).is_empty());
         let _ = has_waitpkg();
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn real_extrq_and_insertq_trampoline_executes_on_host_cpu() {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let code_pool = unsafe {
+            NearTrampolinePool::alloc_near(
+                real_extrq_and_insertq_trampoline_executes_on_host_cpu as *const () as usize,
+                64 * 1024,
+            )
+        }
+        .expect("alloc near code buffer");
+        let mut tramp_pool = unsafe { NearTrampolinePool::alloc_near(code_pool.base as usize, 64 * 1024) }
+            .expect("alloc near trampoline buffer");
+
+        // Function 1: extrq xmm0, 8, 4; ret (66 0F 78 C0 08 04 C3)
+        // Function 2: insertq xmm0, xmm1, 8, 4; ret (F2 0F 78 C1 08 04 C3)
+        let fn1 = code_pool.base;
+        let fn2 = unsafe { code_pool.base.add(64) };
+        unsafe {
+            std::ptr::copy_nonoverlapping([0x66, 0x0f, 0x78, 0xc0, 0x08, 0x04, 0xc3].as_ptr(), fn1, 7);
+            std::ptr::copy_nonoverlapping([0xf2, 0x0f, 0x78, 0xc1, 0x08, 0x04, 0xc3].as_ptr(), fn2, 7);
+        }
+
+        let patch_site = |site: *mut u8, len: usize, pool: &mut NearTrampolinePool| {
+            let bytes = unsafe { std::slice::from_raw_parts(site, len) };
+            let mut dec = Decoder::with_ip(64, bytes, site as u64, DecoderOptions::NONE);
+            let insn = dec.decode();
+            let dst = xmm_index(insn.op0_register()).unwrap();
+            let src = if insn.code() == Code::Insertq_xmm_xmm_imm8_imm8 {
+                Some(xmm_index(insn.op1_register()).unwrap())
+            } else {
+                None
+            };
+            let target = pool.emit_sse4a_thunk(dst, src, insn.immediate8(), insn.immediate8_2nd()).unwrap();
+            let rel32 = i32::try_from((target as isize) - ((site as isize) + 5)).unwrap();
+            let mut repl = vec![0xe8];
+            repl.extend_from_slice(&rel32.to_le_bytes());
+            repl.resize(insn.len(), 0x90);
+            unsafe {
+                std::ptr::copy_nonoverlapping(repl.as_ptr(), site, repl.len());
+            }
+        };
+
+        patch_site(fn1, 7, &mut tramp_pool);
+        patch_site(fn2, 7, &mut tramp_pool);
+        unsafe {
+            assert_eq!(*fn1, 0xe8);
+            assert_eq!(*fn1.add(5), 0x90);
+            assert_eq!(*fn2, 0xe8);
+            assert_eq!(*fn2.add(5), 0x90);
+            FlushInstructionCache(GetCurrentProcess(), code_pool.base.cast(), 128);
+            FlushInstructionCache(GetCurrentProcess(), tramp_pool.base.cast(), tramp_pool.used);
+        }
+
+        let hi = 0x1122_3344_5566_7788u64;
+        let lo = 0xdead_beef_cafe_babeu64;
+        let src_lo = 0x0000_0000_0000_00a5u64;
+        let xmm0_in: core::arch::x86_64::__m128i = unsafe { core::mem::transmute([lo, hi]) };
+        let xmm1_in: core::arch::x86_64::__m128i = unsafe { core::mem::transmute([src_lo, 0u64]) };
+
+        let mut xmm0_extrq = xmm0_in;
+        unsafe {
+            core::arch::asm!(
+                "call {f}",
+                f = in(reg) fn1,
+                inout("xmm0") xmm0_extrq,
+                clobber_abi("win64"),
+            );
+        }
+        let extrq_words: [u64; 2] = unsafe { core::mem::transmute(xmm0_extrq) };
+        assert_eq!(extrq_words[0], extrq_u64(lo, 8, 4));
+        assert_eq!(extrq_words[1], hi, "extrq must preserve xmm0[127:64]");
+
+        let mut xmm0_insertq = xmm0_in;
+        unsafe {
+            core::arch::asm!(
+                "call {f}",
+                f = in(reg) fn2,
+                inout("xmm0") xmm0_insertq,
+                in("xmm1") xmm1_in,
+                clobber_abi("win64"),
+            );
+        }
+        let insertq_words: [u64; 2] = unsafe { core::mem::transmute(xmm0_insertq) };
+        assert_eq!(insertq_words[0], insertq_u64(lo, src_lo, 8, 4));
+        assert_eq!(insertq_words[1], hi, "insertq must preserve xmm0[127:64]");
+
+        unsafe {
+            VirtualFree(code_pool.base.cast(), 0, MEM_RELEASE);
+            VirtualFree(tramp_pool.base.cast(), 0, MEM_RELEASE);
+        }
     }
 }

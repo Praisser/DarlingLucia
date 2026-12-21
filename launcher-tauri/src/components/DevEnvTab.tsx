@@ -52,7 +52,6 @@ const ENV_CATALOG: EnvEntry[] = [
   { key: 'LARP_COMPILER_GUARD', category: 'AMD & Compat', cache: 'NONE', description: 'SEH guard around D3D12 PSO compilation.', placeholder: '1', options: ['', '1', '0'] },
   { key: 'LARP_NO_LIVE_QUADS', category: 'AMD & Compat', cache: 'FULL', description: 'Force kill-exit instead of live-quad continuation.', placeholder: 'auto', options: ['', '1', '0'] },
   { key: 'LARP_HEAP_FIRST_LANE', category: 'AMD & Compat', cache: 'FULL', description: 'Windows AMD PS WaveReadFirstLane heap indexing.', placeholder: 'auto', options: ['', '1', '0'] },
-  { key: 'LARP_GUARDED_SHADERS', category: 'AMD & Compat', cache: 'FULL', description: 'Guarded ray-query replacement shaders on AMD.', placeholder: 'auto', options: ['', '1', '0'] },
   { key: 'LARP_ANTILAG2', category: 'AMD & Compat', cache: 'NONE', description: 'AMD Anti-Lag 2 latency reduction (auto-paused with XeLL).', placeholder: '1', options: ['', '1', '0'] },
   { key: 'LARP_HANG_FALLBACK', category: 'Diagnostics', cache: 'NONE', description: 'Arm last-64 submitted shader fallback after TDR.', placeholder: '0', options: ['', '0', '1'] },
   { key: 'LARP_D3D12_DRED', category: 'Diagnostics', cache: 'NONE', description: 'Enable D3D12 DRED breadcrumbs on device removal.', placeholder: '0', options: ['', '0', '1'] },
