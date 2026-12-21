@@ -43,8 +43,11 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -103,31 +106,99 @@ impl Live {
     }
 }
 
+const SHARDS: usize = 64;
+const TRACK_CACHE_LEN: usize = 4096;
+const VIEW_CACHE_LEN: usize = 64;
+
+#[derive(Default)]
+struct RecordHasher(u64);
+
+impl Hasher for RecordHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_usize(byte as usize);
+        }
+    }
+
+    fn write_usize(&mut self, word: usize) {
+        self.0 = (self.0.rotate_left(5) ^ word as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type RecordMap<K, V> = HashMap<K, V, BuildHasherDefault<RecordHasher>>;
+
+#[repr(align(64))]
+struct Shard<K, V>(RwLock<Option<RecordMap<K, V>>>);
+
+impl<K: Copy + Eq + Hash, V: Copy> Shard<K, V> {
+    const EMPTY: Self = Self(RwLock::new(None));
+
+    fn get(&self, key: K) -> Option<V> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&key).copied()
+    }
+
+    #[cold]
+    fn get_or_make(&self, key: K, make: impl FnOnce() -> V) -> V {
+        if let Some(value) = self.get(key) {
+            return value;
+        }
+        let mut map = self.0.write().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(make)
+    }
+}
+
+fn cache_slot(hash: u64, len: usize) -> usize {
+    (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - len.ilog2())) as usize
+}
+
+type TrackCells = [AtomicU64; 6];
+type ViewKey = (usize, usize, usize);
+
+static TRACK_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TRACK_CACHE: [Cell<(u64, usize, Option<&'static TrackCells>)>; TRACK_CACHE_LEN] =
+        const { [const { Cell::new((0, 0, None)) }; TRACK_CACHE_LEN] };
+    static VIEW_CACHE: [Cell<(u64, ViewKey, usize)>; VIEW_CACHE_LEN] =
+        const { [const { Cell::new((0, (0, 0, 0), 0)) }; VIEW_CACHE_LEN] };
+}
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
-/// by the record's address. A record's cells are never taken away: the
-/// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+/// by the record's address.
+static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPTY }; SHARDS];
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
-extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
+extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
-    }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let gen_id = TRACK_GEN.load(Ordering::Acquire);
+    let cells = TRACK_CACHE.with(|cache| {
+        let cached = &cache[cache_slot((entry >> 4) as u64, TRACK_CACHE_LEN)];
+        let (c_gen, key, cells) = cached.get();
+        if c_gen == gen_id && key == entry && let Some(cells) = cells {
+            return cells;
+        }
+        let cells = TRACK[(entry >> 6) & (SHARDS - 1)]
+            .get_or_make(entry, || Box::leak(Box::new([const { AtomicU64::new(0) }; 6])));
+        cached.set((gen_id, entry, Some(cells)));
+        cells
+    });
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        for cell in cells.iter() {
+    if let Some(cells) = TRACK[(entry >> 6) & (SHARDS - 1)].get(entry) {
+        for cell in cells {
             cell.store(0, Ordering::Relaxed);
         }
     }
+    TRACK_GEN.fetch_add(1, Ordering::Release);
 }
 
 /// A view as the title keeps it (`rage_tex_view`): the texture at +8, the
@@ -137,26 +208,71 @@ struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+static SHADOW_VIEWS: [Shard<ViewKey, usize>; SHARDS] = [const { Shard::EMPTY }; SHARDS];
 
 /// The view of target `index` of the row at `row` for the thread whose
-/// index byte is `scaled / 16`. The title's five views of a target differ
-/// in nothing but the range each thread writes before it uses its own
-/// (they have one descriptor), and a use begins and ends within one call
-/// on one thread: an added thread's is a copy of the first thread's, taken
-/// again at every use so that it follows the title's making the views anew.
+/// index byte is `scaled / 16`.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+    let gen_id = TRACK_GEN.load(Ordering::Acquire);
+    let view = VIEW_CACHE.with(|cache| {
+        let mut hash = RecordHasher::default();
+        hash.write_usize(row >> 3);
+        hash.write_usize(key.1);
+        hash.write_usize(index);
+        let cached = &cache[cache_slot(hash.finish(), VIEW_CACHE_LEN)];
+        let (c_gen, known, view) = cached.get();
+        if c_gen == gen_id && known == key && view != 0 {
+            return view;
+        }
+        let shard = (hash.finish() >> 48) as usize & (SHARDS - 1);
+        let view = SHADOW_VIEWS[shard].get_or_make(key, || Box::into_raw(Box::new(View([0; 32]))) as usize);
+        cached.set((gen_id, key, view));
+        view
     });
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
     }
     view
+}
+
+/// `LARP_LIGHTING_SPLIT`: strictly OFF by default (`0`) to prevent
+/// beach/sand flicker race on LMB v0.7.0-hotfix1.
+#[allow(dead_code)]
+fn lighting_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_LIGHTING_SPLIT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum LptMode {
+    Dynamic,
+    All,
+    TopN(usize),
+    Off,
+}
+
+#[allow(dead_code)]
+fn parse_lpt_mode(raw: Option<&str>) -> LptMode {
+    let Some(raw) = raw else {
+        return LptMode::Dynamic;
+    };
+    let t = raw.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "" | "dynamic" | "dyn" | "auto" => LptMode::Dynamic,
+        "0" | "off" | "false" | "no" => LptMode::Off,
+        "all" => LptMode::All,
+        _ => {
+            let n = t.strip_prefix("top").unwrap_or(&t).parse::<usize>().ok();
+            n.map_or(LptMode::Dynamic, |k| LptMode::TopN(k.min(32)))
+        }
+    }
 }
 
 unsafe extern "C" {

@@ -103,6 +103,7 @@ pub(crate) fn tick_present() {
         }
     }
     sweep_if_due();
+    crate::driverthreads::sweep_and_pin();
 }
 
 fn sweep_if_due() {

@@ -2035,8 +2035,18 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+fn allow_taa_off() -> bool {
+    static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOW.get_or_init(|| {
+        std::env::var("LARP_ALLOW_TAA_OFF")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    })
+}
+
 /// Replaces non-finite jitter offsets with `0.0` before passing to NGX.
 fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    let _ = allow_taa_off();
     jitter.map(|v| if v.is_finite() { v } else { 0.0 })
 }
 

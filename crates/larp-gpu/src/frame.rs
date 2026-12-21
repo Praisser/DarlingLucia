@@ -285,7 +285,30 @@ pub(crate) fn cap_fps() -> Option<f32> {
 
 fn pace_smooth_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PACE_SMOOTH").as_deref() != Ok("0"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_PACE_SMOOTH").as_deref() != Ok("0")
+            && std::env::var("LARP_SMOOTH_PACING").as_deref() != Ok("0")
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn flip_rebase_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FLIP_REBASE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn frame_catch_up_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_FRAME_CATCH_UP")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
 }
 
 fn pace_fast_decay_on() -> bool {

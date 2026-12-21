@@ -177,24 +177,128 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 /// sizes of those caches differ (a processor with the stacked cache on one
 /// half of its cores), else all of that class. `None` where the host does
 /// not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
+fn l3_caches() -> Vec<(u64, u64)> {
     const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
-    let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
+    described(CACHE)
         .unwrap_or_default()
         .iter()
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
+        .collect()
+}
+
+fn select_zones(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> Option<(usize, usize, usize)> {
+    let fastest = cores.iter().map(|c| c.0).max()?;
+    let mut fast_cores: Vec<u64> = cores
+        .iter()
+        .filter(|&&(class, mask)| class == fastest && mask != 0)
+        .map(|&(_, mask)| mask)
         .collect();
-    let largest = caches.iter().map(|cache| cache.0).max();
-    let under = caches.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    if fast_cores.is_empty() {
+        return None;
+    }
+    fast_cores.sort_unstable_by_key(|m| m.trailing_zeros());
+    let fast = fast_cores.iter().fold(0u64, |all, &m| all | m);
+
+    let mut l3: Vec<(u64, u64)> = caches.iter().copied().filter(|&(_, m)| m & fast != 0).collect();
+    l3.sort_unstable_by_key(|&(_, m)| (m & fast).trailing_zeros());
+
+    let largest = l3.iter().map(|&(s, _)| s).max();
+    let under = l3
+        .iter()
+        .filter(|&&(s, _)| Some(s) == largest)
+        .fold(0u64, |all, &(_, m)| all | m);
+    let better_mask = if under & fast != 0 { under & fast } else { fast };
+    let wanted = better_mask & allowed;
+    if wanted != 0 && wanted != allowed {
+        let bg = allowed & !wanted;
+        return Some((wanted as usize, wanted as usize, bg as usize));
+    }
+
+    let allowed_cores: Vec<u64> = fast_cores
+        .into_iter()
+        .map(|m| m & allowed)
+        .filter(|&m| m != 0)
+        .collect();
+    if l3.len() >= 2 && l3[0].0 >= (16 << 20) && allowed_cores.len() <= 16 {
+        let ccd0_mask = l3[0].1 & fast & allowed;
+        let other_mask = allowed & !ccd0_mask;
+        let ccd0_cores = allowed_cores.iter().filter(|&&c| c & ccd0_mask != 0).count();
+        let other_cores: Vec<u64> = allowed_cores.iter().copied().filter(|&c| c & ccd0_mask == 0).collect();
+        if ccd0_mask != 0 && other_mask != 0 && ccd0_cores >= 6 {
+            let ccd1_cores: Vec<u64> = other_cores.iter().copied().filter(|&c| c & l3[1].1 != 0).collect();
+            let (submit_mask, bg_mask) = if other_cores.len() >= 4 && ccd1_cores.len() >= 2 {
+                let submit = ccd1_cores[..2].iter().fold(0u64, |all, &c| all | c);
+                (submit, other_mask & !submit)
+            } else {
+                (ccd0_mask, other_mask)
+            };
+            return Some((ccd0_mask as usize, submit_mask as usize, bg_mask as usize));
+        }
+    }
+
+    if allowed_cores.len() >= 16 {
+        let title_mask = allowed_cores[..CONSOLE_PROCESSORS].iter().fold(0u64, |a, &m| a | m);
+        let extra = allowed_cores.len() - CONSOLE_PROCESSORS;
+        let frame_cores = if extra >= 4 { 2 } else { 1 };
+        let submit_mask = allowed_cores[CONSOLE_PROCESSORS..CONSOLE_PROCESSORS + frame_cores]
+            .iter()
+            .fold(0u64, |a, &m| a | m);
+        let bg_mask = allowed & !(title_mask | submit_mask);
+        if title_mask != 0 && submit_mask != 0 && title_mask != allowed {
+            return Some((title_mask as usize, submit_mask as usize, bg_mask as usize));
+        }
+    }
+    None
+}
+
+/// Temporarily boosts a Zone 3 background worker's Win32 priority when a
+/// Zone 1/2 frame or submit thread blocks on it (priority inheritance).
+#[allow(dead_code)]
+pub(crate) struct PriorityInheritGuard {
+    thread: *mut c_void,
+    prev: i32,
+}
+
+#[allow(dead_code)]
+impl PriorityInheritGuard {
+    pub(crate) fn boost_worker(thread: *mut c_void) -> Self {
+        if thread.is_null() {
+            return Self { thread: std::ptr::null_mut(), prev: 0 };
+        }
+        let get = host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32);
+        let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+        let prev = get(thread);
+        if prev < 1 {
+            let _ = set(thread, 1);
+        }
+        Self { thread, prev }
+    }
+}
+
+impl Drop for PriorityInheritGuard {
+    fn drop(&mut self) {
+        if !self.thread.is_null() && self.prev < 1 {
+            let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+            let _ = set(self.thread, self.prev);
+        }
+    }
+}
+
+fn better() -> Option<u64> {
+    let cores = classed_cores().ok()?;
+    let caches = l3_caches();
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        return None;
+    }
+    let (title, _submit, bg) = select_zones(&cores, &caches, allowed as u64)?;
+    if bg != 0 {
+        larp_gpu::set_bg_mask(bg);
+    }
+    Some(title as u64)
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -736,5 +840,24 @@ mod ftz_daz_tests {
         let two_core = vec![(0, 0b11u64), (0, 0b1100u64)];
         assert!(background_ideal_cpus(&two_core, 0b1111).is_empty());
         assert!(background_ideal_cpus(&six_core, 0).is_empty());
+    }
+
+    #[test]
+    fn dual_ccd_3zone_and_uniform_6c12t_zones() {
+        let uniform_6c: Vec<(u8, u64)> = (0..6).map(|c| (0, 0b11u64 << (c * 2))).collect();
+        let uniform_l3 = vec![(18 << 20, (1u64 << 12) - 1)];
+        assert_eq!(select_zones(&uniform_6c, &uniform_l3, (1u64 << 12) - 1), None);
+
+        let dual_ccd: Vec<(u8, u64)> = (0..12).map(|c| (0, 0b11u64 << (c * 2))).collect();
+        let ccd0_mask = (1u64 << 12) - 1;
+        let ccd1_mask = ((1u64 << 12) - 1) << 12;
+        let dual_l3 = vec![(32 << 20, ccd0_mask), (32 << 20, ccd1_mask)];
+        let all_24 = (1u64 << 24) - 1;
+        let (title, submit, bg) = select_zones(&dual_ccd, &dual_l3, all_24).unwrap();
+        assert_eq!(title as u64, ccd0_mask);
+        assert_eq!(submit as u64, 0b1111 << 12);
+        assert_eq!(bg as u64, ccd1_mask & !(0b1111 << 12));
+        assert_eq!(title & submit, 0);
+        assert_eq!(submit & bg, 0);
     }
 }

@@ -30,6 +30,7 @@ mod barriers;
 mod bg_throttle;
 mod byteviews;
 mod cold_skip;
+pub mod driverthreads;
 mod pix;
 mod made;
 mod heaps;
@@ -161,6 +162,7 @@ pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_every_report, on_failure,
     on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
+pub use driverthreads::set_bg_mask;
 pub use overlay::perf::set_build_label;
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;

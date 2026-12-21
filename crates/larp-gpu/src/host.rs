@@ -15484,7 +15484,10 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
-                let fg_pacing = streamline || xefg || crate::dlssfg::active_or_wanted_generated_each() > 0;
+                let fg_pacing = streamline
+                    || xefg
+                    || crate::dlssfg::active_or_wanted_generated_each() > 0
+                    || crate::framewarp::active();
                 crate::frame::pace_present(fg_pacing);
                 let called = std::time::Instant::now();
                 if streamline {
