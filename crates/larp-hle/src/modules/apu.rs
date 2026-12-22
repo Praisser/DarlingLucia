@@ -408,6 +408,7 @@ impl WorkerPool {
             match std::thread::Builder::new()
                 .name(format!("larp-apu-{i}"))
                 .spawn(move || {
+                    super::placement::prefer_audio_ideal_core(i);
                     raise_priority();
                     'outer: while let Ok(Some(mut job)) = rx.recv() {
                         loop {
@@ -481,6 +482,9 @@ fn workers() -> &'static WorkerPool {
 
 #[cfg(windows)]
 fn raise_priority() {
+    if !super::audio::mmcss_auto_enabled() {
+        return;
+    }
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
     };

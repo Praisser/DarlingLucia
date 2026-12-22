@@ -4707,6 +4707,7 @@ struct Pass {
 
 impl Pass {
     fn bind(&self, l: &HostList) {
+        l.shadow_invalidate();
         // SAFETY: an open list; the objects live as long as the process.
         unsafe {
             l.list.SetComputeRootSignature(&self.root);

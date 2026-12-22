@@ -171,11 +171,14 @@ fn threads() -> usize {
 
 #[cfg(windows)]
 fn raise_priority() {
+    if !super::audio::mmcss_auto_enabled() {
+        return;
+    }
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
     // SAFETY: current thread pseudo-handle.
-    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 }
 
 #[cfg(not(windows))]
@@ -643,6 +646,7 @@ impl WorkerPool {
             match std::thread::Builder::new()
                 .name(format!("larp-dsp-{i}"))
                 .spawn(move || {
+                    super::placement::prefer_audio_ideal_core(i);
                     raise_priority();
                     while let Ok(job) = rx.recv() {
                         run_job(job);

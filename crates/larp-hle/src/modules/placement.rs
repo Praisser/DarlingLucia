@@ -436,6 +436,38 @@ fn background_ideal_cpus(cores: &[(u8, u64)], allowed: u64) -> Vec<u32> {
     cpus
 }
 
+pub(crate) fn parse_audio_tail_smt(cpus: usize, raw: Option<&str>) -> bool {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => cpus <= 12,
+    }
+}
+
+fn background_targets(reason: &'static str) -> &'static [u32] {
+    static TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
+    let targets = TARGETS.get_or_init(|| {
+        let Ok(cores) = classed_cores() else {
+            return Vec::new();
+        };
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return Vec::new();
+        }
+        background_ideal_cpus(&cores, allowed as u64)
+    });
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    if !targets.is_empty() {
+        let _ = LOGGED.get_or_init(|| {
+            let mask = targets.iter().fold(0u64, |acc, &cpu| acc | (1u64 << cpu));
+            tracing::info!(cpus = listed(mask), "{reason}");
+        });
+    }
+    targets
+}
+
 /// Applies a soft `SetThreadIdealProcessor` hint for background DirectStorage
 /// workers on uniform SMT CPUs (e.g. 6C/12T or 8C/16T where [`bound_to`] is `None`).
 pub(crate) fn prefer_background_ideal_core(worker_idx: usize) {
@@ -448,27 +480,35 @@ pub(crate) fn prefer_background_ideal_core(worker_idx: usize) {
     if !enabled || mode() == Mode::Free || bound_to().is_some() {
         return;
     }
-    static TARGETS: OnceLock<Vec<u32>> = OnceLock::new();
-    let targets = TARGETS.get_or_init(|| {
-        let Ok(cores) = classed_cores() else {
-            return Vec::new();
-        };
-        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-        let (mut allowed, mut system) = (0usize, 0usize);
-        if get(process, &mut allowed, &mut system) == 0 {
-            return Vec::new();
+    let targets = background_targets(
+        "thread placement: background DirectStorage workers prefer tail SMT siblings (SetThreadIdealProcessor)",
+    );
+    if targets.is_empty() {
+        return;
+    }
+    let cpu = targets[worker_idx % targets.len()];
+    let set_ideal = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
+    let _ = set_ideal(current_thread(), cpu);
+}
+
+/// Applies a soft `SetThreadIdealProcessor` hint (`LARP_AUDIO_TAIL_SMT`, default ON on `<= 12`
+/// logical CPUs) so audio threads prefer tail SMT siblings while leaving primary cores for render/thin threads.
+pub(crate) fn prefer_audio_ideal_core(worker_idx: usize) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(12);
+        let on = parse_audio_tail_smt(cpus, std::env::var("LARP_AUDIO_TAIL_SMT").ok().as_deref());
+        if on {
+            tracing::info!(cpus, "thread placement: audio tail-SMT ideal-processor hints enabled (LARP_AUDIO_TAIL_SMT)");
         }
-        let cpus = background_ideal_cpus(&cores, allowed as u64);
-        if !cpus.is_empty() {
-            let mask = cpus.iter().fold(0u64, |acc, &cpu| acc | (1u64 << cpu));
-            tracing::info!(
-                cpus = listed(mask),
-                "thread placement: background DirectStorage workers prefer tail SMT siblings (SetThreadIdealProcessor)"
-            );
-        }
-        cpus
+        on
     });
+    if !enabled || mode() == Mode::Free || bound_to().is_some() {
+        return;
+    }
+    let targets = background_targets(
+        "thread placement: audio workers prefer tail SMT siblings (SetThreadIdealProcessor)",
+    );
     if targets.is_empty() {
         return;
     }
@@ -882,5 +922,11 @@ mod ftz_daz_tests {
         let (hyb_title, hyb_bg) = resolve_better(Ok(&hybrid), &[(24 << 20, all_16)], all_16).unwrap();
         assert_eq!(hyb_title, all_12);
         assert_eq!(hyb_bg as u64, all_16 & !all_12);
+
+        assert!(parse_audio_tail_smt(12, None));
+        assert!(parse_audio_tail_smt(8, Some("")));
+        assert!(!parse_audio_tail_smt(16, None));
+        assert!(!parse_audio_tail_smt(12, Some("0")));
+        assert!(parse_audio_tail_smt(16, Some("1")));
     }
 }

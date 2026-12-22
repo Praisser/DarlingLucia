@@ -480,12 +480,25 @@ fn parse_ms(value: Option<&str>, default: u32, max: u32) -> u32 {
         .min(max)
 }
 
+pub(crate) fn parse_audio_priority(cpus: usize, raw: Option<&str>) -> bool {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => cpus > 12,
+    }
+}
+
+pub(crate) fn mmcss_auto_enabled() -> bool {
+    tuning().priority
+}
+
 fn tuning() -> &'static Tuning {
     static TUNING: OnceLock<Tuning> = OnceLock::new();
     TUNING.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();
+        let cpus = std::thread::available_parallelism().map(usize::from).unwrap_or(12);
         let tuning = Tuning {
-            priority: var("LARP_AUDIO_PRIORITY").is_none_or(|v| v.trim() != "0"),
+            priority: parse_audio_priority(cpus, var("LARP_AUDIO_PRIORITY").as_deref()),
             lead_ms: parse_ms(var("LARP_AUDIO_BUFFER_MS").as_deref(), 60, 500),
             hold_ms: parse_ms(var("LARP_XMA_HOLD_MS").as_deref(), 50, 1000),
             refill: var("LARP_XMA_REFILL").is_none_or(|v| v.trim() != "0"),
@@ -1622,7 +1635,8 @@ pub(crate) fn sound_thread_seen() {
     }
     #[cfg(windows)]
     disable_thread_eco_qos();
-    let class = sound_class();
+    super::placement::prefer_audio_ideal_core(0);
+    let class = if mmcss_auto_enabled() { sound_class() } else { false };
     #[cfg(windows)]
     // SAFETY: the current thread's id.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -1631,7 +1645,7 @@ pub(crate) fn sound_thread_seen() {
     tracing::info!(
         thread,
         class,
-        "a thread of the title works on its sound: in Windows' class for sound threads"
+        "a thread of the title works on its sound (tail-SMT hint active; MMCSS={class})"
     );
 }
 
@@ -1668,6 +1682,7 @@ fn wake_decoder() {
             .spawn(move || {
                 #[cfg(windows)]
                 disable_thread_eco_qos();
+                super::placement::prefer_audio_ideal_core(0);
                 #[cfg(windows)]
                 if classed {
                     use windows_sys::Win32::System::Threading::{
@@ -3444,5 +3459,14 @@ mod abi {
     fn layouts_match_the_console() {
         assert_layout!(ShapeContexts, 96, { counts: 0, arrays: 24, apu: 72 });
         assert_layout!(Message, 28, { kind: 0, dropped: 4, usec: 8, data: 12 });
+    }
+
+    #[test]
+    fn six_core_defaults_audio_priority_off_unless_explicitly_requested() {
+        assert!(!parse_audio_priority(12, None));
+        assert!(!parse_audio_priority(8, Some("")));
+        assert!(parse_audio_priority(16, None));
+        assert!(parse_audio_priority(12, Some("1")));
+        assert!(!parse_audio_priority(16, Some("0")));
     }
 }

@@ -183,13 +183,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_POOLHEAP_ISOLATE_FMT26",
     "LARP_ALIAS_OVERLAP_LIMIT",
     "LARP_MVFG_CLEAN_RESOLVE",
-    // Commit W7+W8 (Cache: NONE)
+    // Commit W7+W8+W9 (Cache: NONE)
     "LARP_ANISOTROPY",
     "LARP_DLSS_INT8",
     "LARP_LIST_STATE_SHADOW",
-    "LARP_DESC_L1_CACHE",
     "LARP_STAND_PREFETCH",
     "LARP_DESCRIPTOR_COARSE_STRIPES",
+    "LARP_AUDIO_TAIL_SMT",
+    "LARP_AUDIO_PRIORITY",
+    "LARP_DSP_CONVOLVE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

@@ -3114,6 +3114,9 @@ pub(crate) struct HostList {
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
+    /// 1-word fast path + pre-reserved PSO pointer set for `used_pipeline_id`.
+    last_used_pipeline: std::sync::atomic::AtomicUsize,
+    used_pipeline_ptrs: Mutex<Vec<usize>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -7729,6 +7732,8 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 pipelines: Mutex::default(),
+                last_used_pipeline: std::sync::atomic::AtomicUsize::new(0),
+                used_pipeline_ptrs: Mutex::new(Vec::with_capacity(64)),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -11982,6 +11987,7 @@ impl HostList {
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
+        self.shadow_invalidate();
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -12071,6 +12077,8 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.last_used_pipeline.store(0, Ordering::Relaxed);
+        self.used_pipeline_ptrs.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
@@ -12406,27 +12414,51 @@ impl HostList {
     /// list holds the state of the pass that draws a depth plane's twin
     /// into the plane ([`HostList::twin_out`]), which the caller replaces
     /// with the title's.
+    #[inline(always)]
     pub(crate) fn shadow_invalidate(&self) {
+        if !crate::list_shadow::enabled() {
+            return;
+        }
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
     }
 
+    #[inline(always)]
     pub(crate) fn shadow_is_redundant_pso(&self, ptr: usize) -> bool {
+        if !crate::list_shadow::enabled() {
+            return false;
+        }
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_pso(ptr)
     }
 
+    #[inline(always)]
     pub(crate) fn shadow_is_redundant_gfx_root_sig(&self, ptr: usize) -> bool {
+        if !crate::list_shadow::enabled() {
+            return false;
+        }
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_gfx_root_sig(ptr)
     }
 
+    #[inline(always)]
     pub(crate) fn shadow_is_redundant_cmp_root_sig(&self, ptr: usize) -> bool {
+        if !crate::list_shadow::enabled() {
+            return false;
+        }
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_cmp_root_sig(ptr)
     }
 
+    #[inline(always)]
     pub(crate) fn shadow_is_redundant_topology(&self, topo: u32) -> bool {
+        if !crate::list_shadow::enabled() {
+            return false;
+        }
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_topology(topo)
     }
 
+    #[inline(always)]
     pub(crate) fn shadow_is_redundant_ibv(&self, va: u64, size: u32, fmt: u32) -> bool {
+        if !crate::list_shadow::enabled() {
+            return false;
+        }
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_ibv(va, size, fmt)
     }
 
@@ -12639,12 +12671,30 @@ impl HostList {
         )
     }
 
-    /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
+    /// Notes a pipeline the list binds (using `pso_ptr != 0` when available to
+    /// skip locking and `String` allocation on repeated PSO binds).
+    #[inline]
+    pub(crate) fn used_pipeline_id(&self, pso_ptr: usize, name: &str) {
+        if pso_ptr != 0 {
+            if self.last_used_pipeline.load(Ordering::Relaxed) == pso_ptr {
+                return;
+            }
+            self.last_used_pipeline.store(pso_ptr, Ordering::Relaxed);
+            let mut ptrs = self.used_pipeline_ptrs.lock().unwrap_or_else(|e| e.into_inner());
+            if ptrs.contains(&pso_ptr) {
+                return;
+            }
+            ptrs.push(pso_ptr);
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
         }
+    }
+
+    /// Notes a pipeline the list binds.
+    pub(crate) fn used_pipeline(&self, name: &str) {
+        self.used_pipeline_id(0, name);
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {

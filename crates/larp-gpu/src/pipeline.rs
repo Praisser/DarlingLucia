@@ -876,6 +876,10 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Precomputed once at creation: contains `RT_OFF_FOG` shader.
+    has_rt_off_fog: bool,
+    /// Precomputed once at creation: skipped by `LARP_SKIP_PIPELINES` / RDNA 4 list.
+    skipped_by_env: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -1063,18 +1067,9 @@ fn rt_off_fog_kept() -> bool {
     *KEPT.get_or_init(|| std::env::var("LARP_RT_OFF_FOG").is_ok_and(|v| v.trim() == "1"))
 }
 
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
-    if let Some(shader) = shaders.iter().find(|s| s.hash == RT_OFF_FOG)
-        && rt_off_left_out(&shader.hash, crate::rt::active(), rt_off_fog_kept())
-    {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::info!("RT off: the fog composite is left out, its sky light would haze rooms (LARP_RT_OFF_FOG=1 keeps it)");
-        });
-        return Some(shader.hash.as_str());
-    }
+fn env_skip_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    HASHES.get_or_init(|| {
         // Unset: on RDNA 4 (RX 9000), skip pipelines known to fault in the
         // AMD driver; explicit `LARP_SKIP_PIPELINES` (even empty) overrides.
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_else(|_| {
@@ -1085,7 +1080,11 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
             }
         });
         parse_skip_hashes(&value)
-    });
+    })
+}
+
+fn skipped_by_env(shaders: &[Arc<Shader>]) -> Option<&str> {
+    let hashes = env_skip_hashes();
     if hashes.is_empty() {
         return None;
     }
@@ -1097,6 +1096,19 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
+}
+
+fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    if let Some(shader) = shaders.iter().find(|s| s.hash == RT_OFF_FOG)
+        && rt_off_left_out(&shader.hash, crate::rt::active(), rt_off_fog_kept())
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("RT off: the fog composite is left out, its sky light would haze rooms (LARP_RT_OFF_FOG=1 keeps it)");
+        });
+        return Some(shader.hash.as_str());
+    }
+    skipped_by_env(shaders)
 }
 
 /// When the host refused the title's pipeline `this` for good (no host pipeline will be made):
@@ -1116,8 +1128,23 @@ pub(crate) fn refused(this: This) -> Option<String> {
     Some(named.join(", "))
 }
 
+#[inline]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    if p.skipped_by_env {
+        return true;
+    }
+    if p.has_rt_off_fog && !crate::rt::active() && !rt_off_fog_kept() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("RT off: the fog composite is left out, its sky light would haze rooms (LARP_RT_OFF_FOG=1 keeps it)");
+        });
+        return true;
+    }
+    false
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1215,6 +1242,8 @@ fn hand_out(
         make::created(host)
     };
     let quad = OnceLock::new();
+    let has_rt_off_fog = shaders.iter().any(|s| s.hash == RT_OFF_FOG);
+    let skipped_by_env = skipped_by_env(&shaders).is_some();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1223,6 +1252,8 @@ fn hand_out(
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        has_rt_off_fog,
+        skipped_by_env,
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }

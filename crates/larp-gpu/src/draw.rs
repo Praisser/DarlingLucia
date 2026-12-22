@@ -3007,11 +3007,18 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
 /// of `blocks` the list handed out (on 16 bytes in title memory and in the
 /// list's upload memory alike).
 /// shortcut: found again here, not taken from the list's slot.
+#[inline]
+fn shadow_view_bias(s: &crate::shadow::Shadow, address: u64) -> u32 {
+    // SAFETY: a live buffer.
+    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+    ((s.gpu(address) - base) & 15) as u32
+}
+
 fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    find: impl FnOnce(u64) -> Option<u32>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -3019,11 +3026,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).unwrap_or(0)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -4278,7 +4281,9 @@ impl State {
         if kind == USER_VIEW_BIAS {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
-            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| crate::shadow::find(a, 1));
+            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
+                crate::shadow::find(a, 1).map(|s| shadow_view_bias(&s, a))
+            });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
             // The host structure view a ray query traces (`bind` binds it); the shader
@@ -4677,7 +4682,7 @@ impl State {
                 unsafe { l.SetPipelineState(&p.pso) };
             }
             self.host_pipeline = pso_raw;
-            list.used_pipeline(&p.name);
+            list.used_pipeline_id(pso_raw, &p.name);
             // The title may release the pipeline before it submits the list.
             if pipelines_held_dedup_on() {
                 let lid = list.id();
@@ -4833,7 +4838,7 @@ impl State {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
+                            self.memo.resolve(a, 1, Asker::ViewBias, |s| shadow_view_bias(s, a), |s| shadow_view_bias(&s, a))
                         });
                         continue;
                     }
@@ -6208,16 +6213,18 @@ impl State {
     /// structures almost every unresolved screen-space ray misses into `CS_RayMiss`
     /// and receives bright sky light, producing frosted white/blue grain on indoor
     /// floors at grazing angles. Water keeps `CS_RayMiss`.
+    #[inline]
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let skip_enabled = *SKIP.get_or_init(|| std::env::var_os("LARP_RAYMISS_SKIP").is_none_or(|v| v != "0"));
-        sky_miss_should_skip(
-            skip_enabled,
-            crate::rt::active(),
-            crate::ambient::specular_on(),
-            p.stages.first().and_then(|s| s.shader.ambient),
-            self.miss_layer(p),
-        )
+        if !skip_enabled {
+            return false;
+        }
+        let role = p.stages.first().and_then(|s| s.shader.ambient);
+        if role != Some(crate::ambient::Role::Miss) || crate::rt::active() || crate::ambient::specular_on() {
+            return false;
+        }
+        sky_miss_should_skip(skip_enabled, false, false, role, self.miss_layer(p))
     }
 
     /// Resolves a GPU descriptor handle in `host` for `(slot, offset)` in the

@@ -1,13 +1,16 @@
-//! Per-`HostList` D3D12 COM state shadow cache (`LARP_LIST_STATE_SHADOW=1`, `=0` disables).
+//! Per-`HostList` D3D12 COM state shadow cache (`LARP_LIST_STATE_SHADOW=1`, default OFF).
+//! Opt-in only because external raw `ID3D12GraphicsCommandList` callers (including
+//! `ambient.rs` and internal compute passes) mutate root signatures/PSOs directly.
 //! Elides strictly identical `SetPipelineState`, `IASetPrimitiveTopology`, `IASetIndexBuffer`,
 //! and `Set{Graphics,Compute}RootSignature` COM calls while invalidating on `reset()` /
 //! `ExecuteIndirect` / raw command-list escape hatches.
 
 use std::sync::OnceLock;
 
+#[inline(always)]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_LIST_STATE_SHADOW").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("LARP_LIST_STATE_SHADOW").as_deref() == Ok("1"))
 }
 
 #[derive(Debug, Clone)]

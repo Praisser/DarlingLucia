@@ -91,9 +91,12 @@ fn pacer() {
     let Some(at) = at else { return };
     let wall = (at.elapsed().as_nanos() / 100) as u64;
     let busy = thread_cpu().saturating_sub(cpu) * 100 / wall.max(1);
-    let class = pacer_eligible(busy, mmcss_wait_guard())
-        && PACERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
-        && super::audio::sound_class();
+    let eligible = pacer_eligible(busy, mmcss_wait_guard())
+        && PACERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3;
+    if eligible {
+        super::placement::prefer_audio_ideal_core(n as usize);
+    }
+    let class = eligible && super::audio::mmcss_auto_enabled() && super::audio::sound_class();
     // SAFETY: the current thread's id.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     tracing::info!(
