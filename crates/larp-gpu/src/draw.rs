@@ -8402,7 +8402,7 @@ impl State {
             #[cfg(target_arch = "x86_64")]
             let stand_prefetch = {
                 static PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                staged_here && *PREFETCH.get_or_init(|| std::env::var("LARP_STAND_PREFETCH").is_ok_and(|s| s.trim() == "1"))
+                staged_here && *PREFETCH.get_or_init(|| std::env::var("LARP_STAND_PREFETCH").as_deref() != Ok("0"))
             };
             for i in 0..built.entries.len() {
                 #[cfg(target_arch = "x86_64")]

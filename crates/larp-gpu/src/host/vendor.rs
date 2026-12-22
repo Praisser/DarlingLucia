@@ -1292,7 +1292,10 @@ impl HostPolicy {
         } else {
             None
         };
-        let blackwell_616_620_fast_shadow = arch == GpuArch::Blackwell && !on_wine;
+        let blackwell_616_620_fast_shadow = vendor == VendorKind::Nvidia
+            && arch == GpuArch::Blackwell
+            && !on_wine
+            && (616..=620).contains(&driver_version);
         Self {
             vendor,
             arch,
@@ -1348,7 +1351,7 @@ mod host_policy_tests {
         assert_eq!((turing.vendor, turing.arch), (VendorKind::Nvidia, GpuArch::Turing));
 
         let ampere = HostPolicy::resolve(0x10de, 0x2504, "NVIDIA GeForce RTX 3060", 1, false);
-        assert_eq!((ampere.vendor, ampere.arch), (VendorKind::Nvidia, GpuArch::Ampere));
+        assert_eq!((ampere.vendor, ampere.arch, ampere.blackwell_616_620_fast_shadow), (VendorKind::Nvidia, GpuArch::Ampere, false));
 
         let ada = HostPolicy::resolve(0x10de, 0x2684, "NVIDIA GeForce RTX 4090", 1, false);
         assert_eq!((ada.vendor, ada.arch), (VendorKind::Nvidia, GpuArch::Ada));
@@ -1357,7 +1360,7 @@ mod host_policy_tests {
         assert_eq!((blackwell.vendor, blackwell.arch, blackwell.blackwell_616_620_fast_shadow), (VendorKind::Nvidia, GpuArch::Blackwell, true));
 
         let arc = HostPolicy::resolve(0x8086, 0x56a0, "Intel(R) Arc(TM) A770 Graphics", 1, false);
-        assert_eq!((arc.vendor, arc.arch), (VendorKind::Intel, GpuArch::Arc));
+        assert_eq!((arc.vendor, arc.arch, arc.blackwell_616_620_fast_shadow), (VendorKind::Intel, GpuArch::Arc, false));
 
         let wine = HostPolicy::resolve(0x1002, 0x7550, "AMD Radeon RX 9060 XT", 1, true);
         assert_eq!((wine.on_wine, wine.amd_view_heap_cap), (true, None));

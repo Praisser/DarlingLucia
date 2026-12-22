@@ -950,9 +950,10 @@ thread_local! {
 }
 
 fn default_threads_for_cpus(cpus: usize) -> usize {
-    // On <= 16T (e.g. 6C/12T or 8C/16T), 4 translators + 5-6 subrender workers
-    // avoids 99% CPU oversubscription while keeping the GPU well-fed.
-    if cpus <= 16 { 4 } else { (cpus / 3).clamp(5, 8) }
+    match cpus {
+        0..=12 => 2, // 6C/12T (e.g. i5-12400F): avoids core contention
+        _ => 4,      // 8C/16T+: feeds GPU without pegging CPU to 99.9%
+    }
 }
 
 fn threads() -> usize {
@@ -3023,9 +3024,9 @@ mod upload_tests {
     #[test]
     fn defer_flag_defaults_on_and_respects_zero_off() {
         use super::{default_threads_for_cpus, parse_defer_flag};
-        assert_eq!(default_threads_for_cpus(12), 4);
+        assert_eq!(default_threads_for_cpus(8), 2);
+        assert_eq!(default_threads_for_cpus(12), 2);
         assert_eq!(default_threads_for_cpus(16), 4);
-        assert_eq!(default_threads_for_cpus(24), 8);
         assert_eq!(parse_defer_flag(None), (true, false));
         assert_eq!(parse_defer_flag(Some("1")), (true, false));
         assert_eq!(parse_defer_flag(Some("auto")), (true, true));

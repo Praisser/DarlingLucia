@@ -567,7 +567,7 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     item("scaling_mode", "picture", "upscaling", "Render Scale (Title)", "The title's own render size ratio when DLSS/FSR is off.", &["1/1","1/2","2/3","3/4","4/5","5/6","7/8","9/10","11/12","14/15","29/30"], "reset", None),
     item("taa", "picture", "upscaling", "Temporal Anti-Aliasing", "The title's TAA2 pass (0 off, above 0 on).", &["0","1","2"], "reset", None),
     item("gamma", "picture", "display", "Gamma", "Output gamma curve step (15 = 2.4 gamma).", GAMMA_C, "now", None),
-    item("sync_interval", "picture", "display", "Sync Interval", "Display refreshes per frame when frame-rate cap is 0.", &["1","2","3","4"], "reset", None),
+    item("sync_interval", "picture", "display", "Sync Interval", "Display refreshes per frame when frame-rate cap is 0.", &["0","1","2","3","4"], "reset", None),
     item("desired_fps", "untested", "display", "Desired Frame Rate", "Secondary frame rate kept beside the cap.", &["30","40","60"], "now", None),
     item("graphics_quality_preset", "untested", "display", "Graphics Quality Preset", "Title's internal graphics preset index.", N03, "now", None),
     item("vrs_enabled", "untested", "display", "Variable-Rate Shading", "Hardware variable-rate shading.", SW, "now", None),
@@ -801,10 +801,7 @@ pub fn sanitize_ini_value(key: &str, raw: &str) -> Option<String> {
             "0.15" => "0",
             _ => trimmed,
         },
-        "sync_interval" => match low_val.as_str() {
-            "0" => "1",
-            _ => trimmed,
-        },
+        "sync_interval" => trimmed,
         "taa" => match low_val.as_str() {
             "low" | "off" => "0",
             "medium" => "1",
@@ -1060,7 +1057,7 @@ mod tests {
         assert_eq!(sanitize_ini_value("motion_blur_scale", "0.0").as_deref(), Some("0.25"));
         assert_eq!(sanitize_ini_value("scaling_mode", "aspect").as_deref(), Some("1/1"));
         assert_eq!(sanitize_ini_value("sharpen_intensity", "0.15").as_deref(), Some("0"));
-        assert_eq!(sanitize_ini_value("sync_interval", "0").as_deref(), Some("1"));
+        assert_eq!(sanitize_ini_value("sync_interval", "0").as_deref(), Some("0"));
         assert_eq!(sanitize_ini_value("taa", "medium").as_deref(), Some("1"));
         assert_eq!(sanitize_ini_value("vehicle_lod_bias", "0.25").as_deref(), Some("0"));
         assert_eq!(sanitize_ini_value("hdr", "on"), None);
