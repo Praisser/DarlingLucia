@@ -206,7 +206,7 @@ jobs:
               "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "crypt32.dll",
               "d3d12.dll", "d3dcompiler_47.dll", "dbghelp.dll", "dwmapi.dll",
               "dxgi.dll", "gdi32.dll", "hid.dll", "imm32.dll", "kernel32.dll",
-              "msvcrt.dll", "ntdll.dll", "ole32.dll", "oleaut32.dll", "psapi.dll",
+              "kernelbase.dll", "msvcrt.dll", "ntdll.dll", "ole32.dll", "oleaut32.dll", "psapi.dll",
               "rpcrt4.dll", "secur32.dll", "setupapi.dll", "shcore.dll",
               "shell32.dll", "shlwapi.dll", "synchronization.dll", "ucrtbase.dll",
               "user32.dll", "uxtheme.dll", "winmm.dll", "wintrust.dll",
