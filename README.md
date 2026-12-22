@@ -43,15 +43,20 @@
   - **Real `4 KiB`+ Mesh Shader Pruning (`LARP_MESH_PRUNE=1`):** DXIL output pruning + DCE including `ps == None` shadow/depth pipelines (`mesh_pruned=713` pipelines in-game) with superset-only 4-tier quantization.
   - **Real DXIL Passes & Early-Z (`W4/W4b`):** `LARP_EARLY_DEPTH_RECOVER` (`early_depth=1917` pipelines in-game), `LARP_ABI_WIDE_LOADS`, `LARP_GFX_REG_OPT`, and `LARP_LIGHTING_GATES` / `LARP_WAVE_FAST_SKIP`.
   - **Quad-Masked Replaced Shaders (`LARP_QUAD_MASK_REPLACED=1`):** routes quad-masked draws on replaced pixel shaders (`43e24028d4a1faef`, `64ea0f3428db6a24`, `6539386abadf88c7`) to cached `shader-quad-mask.dxil`.
-  - **Visual & Platform Safety:** `hairtables.rs` LUT snapshots (`#4932`), 14 VODKA `v0.8.1` ray-query replacement shaders, Wave32 `shadow_tile.hlsli` LDS fix, `LARP_PLACED_UNMAP_EVICT`, `LARP_SECOND_LOD_BIAS`, `LARP_MIP_PUBLISH_COMPLETE`, `LARP_INTERP_ROWS`, `LARP_RT_SHADOW_FIX` (`/9` denoiser divisor), subnormal RayQuery `tmin` clamp, Reflex first-flip simulation end, DLSS RR Preset F `< 580.00` guard, MSVC SEH `Create*PipelineState` guard + PSO quarantine (`W1`), AMD RDNA 3/4 `CommittedRayT` & Wave32 PS guards, 8 GB VRAM / 16 GB RAM ASLR & purge guards, and `blobs::flush_and_join` clean exit.
+- **Streamline DLSS-G, MFG Unlocker v1.8.0 & Launcher v2.5.0:**
+  - Auto-engages Streamline DLSS Frame Generation when `sl.interposer.dll` + `MFGUnlocker.dll` are present, with F9 stats displaying effective generated FPS (`base (effective) fps` + `Frame Gen` row) and `get-mfg` upgraded to v1.8.0 + auto-Streamline v2.14.16.
+  - Launcher auto-syncs `followGame` mode (F10/Launcher control 2×/3×/4× directly with 0 Insert menu opens), adds hardware-aware `Balanced` / `High 1440p` / `Low Spec` Auto-Config with 8 GB VRAM & 12+T tuning, and hardens `open_folder` / `uninstall_sdk` path validation.
+- **8 GB VRAM, 16× AF, INT8 RR & High-Draw CPU Cuts (`W6–W9b`):**
+  - 512 MiB cap per placed alias-pool `ID3D12Heap` (`split_heap_bands`), Format 26 night-rainbow & live-reset fixes, 16× Anisotropic Filtering, RTX 30 INT8 Ray Reconstruction guard, `ListStateShadow`, `LARP_SUBMIT_AHEAD=0` default, auto-sized `thin` workers (2/4), `sendprep` `min_weight=24`, `LARP_AUDIO_TAIL_SMT`, `O(1) is_skipped`, zero-Arc `view_bias`, and `4 MiB` `drivercache` pieces.
+- **Visual & Platform Safety:** `hairtables.rs` LUT snapshots (`#4932`), 14 ray-query replacement shaders, Wave32 `shadow_tile.hlsli` LDS fix, `LARP_PLACED_UNMAP_EVICT`, `LARP_SECOND_LOD_BIAS`, `LARP_MIP_PUBLISH_COMPLETE`, `LARP_INTERP_ROWS`, `LARP_RT_SHADOW_FIX` (`/9` denoiser divisor), subnormal RayQuery `tmin` clamp, Reflex first-flip simulation end, DLSS RR Preset F `< 580.00` guard, idle Ray Reconstruction guide release, `XTaskQueueGetPort` null-handle guard, MSVC SEH `Create*PipelineState` guard + PSO quarantine (`W1`), AMD RDNA 3/4 `CommittedRayT` & Wave32 PS guards, 8 GB VRAM / 16 GB RAM ASLR & purge guards, and `blobs::flush_and_join` clean exit.
 
 <details>
 <summary>Previous Releases (v2.4.11 – v2.4.18)</summary>
 
 - **Intel XeSS 3.0.2 SDK, Optional Reflex 2 Frame Warp & SDKs Panel (#20, v2.4.18):** Full Intel XeSS 3.0.2 (`XeSS-SR`, `XeSS-FG 2x–4x`, `XeLL 1.3.2.10`), optional Reflex 2 Frame Warp (default `off`), dedicated **SDKs & Runtimes** tab, and `settings.ini` sanitization.
-- **Runtime Pacing & VRAM Relief (#21, v2.4.18):** `LARP_HEAP_DIRECT`, `LARP_WATCH_FAST_FILTER`, `LARP_SUBMIT_MERGE`, VODKA `v0.7.6` prep/VRAM-RR relief, and WDDM tiered residency priorities.
+- **Runtime Pacing & VRAM Relief (#21, v2.4.18):** `LARP_HEAP_DIRECT`, `LARP_WATCH_FAST_FILTER`, `LARP_SUBMIT_MERGE`, prep/VRAM-RR relief, and WDDM tiered residency priorities.
 - **LLVM PGO Release Builds & Launcher Polish (v2.4.17):** LLVM PGO + Fat LTO (`x86-64-v3`), hardware-aware presets, native file/folder pickers, Export Support Zip, and hardened NSIS self-updates.
-- **Warm-Manifest Fast Boot & Redesigned Launcher (v2.4.13 → v2.4.16):** Warm-manifest startup (`warm-manifest-v2`), frameless Tauri v2 UI, 113-lever F10 sync, DualSense & Input panel, and PortWatch 4K capture (`F11`).
+- **Warm-Manifest Fast Boot & Redesigned Launcher (v2.4.13 → v2.4.16):** Warm-manifest startup (`warm-manifest-v2`), frameless Tauri v2 UI, 113-lever F10 sync, DualSense & Input panel, and PresentMon 4K capture (`F11`).
 - **Core Stability Fixes (v2.4.11 → v2.4.12):** Fixed NVIDIA 30 FPS / MVFG half-rate Reflex lock (#14) and ported Neon3 water-fringe & pooled-texture barrier fix.
 
 </details>
@@ -77,16 +82,15 @@ Measured on **Intel Core i5-12400F (6C/12T) + NVIDIA RTX 3060 12 GB + 24 GB RAM*
 | Workers making (`workers_making_s`) | 264.6 s | **96.7 s** | **−167.9 s (−63.5%)** |
 | Shader & CPU optimizations active | 0 | **713 `mesh_pruned`, 147 `wave32_split`, 1917 `early_depth`, 18/18 `larp-recomp`** | **live in-game** |
 
-Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM, 1080p DLSS Balanced, RT ON, Series S profile), warm cache (2nd+ run), in-world medians:
+Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM, 1080p DLSS Balanced, RT ON, Series S profile, 40 FPS cap, warm cache, in-world medians):
 
-| | Earlier Baseline | DarlingLucia v2.4.18 | Change |
+| | Earlier Baseline | DarlingLucia v2.5.0 | Change |
 |---|---|---|---|
-| Median FPS, mixed driving (30 FPS cap) | 20.1–23.0 | **30.0** | **locked cap** |
-| CPU frame preparation | 8.7–9.4 ms | **7.5 ms** | **−14–20 %** |
-| p99 frame time (mixed driving) | 117.2 ms | **50.8 ms** | **−57 %** |
-| Frame-to-frame delta (median) | 2.5 ms | **0.5 ms** | **−80 %** |
-| Dense driving `>=150 ms` hitches (`5k–8.5k` draws) | 40.5% (v2.4.16) | **0–10.5%** | **far smoother** |
-| Peak VRAM usage (8 GB card, RT ON) | 5,507 MB | **5,363 MB** | **−144 MB** |
+| Base FPS, mixed driving | 20.1–23.0 | **35.8 (51.5–63.7 with DLSS-G 2×)** | **+12.8–15.7 FPS base** |
+| CPU frame preparation | 8.7–9.4 ms | **2.82–5.91 ms** | **−35–68 %** |
+| p95 / p99 frame time | 117.2 ms (p99) | **37.2 / 51.8 ms** | **−56 % p99** |
+| Frame-to-frame jitter (median) | 2.5 ms | **2.3 ms (0.6 ms with DLSS-G)** | **smoother** |
+| Peak RAM usage (16 GB host) | 6.6–7.5 GB | **5.70 GB** | **−0.9–1.8 GB** |
 
 - **Fewer stalls:** thousands of tiny GPU uploads a frame are merged into a few (larp #936), and the D3D12MA texture packer, 32 MiB card heaps on <9 GiB GPUs and wave-batched mip barriers cut descriptor and memory churn.
 - **Fits in 16 GB:** the allocator returns memory sooner, the stream budget stays inside your VRAM so nothing spills into system RAM, and the launcher warns when RAM + page file is too small.

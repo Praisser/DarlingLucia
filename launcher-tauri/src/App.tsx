@@ -456,10 +456,15 @@ export default function App() {
   const handleSelectSpecPreset = useCallback(
     async (preset: SpecPresetId) => {
       pulseSavedIndicator()
+      const mfgInstalled = preflight.sdks.some((s) => s.id === 'mfg' && s.installed)
+      const dlssInstalled = preflight.sdks.some((s) => s.id === 'dlss' && s.installed)
+      const mfgReady = hardware.gpuVendor === 'nvidia' && mfgInstalled && dlssInstalled
       const hwCtx = {
         vramTotalGb: hardware.vramTotalGb,
         systemRamGb: hardware.systemRamGb,
         gpuVendor: hardware.gpuVendor,
+        cpuThreads: hardware.cpuThreads,
+        mfgReady,
       }
       const effective = preset === 'auto' ? resolveAutoTier(hwCtx) : preset
       const isNvidia = hardware.gpuVendor === 'nvidia'
@@ -468,7 +473,12 @@ export default function App() {
         ...settings,
         specPreset: preset,
         resolution: effective === 'high-1440p' ? '1440p' : '1080p',
-        fpsCap: effective === 'high-1440p' ? 60 : 30,
+        fpsCap:
+          effective === 'high-1440p'
+            ? 60
+            : effective === 'balanced' && hardware.cpuThreads >= 12
+              ? 40
+              : 30,
         upscaler:
           effective === 'low-spec'
             ? preset === 'auto'
@@ -487,6 +497,8 @@ export default function App() {
                 : 'fsr3-balanced',
         consoleProfile: effective === 'high-1440p' ? 'series-x' : 'series-s',
         rayTracing: true,
+        dlssRayReconstruction: hardware.vramTotalGb <= 8 ? false : settings.dlssRayReconstruction,
+        fgBackend: mfgReady ? 'dlss' : settings.fgBackend,
       }
       setSettings(nextSettings)
       setF10Values(nextF10)
@@ -498,7 +510,7 @@ export default function App() {
           : preset.toUpperCase()
       pushToast('info', `Profile switched to ${tierNote}`)
     },
-    [hardware.gpuVendor, hardware.systemRamGb, hardware.vramTotalGb, pulseSavedIndicator, pushToast, refreshAllDiagnostics, settings],
+    [hardware.cpuThreads, hardware.gpuVendor, hardware.systemRamGb, hardware.vramTotalGb, preflight.sdks, pulseSavedIndicator, pushToast, refreshAllDiagnostics, settings],
   )
 
   const handleChangeF10Value = useCallback(

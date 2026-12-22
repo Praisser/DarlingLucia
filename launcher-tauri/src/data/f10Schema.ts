@@ -373,7 +373,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
       { value: 'default', label: 'Default (Auto)' },
       { value: 'dlss', label: 'DLSS-G (Streamline)' },
       { value: 'fsr', label: 'FSR 3 Frame Gen' },
-      { value: 'mvfg', label: 'MVFG Unlocker' },
+      { value: 'mvfg', label: 'MVFG (Built-in)' },
       { value: 'ditto', label: 'Ditto Async FG' },
       { value: 'xess', label: 'Intel XeSS 3.0.2 FG + XeLL' },
     ],
@@ -1749,13 +1749,17 @@ export interface HardwarePresetContext {
   vramTotalGb: number
   systemRamGb: number
   gpuVendor: 'nvidia' | 'amd' | 'intel' | 'unknown'
+  cpuThreads?: number
+  mfgReady?: boolean
 }
 
 export function resolveAutoTier(
   hw?: HardwarePresetContext,
 ): 'low-spec' | 'balanced' | 'high-1440p' {
   if (!hw) return 'balanced'
-  if (hw.vramTotalGb >= 16 && hw.systemRamGb >= 24) return 'high-1440p'
+  if (hw.vramTotalGb >= 12 && hw.systemRamGb >= 24) return 'high-1440p'
+  const threads = hw.cpuThreads ?? 8
+  if (hw.vramTotalGb >= 8 && hw.systemRamGb >= 16 && threads >= 12) return 'balanced'
   if (hw.vramTotalGb <= 8 || hw.systemRamGb <= 16) return 'low-spec'
   return 'balanced'
 }
@@ -1767,6 +1771,9 @@ export function buildPresetF10Values(
   const base = buildDefaultF10Values()
   const effective = preset === 'auto' ? resolveAutoTier(hw) : preset
   const upscaler = hw && hw.gpuVendor !== 'nvidia' ? 'fsr3' : 'dlss'
+  const tightVram = !hw || hw.vramTotalGb <= 8
+  const fastCpu = (hw?.cpuThreads ?? 8) >= 12
+  const enableDlssg = Boolean(hw?.gpuVendor === 'nvidia' && hw?.mfgReady)
 
   // Benchmark-verified clean defaults across all tiers (no lighting-flicker overrides).
   base.stream_budget = 'auto'
@@ -1778,7 +1785,9 @@ export function buildPresetF10Values(
   base.async_compute_enabled = 'default'
   base.taa = '0'
   base.motion_blur = 'off'
-  base.frame_generation = 'off'
+  base.dlss_rr = tightVram ? 'off' : 'default'
+  base.frame_generator = enableDlssg ? 'dlss' : 'default'
+  base.frame_generation = enableDlssg ? '2x' : 'off'
   base.reflex = hw?.gpuVendor === 'nvidia' ? 'on' : 'default'
   base.upscaler = upscaler
 
@@ -1804,6 +1813,9 @@ export function buildPresetF10Values(
     base.water_surface_wave_sim_quality = 'low'
     base.texture_detail = '1 level down'
     base.texture_quality = 'low'
+    base.ped_max_texture_quality = 'low'
+    base.ped_prop_max_texture_quality = 'low'
+    base.vehicle_max_texture_quality = 'low'
     base.lod_scale = '0.5'
     base.grass_lod = '0.5'
     base.small_cull_threshold = '2'
@@ -1812,15 +1824,26 @@ export function buildPresetF10Values(
   } else if (effective === 'balanced') {
     base.console = 'series-s'
     base.resolution = '1920x1080'
-    base.frame_rate = '30'
-    base.desired_fps = '30'
+    base.frame_rate = fastCpu ? '40' : '30'
+    base.desired_fps = fastCpu ? '40' : '30'
     base.upscaler_mode = 'balanced'
-    base.graphics_quality_preset = '1'
-    base.global_illumination_quality = 'medium'
+    base.graphics_quality_preset = tightVram ? '2' : '1'
+    base.global_illumination_quality = tightVram ? 'high' : 'medium'
     base.lighting_quality = 'medium'
+    base.directional_shadow_quality = tightVram ? 'low' : 'medium'
+    base.local_shadow_quality = 'low'
+    base.shadow_soft_shadows = 'low'
+    base.particle_quality = 'low'
     base.volumetrics_quality = 'medium'
-    base.texture_detail = hw && hw.vramTotalGb <= 8 ? '1 level down' : 'full'
-    base.lod_scale = '0.75'
+    base.water_simulation_quality = 'low'
+    base.water_surface_wave_sim_quality = 'low'
+    base.texture_detail = tightVram ? '1 level down' : 'full'
+    if (tightVram) {
+      base.ped_max_texture_quality = 'low'
+      base.ped_prop_max_texture_quality = 'low'
+      base.vehicle_max_texture_quality = 'low'
+    }
+    base.lod_scale = tightVram ? '0.5' : '0.75'
   } else if (effective === 'high-1440p') {
     base.console = 'series-x'
     base.resolution = '2560x1440'

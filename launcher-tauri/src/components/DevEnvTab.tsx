@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import { Copy, Plus, RotateCcw, Search, Terminal, Trash2 } from 'lucide-react'
 import { isTauriRuntime } from '@/lib/tauriBridge'
 import type { LauncherSettings } from '@/types/launcher'
@@ -145,7 +146,6 @@ export default function DevEnvTab({
     const next = !sysEnvOpen
     setSysEnvOpen(next)
     if (next && isTauriRuntime()) {
-      const { invoke } = await import('@tauri-apps/api/core')
       const res = await invoke<Record<string, string>>('get_system_larp_env').catch(() => ({}))
       setSysEnv(res)
     }

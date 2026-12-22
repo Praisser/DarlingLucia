@@ -1020,7 +1020,7 @@ export default function LauncherSettingsModal({
                           <option value="auto">Automatic</option>
                           <option value="dlss">NVIDIA DLSS-G</option>
                           <option value="fsr">AMD FSR 3</option>
-                          <option value="mvfg">MVFG Unlocker</option>
+                          <option value="mvfg">MVFG (Built-in)</option>
                           <option value="xess">Intel XeSS 3.0.2 FG</option>
                         </select>
                       </ModalSettingRow>

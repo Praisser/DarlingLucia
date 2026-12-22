@@ -152,6 +152,7 @@ interface BackendPreflightReport {
   fsrPath?: string | null
   xessPath?: string | null
   latewarpPath?: string | null
+  mfgPath?: string | null
   sdl3Path?: string | null
   pipelineCacheMb: number | null
   dstorageCacheMb: number | null
@@ -555,9 +556,11 @@ function mapBackendHardware(hw: BackendHostHardware): HardwareInfo {
   const recommendedTier: 'Low Spec' | 'Balanced' | 'High 1440p' =
     hw.vramGb >= 12 && hw.ramGb >= 24
       ? 'High 1440p'
-      : hw.vramGb <= 8 || hw.ramGb <= 16
-        ? 'Low Spec'
-        : 'Balanced'
+      : hw.vramGb >= 8 && hw.ramGb >= 16 && (hw.logicalCores || 8) >= 12
+        ? 'Balanced'
+        : hw.vramGb <= 8 || hw.ramGb <= 16
+          ? 'Low Spec'
+          : 'Balanced'
   return {
     gpuName: hw.gpu || 'Unknown GPU',
     gpuVendor,
@@ -1145,13 +1148,14 @@ function buildSdkListFromPreflight(pf: BackendPreflightReport): SdkStatus[] {
     },
     {
       id: 'mfg',
-      name: 'MVFG Unlocker',
+      name: 'MFG Unlocker',
       toolCmd: 'get-mfg',
-      version: 'Latest',
+      version: 'v1.8.0',
       installed: pf.mfgInstalled,
-      sizeMb: 9.6,
-      description: 'Multi-frame generation 3× / 4× unlocker DLLs.',
-      folderPath: binDir ? `${binDir}\\mfg-unlocker` : binDir,
+      sizeMb: 17.2,
+      description: 'Unlocks NVIDIA DLSS Frame Generation (2×–4×) on RTX 20/30/40 via Streamline.',
+      detectedPath: pf.mfgPath ?? null,
+      folderPath: binDir ? `${binDir}\\mfg` : binDir,
     },
   ]
 }
@@ -1428,8 +1432,7 @@ export async function importLatewarpDll(): Promise<string | null> {
   if (!isTauriRuntime()) {
     return null
   }
-  const { open } = await import('@tauri-apps/plugin-dialog')
-  const selected = await open({
+  const selected = await openDialog({
     multiple: false,
     title: 'Select nvngx_latewarp.dll',
     filters: [{ name: 'NVIDIA Reflex 2 Latewarp DLL', extensions: ['dll'] }],

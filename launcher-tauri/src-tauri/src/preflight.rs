@@ -36,6 +36,7 @@ pub struct PreflightReport {
     pub fsr_path: Option<String>,
     pub xess_path: Option<String>,
     pub latewarp_path: Option<String>,
+    pub mfg_path: Option<String>,
     pub sdl3_path: Option<String>,
     pub pipeline_cache_mb: Option<u64>,
     pub dstorage_cache_mb: Option<u64>,
@@ -389,6 +390,7 @@ pub async fn run_preflight(runtime_exe: String, game_dir: String) -> PreflightRe
             fsr_path: None,
             xess_path: None,
             latewarp_path: None,
+            mfg_path: None,
             sdl3_path: None,
             pipeline_cache_mb: None,
             dstorage_cache_mb: None,
@@ -510,7 +512,20 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         .find(|p| p.is_file())
         .map(|p| p.to_string_lossy().to_string());
     let latewarp_installed = latewarp_path.is_some();
-    let mfg_installed = mfg_candidates.iter().any(|d| dir_has_any_dll(d));
+    let mfg_path = mfg_candidates
+        .iter()
+        .find_map(|d| {
+            let direct = d.join("MFGUnlocker.dll");
+            if direct.is_file() {
+                Some(direct)
+            } else if dir_has_any_dll(d) {
+                Some(d.clone())
+            } else {
+                None
+            }
+        })
+        .map(|p| p.to_string_lossy().to_string());
+    let mfg_installed = mfg_path.is_some();
 
     let sdl3_file = bin_dir.join("SDL3.dll");
     let sdl3_installed = sdl3_file.is_file();
@@ -584,6 +599,7 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         fsr_path,
         xess_path,
         latewarp_path,
+        mfg_path,
         sdl3_path,
         pipeline_cache_mb: sizes.map(|(pipe, _)| pipe),
         dstorage_cache_mb: sizes.map(|(_, dstorage)| dstorage),
@@ -640,17 +656,35 @@ fn clean_pipeline_cache_blocking() -> Result<u64, String> {
     Ok(freed_mb)
 }
 
+fn is_trusted_runtime_exe(path: &Path) -> bool {
+    path.is_absolute()
+        && path.is_file()
+        && path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("DarlingLucia.exe") || n.eq_ignore_ascii_case("victory.exe"))
+}
+
+fn is_safe_folder_path(path: &Path) -> bool {
+    use std::path::Component;
+    path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
 #[tauri::command]
 pub fn uninstall_sdk(sdk_id: String, runtime_exe: String) -> Result<String, String> {
-    let bin_dir = PathBuf::from(&runtime_exe)
+    let rt = PathBuf::from(&runtime_exe);
+    if !is_trusted_runtime_exe(&rt) {
+        return Err("Security check: select a valid DarlingLucia.exe runtime before modifying SDKs.".into());
+    }
+    let bin_dir = rt
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_default();
+        .ok_or_else(|| "Runtime executable has no parent directory.".to_owned())?;
     let homes = victory_homes();
     let targets: Vec<PathBuf> = match sdk_id.as_str() {
         "d3d12" => vec![bin_dir.join("D3D12")],
         "dlss" => {
-            let mut v = vec![bin_dir.join("dlss")];
+            let mut v = vec![bin_dir.join("dlss"), bin_dir.join("streamline")];
             for h in &homes { v.push(h.join("nvidia-sdk")); }
             v
         }
@@ -687,6 +721,9 @@ pub fn uninstall_sdk(sdk_id: String, runtime_exe: String) -> Result<String, Stri
 #[tauri::command]
 pub fn open_folder(path: String) -> Result<(), String> {
     let target = PathBuf::from(&path);
+    if !is_safe_folder_path(&target) {
+        return Err("Security check: refused relative or parent-traversal folder path.".into());
+    }
     if target.is_file() {
         return Err("Refused to open a file directly; only folders are allowed.".into());
     }
@@ -743,7 +780,8 @@ fn install_xess_sdk_sync(runtime_exe: &str) -> Result<String, String> {
     fs::create_dir_all(&xess_dir).map_err(|e| format!("Failed to create {}: {e}", xess_dir.display()))?;
 
     let client = reqwest::blocking::Client::builder()
-        .user_agent("DarlingLucia-Launcher/2.4.16")
+        .user_agent(concat!("DarlingLucia-Launcher/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(180))
         .build()
         .map_err(|e| e.to_string())?;
     let bytes = client
@@ -898,5 +936,14 @@ mod tests {
         assert_eq!(resolve_game_exe(&dir.to_string_lossy()), Some(xbox_game));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_path_guard_rejects_relative_and_parent_traversal() {
+        use super::is_safe_folder_path;
+        use std::path::Path;
+        assert!(!is_safe_folder_path(Path::new("relative\\bin")));
+        assert!(!is_safe_folder_path(Path::new(r"C:\DarlingLucia\..\Windows")));
+        assert!(is_safe_folder_path(Path::new(r"C:\DarlingLucia\bin")));
     }
 }
