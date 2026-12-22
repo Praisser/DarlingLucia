@@ -2379,6 +2379,8 @@ struct Picks {
     stale_taken_skipped: std::collections::HashSet<u32>,
     scratch_slots: Vec<u32>,
     scratch_out: Vec<(u32, Option<Picked>, bool)>,
+    spare_watch_sets: Vec<std::collections::BTreeSet<u32>>,
+    spare_span_maps: Vec<(std::collections::BTreeMap<u64, u32>, std::collections::BTreeMap<u64, u32>)>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -2403,6 +2405,8 @@ impl Default for Picks {
             stale_taken_skipped: Default::default(),
             scratch_slots: Vec::new(),
             scratch_out: Vec::new(),
+            spare_watch_sets: Vec::new(),
+            spare_span_maps: Vec::new(),
             views: 0,
         }
     }
@@ -2855,7 +2859,13 @@ impl Picks {
                     }
                 }
                 if span.from.is_empty() {
-                    self.spans.remove(&key);
+                    if let Some(mut old) = self.spans.remove(&key) {
+                        old.from.clear();
+                        old.to.clear();
+                        if self.spare_span_maps.len() < 64 {
+                            self.spare_span_maps.push((old.from, old.to));
+                        }
+                    }
                 }
                 self.views -= 1;
                 self.spans_dirty = true;
@@ -2865,7 +2875,12 @@ impl Picks {
         if let Some(at) = self.by_watch.get_mut(&was.watch) {
             at.remove(&slot);
             if at.is_empty() {
-                self.by_watch.remove(&was.watch);
+                if let Some(mut old) = self.by_watch.remove(&was.watch) {
+                    old.clear();
+                    if self.spare_watch_sets.len() < 64 {
+                        self.spare_watch_sets.push(old);
+                    }
+                }
             }
         }
         Some(was)
@@ -2876,10 +2891,14 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
+            let spare_maps = &mut self.spare_span_maps;
+            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                let (from_map, to_map) = spare_maps.pop().unwrap_or_default();
+                Span {
+                    shadow: shadow.clone(),
+                    from: from_map,
+                    to: to_map,
+                }
             });
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
@@ -2887,7 +2906,11 @@ impl Picks {
             self.spans_dirty = true;
             self.spans_cache.clear();
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let spare_sets = &mut self.spare_watch_sets;
+        self.by_watch
+            .entry(picked.watch)
+            .or_insert_with(|| spare_sets.pop().unwrap_or_default())
+            .insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -3234,7 +3257,7 @@ impl Sent {
         }
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
-        let l = &list.list;
+        let l = &list.raw_shadowed();
         // SAFETY: the caller's.
         unsafe {
             match (kind, compute) {
@@ -3270,7 +3293,7 @@ impl Sent {
                 Ok(Some((lo, hi))) => {
                     had.update_span(lo, hi, values);
                     add(N::RootConstants, 1);
-                    let (l, span) = (&list.list, (hi - lo + 1) as u32);
+                    let (l, span) = (&list.raw_shadowed(), (hi - lo + 1) as u32);
                     // SAFETY: the caller's; `lo..=hi` lies within `values`.
                     unsafe {
                         if compute {
@@ -3287,7 +3310,7 @@ impl Sent {
         had.kind = Arg::Constants as u8;
         had.set_words(values);
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
+        let (l, count) = (&list.raw_shadowed(), values.len() as u32);
         // SAFETY: the caller's.
         unsafe {
             if compute {
@@ -3726,7 +3749,7 @@ impl State {
                 }
             }
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+            unsafe { list.raw_shadowed().SetDescriptorHeaps(&heaps[..n]) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -3756,7 +3779,7 @@ impl State {
             let host_heap = heap.host()?;
             list.keep(&host_heap.heap);
             // SAFETY: an open list and a live shader-visible view heap.
-            unsafe { list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]) };
+            unsafe { list.raw_shadowed().SetDescriptorHeaps(&[Some(host_heap.heap.clone())]) };
             // Mark bound heaps dirty so the next draw/dispatch restores `self.heaps`.
             self.host_heaps = [usize::MAX; 2];
             self.host_roots = [0; 2];
@@ -4030,7 +4053,7 @@ impl State {
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
-            list.list.OMSetRenderTargets(
+            list.raw_shadowed().OMSetRenderTargets(
                 rtvs.len() as u32,
                 (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
                 false,
@@ -4188,7 +4211,7 @@ impl State {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
-            unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            unsafe { list.raw_shadowed().OMSetRenderTargets(0, None, false, None) };
         }
         if self.topology_set {
             emit_topology(list, self.topology);
@@ -4404,7 +4427,7 @@ impl State {
     }
 
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
-        let l = &list.list;
+        let l = &list.raw_shadowed();
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
@@ -4620,7 +4643,7 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
-        let l = &list.list;
+        let l = &list.raw_shadowed();
         let c = usize::from(compute);
         let p_ptr = std::ptr::from_ref(p) as usize;
         let root = p.root.as_raw() as usize;
@@ -4787,6 +4810,7 @@ impl State {
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
                 );
+                self.scratch.made = made;
                 return false;
             }
             // What the shader stores through root views and raw addresses is
@@ -4802,6 +4826,7 @@ impl State {
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
+                    self.scratch.made = made;
                     return false;
                 };
                 Some(ready)
@@ -5948,17 +5973,17 @@ impl State {
                 unsafe {
                     let mut base = 0;
                     while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
+                        list.raw_shadowed().SetComputeRoot32BitConstant(param, base, dword);
+                        list.raw_shadowed().Dispatch((x - base).min(crate::indirect::PART), y, z);
                         base += crate::indirect::PART;
                     }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    list.raw_shadowed().SetComputeRoot32BitConstant(param, 0, dword);
                 }
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
 
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => unsafe { list.raw_shadowed().Dispatch(x, y, z) },
         }
         order_compute_output(list, p);
         drop(record_time);
@@ -7501,7 +7526,7 @@ impl State {
                 bump_drawn();
                 true
             } else {
-                match list.list.cast::<ID3D12GraphicsCommandList6>() {
+                match list.raw_shadowed().cast::<ID3D12GraphicsCommandList6>() {
                     Ok(l6) => {
                         #[cfg(feature = "diagnostics")]
                         list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -7910,6 +7935,9 @@ impl State {
             self.own_table_cache.clear();
         }
         let multi_own = multi_own_cache_enabled();
+        let single_table_stage = plan.tables.len() == 1;
+        let part = self.part;
+        let live_serial = self.live.serial();
         own_pending.clear();
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
@@ -7973,15 +8001,12 @@ impl State {
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
-            let part = self.part;
-            let live_serial = self.live.serial();
             let writes = match described {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
             };
             drop(lookup);
             let validation = w6::span(2);
-            let single_table_stage = plan.tables.len() == 1;
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             // Plan::of grows slot_bits only to set a bit, and never clears one.
             let takes_slots = table_plan.every_slot || if w6::options().tables {
@@ -8149,24 +8174,24 @@ impl State {
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
-                kinds.clear();
-                kinds.extend(twins.iter().map(|(k, ..)| {
-                    built.at
-                        .get(*k as usize)
-                        .and_then(|&pos| pos.checked_sub(1))
-                        .and_then(|i| built.entries.get(usize::from(i)))
-                        .map(|&e| entry_kind(e))
-                }));
                 if !twins.is_empty() {
+                    kinds.clear();
+                    kinds.extend(twins.iter().map(|(k, ..)| {
+                        built.at
+                            .get(*k as usize)
+                            .and_then(|&pos| pos.checked_sub(1))
+                            .and_then(|i| built.entries.get(usize::from(i)))
+                            .map(|&e| entry_kind(e))
+                    }));
                     crate::halves::add(crate::halves::N::Fresh, 1);
-                }
-                for ((k, view, twin), &kind) in twins.iter().zip(kinds.iter()) {
-                    let Some(kind) = kind else {
-                        continue;
-                    };
-                    let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
-                    if let Some(w) = words.get_mut(start + *k as usize) {
-                        *w = word;
+                    for ((k, view, twin), &kind) in twins.iter().zip(kinds.iter()) {
+                        let Some(kind) = kind else {
+                            continue;
+                        };
+                        let word = self.twin_entry(list, host, heap_key, view, twin, kind)?;
+                        if let Some(w) = words.get_mut(start + *k as usize) {
+                            *w = word;
+                        }
                     }
                 }
                 if table_plan.every_slot {
@@ -9473,7 +9498,7 @@ impl State {
             let _record = w5::span(w5::RECORD);
             // SAFETY: an open list with everything set.
             unsafe {
-                list.list
+                list.raw_shadowed()
                     .DrawInstanced(count, instances, from, first_instance)
             };
             if frontend.is_some() {
@@ -9665,7 +9690,7 @@ impl State {
                 StrideInBytes: v.stride,
             };
             // SAFETY: an open list; the view names live scratch memory.
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            unsafe { list.raw_shadowed().IASetVertexBuffers(slot, Some(&[view])) };
         }
         true
     }
@@ -9720,14 +9745,14 @@ impl State {
             // SAFETY: an open list with everything set.
             unsafe {
                 if expand_rects {
-                    list.list.DrawInstanced(
+                    list.raw_shadowed().DrawInstanced(
                         crate::indirect::expand_rect_vertices(indices),
                         instances,
                         crate::indirect::expand_rect_vertices(first),
                         first_instance,
                     );
                 } else {
-                    list.list
+                    list.raw_shadowed()
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance);
                 }
             };
@@ -10069,14 +10094,14 @@ impl State {
         unsafe {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                    list.raw_shadowed().SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.raw_shadowed().ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
+                list.raw_shadowed().SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
-                list.list.ExecuteIndirect(
+                list.raw_shadowed().ExecuteIndirect(
                     &signature,
                     max,
                     &bounded,
@@ -10768,24 +10793,24 @@ impl CastUse {
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    unsafe { list.raw_shadowed().RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
     // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    unsafe { list.raw_shadowed().RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
     // SAFETY: an open list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
+    unsafe { list.raw_shadowed().OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
     // SAFETY: an open list.
-    unsafe { list.list.OMSetStencilRef(reference) };
+    unsafe { list.raw_shadowed().OMSetStencilRef(reference) };
 }
 
 static KEPT_HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> =
@@ -10825,7 +10850,7 @@ fn emit_topology(list: &HostList, topology: u32) {
     if !list.shadow_is_redundant_topology(host) {
         // SAFETY: an open list.
         unsafe {
-            list.list
+            list.raw_shadowed()
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
     }

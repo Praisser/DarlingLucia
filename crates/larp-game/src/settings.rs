@@ -679,7 +679,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "Display refreshes a frame; it sets the frame rate only while the frame-rate cap is 0.",
         // video.vSync: frame_settings_target_fps.
         target: field(0x664, Kind::U32),
-        choices: &[c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
         when: When::Reset,
         env: None,
     },

@@ -1071,6 +1071,11 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
+    // SAFETY: caller's writable settings block.
+    unsafe { applying_state(s, block) };
+}
+
+unsafe fn applying_state(s: &mut State, block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
@@ -1501,5 +1506,53 @@ mod tests {
         assert!(json.contains("\"frame_generation\": \"4x\""), "unexpected json: {json}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_interval_zero_writes_zero_and_is_not_overridden_by_frame_rate() {
+        let sync_def = SETTINGS.iter().find(|s| s.key == "sync_interval").expect("sync_interval");
+        let fps_def = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate");
+        let idx_0 = sync_def.choices.iter().position(|c| c.text == "0").expect("0 choice");
+        let idx_60 = fps_def.choices.iter().position(|c| c.text == "60").expect("60 choice");
+
+        let mut s = State {
+            path: PathBuf::new(),
+            file: file::File::parse("sync_interval = 0\nframe_rate = 60\n"),
+            opts: vec![
+                Opt {
+                    def: sync_def,
+                    wanted: Some(idx_0),
+                    running: Some(idx_0),
+                    queued: None,
+                    title: None,
+                    env: None,
+                    env_locked: false,
+                },
+                Opt {
+                    def: fps_def,
+                    wanted: Some(idx_60),
+                    running: Some(idx_60),
+                    queued: None,
+                    title: None,
+                    env: None,
+                    env_locked: false,
+                },
+            ],
+            menu: menu::Menu::default(),
+            sync: sync::SyncLog::new(Path::new(""), false),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        assert_eq!(s.opts[0].written(), Some(0.0));
+
+        let mut block = vec![0u8; BLOCK_SIZE];
+        // Pre-seed title's default sync_interval = 2 at +0x664.
+        // SAFETY: block has BLOCK_SIZE bytes and sync_def.target is in bounds.
+        unsafe { put(block.as_mut_ptr(), sync_def.target, 2.0) };
+        unsafe { super::applying_state(&mut s, block.as_mut_ptr()) };
+
+        let written = unsafe { get(block.as_ptr().cast_mut(), sync_def.target) };
+        assert_eq!(written, Some(0.0));
     }
 }

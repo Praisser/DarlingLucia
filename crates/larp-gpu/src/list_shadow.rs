@@ -1,16 +1,16 @@
-//! Per-`HostList` D3D12 COM state shadow cache (`LARP_LIST_STATE_SHADOW=1`, default OFF).
-//! Opt-in only because external raw `ID3D12GraphicsCommandList` callers (including
-//! `ambient.rs` and internal compute passes) mutate root signatures/PSOs directly.
+//! Per-`HostList` D3D12 COM state shadow cache (`LARP_LIST_STATE_SHADOW=1`, default ON, `=0` disables).
+//! Any external raw `ID3D12GraphicsCommandList` access via [`HostList::raw`]
+//! unconditionally invalidates this shadow before returning the native list.
 //! Elides strictly identical `SetPipelineState`, `IASetPrimitiveTopology`, `IASetIndexBuffer`,
 //! and `Set{Graphics,Compute}RootSignature` COM calls while invalidating on `reset()` /
-//! `ExecuteIndirect` / raw command-list escape hatches.
+//! `ExecuteIndirect` / `HostList::raw()` escape hatches.
 
 use std::sync::OnceLock;
 
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_LIST_STATE_SHADOW").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("LARP_LIST_STATE_SHADOW").as_deref() != Ok("0"))
 }
 
 #[derive(Debug, Clone)]
@@ -160,5 +160,19 @@ mod tests {
         assert!(!s.is_redundant_pso(0x2000));
         assert!(!s.is_redundant_topology(4));
         assert!(!s.is_redundant_ibv(0x5000, 1024, 57));
+
+        // Graphics & compute root signatures and shared PSO slot semantics.
+        assert!(!s.is_redundant_gfx_root_sig(0x100));
+        assert!(s.is_redundant_gfx_root_sig(0x100));
+        assert!(!s.is_redundant_cmp_root_sig(0x400));
+        assert!(s.is_redundant_cmp_root_sig(0x400));
+        // Compute PSO shares the hardware PSO slot and invalidates graphics PSO.
+        assert!(!s.is_redundant_pso(0x300));
+        assert!(!s.is_redundant_pso(0x2000));
+        // Invalidate resets both root signatures and PSO.
+        s.invalidate();
+        assert!(!s.is_redundant_gfx_root_sig(0x100));
+        assert!(!s.is_redundant_cmp_root_sig(0x400));
+        assert!(!s.is_redundant_pso(0x2000));
     }
 }

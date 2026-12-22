@@ -1807,7 +1807,7 @@ pub(crate) fn zero_distances(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE
     };
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!(?size, "RT off, indoors: the sky gathers' distances are zeroed (LARP_RT_OFF_SKY_GATHER)"));
-    let l = &list.list;
+    let l = &list.raw();
     crate::barriers::compute_uav_sync(list);
     // SAFETY: an open list with the view heap set; the title's program has just
     // written the image through this view, so it is in the UAV state.
@@ -2007,7 +2007,7 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
     }
     words[16] = filter().to_bits();
     words[17] = scrub_bits(false);
-    let l = &list.list;
+    let l = &list.raw();
     crate::barriers::compute_uav_sync(list);
     // SAFETY: an open list with the view heap set; image is already in UAV state
     // and RS_BOUND matches bound_light's UAV/root-UAV slots with no unused SRV table.
@@ -2204,7 +2204,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[17] = scrub_bits(role == Role::Alpha);
     words[18] = 1.0f32.to_bits();
     words[19] = cell_rise().to_bits();
-    let l = &list.list;
+    let l = &list.raw();
     crate::barriers::compute_uav_sync(list);
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
