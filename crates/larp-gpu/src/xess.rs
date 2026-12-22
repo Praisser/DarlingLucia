@@ -625,7 +625,7 @@ pub(crate) fn dispatch(
     crate::cardzones::own(list, "layer: upscaler (XeSS)");
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
-    let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
+    let result = unsafe { (api.execute)(runtime.handle, list.raw().as_raw(), &params) };
     drop(s);
     // The runtime set its own heaps, root signature and pipeline.
     state.after_foreign(list);

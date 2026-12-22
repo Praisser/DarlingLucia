@@ -14,7 +14,50 @@ pub struct RewriteStats {
     pub monitorx_patched: usize,
     pub mwaitx_patched: usize,
     pub insertq_extrq_patched: usize,
+    pub clwb_nopped: usize,
     pub skipped_detoured: usize,
+}
+
+pub fn nop_clwb_enabled() -> bool {
+    !std::env::var("LARP_NOP_CLWB")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn nop_bytes(len: usize) -> Vec<u8> {
+    match len {
+        1 => vec![0x90],
+        2 => vec![0x66, 0x90],
+        3 => vec![0x0f, 0x1f, 0x00],
+        4 => vec![0x0f, 0x1f, 0x40, 0x00],
+        5 => vec![0x0f, 0x1f, 0x44, 0x00, 0x00],
+        6 => vec![0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+        7 => vec![0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+        8 => vec![0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        _ => vec![0x90; len],
+    }
+}
+
+/// Decodes `bytes` at `ip` and replaces every `clwb` instruction (`66 0F AE /6`) with
+/// an equal-length multi-byte NOP while leaving any trailing `sfence` intact.
+pub fn nop_clwb_in_slice(bytes: &mut [u8], ip: u64) -> usize {
+    let mut decoder = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    let mut patches: Vec<(usize, Vec<u8>)> = Vec::new();
+    while decoder.can_decode() {
+        let insn = decoder.decode();
+        let off = (insn.ip() as usize).saturating_sub(ip as usize);
+        if off + insn.len() > bytes.len() || insn.code() == Code::INVALID {
+            return 0;
+        }
+        if insn.mnemonic() == iced_x86::Mnemonic::Clwb {
+            patches.push((off, nop_bytes(insn.len())));
+        }
+    }
+    let count = patches.len();
+    for (off, repl) in patches {
+        bytes[off..off + repl.len()].copy_from_slice(&repl);
+    }
+    count
 }
 
 pub fn rewrite_enabled() -> bool {
@@ -252,6 +295,7 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
     let waitpkg = has_waitpkg();
     let sse4a = has_sse4a();
     let want_insertq = patch_insertq_enabled() && !sse4a;
+    let want_clwb = nop_clwb_enabled();
 
     #[cfg(windows)]
     {
@@ -265,9 +309,47 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
             None
         };
 
+        let mut prev_end = 0usize;
         for rf in funcs {
             let begin = rf.begin_rva as usize;
             let end = rf.end_rva as usize;
+            if want_clwb && prev_end > 0 && prev_end < begin && begin <= image_size {
+                let mut gap_start = prev_end;
+                let gap_slice = unsafe { std::slice::from_raw_parts((base + gap_start) as *const u8, begin - gap_start) };
+                let skip = gap_slice.iter().take_while(|&&b| b == 0xcc || b == 0x90).count();
+                gap_start += skip;
+                let trimmed = &gap_slice[skip..];
+                let code_len = trimmed
+                    .iter()
+                    .rposition(|&b| b != 0xcc)
+                    .map_or(0, |i| i + 1);
+                if code_len >= 4
+                    && code_len <= 256
+                    && trimmed[0] != 0xe9
+                    && trimmed[..code_len].windows(3).any(|w| w == [0x66, 0x0f, 0xae])
+                {
+                    let mut scratch = trimmed[..code_len].to_vec();
+                    let n = nop_clwb_in_slice(&mut scratch, (base + gap_start) as u64);
+                    if n > 0 {
+                        let ptr = (base + gap_start) as *mut u8;
+                        let mut old = 0u32;
+                        if unsafe { VirtualProtect(ptr.cast(), code_len, PAGE_EXECUTE_READWRITE, &mut old) } != 0 {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(scratch.as_ptr(), ptr, code_len);
+                            }
+                            let mut ignored = 0u32;
+                            unsafe {
+                                VirtualProtect(ptr.cast(), code_len, old, &mut ignored);
+                                FlushInstructionCache(GetCurrentProcess(), ptr.cast(), code_len);
+                            }
+                            stats.clwb_nopped += n;
+                        }
+                    }
+                }
+            }
+            if end > prev_end {
+                prev_end = end;
+            }
             if begin >= end || end > image_size {
                 continue;
             }
@@ -300,6 +382,10 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
                     Code::Mwaitx => {
                         patches.push((off, vec![0xf3, 0x90, 0x90])); // pause; nop
                         stats.mwaitx_patched += 1;
+                    }
+                    _ if want_clwb && insn.mnemonic() == iced_x86::Mnemonic::Clwb => {
+                        patches.push((off, nop_bytes(insn.len())));
+                        stats.clwb_nopped += 1;
                     }
                     Code::Extrq_xmm_imm8_imm8 if want_insertq && insn.len() >= 5 => {
                         if let Some(ref mut p) = pool
@@ -377,6 +463,7 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
         monitorx = stats.monitorx_patched,
         mwaitx = stats.mwaitx_patched,
         insertq_extrq_patched = stats.insertq_extrq_patched,
+        clwb_nopped = stats.clwb_nopped,
         skipped_detoured = stats.skipped_detoured,
         waitpkg,
         sse4a,
@@ -510,5 +597,26 @@ mod tests {
             VirtualFree(code_pool.base.cast(), 0, MEM_RELEASE);
             VirtualFree(tramp_pool.base.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn nop_clwb_rewrites_clwb_and_preserves_sfence_and_loop() {
+        // Exact 0x4e4b670..0x4e4b68e sequence + trailing sfence (0F AE F8)
+        let mut code = vec![
+            0x48, 0x8d, 0x44, 0x0a, 0xff, // lea rax, [rdx+rcx-1]
+            0x48, 0x83, 0xe1, 0xc0, // and rcx, -0x40
+            0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00, // nop
+            0x66, 0x0f, 0xae, 0x31, // clwb [rcx]
+            0x48, 0x83, 0xc1, 0x40, // add rcx, 0x40
+            0x48, 0x39, 0xc1, // cmp rcx, rax
+            0x76, 0xf3, // jbe -13
+            0x0f, 0xae, 0xf8, // sfence
+            0xc3, // ret
+        ];
+        let count = nop_clwb_in_slice(&mut code, 0x1_4e4b_670);
+        assert_eq!(count, 1);
+        assert_eq!(&code[16..20], &[0x0f, 0x1f, 0x40, 0x00]); // 4-byte nop
+        assert_eq!(&code[29..32], &[0x0f, 0xae, 0xf8]); // sfence preserved
+        assert_eq!(code[32], 0xc3); // ret preserved
     }
 }

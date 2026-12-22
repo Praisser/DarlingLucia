@@ -132,9 +132,9 @@ fn try_record(list: &HostList, title: This, id: u64, post: bool, extent: [u32; 2
     let stage = if post { "post" } else { "pre" };
     let path = directory()?.join(format!("{id}-{stage}-{w}x{h}-fmt{fmt}.bin"));
     let [there, back] = barriers::around(tex, [0; 6], layout, barriers::ACCESS_COPY_SOURCE);
-    barriers::record_textures(&list.list, &[there]);
-    let read = crate::capture::read_back_screenshot(&host.device, &list.list, tex);
-    barriers::record_textures(&list.list, &[back]);
+    barriers::record_textures(&list.raw(), &[there]);
+    let read = crate::capture::read_back_screenshot(&host.device, &list.raw(), tex);
+    barriers::record_textures(&list.raw(), &[back]);
     let (buffer, fp) = read?;
     list.hold(Box::new(copy));
     list.defer_neon(Frame {
@@ -402,9 +402,9 @@ fn snapshot(list: &HostList, c: &Arc<HostTexture>, id: u64, label: &str, sub: u3
         layout,
         barriers::ACCESS_COPY_SOURCE,
     );
-    barriers::record_textures(&list.list, &[there]);
-    let read = crate::capture::read_back_of(&host.device, &list.list, tex, sub);
-    barriers::record_textures(&list.list, &[back]);
+    barriers::record_textures(&list.raw(), &[there]);
+    let read = crate::capture::read_back_of(&host.device, &list.raw(), tex, sub);
+    barriers::record_textures(&list.raw(), &[back]);
     if let Some((buffer, fp)) = read {
         let pitch = fp.Footprint.RowPitch as usize;
         let width = d.Width as usize;

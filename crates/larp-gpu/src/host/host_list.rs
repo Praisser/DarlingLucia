@@ -552,6 +552,21 @@ impl HostList {
         self.pass_state.store(true, Ordering::Relaxed);
     }
 
+    /// Returns the native `ID3D12GraphicsCommandList` after unconditionally invalidating
+    /// the per-list COM state shadow so external callers cannot leave stale root-sig/PSO state.
+    #[inline(always)]
+    pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+        self.shadow_invalidate();
+        &self.list
+    }
+
+    /// Internal accessor for shadowed `State::bind` / `draw.rs` / `list.rs` callers that
+    /// maintain `ListStateShadow` or do not mutate root signatures, PSOs, topology, or IBV.
+    #[inline(always)]
+    pub(crate) fn raw_shadowed(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
     /// Before a draw or dispatch sets anything on the list: whether the
     /// list holds the state of the pass that draws a depth plane's twin
     /// into the plane ([`HostList::twin_out`]), which the caller replaces

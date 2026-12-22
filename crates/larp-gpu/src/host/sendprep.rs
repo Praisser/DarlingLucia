@@ -428,7 +428,7 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
             })
             .collect()
     };
-    let bounds = cut_bounds_with(&sums, parts(), threshold);
+    let bounds = cut_bounds_with_fallback(&sums, parts(), threshold);
     Plan {
         bounds,
         hosts: counts,
@@ -440,6 +440,17 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
 #[cfg(test)]
 fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
     cut_bounds_with(sums, groups, 256)
+}
+
+fn cut_bounds_with_fallback(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize> {
+    let bounds = cut_bounds_with(sums, groups, threshold);
+    if bounds.len() <= 2 && groups > 2 {
+        let total: u64 = sums.iter().map(|s| s.weight).sum();
+        if total >= threshold {
+            return cut_bounds_with(sums, 2, threshold);
+        }
+    }
+    bounds
 }
 
 fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize> {
@@ -875,6 +886,27 @@ mod tests {
 
         let tiny = [5, 5, 5].map(|weight| Summary { weight, ..Summary::default() });
         assert_eq!(cut_bounds_with(&tiny, 2, threshold_12t), [0, 3]);
+    }
+
+    #[test]
+    fn parts_three_targets_missed_falls_back_to_two_way_split() {
+        // List 0 writes a copy read by lists 1..7; parts=3 exhausts MAX_TRIES=4 starting at the
+        // 25% target (j=3..=6) and aborts with [0, 8], whereas parts=2 waits for the 50% midpoint
+        // and splits cleanly at j=7 -> [0, 7, 8].
+        let mut sums: Vec<Summary> = (0..7)
+            .map(|i| Summary {
+                weight: 10,
+                writes: if i == 0 { vec![(1, 0, 16)] } else { Vec::new() },
+                reads: if i > 0 { vec![(1, 0, 16, K_COPY)] } else { Vec::new() },
+                ..Summary::default()
+            })
+            .collect();
+        sums.push(Summary {
+            weight: 40,
+            ..Summary::default()
+        });
+        assert_eq!(cut_bounds_with(&sums, 3, 24), [0, 8]);
+        assert_eq!(cut_bounds_with_fallback(&sums, 3, 24), [0, 7, 8]);
     }
 
     #[test]

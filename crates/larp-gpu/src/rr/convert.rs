@@ -563,17 +563,17 @@ pub(super) fn record(
     list.keep(&heap);
 
     let (to_uav, to_srv) = barriers_for(&present);
-    record_textures(&list.list, &to_uav);
+    record_textures(&list.raw(), &to_uav);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {
-        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
-        list.list.SetComputeRootSignature(&made.root);
-        list.list.SetPipelineState(&made.pso);
-        list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
-        list.list.SetComputeRootDescriptorTable(1, table);
-        list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
+        list.raw().SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.raw().SetComputeRootSignature(&made.root);
+        list.raw().SetPipelineState(&made.pso);
+        list.raw().SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        list.raw().SetComputeRootDescriptorTable(1, table);
+        list.raw().Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
-    record_textures(&list.list, &to_srv);
+    record_textures(&list.raw(), &to_srv);
     Ok(outputs)
 }
 
