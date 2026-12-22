@@ -1,4 +1,4 @@
-# Save as: D:\gta 6 recomp\scripts\Distill-DarlingLuciaSamply.ps1
+# scripts\Distill-DarlingLuciaSamply.ps1
 param(
     [Parameter(Mandatory = $true)][string]$ProfilePath,
     [int]$TargetPid = 0,

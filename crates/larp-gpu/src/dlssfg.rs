@@ -208,16 +208,97 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
 }
 
 /// The generator [`ask_generator`] named; unless it named one, DLSS where it
-/// can generate, else FSR where it can.
+/// can generate (including RTX 20–40 via MFG Unlocker), else MVFG, else FSR.
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         3 => Generator::Mvfg,
         4 => Generator::Ditto,
+        _ if !can(Generator::Dlss) && can(Generator::Mvfg) => Generator::Mvfg,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         _ => Generator::Dlss,
     }
+}
+
+fn find_mfg_unlocker() -> Option<std::path::PathBuf> {
+    use std::path::PathBuf;
+    if std::env::var("LARP_MFG_UNLOCK").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    }) {
+        return None;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+    if let Ok(raw) = std::env::var("LARP_MFG_PATH") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                candidates.push(p.join("MFGUnlocker.dll"));
+            } else {
+                candidates.push(p);
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("mfg").join("MFGUnlocker.dll"));
+        candidates.push(dir.join("mfg-unlocker").join("MFGUnlocker.dll"));
+        candidates.push(dir.join("dlss").join("MFGUnlocker.dll"));
+        candidates.push(dir.join("MFGUnlocker.dll"));
+    }
+    if let Some(vh) = std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(vh);
+        candidates.push(base.join("mfg-unlocker").join("MFGUnlocker.dll"));
+        candidates.push(base.join("mfg").join("MFGUnlocker.dll"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(local).join("victory");
+        candidates.push(base.join("mfg-unlocker").join("MFGUnlocker.dll"));
+        candidates.push(base.join("mfg").join("MFGUnlocker.dll"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+pub(crate) fn mfg_unlocker_present() -> bool {
+    find_mfg_unlocker().is_some()
+}
+
+/// Loads `MFGUnlocker.dll` (MIT, optional) once before NVIDIA NGX or Streamline
+/// initializes, unlocking DLSS Frame Generation (2x–6x) on RTX 20, 30, and 40 GPUs.
+/// Disabled by `LARP_MFG_UNLOCK=0|off|false|no`.
+pub(crate) fn load_mfg_unlocker() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var("LARP_MFG_UNLOCK").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        }) {
+            tracing::info!("frame generation: MFG Unlocker disabled by LARP_MFG_UNLOCK");
+            return;
+        }
+        let Some(dll) = find_mfg_unlocker() else {
+            return;
+        };
+        let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: NUL-terminated full path to the user-installed optional DLL.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            tracing::warn!(
+                dll = %dll.display(),
+                error = %std::io::Error::last_os_error(),
+                "frame generation: MFG Unlocker failed to load; DLSS generates as NVIDIA's runtime allows"
+            );
+        } else {
+            tracing::info!(
+                dll = %dll.display(),
+                "frame generation: MFG Unlocker loaded before NVIDIA runtime"
+            );
+        }
+    });
 }
 
 /// The generator that generates when frames are asked for, and the most
@@ -454,10 +535,13 @@ pub fn prepare() -> Vec<String> {
 /// The most frames NGX's feature generates to one of the title's, or why
 /// it is not there.
 fn available_dlss() -> Result<u32, String> {
-    let ngx = crate::dlss::ngx().ok_or("NGX is not ready (DLSS's line says why)")?;
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
+    if crate::slfg::ready() {
+        return Ok(MOST_GENERATED);
+    }
+    let ngx = crate::dlss::ngx().ok_or("NGX is not ready (DLSS's line says why)")?;
     let _held = crate::dlss::lock();
     let mut caps = std::ptr::null_mut();
     // SAFETY: the core's export; it writes the map's pointer.

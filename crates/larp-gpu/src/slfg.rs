@@ -63,18 +63,30 @@ macro_rules! once {
     }};
 }
 
-/// Whether DLSS frame generation goes through Streamline: only with
-/// `LARP_FG_BACKEND=streamline` (or `sl`). Unset or anything else: larp's
-/// own NGX path, on Windows and under Wine alike.
+/// Whether DLSS frame generation goes through Streamline: enabled by
+/// `LARP_FG_BACKEND=streamline` (or `sl`), or automatically when both
+/// `sl.interposer.dll` and `MFGUnlocker.dll` are present beside the exe
+/// (unless `LARP_FG_BACKEND=ngx` disables it).
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FG_BACKEND")
+        let env_val = std::env::var("LARP_FG_BACKEND")
             .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| v == "streamline" || v == "sl");
+            .map(|v| v.trim().to_ascii_lowercase());
+        let (on, auto) = match env_val.as_deref() {
+            Some("streamline" | "sl") => (true, false),
+            Some("ngx") => (false, false),
+            _ => {
+                let auto_on = dir().is_some() && crate::dlssfg::mfg_unlocker_present();
+                (auto_on, auto_on)
+            }
+        };
         if on {
-            tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+            if auto {
+                tracing::info!("frame generation: Streamline backend auto-enabled (Streamline + MFG Unlocker present)");
+            } else {
+                tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
+            }
         }
         on
     })
@@ -188,6 +200,19 @@ pub fn dir() -> Option<PathBuf> {
     if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
         candidates.push(PathBuf::from(dlss));
     }
+    if let Some(vh) = std::env::var_os("VICTORY_HOME").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(vh).join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        candidates.push(
+            PathBuf::from(local)
+                .join("victory")
+                .join("nvidia-sdk")
+                .join("Streamline")
+                .join("bin")
+                .join("x64"),
+        );
+    }
     candidates.into_iter().find(|d| d.join(INTERPOSER).is_file())
 }
 
@@ -212,6 +237,7 @@ pub(crate) fn init() {
 }
 
 fn load_and_init() -> Result<(), String> {
+    crate::dlssfg::load_mfg_unlocker();
     let dir = dir().ok_or_else(|| {
         format!("no {INTERPOSER} found (LARP_STREAMLINE_DIR, <exe>\\streamline, <exe>\\dlss)")
     })?;
@@ -898,12 +924,13 @@ pub(crate) fn line(frames: f64) {
     if presents == 0 {
         return;
     }
-    tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
-        presents as f64 / frames.max(1.0),
+    let shown = SHOWN.swap(0, Relaxed);
+    let per = shown as f64 / frames.max(1.0);
+    tracing::info!(
+        "  Streamline frame generation: {presents} presents, {shown} frames shown by DLSS-G ({per:.2}x per title frame, {}x active), {} tagged, {} without inputs, status {:#x}",
+        FG_PER.load(Relaxed),
         TAGGED.swap(0, Relaxed),
         UNTAGGED.swap(0, Relaxed),
-        SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
     );
 }

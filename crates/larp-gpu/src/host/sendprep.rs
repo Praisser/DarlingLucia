@@ -28,7 +28,13 @@ const LIVE: u8 = 2;
 /// `<= 12T` CPUs (fits typical mid-frame 200-450 weight batches cleanly) and
 /// 256 on wider CPUs.
 const fn default_min_weight_for_threads(logical: usize) -> u64 {
-    if logical <= 12 { 80 } else { 256 }
+    if logical <= 12 {
+        80
+    } else if logical <= 16 {
+        128
+    } else {
+        256
+    }
 }
 
 /// A call below this weight (steps and 64 KiB units of bytes) is not split.
@@ -863,7 +869,8 @@ mod tests {
     fn mid_frame_batches_split_under_12t_default_threshold() {
         let threshold_12t = default_min_weight_for_threads(12);
         assert_eq!(threshold_12t, 80);
-        assert_eq!(default_min_weight_for_threads(16), 256);
+        assert_eq!(default_min_weight_for_threads(16), 128);
+        assert_eq!(default_min_weight_for_threads(24), 256);
 
         let mid = [80, 80, 80, 70].map(|weight| Summary { weight, ..Summary::default() });
         assert_eq!(cut_bounds_with(&mid, 2, threshold_12t), [0, 2, 4]);

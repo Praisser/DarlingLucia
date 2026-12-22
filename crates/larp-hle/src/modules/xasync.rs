@@ -504,12 +504,12 @@ pub fn XTaskQueueCreate(work: u32, completion: u32, out: *mut *const Queue) -> H
 
 /// A port handle points at the port, which its queue keeps alive.
 pub fn XTaskQueueGetPort(handle: *const Queue, port: u32, out: *mut *const c_void) -> HRESULT {
+    if handle.is_null() || port > COMPLETION || out.is_null() {
+        return E_INVALIDARG;
+    }
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    if port > COMPLETION || out.is_null() {
-        return E_INVALIDARG;
-    }
     // SAFETY: checked non-null.
     unsafe { out.write(Arc::as_ptr(&queue.ports[port as usize]).cast()) };
     S_OK
@@ -1464,5 +1464,36 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         assert!(*done && !res.timed_out());
         assert_eq!(leaked_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn get_port_rejects_null_queue_handle_and_works_with_owned_handles() {
+        let sentinel = 0x1234usize as *const c_void;
+        for port in [WORK, COMPLETION, COMPLETION + 1] {
+            let mut out = sentinel;
+            assert_eq!(XTaskQueueGetPort(std::ptr::null(), port, &mut out), E_INVALIDARG);
+            assert_eq!(out, sentinel, "out must remain untouched on error");
+        }
+        assert_eq!(
+            XTaskQueueGetPort(std::ptr::null(), WORK, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+
+        let mut owned = std::ptr::null();
+        assert!(XTaskQueueGetCurrentProcessTaskQueue(&mut owned));
+        assert!(!owned.is_null());
+
+        let mut bad_out = sentinel;
+        assert_eq!(XTaskQueueGetPort(owned, COMPLETION + 1, &mut bad_out), E_INVALIDARG);
+        assert_eq!(bad_out, sentinel);
+        assert_eq!(XTaskQueueGetPort(owned, WORK, std::ptr::null_mut()), E_INVALIDARG);
+
+        let mut work_port = std::ptr::null();
+        let mut comp_port = std::ptr::null();
+        assert_eq!(XTaskQueueGetPort(owned, WORK, &mut work_port), S_OK);
+        assert_eq!(XTaskQueueGetPort(owned, COMPLETION, &mut comp_port), S_OK);
+        assert!(!work_port.is_null());
+        assert!(!comp_port.is_null());
+        XTaskQueueCloseHandle(owned);
     }
 }

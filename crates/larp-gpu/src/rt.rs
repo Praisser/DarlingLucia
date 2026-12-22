@@ -6230,12 +6230,13 @@ mod triangles_tests {
             effective_build_flags,
         };
 
+        let mm = if super::rt_minimize_memory() { super::MINIMIZE_MEMORY } else { 0 };
         // Static / rehydrated BLASes get PREFER_FAST_TRACE and clear PREFER_FAST_BUILD.
-        assert_eq!(effective_build_flags(false, 0), PREFER_FAST_TRACE);
-        assert_eq!(effective_build_flags(false, PREFER_FAST_BUILD), PREFER_FAST_TRACE);
+        assert_eq!(effective_build_flags(false, 0), PREFER_FAST_TRACE | mm);
+        assert_eq!(effective_build_flags(false, PREFER_FAST_BUILD), PREFER_FAST_TRACE | mm);
         assert_eq!(
             effective_build_flags(false, ALLOW_COMPACTION | PREFER_FAST_BUILD),
-            ALLOW_COMPACTION | PREFER_FAST_TRACE
+            ALLOW_COMPACTION | PREFER_FAST_TRACE | mm
         );
         // Never combine PREFER_FAST_TRACE | PREFER_FAST_BUILD, and drop title bits above 0x3F.
         for raw in 0u32..=0x3F {

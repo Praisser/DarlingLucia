@@ -358,7 +358,7 @@ fn rtss_running() -> bool {
         unsafe {
             let _ = CloseHandle(snap);
         }
-        return found;
+        found
     }
     #[cfg(not(windows))]
     {
@@ -441,12 +441,13 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
 
     let d3d12_installed = bin_dir.join("D3D12").join("D3D12Core.dll").is_file();
 
-    let mut dlss_candidates = vec![bin_dir.join("dlss")];
+    let mut dlss_candidates = vec![bin_dir.join("dlss"), bin_dir.join("streamline")];
     let mut fsr_candidates = vec![bin_dir.join("fsr")];
-    let mut mfg_candidates = vec![bin_dir.join("mfg-unlocker")];
+    let mut mfg_candidates = vec![bin_dir.join("mfg"), bin_dir.join("mfg-unlocker")];
     for h in &homes {
         dlss_candidates.push(h.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
         fsr_candidates.push(h.join("amd-fidelityfx"));
+        mfg_candidates.push(h.join("mfg"));
         mfg_candidates.push(h.join("mfg-unlocker"));
     }
 
@@ -660,8 +661,11 @@ pub fn uninstall_sdk(sdk_id: String, runtime_exe: String) -> Result<String, Stri
         }
         "xess" => vec![bin_dir.join("xess")],
         "mfg" => {
-            let mut v = vec![bin_dir.join("mfg-unlocker")];
-            for h in &homes { v.push(h.join("mfg-unlocker")); }
+            let mut v = vec![bin_dir.join("mfg"), bin_dir.join("mfg-unlocker")];
+            for h in &homes {
+                v.push(h.join("mfg"));
+                v.push(h.join("mfg-unlocker"));
+            }
             v
         }
         _ => return Err(format!("Unknown SDK id: {sdk_id}")),

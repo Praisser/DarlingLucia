@@ -493,12 +493,16 @@ mod sampler {
             // was given while frame generation runs.
             let each = crate::dlssfg::generated_each();
             let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+            let sl_shown = crate::slfg::shown_per_frame();
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some() || sl_shown > 1) && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    Some(match xess {
-                        Some(shown_each) => rate * f64::from(shown_each),
-                        None => rate,
+                    Some(if let Some(shown_each) = xess {
+                        rate * f64::from(shown_each)
+                    } else if sl_shown > 1 {
+                        rate * f64::from(sl_shown)
+                    } else {
+                        rate
                     })
                 }
                 _ => None,
@@ -596,6 +600,26 @@ mod sampler {
                 gpu_busy: busy,
             });
             rows.push(line("Limit", limit_label, limit_tone));
+            if sl_shown > 1 {
+                let fg_text = match shown {
+                    Some(out_fps) => format!("DLSS {sl_shown}x  ({out_fps:.0} fps)"),
+                    None => format!("DLSS {sl_shown}x"),
+                };
+                rows.push(line("Frame Gen", fg_text, Tone::Rgb(GENERATED)));
+            } else if let Some(shown_each) = xess {
+                let fg_text = match shown {
+                    Some(out_fps) => format!("XeSS {shown_each}x  ({out_fps:.0} fps)"),
+                    None => format!("XeSS {shown_each}x"),
+                };
+                rows.push(line("Frame Gen", fg_text, Tone::Rgb(GENERATED)));
+            } else if each > 0 {
+                let mult = each + 1;
+                let fg_text = match shown {
+                    Some(out_fps) => format!("{mult}x  ({out_fps:.0} fps)"),
+                    None => format!("{mult}x"),
+                };
+                rows.push(line("Frame Gen", fg_text, Tone::Rgb(GENERATED)));
+            }
             if let Some(cpu_text) = format_cpu_value(self.cpu.sample(now), prep_ms) {
                 rows.push(line("CPU", cpu_text, Tone::Value));
             }

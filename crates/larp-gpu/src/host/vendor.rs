@@ -1292,7 +1292,7 @@ impl HostPolicy {
         } else {
             None
         };
-        let blackwell_616_620_fast_shadow = true;
+        let blackwell_616_620_fast_shadow = arch == GpuArch::Blackwell && !on_wine;
         Self {
             vendor,
             arch,

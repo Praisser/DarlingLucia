@@ -69,6 +69,10 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 const PAGE: usize = 64 << 10;
+/// Maximum target size per placed alias-pool `ID3D12Heap` (512 MiB) so WDDM on
+/// 8 GiB GPUs can keep individual heaps resident instead of spilling a single
+/// monolithic >512 MiB heap to shared system RAM.
+const MAX_ALIAS_HEAP_BYTES: u64 = 512 << 20;
 
 /// A title object at an address of the pool.
 struct Member {
@@ -493,36 +497,47 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut final_heap: Vec<usize> = vec![0; ones.len()];
+    let mut final_offset: Vec<u64> = offsets;
+    let alignments: Vec<u64> = ones.iter().map(|o| o.alignment).collect();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
-        let mut desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: alignment,
-            Flags: flags[n] | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let mut made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-        if made.is_err() {
-            desc.Flags = flags[n];
-            heap = None;
-            made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        let chunks = split_heap_bands(there, &alignments, MAX_ALIAS_HEAP_BYTES);
+        for (chunk_idx, (chunk_items, top, alignment)) in chunks.into_iter().enumerate() {
+            let mut desc = D3D12_HEAP_DESC {
+                SizeInBytes: top.next_multiple_of(alignment),
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: alignment,
+                Flags: flags[n] | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            let mut made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+            if made.is_err() {
+                desc.Flags = flags[n];
+                heap = None;
+                made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+            }
+            let Some(heap) = made.as_ref().ok().and(heap) else {
+                tracing::warn!(
+                    error = ?made.err(),
+                    bytes = desc.SizeInBytes,
+                    "alias pool: no heap for its host copies: each gets memory of its own"
+                );
+                return Err(Why::NoHeap);
+            };
+            crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+            let heap_slot = heaps.len();
+            crate::host::name(&heap, || {
+                format!("the alias pool {:#x}+{:#x}, heap {n}.{chunk_idx}", range.0, range.1 - range.0)
+            });
+            for (from, _to, member_idx) in chunk_items {
+                final_heap[member_idx] = heap_slot;
+                final_offset[member_idx] = from;
+            }
+            held += desc.SizeInBytes;
+            heaps.push(heap);
         }
-        let Some(heap) = made.as_ref().ok().and(heap) else {
-            tracing::warn!(
-                error = ?made.err(),
-                bytes = desc.SizeInBytes,
-                "alias pool: no heap for its host copies: each gets memory of its own"
-            );
-            return Err(Why::NoHeap);
-        };
-        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
-        crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
-        held += desc.SizeInBytes;
-        heaps.push(heap);
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
@@ -552,9 +567,80 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .map(|(i, o)| (o.address, Place { heap: final_heap[i], offset: final_offset[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+/// Splits a packed logical heap into one or more `<= cap` byte chunks at
+/// non-overlapping interval boundaries so aliasing pairs always remain in the
+/// same heap at identical relative offsets and alignments.
+fn split_heap_bands(
+    there: &[(u64, u64, usize)],
+    alignments: &[u64],
+    cap: u64,
+) -> Vec<(Vec<(u64, u64, usize)>, u64, u64)> {
+    let top_all = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+    let align_all = there.iter().map(|p| alignments[p.2]).max().unwrap_or(PAGE as u64);
+    if there.is_empty() || top_all.next_multiple_of(align_all) <= cap {
+        return vec![(there.to_vec(), top_all, align_all)];
+    }
+
+    let mut sorted = there.to_vec();
+    sorted.sort_by_key(|&(from, to, idx)| (from, to, idx));
+
+    // Group overlapping intervals into disjoint connected bands.
+    struct Band {
+        base: u64,
+        span: u64,
+        align: u64,
+        items: Vec<(u64, u64, usize)>,
+    }
+    let mut bands: Vec<Band> = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() {
+        let mut band_end = sorted[i].1;
+        let mut j = i + 1;
+        while j < sorted.len() && sorted[j].0 < band_end {
+            band_end = band_end.max(sorted[j].1);
+            j += 1;
+        }
+        let slice = &sorted[i..j];
+        let band_align = slice.iter().map(|p| alignments[p.2]).max().unwrap_or(PAGE as u64).max(PAGE as u64);
+        let raw_start = slice[0].0;
+        let band_base = raw_start - (raw_start % band_align);
+        let span = (band_end - band_base).max(PAGE as u64).next_multiple_of(PAGE as u64);
+        bands.push(Band { base: band_base, span, align: band_align, items: slice.to_vec() });
+        i = j;
+    }
+
+    let mut chunks: Vec<(Vec<(u64, u64, usize)>, u64, u64)> = Vec::new();
+    let mut cur_items: Vec<(u64, u64, usize)> = Vec::new();
+    let mut cur_top = 0u64;
+    let mut cur_align = PAGE as u64;
+    for band in bands {
+        let next_start = cur_top.next_multiple_of(band.align);
+        let next_top = (next_start + band.span).next_multiple_of(PAGE as u64);
+        let next_align = cur_align.max(band.align);
+        if !cur_items.is_empty() && next_top.next_multiple_of(next_align) > cap {
+            chunks.push((std::mem::take(&mut cur_items), cur_top.max(PAGE as u64), cur_align));
+            cur_top = 0;
+            cur_align = PAGE as u64;
+        }
+        let place_base = cur_top.next_multiple_of(band.align);
+        for (from, to, idx) in band.items {
+            let shifted_from = place_base + (from - band.base);
+            let shifted_to = place_base + (to - band.base);
+            cur_items.push((shifted_from, shifted_to, idx));
+            cur_top = cur_top.max(shifted_to);
+        }
+        cur_top = cur_top.next_multiple_of(PAGE as u64);
+        cur_align = cur_align.max(band.align);
+    }
+    if !cur_items.is_empty() {
+        chunks.push((cur_items, cur_top.max(PAGE as u64), cur_align));
+    }
+    chunks
 }
 
 /// Evaluates one deterministic placement `(order, max_overlap_fit)` for
@@ -860,5 +946,22 @@ mod tests {
         let (b_from, b_to, _) = placed[0][1];
         let ov = a_to.min(b_to).saturating_sub(a_from.max(b_from));
         assert!(ov <= 2 * m, "overlap {ov} exceeded bound {}", 2 * m);
+    }
+
+    #[test]
+    fn split_heap_bands_caps_heaps_and_preserves_overlapping_pairs() {
+        let mb = 1u64 << 20;
+        let align = 64 << 10;
+        // Band 0: [0, 300M) with overlapping pair (0, 1); Band 1: [300M, 600M) non-overlapping item 2.
+        let there = vec![(0, 300 * mb, 0), (100 * mb, 250 * mb, 1), (300 * mb, 600 * mb, 2)];
+        let alignments = vec![align, align, align];
+        let chunks = super::split_heap_bands(&there, &alignments, 512 * mb);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0.len(), 2);
+        assert!(chunks[0].1 <= 512 * mb);
+        assert_eq!(chunks[0].0[0], (0, 300 * mb, 0));
+        assert_eq!(chunks[0].0[1], (100 * mb, 250 * mb, 1));
+        assert_eq!(chunks[1].0, vec![(0, 300 * mb, 2)]);
+        assert!(chunks[1].1 <= 512 * mb);
     }
 }

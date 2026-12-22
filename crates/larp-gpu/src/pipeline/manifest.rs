@@ -192,6 +192,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AUDIO_TAIL_SMT",
     "LARP_AUDIO_PRIORITY",
     "LARP_DSP_CONVOLVE",
+    // Overlay / MFG / storage runtime-only switches (Cache: NONE)
+    "LARP_PANEL_POSITION",
+    "LARP_MENU_SCALE",
+    "LARP_OVERLAY_OPACITY",
+    "LARP_DSTORAGE_STORE_ZLIB",
+    "LARP_HITCH_MS",
+    "LARP_MFG_UNLOCK",
+    "LARP_MFG_PATH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

@@ -1,8 +1,8 @@
-# Save as: D:\gta 6 recomp\scripts\Record-DarlingLuciaSamply.ps1
+# scripts\Record-DarlingLuciaSamply.ps1
 # Run from an Administrator PowerShell window AFTER playing your clean 3-min baseline in DarlingLucia.exe
 param(
     [int]$RateHz = 1000,
-    [string]$Distiller = "D:\gta 6 recomp\scripts\Distill-DarlingLuciaSamply.ps1"
+    [string]$Distiller = (Join-Path $PSScriptRoot "Distill-DarlingLuciaSamply.ps1")
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,7 +30,7 @@ $outDir  = Join-Path ([Environment]::GetFolderPath("Desktop")) "DL_Samply"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 # 4. Snapshot clean pre-samply session log before ETW begins
-$curLog = Get-ChildItem "C:\Users\satya\AppData\Local\DarlingLucia\Logs\session-*.log" -ErrorAction SilentlyContinue |
+$curLog = Get-ChildItem (Join-Path $env:LOCALAPPDATA "DarlingLucia\Logs\session-*.log") -ErrorAction SilentlyContinue |
           Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($curLog) {
     $cleanCopy = Join-Path $outDir ("PreSamply_Clean_{0}_{1}" -f $stamp, $curLog.Name)
@@ -50,7 +50,7 @@ if ($help -match "--presymbolicate\b") { $parts.Add("--presymbolicate") }
 elseif ($help -match "--unstable-presymbolicate\b") { $parts.Add("--unstable-presymbolicate") }
 
 if ($help -match "--symbol-dir\b") {
-    $symDirs = @("D:\gta 6 recomp\DarlingLucia\target\release", $exeDir) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    $symDirs = @((Join-Path (Split-Path $PSScriptRoot -Parent) "target\release"), $exeDir) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
     foreach ($d in $symDirs) { $parts.Add("--symbol-dir"); $parts.Add('"' + $d + '"') }
 }
 if ($help -match "--windows-symbol-server\b") {

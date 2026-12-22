@@ -398,12 +398,43 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     cmd.env("LARP_DLSS_RR", resolve_dlss_rr_env(g, ov, upscaler));
     // Frame generation picked on the Graphics page (written to settings.ini)
     // wins: the variable below would seed F10 and hide that choice.
+    let bin_dir = Path::new(cmd.get_program()).parent().unwrap_or_else(|| Path::new("."));
+    let mfg_ready = (bin_dir.join("mfg").join("MFGUnlocker.dll").is_file()
+        || bin_dir.join("mfg-unlocker").join("MFGUnlocker.dll").is_file())
+        && bin_dir.join("streamline").join("sl.interposer.dll").is_file();
+    if mfg_ready {
+        // Keep MFG Unlocker in "Follow game" mode so Launcher & F10 control 2x/3x/4x
+        // directly without needing the in-game Insert menu.
+        let mfg_cfg_dir = bin_dir.join("MFG-Unlocker");
+        let _ = fs::create_dir_all(&mfg_cfg_dir);
+        let json_path = mfg_cfg_dir.join("RTXMFG-Universal.json");
+        if let Ok(raw) = fs::read_to_string(&json_path) {
+            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("followGame".to_string(), serde_json::Value::Bool(true));
+                    obj.insert("mode".to_string(), serde_json::Value::String("follow".to_string()));
+                    if let Ok(updated) = serde_json::to_string(&val) {
+                        let _ = fs::write(&json_path, updated);
+                    }
+                }
+            }
+        }
+        let ini_path = mfg_cfg_dir.join("RTXMFG-UI.ini");
+        if let Ok(raw) = fs::read_to_string(&ini_path) {
+            let updated = raw.replace("FollowGameMode=0", "FollowGameMode=1");
+            if updated != raw {
+                let _ = fs::write(&ini_path, updated);
+            }
+        }
+    }
     if let Some(fg) = ov.get("frame_generation") {
         cmd.env("LARP_FRAME_GENERATION", fg);
     } else if g.fg_enabled {
         cmd.env("LARP_FRAME_GENERATION", &g.fg_mode);
         if g.fg_backend != "auto" && !g.fg_backend.is_empty() {
             cmd.env("LARP_FG_BACKEND", &g.fg_backend);
+        } else if mfg_ready {
+            cmd.env("LARP_FG_BACKEND", "streamline");
         }
     } else {
         cmd.env("LARP_FRAME_GENERATION", "off");

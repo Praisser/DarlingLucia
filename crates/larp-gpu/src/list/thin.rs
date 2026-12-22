@@ -950,9 +950,9 @@ thread_local! {
 }
 
 fn default_threads_for_cpus(cpus: usize) -> usize {
-    // On <= 12T (e.g. 6C/12T i5-12400F), 4 translators + 5 subrender workers
-    // avoids core oversubscription while keeping GPU utilization high.
-    if cpus <= 12 { 4 } else { (cpus / 2).clamp(2, 8) }
+    // On <= 16T (e.g. 6C/12T or 8C/16T), 4 translators + 5-6 subrender workers
+    // avoids 99% CPU oversubscription while keeping the GPU well-fed.
+    if cpus <= 16 { 4 } else { (cpus / 3).clamp(5, 8) }
 }
 
 fn threads() -> usize {
@@ -1282,7 +1282,7 @@ fn merge_submit_lists_on() -> bool {
     *ON.get_or_init(|| meter::switch("LARP_MERGE_SUBMIT_LISTS", true))
 }
 
-const MERGE_MAX_DRAWS: usize = 32;
+const MERGE_MAX_DRAWS: usize = 64;
 
 /// Scans `words` of an un-handed single-chunk `Front` (`handed == 0`).
 /// Returns `Some(draw_count)` if it contains no wait, bottom-of-pipe write,
@@ -3024,7 +3024,8 @@ mod upload_tests {
     fn defer_flag_defaults_on_and_respects_zero_off() {
         use super::{default_threads_for_cpus, parse_defer_flag};
         assert_eq!(default_threads_for_cpus(12), 4);
-        assert_eq!(default_threads_for_cpus(16), 8);
+        assert_eq!(default_threads_for_cpus(16), 4);
+        assert_eq!(default_threads_for_cpus(24), 8);
         assert_eq!(parse_defer_flag(None), (true, false));
         assert_eq!(parse_defer_flag(Some("1")), (true, false));
         assert_eq!(parse_defer_flag(Some("auto")), (true, true));

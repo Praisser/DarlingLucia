@@ -5,8 +5,8 @@
 //!   `%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64` (or `--dir <path>`).
 //! - `get-fsr`: AMD FidelityFX SDK `v2.4.0` DX12 DLLs into
 //!   `%LOCALAPPDATA%\victory\amd-fidelityfx` (or `--dir <path>`).
-//! - `get-mfg`: MFG Unlocker `v1.7.2` into `%LOCALAPPDATA%\victory\mfg-unlocker`
-//!   (or `--dir <path>`).
+//! - `get-mfg`: MFG Unlocker `v1.8.0` into `%LOCALAPPDATA%\victory\mfg-unlocker`
+//!   (or `--dir <path>`), plus NVIDIA Streamline `v2.14.16` if not already installed.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -339,7 +339,7 @@ try {
 Write-Host "Installed AMD FidelityFX SDK $tag into $To"
 "#;
 
-/// PowerShell script for `get-mfg` (MFG Unlocker v1.7.2).
+/// PowerShell script for `get-mfg` (MFG Unlocker v1.8.0).
 const FETCH_MFG_PS1: &str = r#"param(
     [Parameter(Mandatory=$true)][string]$To
 )
@@ -347,9 +347,9 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$version = '1.7.2'
-$packageHash = 'E002D624E3E7BA5CEDAB7211043C096FE8F555C30FF43500235A0686C7893F22'
-$moduleHash = 'A9B1C01727FA72763BEF8F604E44EC165CE1C98272DE00719572B766A11CF28F'
+$version = '1.8.0'
+$packageHash = 'C8A63CC6A20F42398D264D2AF706ADB47127389059E6FF4F0D64B71511E4189F'
+$moduleHash = 'A47812C928DA82CB759A4BB1DA013D8A6CB3CCBBE75115B362F7B681F072F795'
 $url = "https://github.com/dashdogy/MFG-Unlocker/releases/download/v$version/MFGUnlocker-v$version.zip"
 
 $target = Join-Path $To 'MFGUnlocker.dll'
@@ -535,7 +535,8 @@ pub fn get_fsr(dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// `DarlingLucia.exe get-mfg`: installs MFG Unlocker `v1.7.2`.
+/// `DarlingLucia.exe get-mfg`: installs MFG Unlocker `v1.8.0` and ensures NVIDIA
+/// Streamline `v2.14.16` is present so Ampere/Ada/Turing DLSS Frame Generation works out of the box.
 pub fn get_mfg(dir: Option<PathBuf>) -> Result<()> {
     let target = resolve_mfg_dir(dir.as_deref())?;
     run_powershell_script("get-mfg", FETCH_MFG_PS1, &[("-To", &target)])?;
@@ -544,6 +545,19 @@ pub fn get_mfg(dir: Option<PathBuf>) -> Result<()> {
         "MFGUnlocker.dll was not found in {} after download",
         target.display()
     );
+    let streamline_ready = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("streamline").join("sl.interposer.dll").is_file()))
+        .unwrap_or(false)
+        || resolve_dlss_dirs(None)
+            .map(|(bin_dir, _)| {
+                bin_dir.join("sl.interposer.dll").is_file() && bin_dir.join("sl.dlss_g.dll").is_file()
+            })
+            .unwrap_or(false);
+    if !streamline_ready {
+        println!("Ensuring NVIDIA Streamline v2.14.16 DLLs for MFG Unlocker...");
+        get_dlss(None)?;
+    }
     Ok(())
 }
 

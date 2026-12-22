@@ -18,7 +18,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    "py", "cpp", "h", "def", "views", "interface", "ini", "ftl", "cs", "xaml",
+    "py", "c", "cpp", "h", "mk", "def", "views", "interface", "ini", "ftl", "cs", "xaml",
     "ts", "tsx", "js", "jsx", "css", "html", "svg", "nsi",
 ];
 const ALLOWED_NAMES: &[&str] = &[
@@ -32,6 +32,8 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE",
     "LICENSE-MIT",
     "LICENSE-APACHE",
+    "COPYING",
+    "AUTHORS",
     "NOTICE",
     "bindings.ini",
 ];
@@ -199,7 +201,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
-    } else {
+    } else if !path.starts_with("third-party/") {
         if let Some(run) = longest_encoded_run(content)
             && run > MAX_ENCODED_RUN
         {

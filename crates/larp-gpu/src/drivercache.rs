@@ -24,8 +24,9 @@ const DEFAULT_EVERY: u64 = 60;
 const LOOKS: u32 = 5;
 /// Available memory threshold under which views are re-trimmed, in MiB.
 const DEFAULT_LOW_MB: u64 = 3072;
-/// `VirtualUnlock` chunk size to avoid holding the working-set lock for long.
-const PIECE: usize = 64 << 20;
+/// `VirtualUnlock` chunk size (4 MiB) to avoid holding the Windows working-set lock
+/// long enough to hitch gameplay frames on 16 GiB RAM systems.
+const PIECE: usize = 4 << 20;
 
 /// Seconds between scans, 0 for disabled.
 fn every() -> u64 {
@@ -104,6 +105,11 @@ fn run(every: u64) {
     let mut seen = *WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         wait_for_cycle(&mut seen, Duration::from_secs(every));
+        // Never trim DXCache working-set pages while PSO compiler workers are actively
+        // reading from it (prevents NvMemMapStoragex stalls during shader compilation).
+        if crate::pipeline::making_now() > 0 {
+            continue;
+        }
         looks = looks.saturating_add(1);
         let found = find();
         let views = fresh(found.clone(), &done);

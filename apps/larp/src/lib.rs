@@ -182,7 +182,7 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Download MFG Unlocker v1.7.2 for launcher setup compatibility.
+    /// Download MFG Unlocker v1.8.0 (+ NVIDIA Streamline v2.14.16) for launcher setup compatibility.
     GetMfg {
         /// Optional destination folder override.
         #[arg(long, value_name = "PATH")]

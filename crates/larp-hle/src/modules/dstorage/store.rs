@@ -215,9 +215,16 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+/// Plain-zlib disk caching (`LARP_DSTORAGE_STORE_ZLIB=1` to opt in; default OFF
+/// so fast on-the-fly `libdeflate` does not bloat `data.bin` or thrash disk/RAM
+/// on 16 GiB hosts).
 fn store_zlib_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_ZLIB").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_STORE_ZLIB").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
 }
 
 /// Parses `LARP_DSTORAGE_CACHE_GB` into a byte cap, or `None` when disabled

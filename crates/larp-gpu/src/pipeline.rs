@@ -1438,6 +1438,7 @@ mod guard;
 pub(crate) mod hang_fallback;
 pub(crate) mod host;
 mod make;
+pub(crate) use make::making_now;
 mod manifest;
 pub(crate) mod samplers;
 pub(crate) mod standin;
