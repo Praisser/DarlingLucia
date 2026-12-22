@@ -26,10 +26,23 @@ struct Fields {
     border: [f32; 4],
 }
 
+pub(crate) fn anisotropy_cap() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_ANISOTROPY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(16, |v| v.min(16))
+    })
+}
+
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
+        self.host_with_aniso(anisotropy_cap())
+    }
+
+    fn host_with_aniso(&self, cap: u32) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -42,6 +55,9 @@ impl Fields {
             2 => 3,
             _ => u32::from(compares),
         };
+        let is_linear = linear(self.min) == 1 && linear(self.mag) == 1 && self.mip == 2;
+        let upgrade_aniso = cap > 0 && !compares && self.mode == 0 && (self.mag >= 2 || self.min >= 2 || is_linear);
+        let aniso = self.mag >= 2 || self.min >= 2 || upgrade_aniso;
         let filter = if aniso {
             0x55
         } else {
@@ -54,7 +70,12 @@ impl Fields {
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
-                self.anisotropy.clamp(1, 16)
+                let base = self.anisotropy.clamp(1, 16);
+                if !compares && self.mode == 0 && cap > 0 {
+                    base.max(cap)
+                } else {
+                    base
+                }
             } else {
                 1
             },
@@ -113,4 +134,41 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_sampler_upgrades_to_16x_af_while_point_and_comparison_stay_unchanged() {
+        let base = Fields {
+            mag: 1,
+            min: 1,
+            mip: 2,
+            mode: 0,
+            address: [1, 1, 1],
+            anisotropy: 1,
+            compare: 1,
+            min_lod: 0.0,
+            max_lod: 12.0,
+            bias: 0.0,
+            border: [0.0; 4],
+        };
+        let upgraded = base.host_with_aniso(16);
+        assert_eq!(upgraded.Filter, D3D12_FILTER_ANISOTROPIC);
+        assert_eq!(upgraded.MaxAnisotropy, 16);
+
+        let disabled = base.host_with_aniso(0);
+        assert_eq!(disabled.Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+        assert_eq!(disabled.MaxAnisotropy, 1);
+
+        let point = Fields { mag: 0, min: 0, mip: 1, ..base }.host_with_aniso(16);
+        assert_eq!(point.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+        assert_eq!(point.MaxAnisotropy, 1);
+
+        let compare = Fields { compare: 4, ..base }.host_with_aniso(16);
+        assert_eq!(compare.Filter, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR);
+        assert_eq!(compare.MaxAnisotropy, 1);
+    }
 }

@@ -1580,6 +1580,18 @@ impl StagedMemo {
         (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - STAGED_MEMO_LEN.ilog2())) as usize
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn prefetch_ahead(&self, key: u64, r: &crate::descriptor::Record) {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        if self.enabled && key != 0 {
+            let entry = &self.entries[Self::index(key)];
+            // SAFETY: `entry` is inside `self.entries` owned by `self`.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+        }
+        crate::descriptor::stage::prefetch_entry(r);
+    }
+
     /// 2-way set-associative insert (`idx` and `idx ^ 1`).
     #[inline]
     fn insert(&mut self, key: u64, slot: u32, texture: bool) {
@@ -4152,6 +4164,7 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        list.shadow_invalidate();
         self.set_again(list);
     }
 
@@ -4503,9 +4516,11 @@ impl State {
                         && p.SizeInBytes == view.SizeInBytes
                         && p.Format == view.Format
                 });
-            if !ib_same {
+            if !ib_same && !list.shadow_is_redundant_ibv(view.BufferLocation, view.SizeInBytes, view.Format.0 as u32) {
                 // SAFETY: an open list; the view names a live host buffer.
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
+                self.host_ib = Some(view);
+            } else if !ib_same {
                 self.host_ib = Some(view);
             }
             self.input_has_uploaded |= shadow.has_uploaded();
@@ -4636,12 +4651,19 @@ impl State {
         // set after them.
         self.sync_heaps(list);
         if self.host_roots[c] != root {
-            // SAFETY: an open list and a live root signature.
-            unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
+            let redundant = if compute {
+                list.shadow_is_redundant_cmp_root_sig(root)
+            } else {
+                list.shadow_is_redundant_gfx_root_sig(root)
+            };
+            if !redundant {
+                // SAFETY: an open list and a live root signature.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootSignature(&p.root);
+                    } else {
+                        l.SetGraphicsRootSignature(&p.root);
+                    }
                 }
             }
             self.host_roots[c] = root;
@@ -4650,8 +4672,10 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso_raw {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            if !list.shadow_is_redundant_pso(pso_raw) {
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+            }
             self.host_pipeline = pso_raw;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
@@ -8368,7 +8392,24 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            #[cfg(target_arch = "x86_64")]
+            let stand_prefetch = {
+                static PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                staged_here && *PREFETCH.get_or_init(|| std::env::var("LARP_STAND_PREFETCH").is_ok_and(|s| s.trim() == "1"))
+            };
             for i in 0..built.entries.len() {
+                #[cfg(target_arch = "x86_64")]
+                if stand_prefetch
+                    && let Some(&ahead_e) = built.entries.get(i + 3)
+                    && let ahead_k = ahead_e & tablefill::INDEX
+                    && title(ahead_k).is_some()
+                {
+                    // SAFETY: `title(ahead_k).is_some()` bounds-checks the view-heap slot.
+                    let ahead_w = crate::descriptor::words_from_u64x4(unsafe { (handle(ahead_k) as *const [u64; 4]).read_unaligned() });
+                    if let Some(ahead_r) = crate::descriptor::staged_record_from_words(ahead_w) {
+                        self.staged_memo.prefetch_ahead(StagedMemo::key(&ahead_r), &ahead_r);
+                    }
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
@@ -9880,9 +9921,7 @@ impl State {
         } else {
             None
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+        let exempt = based.and(p.indirect_bound);
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
@@ -10017,6 +10056,7 @@ impl State {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
         let n3 = if crate::neon::active() { Some(self.neon_before(list,p,kind==DISPATCH)) } else { None };
+        list.shadow_invalidate();
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -10775,11 +10815,13 @@ fn emit_topology(list: &HostList, topology: u32) {
         }
         t => t,
     };
-    // SAFETY: an open list.
-    unsafe {
-        list.list
-            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-    };
+    if !list.shadow_is_redundant_topology(host) {
+        // SAFETY: an open list.
+        unsafe {
+            list.list
+                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
+        };
+    }
 }
 
 fn f32_array_eq<const N: usize>(a: &[f32; N], b: &[f32; N]) -> bool {

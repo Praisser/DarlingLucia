@@ -1201,9 +1201,25 @@ static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64:
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+const COARSE_STRIPE_SHIFT: u32 = 3;
+
+#[inline(always)]
+fn stripe_shift() -> u32 {
+    static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        if std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES").is_ok_and(|s| s.trim() == "1") {
+            COARSE_STRIPE_SHIFT
+        } else {
+            0
+        }
+    })
+}
+
+/// The stripe of the record at `handle`: by its 32-byte slot (or 8-slot group when coarse).
+#[inline(always)]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let slot = (handle >> (5 + stripe_shift())) as usize;
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) & (STRIPES - 1)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1746,6 +1762,23 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
+#[inline]
+fn copy_view_runs(dst: u64, count: u32, back: bool, mut copy: impl FnMut(u32)) {
+    const SLOTS: u32 = 1 << COARSE_STRIPE_SHIFT;
+    let mut left = count;
+    while left != 0 {
+        let first = if back { left - 1 } else { count - left };
+        let handle = dst + u64::from(first) * 32;
+        let within = (handle >> 5) as u32 & (SLOTS - 1);
+        let n = left.min(if back { within + 1 } else { SLOTS - within });
+        let _writing = writing(handle);
+        for k in 0..n {
+            copy(if back { first - k } else { first + k });
+        }
+        left -= n;
+    }
+}
+
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
@@ -1760,11 +1793,19 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::tablefill::will_write(dst, len);
         }
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+        if kind == VIEWS_KIND && count > 1 && stripe_shift() == COARSE_STRIPE_SHIFT {
+            copy_view_runs(dst, count, back, |i| {
+                let at = u64::from(i) * step;
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+            });
+        } else {
+            for k in 0..u64::from(count) {
+                let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are descriptor slots the title owns.
+                unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+            }
         }
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);

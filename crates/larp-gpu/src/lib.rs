@@ -38,6 +38,8 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+pub(crate) mod desc_l1;
+pub(crate) mod list_shadow;
 pub mod cardmem;
 mod hostmem;
 mod drivercache;

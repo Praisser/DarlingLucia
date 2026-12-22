@@ -425,8 +425,10 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: CNN preset defaulted on pre-Ada NVIDIA GPUs.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: CNN preset.
 const PRESET_E: u32 = 5;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: Transformer preset defaulted on pre-Ada NVIDIA GPUs.
+const PRESET_K: u32 = 11;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: Transformer v2 preset defaulted on Ada+ NVIDIA GPUs.
 const PRESET_M: u32 = 13;
 
@@ -758,10 +760,10 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
 }
 
 const fn default_preset(pre_ada_nvidia: bool) -> u32 {
-    if pre_ada_nvidia { PRESET_E } else { PRESET_M }
+    if pre_ada_nvidia { PRESET_K } else { PRESET_M }
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else E on Turing/Ampere and M on Ada+.
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K on Turing/Ampere and M on Ada+.
 fn resolve_preset(value: Option<&str>, pre_ada_nvidia: bool) -> u32 {
     let fallback = default_preset(pre_ada_nvidia);
     let Some(v) = value.map(str::trim) else {
@@ -1302,11 +1304,58 @@ fn sr_override(value: &str) -> Option<bool> {
     parse_rr_flag(value)
 }
 
+fn int8_module_loaded() -> bool {
+    unsafe extern "system" {
+        fn GetModuleHandleW(lpModuleName: *const u16) -> *mut core::ffi::c_void;
+    }
+    use windows::core::w;
+    for name in [
+        w!("dlss_unlocked.dll"),
+        w!("dlssg_for_sm86.dll"),
+        w!("nvngx_dlss_int8.dll"),
+        w!("MFGUnlocker.dll"),
+    ] {
+        // SAFETY: static null-terminated wide string passed to GetModuleHandleW.
+        if unsafe { !GetModuleHandleW(name.as_ptr()).is_null() } {
+            return true;
+        }
+    }
+    false
+}
+
+fn int8_acceleration_detected_with(env_val: Option<&str>, module_loaded: bool) -> bool {
+    if env_val.and_then(parse_rr_flag) == Some(true) {
+        return true;
+    }
+    if env_val.and_then(parse_rr_flag) == Some(false) {
+        return false;
+    }
+    module_loaded
+}
+
+fn int8_acceleration_detected() -> bool {
+    static DETECTED: OnceLock<bool> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        let env = std::env::var("LARP_DLSS_INT8").ok();
+        let on = int8_acceleration_detected_with(env.as_deref(), int8_module_loaded());
+        if on {
+            tracing::info!("DLSS INT8 acceleration detected");
+        }
+        on
+    })
+}
+
 /// LARP_DLSS_KEEP_SR: 1/true/on/yes keeps SR resident, 0/false/off/no
-/// releases it on the first RR success. Unset or unrecognized selects auto.
+/// releases it on the first RR success. Unset or unrecognized selects auto
+/// (keeps SR resident when INT8 acceleration is detected).
 fn keep_sr_with_rr() -> Option<bool> {
     static KEEP: OnceLock<Option<bool>> = OnceLock::new();
-    *KEEP.get_or_init(|| std::env::var("LARP_DLSS_KEEP_SR").ok().and_then(|s| sr_override(&s)))
+    *KEEP.get_or_init(|| {
+        std::env::var("LARP_DLSS_KEEP_SR")
+            .ok()
+            .and_then(|s| sr_override(&s))
+            .or_else(|| int8_acceleration_detected().then_some(true))
+    })
 }
 
 enum SrBackoff {
@@ -2074,8 +2123,8 @@ fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT, DITTO, DLSS, FSR, OWN, PRESET_E, PRESET_M, parse_rr_flag, resolve_preset,
-        resolve_upscaler, rr_active_gate, sanitize_jitter, sanitize_mv_scale, sanitize_scalars,
+        DEFAULT, DITTO, DLSS, FSR, OWN, PRESET_E, PRESET_K, PRESET_M, int8_acceleration_detected_with, parse_rr_flag,
+        resolve_preset, resolve_upscaler, rr_active_gate, sanitize_jitter, sanitize_mv_scale, sanitize_scalars,
     };
 
     #[test]
@@ -2110,15 +2159,23 @@ mod tests {
     }
 
     #[test]
-    fn resolve_preset_defaults_pre_ada_nvidia_to_e_and_honors_explicit_overrides() {
-        assert_eq!(resolve_preset(None, true), PRESET_E);
+    fn resolve_preset_defaults_pre_ada_nvidia_to_k_and_honors_explicit_overrides() {
+        assert_eq!(resolve_preset(None, true), PRESET_K);
         assert_eq!(resolve_preset(None, false), PRESET_M);
-        assert_eq!(resolve_preset(Some("invalid"), true), PRESET_E);
+        assert_eq!(resolve_preset(Some("invalid"), true), PRESET_K);
         assert_eq!(resolve_preset(Some("invalid"), false), PRESET_M);
         assert_eq!(resolve_preset(Some("M"), true), PRESET_M);
         assert_eq!(resolve_preset(Some(" e "), false), PRESET_E);
-        assert_eq!(resolve_preset(Some("K"), true), 11);
+        assert_eq!(resolve_preset(Some("K"), true), PRESET_K);
         assert_eq!(resolve_preset(Some("13"), true), 13);
+    }
+
+    #[test]
+    fn int8_acceleration_guard_respects_env_and_module_detection() {
+        assert!(int8_acceleration_detected_with(Some("1"), false));
+        assert!(!int8_acceleration_detected_with(Some("0"), true));
+        assert!(int8_acceleration_detected_with(None, true));
+        assert!(!int8_acceleration_detected_with(None, false));
     }
 
     #[test]

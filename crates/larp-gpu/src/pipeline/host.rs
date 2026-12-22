@@ -785,6 +785,8 @@ pub(crate) struct HostPipeline {
     /// Its marks in the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Precomputed indirect-dispatch bound exemption for the first stage's shader hash.
+    pub(crate) indirect_bound: Option<crate::indirect::Bound>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -1204,6 +1206,7 @@ impl HostPipeline {
                 mesh: false,
                 pso,
                 root,
+                indirect_bound: bound.first().and_then(|s| crate::indirect::bounded(s.shader.hash.as_str())),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1266,6 +1269,7 @@ impl HostPipeline {
                 mesh: true,
                 pso,
                 root,
+                indirect_bound: bound.first().and_then(|s| crate::indirect::bounded(s.shader.hash.as_str())),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1452,6 +1456,7 @@ impl HostPipeline {
             mesh: false,
             pso,
             root,
+            indirect_bound: bound.first().and_then(|s| crate::indirect::bounded(s.shader.hash.as_str())),
             stages: bound,
             name: format!("{shaders:?}"),
             slots: if zero_gs_rect { 0 } else { g.slots() },

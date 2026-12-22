@@ -3168,6 +3168,8 @@ pub(crate) struct HostList {
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
+    /// Per-list D3D12 COM state shadow (`LARP_LIST_STATE_SHADOW=1`).
+    shadow: Mutex<crate::list_shadow::ListStateShadow>,
     notes: Mutex<Vec<Note>>,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
@@ -7743,6 +7745,7 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
+                shadow: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
@@ -12081,6 +12084,7 @@ impl HostList {
             give_card_const_slab(buffer);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.shadow_invalidate();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -12402,8 +12406,37 @@ impl HostList {
     /// list holds the state of the pass that draws a depth plane's twin
     /// into the plane ([`HostList::twin_out`]), which the caller replaces
     /// with the title's.
+    pub(crate) fn shadow_invalidate(&self) {
+        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+    }
+
+    pub(crate) fn shadow_is_redundant_pso(&self, ptr: usize) -> bool {
+        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_pso(ptr)
+    }
+
+    pub(crate) fn shadow_is_redundant_gfx_root_sig(&self, ptr: usize) -> bool {
+        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_gfx_root_sig(ptr)
+    }
+
+    pub(crate) fn shadow_is_redundant_cmp_root_sig(&self, ptr: usize) -> bool {
+        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_cmp_root_sig(ptr)
+    }
+
+    pub(crate) fn shadow_is_redundant_topology(&self, topo: u32) -> bool {
+        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_topology(topo)
+    }
+
+    pub(crate) fn shadow_is_redundant_ibv(&self, va: u64, size: u32, fmt: u32) -> bool {
+        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_ibv(va, size, fmt)
+    }
+
     pub(crate) fn pass_state_left(&self) -> bool {
-        self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+        if self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed) {
+            self.shadow_invalidate();
+            true
+        } else {
+            false
+        }
     }
 
     /// At submission: the list that runs just before this one with the
