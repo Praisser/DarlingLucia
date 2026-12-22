@@ -1,4 +1,3 @@
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 //! Clean-room native Rust SIMD hot-function detour for `ClearBoundDescriptorSlots`
 //! (`+0x4da9ec0`): zero-skipping AVX-512 / AVX2 scan of `0xdb40..0x12180` (2,248 slots).
 

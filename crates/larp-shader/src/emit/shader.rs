@@ -1312,6 +1312,7 @@ impl Shader {
             && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
     }
 
+    #[allow(dead_code)]
     #[cfg(test)]
     pub(crate) fn early_depth(&self) -> bool {
         self.flags & flags::EARLY_DEPTH != 0

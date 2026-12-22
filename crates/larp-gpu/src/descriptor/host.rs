@@ -1727,6 +1727,7 @@ impl HostHeap {
     /// returned).
     ///
     /// [`dynamic`]: HostHeap::dynamic
+    #[allow(dead_code)]
     #[cfg(test)]
     pub(crate) fn release(&self, first: u32, n: u32) {
         let Some(at) = first.checked_sub(self.dynamic_pool.dynamic_base) else {

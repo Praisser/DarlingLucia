@@ -413,7 +413,7 @@ impl Front {
             let queued = if w4::options().profile { Some(std::time::Instant::now()) } else { meter::stamp() };
             inner.chunks.push_back((words, queued));
             if !self.refs.is_empty() {
-                inner.refs.extend(self.refs.drain(..));
+                inner.refs.append(&mut self.refs);
             }
             !std::mem::replace(&mut inner.scheduled, true)
         };
@@ -1383,7 +1383,7 @@ fn coalesce_small_fronts(lists: &[This]) -> Vec<bool> {
                 fj.words[0] = RESET_STATE | ((argc as u64) << 16);
             }
             f0.words.extend_from_slice(&fj.words);
-            f0.refs.extend(fj.refs.drain(..));
+            f0.refs.append(&mut fj.refs);
             fj.words.clear();
             fj.retained_set = [0; 64];
             fj.submitted = true;
@@ -2491,7 +2491,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
     // SAFETY: `list` is a `Back` `List` exclusively owned by this translator thread for this chunk.
     let back = unsafe { &*list.cast::<List>() };
     let mut held_state: Option<std::sync::MutexGuard<'_, crate::draw::State>> = None;
-    macro_rules! drop_state { () => { held_state = None; }; }
+    macro_rules! drop_state { () => {{ #[allow(unused_assignments)] { held_state = None; } }}; }
     macro_rules! state_and_host {
         () => {{
             if let Some(host) = back.host.as_ref() {

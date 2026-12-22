@@ -111,6 +111,7 @@ pub(crate) fn patch_in_place(code: &mut [u8], enable: bool) -> Option<&'static s
 }
 
 /// Fast read-only check whether `code` matches one of [`FIXES`].
+#[allow(dead_code)]
 pub(crate) fn matches(code: &[u8]) -> bool {
     FIXES.iter().any(|f| {
         code.len() == f.len

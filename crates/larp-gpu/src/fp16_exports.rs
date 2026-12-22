@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// Maximum number of derived FP16-clamped variants permitted per pixel shader hash.
+#[allow(dead_code)]
 pub(crate) const MAX_FP16_VARIANTS_PER_SHADER: usize = 4;
 
 /// Returns whether `LARP_FP16_CLAMP` is enabled (default `true`).
@@ -27,6 +28,7 @@ fn parse_flag(value: Option<&std::ffi::OsStr>) -> bool {
     )
 }
 
+#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct VariantCap {
     variants: HashMap<(u64, u32), Vec<u8>>,
@@ -36,6 +38,7 @@ impl VariantCap {
     /// Looks up or inserts a derived FP16-clamped variant for `(hash, mask)`.
     /// Returns `None` without allocating if `hash` already has
     /// [`MAX_FP16_VARIANTS_PER_SHADER`] distinct masks.
+    #[allow(dead_code)]
     pub(crate) fn get_or_insert_with(
         &mut self,
         hash: u64,

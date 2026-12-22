@@ -134,6 +134,7 @@ impl ListStateShadow {
         false
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn elided(&self) -> u64 {
         self.elided

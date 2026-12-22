@@ -1,4 +1,3 @@
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 //! Clean-room native Rust SIMD hot-function detours for `SpatialRadiusCullAvx2`
 //! (`+0x54c03e0`) and `SpatialSegmentCullAvx2` (`+0x2987e60`).
 

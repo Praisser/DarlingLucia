@@ -430,6 +430,7 @@ const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: CNN preset.
+#[cfg_attr(not(test), allow(dead_code))]
 const PRESET_E: u32 = 5;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: Transformer preset defaulted on pre-Ada NVIDIA GPUs.
 const PRESET_K: u32 = 11;

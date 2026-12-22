@@ -95,10 +95,12 @@ pub(crate) fn init(cache_dir: Option<&Path>) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn is_armed() -> bool {
     ARMED.load(Ordering::Acquire)
 }
 
+#[allow(dead_code)]
 pub(crate) fn is_suspect(hash: u64) -> bool {
     FALLBACK_HASHES
         .get()

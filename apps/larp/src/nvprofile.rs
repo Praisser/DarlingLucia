@@ -467,6 +467,7 @@ fn recommended_shader_cache_mb() -> u32 {
     4096
 }
 
+#[allow(dead_code)]
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     install_with_options(mb, exes, false)
 }

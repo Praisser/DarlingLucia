@@ -46,7 +46,7 @@ fn use_libopus() -> bool {
 
 pub(super) enum Decoder {
     Lib(larp_opus::Decoder),
-    Pure(OpusDecoder),
+    Pure(Box<OpusDecoder>),
 }
 
 impl Decoder {
@@ -56,7 +56,9 @@ impl Decoder {
                 return Ok(Self::Lib(d));
             }
         }
-        OpusDecoder::new(rate as i32, channels).map(Self::Pure).map_err(|_| ())
+        OpusDecoder::new(rate as i32, channels)
+            .map(|d| Self::Pure(Box::new(d)))
+            .map_err(|_| ())
     }
 
     pub(super) fn channels(&self) -> usize {
@@ -682,6 +684,7 @@ pub extern "system" fn XApuConnect(
         options = input.options,
         "audio decoder connected"
     );
+    #[allow(clippy::arc_with_non_send_sync)]
     let shared = Arc::new(Shared {
         connection_addr: 0,
         event: event as usize,
@@ -1878,6 +1881,7 @@ mod tests {
     #[test]
     fn worker_pool_clean_shutdown_drains_and_rejects_after_close() {
         let pool = WorkerPool::new(2, 8);
+        #[allow(clippy::arc_with_non_send_sync)]
         let shared = Arc::new(Shared {
             connection_addr: 0,
             event: 0,

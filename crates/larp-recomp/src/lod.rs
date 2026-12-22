@@ -41,6 +41,7 @@ pub(crate) const GET_LOD_MULTIPLIERS_PROLOGUE: &[u8] = &[
 
 /// Offset right after `GET_LOD_MULTIPLIERS_PROLOGUE` where `mov r9, gs:[0x58]`
 /// (or its `larp_loader::tls::redirect` thunk call) starts.
+#[allow(dead_code)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const GET_LOD_MULTIPLIERS_TLS_LOAD_RVA: usize =
     GET_LOD_MULTIPLIERS_RVA + GET_LOD_MULTIPLIERS_PROLOGUE.len();
