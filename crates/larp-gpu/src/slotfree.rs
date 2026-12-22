@@ -461,7 +461,7 @@ mod tests {
                 slot += 0x20;
                 fast.push(slot, frame);
                 reference.push_back(Waiting { slot, frame, stamp: 0 });
-                let got = fast.take_ready(frame, started, finished);
+                let got = fast.take_ready_with(frame, started, finished, FRAMES);
                 let exp = ref_take_ready(&mut reference, frame, started, finished);
                 assert_eq!(got, exp);
                 check_invariant(&fast, &reference);
@@ -472,7 +472,7 @@ mod tests {
         frame += FRAMES + 1;
         started += 1;
         finished = started;
-        let got = fast.take_ready(frame, started, finished);
+        let got = fast.take_ready_with(frame, started, finished, FRAMES);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert!(fast.entries.is_empty());
@@ -484,7 +484,7 @@ mod tests {
             fast.push(slot, frame);
             reference.push_back(Waiting { slot, frame, stamp: 0 });
         }
-        let got = fast.take_ready(frame, started, finished);
+        let got = fast.take_ready_with(frame, started, finished, FRAMES);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert_eq!(got.1, 11);
@@ -494,7 +494,7 @@ mod tests {
         // Exceed LIMIT with a mix of stamped (unfinished) and unstamped entries.
         frame += FRAMES;
         started += 10;
-        let got = fast.take_ready(frame, started, finished);
+        let got = fast.take_ready_with(frame, started, finished, FRAMES);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert_eq!(fast.stamped, LIMIT);
@@ -503,7 +503,7 @@ mod tests {
             fast.push(slot, frame);
             reference.push_back(Waiting { slot, frame, stamp: 0 });
         }
-        let got = fast.take_ready(frame, started, finished);
+        let got = fast.take_ready_with(frame, started, finished, FRAMES);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert_eq!(got.1, 5);
