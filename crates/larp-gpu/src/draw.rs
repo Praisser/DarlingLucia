@@ -633,10 +633,18 @@ pub(crate) struct State {
     last_bind: [Option<LastBind>; 2],
     /// Per-`State` cache for [`State::table_lists`], including persistent tables.
     table_lists_cache: Vec<TableListsCache>,
-    /// Last `table_epoch[c]` recorded in `table_lists_cache` for O(1) miss skip.
-    table_lists_cache_epoch: [u64; 2],
+    /// Per-root-table-slot epoch (`[graphics, compute][0..64]`) for fine-grained `TableListsCache` hits.
+    root_table_epoch: RootTableEpochs,
     /// Frame stamp (`frame::current() + 1`) cached once per `stage_lists` call.
     stage_now: u64,
+}
+
+struct RootTableEpochs([[u64; 64]; 2]);
+
+impl Default for RootTableEpochs {
+    fn default() -> Self {
+        Self([[0; 64]; 2])
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -687,6 +695,8 @@ struct TableListsCache {
     table_epoch: u64,
     const_epoch: u64,
     has_indexed: bool,
+    slot_epochs_len: u8,
+    slot_epochs: [(u8, u64); 8],
     counts: Counts,
     persistent_len: u8,
     persistent: [(u32, u64); 4],
@@ -706,16 +716,24 @@ impl TableListsCache {
         live_serial: u64,
         heap: usize,
         table_epoch: u64,
+        root_table_epochs: &[u64; 64],
         const_epoch: u64,
         counts: Counts,
     ) -> bool {
+        let epoch_ok = if self.slot_epochs_len != u8::MAX {
+            self.slot_epochs[..self.slot_epochs_len as usize]
+                .iter()
+                .all(|&(s, ep)| root_table_epochs[usize::from(s)] == ep)
+        } else {
+            self.table_epoch == table_epoch
+        };
         self.compute == compute
             && self.plan_ptr == plan_ptr
             && self.list_id == list_id
             && self.part == part
             && self.live_serial == live_serial
             && self.heap == heap
-            && self.table_epoch == table_epoch
+            && epoch_ok
             && (!self.has_indexed || self.const_epoch == const_epoch)
             && self.counts == counts
             && self.persistent[..self.persistent_len as usize]
@@ -842,11 +860,13 @@ impl Memo {
 
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
+    #[inline]
     #[track_caller]
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
         self.resolve(address, len, asker, std::sync::Arc::clone, std::convert::identity)
     }
 
+    #[inline]
     #[track_caller]
     fn resolve<T>(
         &mut self, address: u64, len: u64, asker: Asker,
@@ -1120,7 +1140,6 @@ impl State {
         self.resolved_pipeline = None;
         self.last_bind = [None; 2];
         self.table_lists_cache.clear();
-        self.table_lists_cache_epoch = [0; 2];
         self.table_const_raw_srv.clear();
         self.table_const_raw_epoch = ((0, 0), 0);
         if self.tables_gone && self.dynamic.is_empty() {
@@ -3633,7 +3652,7 @@ impl State {
             resolved_pipeline,
             last_bind,
             table_lists_cache,
-            table_lists_cache_epoch,
+            root_table_epoch,
             stage_now: _,
         } = self;
         crate::descriptor::release_dynamic_batch(dynamic);
@@ -3725,7 +3744,11 @@ impl State {
         *resolved_pipeline = None;
         *last_bind = [None; 2];
         table_lists_cache.clear();
-        *table_lists_cache_epoch = [0; 2];
+        for arr in &mut root_table_epoch.0 {
+            for ep in arr.iter_mut() {
+                *ep = ep.wrapping_add(1);
+            }
+        }
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -4014,6 +4037,11 @@ impl State {
         self.heap_tables = Default::default();
         self.table_epoch[0] = self.table_epoch[0].wrapping_add(1);
         self.table_epoch[1] = self.table_epoch[1].wrapping_add(1);
+        for arr in &mut self.root_table_epoch.0 {
+            for ep in arr.iter_mut() {
+                *ep = ep.wrapping_add(1);
+            }
+        }
         self.dirty_roots = [u64::MAX; 2];
         self.last_bind = [None; 2];
     }
@@ -4068,6 +4096,9 @@ impl State {
         }
         if changed {
             self.table_epoch[c] = self.table_epoch[c].wrapping_add(1);
+            if s < 64 {
+                self.root_table_epoch.0[c][s] = self.root_table_epoch.0[c][s].wrapping_add(1);
+            }
             self.dirty_roots[c] |= 1u64 << (slot & 63);
         }
     }
@@ -4822,6 +4853,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let lid = list.id();
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         let state_time = w5::span(w5::STATE);
         // The pass that gave a depth plane what shaders wrote to its twin
@@ -5209,6 +5241,14 @@ impl State {
                         if delta_dirty.is_some() {
                             continue;
                         }
+                        if self.heap_tables[0].0 == lid
+                            && self.heap_tables[0].1 == self.heaps
+                            && self.heap_tables[0].2 != 0
+                        {
+                            // SAFETY: an open list; the cached strides table lives as long as the held heap.
+                            unsafe { self.sent.set(list, compute, param, Arg::Srv, self.heap_tables[0].2) };
+                            continue;
+                        }
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
@@ -5226,6 +5266,14 @@ impl State {
                     }
                     if srv && slot == larp_shader::emit::SLOT_SHIFTS {
                         if delta_dirty.is_some() {
+                            continue;
+                        }
+                        if self.heap_tables[1].0 == lid
+                            && self.heap_tables[1].1 == self.heaps
+                            && self.heap_tables[1].2 != 0
+                        {
+                            // SAFETY: an open list; the cached shifts table lives as long as the held heap.
+                            unsafe { self.sent.set(list, compute, param, Arg::Srv, self.heap_tables[1].2) };
                             continue;
                         }
                         // Ours, not the title's: the bytes each raw buffer
@@ -7977,7 +8025,6 @@ impl State {
         if !self.tables_gone
             && view_heap != 0
             && live_serial != 0
-            && self.table_lists_cache_epoch[c] == self.table_epoch[c]
             && let Some(cached) = self.table_lists_cache.iter().find(|e| {
                 e.matches(
                     compute,
@@ -7987,6 +8034,7 @@ impl State {
                     live_serial,
                     view_heap,
                     self.table_epoch[c],
+                    &self.root_table_epoch.0[c],
                     self.const_epoch[c],
                     now_counts,
                 )
@@ -8035,6 +8083,18 @@ impl State {
                 objects: self.seen.objects_emptied,
             };
             if post_counts == now_counts {
+                let mut slot_epochs = [(0u8, 0u64); 8];
+                let slot_epochs_len = if !has_indexed
+                    && plan.tables.len() <= 8
+                    && plan.tables.iter().all(|tp| tp.slot < 64)
+                {
+                    for (idx, tp) in plan.tables.iter().enumerate() {
+                        slot_epochs[idx] = (tp.slot, self.root_table_epoch.0[c][usize::from(tp.slot)]);
+                    }
+                    plan.tables.len() as u8
+                } else {
+                    u8::MAX
+                };
                 if let Some(slot) = self
                     .table_lists_cache
                     .iter_mut()
@@ -8047,6 +8107,8 @@ impl State {
                     slot.table_epoch = self.table_epoch[c];
                     slot.const_epoch = self.const_epoch[c];
                     slot.has_indexed = has_indexed;
+                    slot.slot_epochs_len = slot_epochs_len;
+                    slot.slot_epochs = slot_epochs;
                     slot.counts = post_counts;
                     slot.persistent = p_arr;
                     slot.persistent_len = p_len;
@@ -8066,6 +8128,8 @@ impl State {
                         table_epoch: self.table_epoch[c],
                         const_epoch: self.const_epoch[c],
                         has_indexed,
+                        slot_epochs_len,
+                        slot_epochs,
                         counts: post_counts,
                         persistent: p_arr,
                         persistent_len: p_len,
@@ -8073,7 +8137,6 @@ impl State {
                         made: MadeInline::from_slice(&made[made_start..]),
                     });
                 }
-                self.table_lists_cache_epoch[c] = self.table_epoch[c];
             } else {
                 cache_safe = false;
             }
@@ -11950,6 +12013,7 @@ mod view_cut_and_root_zero_tests {
     #[test]
     fn table_lists_cache_invalidates_on_epoch_counts_and_heap() {
         let base = Counts { moved: 1, buffers: 2, textures: 3, objects: 4 };
+        let root_epochs = [0u64; 64];
         let entry = TableListsCache {
             compute: false,
             plan_ptr: 0x1000,
@@ -11960,27 +12024,64 @@ mod view_cut_and_root_zero_tests {
             table_epoch: 10,
             const_epoch: 5,
             has_indexed: false,
+            slot_epochs_len: u8::MAX,
+            slot_epochs: [(0, 0); 8],
             counts: base,
             persistent_len: 0,
             persistent: [(0, 0); 4],
             handle: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0xABCD },
             made: MadeInline::from_slice(&[(0, 64)]),
         };
-        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 5, base));
+        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 5, base));
         // With `has_indexed == false`, `const_epoch` changes do not invalidate.
-        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 99, base));
-        assert!(!entry.matches(true, 0x1000, 7, 0, 1, 0x2000, 10, 5, base));
-        assert!(!entry.matches(false, 0x1008, 7, 0, 1, 0x2000, 10, 5, base));
-        assert!(!entry.matches(false, 0x1000, 8, 0, 1, 0x2000, 10, 5, base));
-        assert!(!entry.matches(false, 0x1000, 7, 1, 1, 0x2000, 10, 5, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0, 2, 0x2000, 10, 5, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2008, 10, 5, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 11, 5, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 5, Counts { moved: 2, ..base }));
+        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 99, base));
+        assert!(!entry.matches(true, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 5, base));
+        assert!(!entry.matches(false, 0x1008, 7, 0, 1, 0x2000, 10, &root_epochs, 5, base));
+        assert!(!entry.matches(false, 0x1000, 8, 0, 1, 0x2000, 10, &root_epochs, 5, base));
+        assert!(!entry.matches(false, 0x1000, 7, 1, 1, 0x2000, 10, &root_epochs, 5, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0, 2, 0x2000, 10, &root_epochs, 5, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2008, 10, &root_epochs, 5, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 11, &root_epochs, 5, base));
+        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 5, Counts { moved: 2, ..base }));
 
         let indexed = TableListsCache { has_indexed: true, ..entry };
-        assert!(indexed.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 5, base));
-        assert!(!indexed.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, 6, base));
+        assert!(indexed.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 5, base));
+        assert!(!indexed.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 6, base));
+    }
+
+    #[test]
+    fn table_lists_cache_per_slot_ignores_unrelated_root_table_bind() {
+        let base = Counts { moved: 1, buffers: 2, textures: 3, objects: 4 };
+        let mut root_epochs = [0u64; 64];
+        root_epochs[3] = 7;
+        root_epochs[9] = 12;
+        let mut slot_epochs = [(0u8, 0u64); 8];
+        slot_epochs[0] = (3, 7);
+        let entry = TableListsCache {
+            compute: false,
+            plan_ptr: 0x1000,
+            list_id: 7,
+            part: 0,
+            live_serial: 1,
+            heap: 0x2000,
+            table_epoch: 10,
+            const_epoch: 5,
+            has_indexed: false,
+            slot_epochs_len: 1,
+            slot_epochs,
+            counts: base,
+            persistent_len: 0,
+            persistent: [(0, 0); 4],
+            handle: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0xABCD },
+            made: MadeInline::from_slice(&[(0, 64)]),
+        };
+        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 5, base));
+        // Binding an unrelated slot s2=9 bumps coarse table_epoch and root_epochs[9]: must still HIT.
+        root_epochs[9] = 13;
+        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 11, &root_epochs, 5, base));
+        // Binding slot s1=3 bumps root_epochs[3]: must INVALIDATE.
+        root_epochs[3] = 8;
+        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 12, &root_epochs, 5, base));
     }
 
     #[test]
