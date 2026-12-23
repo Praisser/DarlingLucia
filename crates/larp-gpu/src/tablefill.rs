@@ -73,6 +73,48 @@ thread_local! {
 /// writer adds +10 and +12 to those runs. A transient layout with either
 /// set would be read in the wrong words by the title's own fill: counted,
 /// and the first said.
+#[inline]
+fn tablefill_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TABLEFILL_CACHE").as_deref() != Ok("0"))
+}
+
+#[derive(Clone, Default)]
+struct TableCacheSlot {
+    layout: u64,
+    persistent: bool,
+    sig: u64,
+    count: u32,
+    entries: Vec<u32>,
+}
+
+std::thread_local! {
+    static TABLEFILL_CACHE: std::cell::RefCell<Vec<TableCacheSlot>> =
+        std::cell::RefCell::new(vec![TableCacheSlot::default(); 64]);
+}
+
+#[inline]
+unsafe fn layout_header_sig(layout: u64, persistent: bool) -> (u64, u32) {
+    // SAFETY: caller guarantees `layout` points to a valid title layout header.
+    let hdr = unsafe { ((layout + 8) as *const u64).read_unaligned() };
+    let count = (hdr & 0xFFFF) as u32;
+    let b10 = ((hdr >> 16) & 0xFF) as u32;
+    let b11 = ((hdr >> 24) & 0xFF) as u32;
+    let b12 = ((hdr >> 32) & 0xFF) as u32;
+    let b13 = ((hdr >> 40) & 0xFF) as u32;
+    let b15 = ((hdr >> 56) & 0xFF) as u32;
+    let total = if persistent { b10 + b11 + b12 + b13 + b15 } else { b11 + b13 + b15 };
+    let (first, last) = if total == 0 {
+        (0u32, 0u32)
+    } else {
+        let first = unsafe { ((layout + 24) as *const u32).read_unaligned() };
+        let last = unsafe { ((layout + 24 + u64::from(total - 1) * 4) as *const u32).read_unaligned() };
+        (first, last)
+    };
+    let sig = hdr.rotate_left(17) ^ ((u64::from(first) << 32) | u64::from(last));
+    (sig, count)
+}
+
 pub fn filled(table: u64, layout: u64) {
     add(N::Fills, 1);
     if layout != 0 {
@@ -123,6 +165,37 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
+    if tablefill_cache_on() {
+        // SAFETY: `layout` is a live title layout header.
+        let (sig, _) = unsafe { layout_header_sig(layout, persistent) };
+        let idx = (((layout >> 4) as usize) ^ usize::from(persistent)) & 63;
+        if let Some(count) = TABLEFILL_CACHE.with_borrow(|cache| {
+            let slot = &cache[idx];
+            (slot.layout == layout && slot.persistent == persistent && slot.sig == sig).then(|| {
+                out.extend_from_slice(&slot.entries);
+                slot.count
+            })
+        }) {
+            return Some(count);
+        }
+        let start = out.len();
+        let count = entries_uncached(layout, persistent, out)?;
+        let added = &out[start..];
+        TABLEFILL_CACHE.with_borrow_mut(|cache| {
+            let slot = &mut cache[idx];
+            slot.layout = layout;
+            slot.persistent = persistent;
+            slot.sig = sig;
+            slot.count = count;
+            slot.entries.clear();
+            slot.entries.extend_from_slice(added);
+        });
+        return Some(count);
+    }
+    entries_uncached(layout, persistent, out)
+}
+
+fn entries_uncached(layout: u64, persistent: bool, out: &mut Vec<u32>) -> Option<u32> {
     let byte = |at: u64| -> u32 {
         // SAFETY: a layout the title's fill or table object names, title
         // data that lives as long as the program or the object using it.
@@ -507,4 +580,38 @@ pub(crate) fn report(frames: f64) {
         "descriptor tables from the title's fills (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}",
         text(&since(&SEEN, frames))
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tablefill_cache_hits_and_invalidates_on_header_mutation() {
+        let mut buf = [0u32; 16];
+        let base = buf.as_mut_ptr() as u64;
+        // Write count=16 at +8, SRV count=2 at +11, entries at +24 (indices 3, 5).
+        unsafe {
+            ((base + 8) as *mut u16).write_unaligned(16);
+            ((base + 11) as *mut u8).write(2);
+            ((base + 24) as *mut u32).write_unaligned(3 << 16);
+            ((base + 28) as *mut u32).write_unaligned(5 << 16);
+        }
+        let mut out1 = Vec::new();
+        assert_eq!(entries(Described::Transient(base), &mut out1), Some(16));
+        assert_eq!(out1, vec![3 | (SRV << CLASS_SHIFT), 5 | (SRV << CLASS_SHIFT)]);
+
+        // Second read hits cache with identical result.
+        let mut out2 = Vec::new();
+        assert_eq!(entries(Described::Transient(base), &mut out2), Some(16));
+        assert_eq!(out2, out1);
+
+        // Mutate dynamic header entry -> sig changes -> cache invalidates and returns new entry.
+        unsafe {
+            ((base + 28) as *mut u32).write_unaligned(9 << 16);
+        }
+        let mut out3 = Vec::new();
+        assert_eq!(entries(Described::Transient(base), &mut out3), Some(16));
+        assert_eq!(out3, vec![3 | (SRV << CLASS_SHIFT), 9 | (SRV << CLASS_SHIFT)]);
+    }
 }

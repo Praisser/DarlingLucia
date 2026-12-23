@@ -205,6 +205,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BYTEVIEW_CACHE",
     "LARP_ALLOW_TAA_OFF",
     "MIMALLOC_ALLOW_LARGE_OS_PAGES",
+    "MIMALLOC_ARENA_EAGER_COMMIT",
+    "LARP_DELTA_BIND",
+    "LARP_THIN_EARLY_HANDOVER",
+    "LARP_TABLEFILL_CACHE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

@@ -14006,6 +14006,19 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
+/// Companion global epoch bumped whenever `stage::seq`, `stage::moved`, or `bufobj::opened` advances.
+pub(crate) static GLOBAL_BIND_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline(always)]
+pub(crate) fn bind_epoch() -> u64 {
+    GLOBAL_BIND_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub(crate) fn bump_bind_epoch() {
+    GLOBAL_BIND_EPOCH.fetch_add(1, Ordering::Release);
+}
+
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.

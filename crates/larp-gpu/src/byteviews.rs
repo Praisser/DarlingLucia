@@ -177,6 +177,10 @@ struct ByteViewKey {
 
 struct ByteViewCache {
     map: crate::host::FastMap<ByteViewKey, u32>,
+    /// Strong COM refs kept until `reset_frame()` so no cached `ID3D12Resource*`
+    /// pointer can be freed and ABA-reused within the same frame.
+    kept: Vec<ID3D12Resource>,
+    kept_ptrs: crate::host::FastSet<usize>,
     heap: Option<ID3D12DescriptorHeap>,
     cpu_base: usize,
     step: usize,
@@ -191,6 +195,8 @@ impl ByteViewCache {
     fn new(cap: u32) -> Self {
         Self {
             map: crate::host::FastMap::default(),
+            kept: Vec::new(),
+            kept_ptrs: crate::host::FastSet::default(),
             heap: None,
             cpu_base: 0,
             step: 0,
@@ -245,12 +251,19 @@ impl ByteViewCache {
     }
 
     #[inline]
-    fn insert(&mut self, key: ByteViewKey, slot: u32) {
+    fn insert(&mut self, key: ByteViewKey, slot: u32, buffer: Option<&ID3D12Resource>) {
+        if let Some(buf) = buffer
+            && self.kept_ptrs.insert(key.ptr)
+        {
+            self.kept.push(buf.clone());
+        }
         self.map.insert(key, slot);
     }
 
     fn reset(&mut self) {
         self.map.clear();
+        self.kept.clear();
+        self.kept_ptrs.clear();
         self.next_slot = 0;
     }
 }
@@ -304,7 +317,7 @@ pub(crate) fn srv(
             let src = guard.cpu(slot);
             drop(guard);
             if srv_uncached(device, buffer, desc, element, src) {
-                cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, slot);
+                cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, slot, Some(buffer));
                 // SAFETY: `src` was just populated and `at` is a live destination slot.
                 unsafe {
                     device.CopyDescriptorsSimple(1, at, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -441,13 +454,13 @@ mod tests {
         };
         assert_eq!(c.lookup(&key), None);
         let slot0 = c.alloc_slot().expect("slot0");
-        c.insert(key, slot0);
+        c.insert(key, slot0, None);
         assert_eq!(c.lookup(&key), Some(slot0));
         assert_eq!(c.next_slot, 1);
 
         let key2 = ByteViewKey { offset: 8192, ..key };
         let slot1 = c.alloc_slot().expect("slot1");
-        c.insert(key2, slot1);
+        c.insert(key2, slot1, None);
         assert_ne!(slot0, slot1);
         assert_eq!(c.lookup(&key), Some(slot0));
         assert_eq!(c.lookup(&key2), Some(slot1));

@@ -654,6 +654,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
+        crate::host::bump_bind_epoch();
         if log.len() == LOG {
             log.pop_front();
         }
@@ -745,6 +746,7 @@ static MOVED: AtomicU64 = AtomicU64::new(0);
 
 fn moved_now() {
     MOVED.fetch_add(1, Release);
+    crate::host::bump_bind_epoch();
 }
 
 /// [`MOVED`], read before the [`quick`] loads it is to stand for.
