@@ -1705,6 +1705,17 @@ fn record_groups(list7: &ID3D12GraphicsCommandList7, globals: &[Global], texture
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let on_compute = crate::queues::async_compute_enabled()
+        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    record_with_compute(list7, on_compute, globals, textures);
+}
+
+fn record_with_compute(
+    list7: &ID3D12GraphicsCommandList7,
+    is_compute: bool,
+    globals: &[Global],
+    textures: &[Texture],
+) {
     if barrier_scratch_reuse_on() {
         thread_local! {
             static SCRATCH: std::cell::RefCell<(Vec<Texture>, Vec<Global>, Vec<Texture>)> =
@@ -1720,8 +1731,7 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
             } else {
                 textures
             };
-            let on_compute = crate::queues::async_compute_enabled()
-                && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let on_compute = is_compute && crate::queues::async_compute_enabled();
             if on_compute {
                 comp_g.clear();
                 comp_g.extend(globals.iter().map(sanitize_compute_global));
@@ -1735,8 +1745,7 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         return;
     }
     let textures = transition_runs(textures, transition_runs_enabled());
-    let on_compute = crate::queues::async_compute_enabled()
-        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let on_compute = is_compute && crate::queues::async_compute_enabled();
     if on_compute {
         let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
         let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
@@ -1759,8 +1768,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        // SAFETY: a plain query on a live list.
-        read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+        read.direct = !list.is_compute();
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1795,7 +1803,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.zeroed.is_empty() && read.copied.is_empty() {
-                record(&list.list7, &read.kept, &read.textures);
+                record_with_compute(&list.list7, list.is_compute(), &read.kept, &read.textures);
             } else {
                 zero_textures(list, read);
             }
