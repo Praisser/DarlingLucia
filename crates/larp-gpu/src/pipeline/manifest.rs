@@ -213,6 +213,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SPLIT_CARD_INFLIGHT",
     "LARP_RT_BLAS_DEDUP",
     "LARP_EI_COALESCE",
+    // Commit W16 (Cache: NONE)
+    "LARP_XMEM_JOIN_VIEWS",
+    "LARP_DSTORAGE_LOW_IO_PRIO",
+    "LARP_DSTORAGE_THREADS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

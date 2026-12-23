@@ -3067,6 +3067,8 @@ pub(crate) struct HostList {
     /// `rt::copied`), for cross-queue ordering in [`Touch`] (larp #5507).
     rt_read: std::sync::atomic::AtomicBool,
     rt_write: std::sync::atomic::AtomicBool,
+    /// Last `rt::HEAP_SLOTS_EPOCH` synced onto this open list.
+    rt_heap_epoch: std::sync::atomic::AtomicU64,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -7730,6 +7732,7 @@ impl Host {
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
+                rt_heap_epoch: std::sync::atomic::AtomicU64::new(0),
                 title: false,
                 compute,
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),

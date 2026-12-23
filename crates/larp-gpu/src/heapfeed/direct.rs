@@ -186,13 +186,11 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// Serializes the card-buffer memcpys of writes decided in place, in
-/// announcement order. P1 (#5707): concurrent `written` calls otherwise race
-/// each other's write-combining stores over overlapping ranges. Taken while
-/// the feed's lock is still held (so memcpy order matches decision order)
-/// and released after the bytes land and drain; never the reverse order
-/// (the feed's lock is never acquired while this is held).
-static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Tracks active `(from, to)` byte ranges currently being written in place
+/// into WC `GPU_UPLOAD` card memory outside the `FEED` lock. Disjoint ranges
+/// execute in parallel without holding `FEED`; overlapping ranges fall back
+/// to the queued copy path so chronological order is preserved.
+static IN_FLIGHT_DIRECT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
@@ -317,11 +315,27 @@ pub(super) fn executed(number: u64) {
     EXECUTED.fetch_max(number, Relaxed);
 }
 
-/// The card-buffer memcpy order of writes decided in place (P1, #5707):
-/// take while the feed's lock is still held, hold across the bytes landing
-/// and draining. Never acquire the feed's lock while this is held.
-pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+/// Attempts to reserve `[from, to)` for an unlocked direct WC write outside `FEED`.
+/// Returns `Some(epoch)` when disjoint from all active direct writes, or `None`
+/// if an active in-flight write overlaps (caller falls back to queued copy).
+pub(super) fn try_begin_in_flight(from: usize, to: usize) -> Option<u64> {
+    let mut active = IN_FLIGHT_DIRECT.lock().unwrap_or_else(|e| e.into_inner());
+    if active.iter().any(|&(f, t)| f < to && from < t) {
+        return None;
+    }
+    active.push((from, to));
+    drop(active);
+    Some(writing(1))
+}
+
+/// Completes an unlocked direct WC write: drains WC buffers (`SFENCE`),
+/// decrements `WRITING[epoch & 1]`, and releases `[from, to)` from `IN_FLIGHT_DIRECT`.
+pub(super) fn finish_in_flight(from: usize, to: usize, epoch: u64) {
+    written(epoch, 1);
+    let mut active = IN_FLIGHT_DIRECT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(idx) = active.iter().rposition(|&r| r == (from, to)) {
+        active.swap_remove(idx);
+    }
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -384,6 +398,17 @@ mod tests {
         assert!(card[..at].iter().all(|&b| b == 0xAA));
         assert_eq!(&card[at..at + payload.len()], &payload);
         assert!(card[at + payload.len()..].iter().all(|&b| b == 0xAA));
+    }
+
+    #[test]
+    fn in_flight_direct_rejects_overlap_allows_disjoint_and_cleans_up() {
+        let e1 = super::try_begin_in_flight(0, 64).expect("first range");
+        assert!(super::try_begin_in_flight(32, 96).is_none(), "overlapping range must be rejected");
+        let e2 = super::try_begin_in_flight(64, 128).expect("disjoint range must run in parallel");
+        super::finish_in_flight(0, 64, e1);
+        super::finish_in_flight(64, 128, e2);
+        let e3 = super::try_begin_in_flight(0, 64).expect("range freed after finish");
+        super::finish_in_flight(0, 64, e3);
     }
 
     #[test]

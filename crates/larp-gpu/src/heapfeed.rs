@@ -662,6 +662,39 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+struct DirectWrite {
+    from: usize,
+    dst: *mut u8,
+    byte_len: usize,
+    rel_from: usize,
+    rel_to: usize,
+    epoch: u64,
+}
+
+struct DirectWriteGuard {
+    rel_from: usize,
+    rel_to: usize,
+    epoch: u64,
+}
+
+impl Drop for DirectWriteGuard {
+    fn drop(&mut self) {
+        direct::finish_in_flight(self.rel_from, self.rel_to, self.epoch);
+    }
+}
+
+impl DirectWrite {
+    #[inline]
+    fn execute(self) {
+        let _guard = DirectWriteGuard {
+            rel_from: self.rel_from,
+            rel_to: self.rel_to,
+            epoch: self.epoch,
+        };
+        take(self.from, self.dst, self.byte_len);
+    }
+}
+
 impl Feed {
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
@@ -797,12 +830,13 @@ impl Feed {
     /// copy queued, in this one section of the feed's lock. A small range
     /// (at most [`SMALL_MAX`] bytes, with `LARP_HEAP_COALESCE` on) is taken
     /// into cached memory instead, at the same time, and its copy is made
-    /// at the next flush with its neighbours' ([`Feed::flush_pending`]).
+    /// Queues `from..to` for upload or returns a `DirectWrite` to execute
+    /// into CPU-mapped WC card memory after dropping `FEED`.
     /// `made`: upload memory made for this range's [`Want`] with the lock
     /// let go, taken first; what of it is not used stays there for the
     /// caller to drop with the lock let go. `Err`: the range needs upload
     /// memory not yet made, and nothing of it was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<Option<DirectWrite>, Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         let rel_from = from - start;
@@ -820,17 +854,20 @@ impl Feed {
         if !conflicts_pending
             && let Some(mapped) = self.heap.as_ref().and_then(|h| h.shadow.fed_mapping())
             && direct::may(rel_from, rel_to)
+            && let Some(epoch) = direct::try_begin_in_flight(rel_from, rel_to)
         {
-            // Strict lock order: `feed` lock held -> `WRITE_ORDER` acquired.
-            // Strictly write-only into WC `GPU_UPLOAD` card memory (never read back).
-            let _order = direct::write_order();
             direct::wrote(rel_from, rel_to);
-            let epoch = direct::writing(1);
             // SAFETY: `mapped` covers the full fed heap `[0, end - start)` and
-            // `rel_from..rel_to` lies inside it.
-            take(from, unsafe { mapped.add(rel_from) }, byte_len);
-            direct::written(epoch, 1);
-            return Ok(());
+            // `rel_from..rel_to` lies inside it; `DirectWrite::execute` drains
+            // WC stores and releases `IN_FLIGHT_DIRECT` via `DirectWriteGuard`.
+            return Ok(Some(DirectWrite {
+                from,
+                dst: unsafe { mapped.add(rel_from) },
+                byte_len,
+                rel_from,
+                rel_to,
+                epoch,
+            }));
         }
         if coalesce_on() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
@@ -856,7 +893,7 @@ impl Feed {
             if self.pending_small.len() == 1 {
                 QUEUED.store(true, Ordering::Release);
             }
-            return Ok(());
+            return Ok(None);
         }
         // Preserve strict chronological ordering only when the direct large
         // write overlaps or lies within a bridgeable gap of buffered writes.
@@ -876,11 +913,11 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, byte_len) };
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-            return Ok(());
+            return Ok(None);
         }
         take(from, data, byte_len);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1080,11 +1117,18 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut direct_stack: [Option<DirectWrite>; 8] = [const { None }; 8];
+        let mut direct_len = 0usize;
+        let mut direct_spill: Vec<DirectWrite> = Vec::new();
         if from < to {
             let mut kept = 0;
             if !intersects_sorted(from, to, &feed.cards_own) {
                 match feed.queue(start, from, to, &mut made) {
-                    Ok(()) => {
+                    Ok(dw) => {
+                        if let Some(dw) = dw {
+                            direct_stack[0] = Some(dw);
+                            direct_len = 1;
+                        }
                         kept = to - from;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (to - from) as u64);
@@ -1107,7 +1151,15 @@ pub fn written(address: usize, len: usize, event: Event) {
                 };
                 for &(a, b) in pieces {
                     match feed.queue(start, a, b, &mut made) {
-                        Ok(()) => {
+                        Ok(dw) => {
+                            if let Some(dw) = dw {
+                                if direct_len < direct_stack.len() {
+                                    direct_stack[direct_len] = Some(dw);
+                                    direct_len += 1;
+                                } else {
+                                    direct_spill.push(dw);
+                                }
+                            }
                             kept += b - a;
                             count(2 * event as usize, 1);
                             count(2 * event as usize + 1, (b - a) as u64);
@@ -1137,6 +1189,14 @@ pub fn written(address: usize, len: usize, event: Event) {
         drop(feed);
         if let Some(held) = held {
             count(HELD_US, held.elapsed().as_micros() as u64);
+        }
+        for slot in &mut direct_stack[..direct_len] {
+            if let Some(dw) = slot.take() {
+                dw.execute();
+            }
+        }
+        for dw in direct_spill {
+            dw.execute();
         }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());

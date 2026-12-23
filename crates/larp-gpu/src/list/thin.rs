@@ -301,7 +301,7 @@ impl Drop for Front {
 #[inline]
 fn early_handover_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_THIN_EARLY_HANDOVER").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("LARP_THIN_EARLY_HANDOVER").as_deref() == Ok("1"))
 }
 
 impl Front {
@@ -977,8 +977,24 @@ fn threads() -> usize {
 
 fn start() {
     let n = threads();
+    let cpus = std::thread::available_parallelism().map_or(12, |c| c.get());
     for i in 0..n {
+        let ideal_cpu = if cpus <= 12 {
+            const PRIMARY_CORES: [u32; 4] = [0, 2, 4, 6];
+            Some(PRIMARY_CORES[i % PRIMARY_CORES.len()] % (cpus.max(1) as u32))
+        } else {
+            None
+        };
         let worker = move || {
+            if let Some(cpu) = ideal_cpu {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadIdealProcessor};
+                // SAFETY: sets a soft scheduling hint for this worker thread only.
+                unsafe { SetThreadIdealProcessor(GetCurrentThread(), cpu) };
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::info!(cpus, ideal_cpu = cpu, "deferred lists: larp-list-* workers prefer primary physical cores (SetThreadIdealProcessor)");
+                });
+            }
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
             let cfg = w4::options();
