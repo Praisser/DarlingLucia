@@ -186,11 +186,62 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// Tracks active `(from, to)` byte ranges currently being written in place
-/// into WC `GPU_UPLOAD` card memory outside the `FEED` lock. Disjoint ranges
-/// execute in parallel without holding `FEED`; overlapping ranges fall back
-/// to the queued copy path so chronological order is preserved.
-static IN_FLIGHT_DIRECT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+#[repr(align(64))]
+struct StripeLock(std::sync::Mutex<()>);
+
+/// 64 cache-line-padded stripe locks keyed by `(stripe & 63)`, replacing
+/// the single global lock so disjoint PCIe WC writes run in parallel and
+/// overlapping writes never block under `FEED`.
+static STRIPE_LOCKS: [StripeLock; 64] = [const { StripeLock(std::sync::Mutex::new(())) }; 64];
+
+pub(super) struct StripeGuards {
+    guards: [Option<std::sync::MutexGuard<'static, ()>>; 8],
+    len: usize,
+}
+
+impl Drop for StripeGuards {
+    fn drop(&mut self) {
+        for g in self.guards[..self.len].iter_mut().rev() {
+            g.take();
+        }
+    }
+}
+
+/// Attempts non-blocking `try_lock` on the ascending sorted unique stripe
+/// buckets `(stripe & 63)` covering `[from, to)`. Returns `None` if more than
+/// 8 stripes are spanned or any stripe is contended (caller falls back to the
+/// queued copy path, never blocking under `FEED`).
+pub(super) fn try_write_order(from: usize, to: usize) -> Option<StripeGuards> {
+    if from >= to {
+        return Some(StripeGuards { guards: [const { None }; 8], len: 0 });
+    }
+    let s0 = from / SPAN;
+    let s1 = (to - 1) / SPAN;
+    if s1.saturating_sub(s0) >= 8 {
+        return None;
+    }
+    let mut buckets = [0usize; 8];
+    let mut n = 0usize;
+    for s in s0..=s1 {
+        let b = s & 63;
+        if !buckets[..n].contains(&b) {
+            buckets[n] = b;
+            n += 1;
+        }
+    }
+    buckets[..n].sort_unstable();
+    let mut out = StripeGuards { guards: [const { None }; 8], len: 0 };
+    for &b in &buckets[..n] {
+        match STRIPE_LOCKS[b].0.try_lock() {
+            Ok(g) => {
+                out.guards[out.len] = Some(g);
+                out.len += 1;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(out)
+}
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
@@ -315,27 +366,18 @@ pub(super) fn executed(number: u64) {
     EXECUTED.fetch_max(number, Relaxed);
 }
 
-/// Attempts to reserve `[from, to)` for an unlocked direct WC write outside `FEED`.
-/// Returns `Some(epoch)` when disjoint from all active direct writes, or `None`
-/// if an active in-flight write overlaps (caller falls back to queued copy).
-pub(super) fn try_begin_in_flight(from: usize, to: usize) -> Option<u64> {
-    let mut active = IN_FLIGHT_DIRECT.lock().unwrap_or_else(|e| e.into_inner());
-    if active.iter().any(|&(f, t)| f < to && from < t) {
-        return None;
-    }
-    active.push((from, to));
-    drop(active);
-    Some(writing(1))
+/// Acquires non-blocking stripe locks for `[from, to)` and reserves an epoch
+/// count in `WRITING[epoch & 1]`. Returns `None` if contended.
+pub(super) fn try_begin_in_flight(from: usize, to: usize) -> Option<(StripeGuards, u64)> {
+    let guards = try_write_order(from, to)?;
+    Some((guards, writing(1)))
 }
 
 /// Completes an unlocked direct WC write: drains WC buffers (`SFENCE`),
-/// decrements `WRITING[epoch & 1]`, and releases `[from, to)` from `IN_FLIGHT_DIRECT`.
-pub(super) fn finish_in_flight(from: usize, to: usize, epoch: u64) {
+/// decrements `WRITING[epoch & 1]`, and drops `guards` in reverse order.
+pub(super) fn finish_in_flight(guards: Option<StripeGuards>, epoch: u64) {
     written(epoch, 1);
-    let mut active = IN_FLIGHT_DIRECT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(idx) = active.iter().rposition(|&r| r == (from, to)) {
-        active.swap_remove(idx);
-    }
+    drop(guards);
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -401,14 +443,18 @@ mod tests {
     }
 
     #[test]
-    fn in_flight_direct_rejects_overlap_allows_disjoint_and_cleans_up() {
-        let e1 = super::try_begin_in_flight(0, 64).expect("first range");
-        assert!(super::try_begin_in_flight(32, 96).is_none(), "overlapping range must be rejected");
-        let e2 = super::try_begin_in_flight(64, 128).expect("disjoint range must run in parallel");
-        super::finish_in_flight(0, 64, e1);
-        super::finish_in_flight(64, 128, e2);
-        let e3 = super::try_begin_in_flight(0, 64).expect("range freed after finish");
-        super::finish_in_flight(0, 64, e3);
+    fn stripe_locks_reject_overlap_allow_disjoint_and_handle_wraparound() {
+        let (g1, e1) = super::try_begin_in_flight(0, SPAN).expect("first stripe");
+        assert!(super::try_begin_in_flight(0, 64).is_none(), "overlapping stripe must return None without blocking");
+        let (g2, e2) = super::try_begin_in_flight(SPAN, 2 * SPAN).expect("disjoint stripe must succeed");
+        super::finish_in_flight(Some(g2), e2);
+        super::finish_in_flight(Some(g1), e1);
+        // Multi-stripe wraparound across bucket 63 -> 0 (stripes 62..=65).
+        let (g3, e3) = super::try_begin_in_flight(62 * SPAN, 66 * SPAN).expect("wraparound 62..=65");
+        assert_eq!(g3.len, 4);
+        super::finish_in_flight(Some(g3), e3);
+        let (g4, e4) = super::try_begin_in_flight(0, 64).expect("stripe freed after finish");
+        super::finish_in_flight(Some(g4), e4);
     }
 
     #[test]

@@ -666,20 +666,18 @@ struct DirectWrite {
     from: usize,
     dst: *mut u8,
     byte_len: usize,
-    rel_from: usize,
-    rel_to: usize,
+    guards: Option<direct::StripeGuards>,
     epoch: u64,
 }
 
 struct DirectWriteGuard {
-    rel_from: usize,
-    rel_to: usize,
+    guards: Option<direct::StripeGuards>,
     epoch: u64,
 }
 
 impl Drop for DirectWriteGuard {
     fn drop(&mut self) {
-        direct::finish_in_flight(self.rel_from, self.rel_to, self.epoch);
+        direct::finish_in_flight(self.guards.take(), self.epoch);
     }
 }
 
@@ -687,8 +685,7 @@ impl DirectWrite {
     #[inline]
     fn execute(self) {
         let _guard = DirectWriteGuard {
-            rel_from: self.rel_from,
-            rel_to: self.rel_to,
+            guards: self.guards,
             epoch: self.epoch,
         };
         take(self.from, self.dst, self.byte_len);
@@ -854,18 +851,17 @@ impl Feed {
         if !conflicts_pending
             && let Some(mapped) = self.heap.as_ref().and_then(|h| h.shadow.fed_mapping())
             && direct::may(rel_from, rel_to)
-            && let Some(epoch) = direct::try_begin_in_flight(rel_from, rel_to)
+            && let Some((guards, epoch)) = direct::try_begin_in_flight(rel_from, rel_to)
         {
             direct::wrote(rel_from, rel_to);
             // SAFETY: `mapped` covers the full fed heap `[0, end - start)` and
             // `rel_from..rel_to` lies inside it; `DirectWrite::execute` drains
-            // WC stores and releases `IN_FLIGHT_DIRECT` via `DirectWriteGuard`.
+            // WC stores and releases stripe guards via `DirectWriteGuard`.
             return Ok(Some(DirectWrite {
                 from,
                 dst: unsafe { mapped.add(rel_from) },
                 byte_len,
-                rel_from,
-                rel_to,
+                guards: Some(guards),
                 epoch,
             }));
         }

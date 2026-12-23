@@ -4456,9 +4456,29 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+#[repr(align(64))]
+struct ShadowLock(std::sync::Mutex<()>);
+
+static SHADOW_UPLOAD_LOCKS: [ShadowLock; 32] = [const { ShadowLock(std::sync::Mutex::new(())) }; 32];
+static OWNED_WRITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn shadow_stripe(shadow: &Arc<Shadow>) -> usize {
+    (Arc::as_ptr(shadow) as usize >> 6) & 31
+}
+
+struct OwnedWriteGuard;
+
+impl Drop for OwnedWriteGuard {
+    fn drop(&mut self) {
+        OWNED_WRITING.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
+/// `shadow.len` bytes at least). Drops `OWNED_SENDS` before acquiring the
+/// per-shadow stripe lock and reading title memory into the WC upload piece.
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
@@ -4467,7 +4487,15 @@ fn owned_upload_held(
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
+    OWNED_WRITING.fetch_add(1, Ordering::AcqRel);
+    let _write_guard = OwnedWriteGuard;
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    OWNED_WAITING.store(true, Ordering::Release);
+    drop(sends);
+
+    let _order = SHADOW_UPLOAD_LOCKS[shadow_stripe(shadow)].0.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the upload memory's mapping, `len` bytes at least; `OWNED_WRITING`
+    // keeps `owned_sends()` from returning to `Host::submit` until `_write_guard` drops.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {
         Some(object) => {
@@ -4529,8 +4557,11 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    OWNED_WAITING.store(true, Ordering::Release);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `SFENCE` drains CPU WC stores into the upload buffer before `_write_guard` drops.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4550,6 +4581,16 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+    }
+    drop(s);
+    let mut spins = 0u32;
+    while OWNED_WRITING.load(Ordering::Acquire) != 0 {
+        if spins < 2000 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
     }
     sends
 }
@@ -6120,5 +6161,17 @@ mod take_stored_tests {
         let last = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
         assert!((last + 1) * 4 <= super::HEAP_TABLE_BYTES);
         const { assert!(super::HEAP_TABLE_BYTES > super::NULL_PAGE) };
+    }
+
+    #[test]
+    fn owned_writing_guard_decrements_on_unwind() {
+        let before = super::OWNED_WRITING.load(super::Ordering::Acquire);
+        let res = std::panic::catch_unwind(|| {
+            super::OWNED_WRITING.fetch_add(1, super::Ordering::AcqRel);
+            let _g = super::OwnedWriteGuard;
+            panic!("simulated fault");
+        });
+        assert!(res.is_err());
+        assert_eq!(super::OWNED_WRITING.load(super::Ordering::Acquire), before);
     }
 }

@@ -2389,7 +2389,7 @@ struct Picks {
     scratch_slots: Vec<u32>,
     scratch_out: Vec<(u32, Option<Picked>, bool)>,
     spare_watch_sets: Vec<crate::host::FastSet<u32>>,
-    spare_span_maps: Vec<(Vec<(u64, u32)>, Vec<(u64, u32)>)>,
+    spare_span_maps: Vec<(SpanFromPool, SpanToPool)>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -2748,33 +2748,90 @@ fn claim_heap_pass(claimed: &AtomicU64, frame: u64) -> bool {
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
+type SpanFromPool = (crate::host::FastMap<u64, u32>, std::collections::BinaryHeap<std::cmp::Reverse<u64>>);
+type SpanToPool = (crate::host::FastMap<u64, u32>, std::collections::BinaryHeap<u64>);
+
 struct Span {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
-    from: Vec<(u64, u32)>,
-    to: Vec<(u64, u32)>,
+    from_counts: crate::host::FastMap<u64, u32>,
+    from_heap: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
+    to_counts: crate::host::FastMap<u64, u32>,
+    to_heap: std::collections::BinaryHeap<u64>,
 }
 
 impl Span {
-    fn min_from(&self) -> Option<u64> {
-        self.from.first().map(|&(addr, _)| addr)
+    fn min_from(&mut self) -> Option<u64> {
+        while let Some(&std::cmp::Reverse(addr)) = self.from_heap.peek() {
+            if self.from_counts.contains_key(&addr) {
+                return Some(addr);
+            }
+            self.from_heap.pop();
+        }
+        None
     }
 
-    fn max_to(&self) -> Option<u64> {
-        self.to.last().map(|&(addr, _)| addr)
+    fn max_to(&mut self) -> Option<u64> {
+        while let Some(&addr) = self.to_heap.peek() {
+            if self.to_counts.contains_key(&addr) {
+                return Some(addr);
+            }
+            self.to_heap.pop();
+        }
+        None
     }
 
-    fn inc(ends: &mut Vec<(u64, u32)>, at: u64) {
-        match ends.binary_search_by_key(&at, |&(addr, _)| addr) {
-            Ok(i) => ends[i].1 += 1,
-            Err(i) => ends.insert(i, (at, 1)),
+    fn inc_from(
+        counts: &mut crate::host::FastMap<u64, u32>,
+        heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
+        at: u64,
+    ) {
+        let e = counts.entry(at).or_insert(0);
+        if *e == 0 {
+            heap.push(std::cmp::Reverse(at));
+        }
+        *e += 1;
+    }
+
+    fn inc_to(
+        counts: &mut crate::host::FastMap<u64, u32>,
+        heap: &mut std::collections::BinaryHeap<u64>,
+        at: u64,
+    ) {
+        let e = counts.entry(at).or_insert(0);
+        if *e == 0 {
+            heap.push(at);
+        }
+        *e += 1;
+    }
+
+    fn dec_from(
+        counts: &mut crate::host::FastMap<u64, u32>,
+        heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
+        at: u64,
+    ) {
+        if let Some(c) = counts.get_mut(&at) {
+            *c -= 1;
+            if *c == 0 {
+                counts.remove(&at);
+                if counts.is_empty() {
+                    heap.clear();
+                }
+            }
         }
     }
 
-    fn dec(ends: &mut Vec<(u64, u32)>, at: u64) {
-        if let Ok(i) = ends.binary_search_by_key(&at, |&(addr, _)| addr) {
-            ends[i].1 -= 1;
-            if ends[i].1 == 0 {
-                ends.remove(i);
+    fn dec_to(
+        counts: &mut crate::host::FastMap<u64, u32>,
+        heap: &mut std::collections::BinaryHeap<u64>,
+        at: u64,
+    ) {
+        if let Some(c) = counts.get_mut(&at) {
+            *c -= 1;
+            if *c == 0 {
+                counts.remove(&at);
+                if counts.is_empty() {
+                    heap.clear();
+                }
             }
         }
     }
@@ -2894,23 +2951,82 @@ mod stale_taken_slot_tests {
         assert!(picks.spare_watch_sets.is_empty());
         assert!(picks.by_watch.get(&(0x3000, 0x4000)).unwrap().capacity() > 0);
 
-        let mut span_from = Vec::new();
-        let mut span_to = Vec::new();
+        let mut span_from = crate::host::FastMap::default();
+        let mut from_heap = std::collections::BinaryHeap::new();
+        let mut span_to = crate::host::FastMap::default();
+        let mut to_heap = std::collections::BinaryHeap::new();
         for i in 0..4u64 {
-            super::Span::inc(&mut span_from, i * 64);
-            super::Span::inc(&mut span_to, (i + 1) * 64);
+            super::Span::inc_from(&mut span_from, &mut from_heap, i * 64);
+            super::Span::inc_to(&mut span_to, &mut to_heap, (i + 1) * 64);
         }
-        assert_eq!(span_from.first().map(|&(a, _)| a), Some(0));
-        assert_eq!(span_to.last().map(|&(a, _)| a), Some(256));
+        assert_eq!(from_heap.peek().map(|r| r.0), Some(0));
+        assert_eq!(to_heap.peek().copied(), Some(256));
         for i in 0..4u64 {
-            super::Span::dec(&mut span_from, i * 64);
-            super::Span::dec(&mut span_to, (i + 1) * 64);
+            super::Span::dec_from(&mut span_from, &mut from_heap, i * 64);
+            super::Span::dec_to(&mut span_to, &mut to_heap, (i + 1) * 64);
         }
-        assert!(span_from.is_empty() && span_from.capacity() > 0);
-        assert!(span_to.is_empty() && span_to.capacity() > 0);
-        picks.spare_span_maps.push((span_from, span_to));
-        let (reused_from, reused_to) = picks.spare_span_maps.pop().unwrap();
+        assert!(span_from.is_empty() && span_from.capacity() > 0 && from_heap.is_empty());
+        assert!(span_to.is_empty() && span_to.capacity() > 0 && to_heap.is_empty());
+        picks.spare_span_maps.push(((span_from, from_heap), (span_to, to_heap)));
+        let ((reused_from, _), (reused_to, _)) = picks.spare_span_maps.pop().unwrap();
         assert!(reused_from.capacity() > 0 && reused_to.capacity() > 0);
+    }
+
+    #[test]
+    fn picks_span_fastmap_lazy_heap_interleaved_min_max_parity() {
+        let mut from_counts = crate::host::FastMap::default();
+        let mut from_heap = std::collections::BinaryHeap::new();
+        let mut to_counts = crate::host::FastMap::default();
+        let mut to_heap = std::collections::BinaryHeap::new();
+        let mut ref_from = std::collections::BTreeMap::<u64, u32>::new();
+        let mut ref_to = std::collections::BTreeMap::<u64, u32>::new();
+
+        for i in 0..2000u64 {
+            let f = (i * 7919) % 500;
+            let t = f + 64 + (i % 128);
+            super::Span::inc_from(&mut from_counts, &mut from_heap, f);
+            super::Span::inc_to(&mut to_counts, &mut to_heap, t);
+            *ref_from.entry(f).or_insert(0) += 1;
+            *ref_to.entry(t).or_insert(0) += 1;
+        }
+        for i in 0..2000u64 {
+            let f = (i * 7919) % 500;
+            let t = f + 64 + (i % 128);
+            if i % 3 == 0 {
+                super::Span::dec_from(&mut from_counts, &mut from_heap, f);
+                super::Span::dec_to(&mut to_counts, &mut to_heap, t);
+                if let Some(c) = ref_from.get_mut(&f) {
+                    *c -= 1;
+                    if *c == 0 {
+                        ref_from.remove(&f);
+                    }
+                }
+                if let Some(c) = ref_to.get_mut(&t) {
+                    *c -= 1;
+                    if *c == 0 {
+                        ref_to.remove(&t);
+                    }
+                }
+            }
+        }
+        let mut got_min = None;
+        while let Some(&std::cmp::Reverse(a)) = from_heap.peek() {
+            if from_counts.contains_key(&a) {
+                got_min = Some(a);
+                break;
+            }
+            from_heap.pop();
+        }
+        let mut got_max = None;
+        while let Some(&a) = to_heap.peek() {
+            if to_counts.contains_key(&a) {
+                got_max = Some(a);
+                break;
+            }
+            to_heap.pop();
+        }
+        assert_eq!(got_min, ref_from.keys().next().copied());
+        assert_eq!(got_max, ref_to.keys().next_back().copied());
     }
 }
 
@@ -2923,14 +3039,16 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                Span::dec(&mut span.from, *from);
-                Span::dec(&mut span.to, *to);
-                if span.from.is_empty() {
+                Span::dec_from(&mut span.from_counts, &mut span.from_heap, *from);
+                Span::dec_to(&mut span.to_counts, &mut span.to_heap, *to);
+                if span.from_counts.is_empty() {
                     if let Some(mut old) = self.spans.remove(&key) {
-                        old.from.clear();
-                        old.to.clear();
+                        old.from_counts.clear();
+                        old.from_heap.clear();
+                        old.to_counts.clear();
+                        old.to_heap.clear();
                         if self.spare_span_maps.len() < 64 {
-                            self.spare_span_maps.push((old.from, old.to));
+                            self.spare_span_maps.push(((old.from_counts, old.from_heap), (old.to_counts, old.to_heap)));
                         }
                     }
                 }
@@ -2960,15 +3078,17 @@ impl Picks {
         if let Some((shadow, from, to)) = &picked.copy {
             let spare_maps = &mut self.spare_span_maps;
             let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                let (from_map, to_map) = spare_maps.pop().unwrap_or_default();
+                let ((from_counts, from_heap), (to_counts, to_heap)) = spare_maps.pop().unwrap_or_default();
                 Span {
                     shadow: shadow.clone(),
-                    from: from_map,
-                    to: to_map,
+                    from_counts,
+                    from_heap,
+                    to_counts,
+                    to_heap,
                 }
             });
-            Span::inc(&mut span.from, *from);
-            Span::inc(&mut span.to, *to);
+            Span::inc_from(&mut span.from_counts, &mut span.from_heap, *from);
+            Span::inc_to(&mut span.to_counts, &mut span.to_heap, *to);
             self.views += 1;
             self.spans_dirty = true;
             self.spans_cache.clear();
@@ -2985,7 +3105,7 @@ impl Picks {
         if self.spans_dirty {
             self.spans_cache.clear();
             let mut bytes = 0u64;
-            for span in self.spans.values() {
+            for span in self.spans.values_mut() {
                 if let (Some(from), Some(to)) = (span.min_from(), span.max_to()) {
                     bytes += to - from;
                     self.spans_cache.push((span.shadow.clone(), from, to));
@@ -5086,6 +5206,9 @@ impl State {
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_STRIDES {
+                        if delta_dirty.is_some() {
+                            continue;
+                        }
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
                         match self.heap_buffers(list) {
@@ -5102,6 +5225,9 @@ impl State {
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_SHIFTS {
+                        if delta_dirty.is_some() {
+                            continue;
+                        }
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
                         // title's view, which the shader adds to its offsets.
@@ -8593,6 +8719,7 @@ impl State {
                 static PREFETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 staged_here && *PREFETCH.get_or_init(|| std::env::var("LARP_STAND_PREFETCH").as_deref() != Ok("0"))
             };
+            let single_read = stand_single_read_on();
             for i in 0..built.entries.len() {
                 #[cfg(target_arch = "x86_64")]
                 if stand_prefetch
@@ -8601,9 +8728,10 @@ impl State {
                     && title(ahead_k).is_some()
                 {
                     // SAFETY: `title(ahead_k).is_some()` bounds-checks the view-heap slot.
-                    let ahead_w = crate::descriptor::words_from_u64x4(unsafe { (handle(ahead_k) as *const [u64; 4]).read_unaligned() });
-                    if let Some(ahead_r) = crate::descriptor::staged_record_from_words(ahead_w) {
-                        self.staged_memo.prefetch_ahead(StagedMemo::key(&ahead_r), &ahead_r);
+                    unsafe {
+                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                            handle(ahead_k) as *const i8,
+                        );
                     }
                 }
                 let e = built.entries[i];
@@ -8649,7 +8777,7 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let (entry, is_bytes) = if stand_single_read_on() {
+                let (entry, is_bytes) = if single_read {
                     let kind = entry_kind(e);
                     let decoded = record.map(|raw| {
                         let w = crate::descriptor::words_from_u64x4(raw);
@@ -9991,7 +10119,6 @@ impl State {
         count: Option<u64>,
         p: Option<&HostPipeline>,
     ) -> bool {
-        self.last_bind = [None; 2];
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -10201,6 +10328,7 @@ impl State {
             if ran_compute || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.last_bind = [None; 2];
             }
             (bounded, at, exec_kind, exec_stride)
         };

@@ -217,6 +217,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_XMEM_JOIN_VIEWS",
     "LARP_DSTORAGE_LOW_IO_PRIO",
     "LARP_DSTORAGE_THREADS",
+    // Commit W17 (Cache: NONE)
+    "LARP_PATCH_CLZERO",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
