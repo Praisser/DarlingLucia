@@ -12,6 +12,7 @@ pub(crate) fn ei_coalesce_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_EI_COALESCE").as_deref() == Ok("1"))
 }
 
+#[allow(dead_code)]
 pub(crate) const COALESCE_THRESHOLD: usize = 4;
 
 #[allow(dead_code)]
@@ -47,12 +48,14 @@ impl CommandSignatureCache {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct PendingEiDraw {
     pub(crate) constants: Vec<u32>,
     pub(crate) args: [u32; 5],
 }
 
+#[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FlushAction {
     Empty,
@@ -60,6 +63,7 @@ pub(crate) enum FlushAction {
     EmitExecuteIndirect { count: usize, forget_param: u32 },
 }
 
+#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct PendingEiBatch {
     pub(crate) key: Option<CommandSigKey>,

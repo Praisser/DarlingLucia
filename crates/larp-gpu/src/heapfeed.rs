@@ -990,20 +990,50 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
 }
 
-/// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
-fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
+#[inline]
+fn outside_small(
+    from: usize,
+    to: usize,
+    skip: &[(usize, usize)],
+    stack: &mut [(usize, usize); 8],
+    spill: &mut Option<Vec<(usize, usize)>>,
+) -> usize {
+    let mut n = 0usize;
     let mut at = from;
-    for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
+    let idx = skip.partition_point(|&(_, b)| b <= from);
+    for &(a, b) in &skip[idx..] {
+        if a >= to {
+            break;
+        }
         if a > at {
-            out.push((at, a));
+            if let Some(v) = spill.as_mut() {
+                v.push((at, a));
+            } else if n < stack.len() {
+                stack[n] = (at, a);
+                n += 1;
+            } else {
+                let mut v = Vec::with_capacity(16);
+                v.extend_from_slice(stack);
+                v.push((at, a));
+                *spill = Some(v);
+            }
         }
         at = at.max(b);
     }
     if at < to {
-        out.push((at, to));
+        if let Some(v) = spill.as_mut() {
+            v.push((at, to));
+        } else if n < stack.len() {
+            stack[n] = (at, to);
+            n += 1;
+        } else {
+            let mut v = Vec::with_capacity(16);
+            v.extend_from_slice(stack);
+            v.push((at, to));
+            *spill = Some(v);
+        }
     }
-    out
+    n
 }
 
 /// These bytes of title memory, `[address, address + len)`, are final now
@@ -1038,7 +1068,8 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+            .then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -1050,23 +1081,46 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+            if !intersects_sorted(from, to, &feed.cards_own) {
+                match feed.queue(start, from, to, &mut made) {
                     Ok(()) => {
-                        kept += b - a;
+                        kept = to - from;
                         count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
+                        count(2 * event as usize + 1, (to - from) as u64);
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+                            follow.stated(from, to, event, model, start);
                         }
                     }
                     Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                        wanted = Some((want, from));
+                    }
+                }
+            } else {
+                let mut stack = [(0usize, 0usize); 8];
+                let mut spill = None;
+                let n = outside_small(from, to, &feed.cards_own, &mut stack, &mut spill);
+                let pieces: &[(usize, usize)] = match spill.as_ref() {
+                    Some(v) => v.as_slice(),
+                    None => &stack[..n],
+                };
+                for &(a, b) in pieces {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -1081,7 +1135,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -2148,12 +2204,15 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let mut made: Option<Made> = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+            .then(std::time::Instant::now);
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
         drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         drop(made.take());
         if let Some(m) = want.make() {
             made = Some(m);
@@ -2166,7 +2225,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         // `scratch` so bytes from already-flushed blocks do not pin
         // `SCRATCH_CAP` on subsequent small writes.
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+            .then(std::time::Instant::now);
         if !guard.pending_small.is_empty() {
             let Feed { pending_small, scratch, .. } = &mut *guard;
             compact_pending_writes(pending_small, scratch);
@@ -2185,7 +2245,9 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
     };
     drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    if let Some(held) = held {
+        count(HELD_US, held.elapsed().as_micros() as u64);
+    }
     drop(made);
     out
 }
