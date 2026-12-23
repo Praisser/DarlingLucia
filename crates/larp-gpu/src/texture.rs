@@ -227,21 +227,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
-        list.raw()
+        list.raw_non_state()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.raw()
+            list.raw_non_state()
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
-        list.raw()
+        list.raw_non_state()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.raw()
+            list.raw_non_state()
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
-        list.raw()
+        list.raw_non_state()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);

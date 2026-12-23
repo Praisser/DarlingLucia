@@ -48,8 +48,11 @@ impl ListStateShadow {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn invalidate(&mut self) {
+        if !self.enabled {
+            return;
+        }
         self.pso = 0;
         self.root_sig_gfx = 0;
         self.root_sig_cmp = 0;
@@ -160,6 +163,13 @@ mod tests {
         assert!(!s.is_redundant_pso(0x2000));
         assert!(!s.is_redundant_topology(4));
         assert!(!s.is_redundant_ibv(0x5000, 1024, 57));
+
+        // Disabled shadow ignores invalidate and never elides.
+        let mut off = ListStateShadow { enabled: false, ..ListStateShadow::new() };
+        assert!(!off.is_redundant_pso(0x1000));
+        assert!(!off.is_redundant_pso(0x1000));
+        off.invalidate();
+        assert!(!off.is_redundant_pso(0x1000));
 
         // Graphics & compute root signatures and shared PSO slot semantics.
         assert!(!s.is_redundant_gfx_root_sig(0x100));

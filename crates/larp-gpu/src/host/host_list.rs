@@ -560,6 +560,15 @@ impl HostList {
         &self.list
     }
 
+    /// Access the underlying D3D12 command list for operations that NEVER mutate
+    /// graphics/compute pipeline state, root signatures, descriptor tables, or IA bindings
+    /// (e.g., ResourceBarrier, CopyBufferRegion, CopyTextureRegion, ClearRenderTargetView,
+    /// ClearDepthStencilView, BeginQuery/EndQuery/ResolveQueryData).
+    #[inline(always)]
+    pub(crate) fn raw_non_state(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
     /// Internal accessor for shadowed `State::bind` / `draw.rs` / `list.rs` callers that
     /// maintain `ListStateShadow` or do not mutate root signatures, PSOs, topology, or IBV.
     #[inline(always)]

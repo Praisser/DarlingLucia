@@ -201,6 +201,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HITCH_MS",
     "LARP_MFG_UNLOCK",
     "LARP_MFG_PATH",
+    // Commit W11 (Cache: NONE)
+    "LARP_BYTEVIEW_CACHE",
+    "LARP_ALLOW_TAA_OFF",
+    "MIMALLOC_ALLOW_LARGE_OS_PAGES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
