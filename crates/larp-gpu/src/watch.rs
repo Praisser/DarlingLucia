@@ -174,10 +174,10 @@ fn journal_shard_read(shard: usize) -> std::sync::RwLockReadGuard<'static, crate
             if us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, Ordering::Relaxed);
             }
+            crate::stall::took(1);
             g
         }
     };
-    crate::stall::took(1);
     g
 }
 
@@ -195,10 +195,10 @@ fn journal_shard_write(shard: usize) -> std::sync::RwLockWriteGuard<'static, cra
             if us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, Ordering::Relaxed);
             }
+            crate::stall::took(1);
             g
         }
     };
-    crate::stall::took(1);
     g
 }
 
@@ -1721,10 +1721,10 @@ fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
             if us >= 100 {
                 LOCK_WAITS[2].fetch_add(1, Ordering::Relaxed);
             }
+            crate::stall::took(0);
             g
         }
     };
-    crate::stall::took(0);
     g
 }
 
@@ -1741,10 +1741,10 @@ fn guards_mut() -> std::sync::RwLockWriteGuard<'static, Guards> {
             if us >= 100 {
                 LOCK_WAITS[2].fetch_add(1, Ordering::Relaxed);
             }
+            crate::stall::took(0);
             g
         }
     };
-    crate::stall::took(0);
     // Bump generation inside the exclusive write lock so every TLS unguarded-range
     // cache slot (`LARP_WATCH_FAST_FILTER`) invalidates on any mutation of `GUARDS`.
     GUARDS_GEN.fetch_add(1, Ordering::Release);

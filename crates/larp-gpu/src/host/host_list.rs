@@ -205,8 +205,7 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_open_uses.store(false, Ordering::Relaxed);
         self.has_ends_at_write.store(false, Ordering::Relaxed);
@@ -220,8 +219,6 @@ impl HostList {
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
         self.last_used_pipeline.store(0, Ordering::Relaxed);
-        self.used_pipeline_ptrs.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).reuse();
@@ -358,14 +355,14 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).entries.push((copy.clone(), sub, layout));
     }
 
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     pub(super) fn layouts_submitted(&self) {
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (copy, sub, layout) in self.record.lock().unwrap_or_else(|e| e.into_inner()).entries.iter() {
             copy.stated(*sub, *layout);
         }
     }
@@ -392,8 +389,8 @@ impl HostList {
     ) -> Option<u32> {
         let initial = copy.layout_of(subresource)?;
         let shape = copy.shape();
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+        let record = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        let relevant = record.entries.iter().filter_map(|(held, sub, stated)| {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
@@ -409,7 +406,8 @@ impl HostList {
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
         let from = {
-            let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
+            let mut record = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            let away = &mut record.away;
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
             let from = at.map_or(rest, |at| away[at].1);
             match at {
@@ -439,7 +437,7 @@ impl HostList {
             return;
         }
         let on_compute = self.compute && crate::queues::async_compute_enabled();
-        let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
+        let away = std::mem::take(&mut self.record.lock().unwrap_or_else(|e| e.into_inner()).away);
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
             .iter()
             .filter_map(|(copy, state)| {
@@ -850,17 +848,21 @@ impl HostList {
                 return;
             }
             self.last_used_pipeline.store(pso_ptr, Ordering::Relaxed);
-            let mut ptrs = self.used_pipeline_ptrs.lock().unwrap_or_else(|e| e.into_inner());
-            if ptrs.contains(&pso_ptr) {
+            let mut record = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            if record.used_pipeline_ptrs.contains(&pso_ptr) {
                 return;
             }
-            ptrs.push(pso_ptr);
+            record.used_pipeline_ptrs.push(pso_ptr);
             return;
         }
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
+        let mut record = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        if !record.pipelines.contains(name) {
+            record.pipelines.insert(name.to_owned());
         }
+    }
+
+    pub(super) fn pipelines_snapshot(&self) -> std::collections::BTreeSet<String> {
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).pipelines.clone()
     }
 
     /// Notes a pipeline the list binds.
