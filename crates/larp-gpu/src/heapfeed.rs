@@ -537,6 +537,168 @@ enum PendingBatch {
     Large(Queued),
 }
 
+struct StripeFeed {
+    ready_batches: std::collections::VecDeque<PendingBatch>,
+    spare_small: Vec<(Vec<SmallWrite>, Vec<u8>)>,
+    /// Small announcements snapshotted into `scratch`, not yet sealed into
+    /// `ready_batches`, with their envelope.
+    pending_small: Vec<SmallWrite>,
+    pending_min_at: u64,
+    pending_max_end: u64,
+    scratch: Vec<u8>,
+}
+
+impl StripeFeed {
+    const fn new() -> Self {
+        Self {
+            ready_batches: std::collections::VecDeque::new(),
+            spare_small: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            scratch: Vec::new(),
+        }
+    }
+
+    fn reset_pending_bounds(&mut self) {
+        self.pending_min_at = u64::MAX;
+        self.pending_max_end = 0;
+    }
+
+    fn seal_pending_small(&mut self) {
+        if self.pending_small.is_empty() {
+            return;
+        }
+        let (next_writes, next_scratch) = self.spare_small.pop().unwrap_or_default();
+        let writes = std::mem::replace(&mut self.pending_small, next_writes);
+        let scratch = std::mem::replace(&mut self.scratch, next_scratch);
+        self.reset_pending_bounds();
+        self.ready_batches.push_back(PendingBatch::Small { writes, scratch });
+    }
+
+    fn queue_in_stripe(
+        &mut self,
+        stripe_idx: usize,
+        start: usize,
+        from: usize,
+        to: usize,
+        mapped: Option<*mut u8>,
+        cards_own: &[(usize, usize)],
+        made: &mut Option<Made>,
+    ) -> Result<Option<DeferredWrite>, Want> {
+        let byte_len = to - from;
+        debug_assert!(byte_len > 0);
+        let rel_from = from - start;
+        let rel_to = to - start;
+        let pad = if cards_own.is_empty() { 0 } else { coalesce_gap() };
+        let conflicts_pending = !self.pending_small.is_empty()
+            && pending_conflicts(
+                &self.pending_small,
+                self.pending_min_at,
+                self.pending_max_end,
+                rel_from as u64,
+                rel_to as u64,
+                pad,
+            );
+        if !conflicts_pending
+            && let Some(mapped) = mapped
+            && direct::may(rel_from, rel_to)
+            && let Some((guards, epoch)) = direct::try_begin_in_flight(rel_from, rel_to)
+        {
+            direct::wrote(rel_from, rel_to);
+            // SAFETY: `mapped` covers the full fed heap `[0, end - start)` and
+            // `rel_from..rel_to` lies inside it; `DirectWrite::execute` drains
+            // WC stores and releases stripe guards via `DirectWriteGuard`.
+            return Ok(Some(DeferredWrite::Direct(DirectWrite {
+                from,
+                dst: unsafe { mapped.add(rel_from) },
+                byte_len,
+                guards: Some(guards),
+                epoch,
+            })));
+        }
+        if coalesce_on() && byte_len <= SMALL_MAX {
+            if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
+                self.seal_pending_small();
+            }
+            let scratch_off = self.scratch.len();
+            self.scratch.reserve(byte_len);
+            // SAFETY: `scratch` has capacity >= `scratch_off + byte_len`, and `take()`
+            // initializes all `byte_len` bytes (copy or zero-fill on fault).
+            unsafe {
+                take(from, self.scratch.as_mut_ptr().add(scratch_off), byte_len);
+                self.scratch.set_len(scratch_off + byte_len);
+            }
+            let at = (from - start) as u64;
+            direct::queued(rel_from, rel_to);
+            self.pending_min_at = self.pending_min_at.min(at);
+            self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
+            self.pending_small.push(SmallWrite { at, scratch_off: scratch_off as u32, len: byte_len as u32 });
+            if self.pending_small.len() == 1 {
+                STRIPE_QUEUED.fetch_or(1 << stripe_idx, Ordering::Release);
+            }
+            return Ok(None);
+        }
+        if conflicts_pending {
+            self.seal_pending_small();
+        }
+        let len = byte_len as u64;
+        let Piece { buffer, offset, data, arena } = staging().cut_from(len, made)?;
+        direct::queued(rel_from, rel_to);
+        STAGING_WRITING.fetch_add(1, Ordering::AcqRel);
+        let guard = StagingWriteGuard;
+        self.ready_batches.push_back(PendingBatch::Large(Queued {
+            buffer,
+            offset,
+            arena,
+            at: rel_from as u64,
+            len,
+        }));
+        STRIPE_QUEUED.fetch_or(1 << stripe_idx, Ordering::Release);
+        Ok(Some(DeferredWrite::Staged(QueuedWrite {
+            src: from,
+            dst: data,
+            len: byte_len,
+            _guard: guard,
+        })))
+    }
+}
+
+const STRIPE_SHIFT: usize = 16;
+const STRIPE_SIZE: usize = 1 << STRIPE_SHIFT;
+const STRIPES: usize = 16;
+
+#[repr(align(64))]
+struct AlignedStripe(Mutex<StripeFeed>);
+
+static FEED_STRIPES: [AlignedStripe; STRIPES] = [const { AlignedStripe(Mutex::new(StripeFeed::new())) }; STRIPES];
+static STRIPE_QUEUED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static FED_HEAP: OnceLock<(usize, usize, Arc<Shadow>)> = OnceLock::new();
+static CARDS_OWN: std::sync::RwLock<Option<Arc<[(usize, usize)]>>> = std::sync::RwLock::new(None);
+static CARDS_OWN_GEN: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TLS_CARDS_OWN: std::cell::RefCell<(u64, Option<Arc<[(usize, usize)]>>)> =
+        const { std::cell::RefCell::new((0, None)) };
+}
+
+fn cards_own_snapshot() -> Option<Arc<[(usize, usize)]>> {
+    CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn with_cards_own<R>(f: impl FnOnce(&[(usize, usize)]) -> R) -> R {
+    let cur = CARDS_OWN_GEN.load(Ordering::Acquire);
+    TLS_CARDS_OWN.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        if tls.0 != cur {
+            let snap = cards_own_snapshot();
+            let refreshed = CARDS_OWN_GEN.load(Ordering::Acquire);
+            *tls = (refreshed, snap);
+        }
+        f(tls.1.as_deref().unwrap_or(&[]))
+    })
+}
+
 struct Feed {
     heap: Option<Heap>,
     ready_batches: std::collections::VecDeque<PendingBatch>,
@@ -547,9 +709,6 @@ struct Feed {
     pending_min_at: u64,
     pending_max_end: u64,
     scratch: Vec<u8>,
-    /// The ranges the card alone writes, `[from, to)`, sorted and apart
-    /// ([`cards_own`]).
-    cards_own: Option<Arc<[(usize, usize)]>>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -571,7 +730,6 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     pending_min_at: u64::MAX,
     pending_max_end: 0,
     scratch: Vec::new(),
-    cards_own: None,
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -603,6 +761,18 @@ pub fn transient_pool(range: (usize, usize)) {
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
+}
+
+#[inline(always)]
+fn check_on_runtime() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        check_on()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        false
+    }
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
@@ -745,11 +915,6 @@ impl DeferredWrite {
 }
 
 impl Feed {
-    #[inline]
-    fn cards_own_slice(&self) -> &[(usize, usize)] {
-        self.cards_own.as_deref().unwrap_or(&[])
-    }
-
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
         self.pending_max_end = 0;
@@ -772,12 +937,12 @@ impl Feed {
     /// let go, taken first; what of it is not used stays there for the
     /// caller to drop with the lock let go. `Err`: the range needs upload
     /// memory not yet made, and nothing of it was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<Option<DeferredWrite>, Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, cards_own: &[(usize, usize)], made: &mut Option<Made>) -> Result<Option<DeferredWrite>, Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         let rel_from = from - start;
         let rel_to = to - start;
-        let pad = if self.cards_own_slice().is_empty() { 0 } else { coalesce_gap() };
+        let pad = if cards_own.is_empty() { 0 } else { coalesce_gap() };
         let conflicts_pending = !self.pending_small.is_empty()
             && pending_conflicts(
                 &self.pending_small,
@@ -906,23 +1071,54 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        let initial_write = match feed.queue(start, start, end, &mut made) {
-            Ok(dw) => dw,
-            Err(want) => {
-                #[cfg(feature = "diagnostics")]
-                {
-                    feed.model = None;
-                }
-                drop(feed);
-                drop(made.take());
-                match want.make() {
-                    Some(m) => {
-                        made = Some(m);
-                        continue;
+        let cards_own = cards_own_snapshot();
+        let initial_write = if check_on_runtime() {
+            match feed.queue(start, start, end, cards_own.as_deref().unwrap_or(&[]), &mut made) {
+                Ok(dw) => dw,
+                Err(want) => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        feed.model = None;
                     }
-                    None => {
-                        no_upload_memory();
-                        return false;
+                    drop(feed);
+                    drop(made.take());
+                    match want.make() {
+                        Some(m) => {
+                            made = Some(m);
+                            continue;
+                        }
+                        None => {
+                            no_upload_memory();
+                            return false;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut stripe0 = FEED_STRIPES[0].0.lock().unwrap_or_else(|e| e.into_inner());
+            match stripe0.queue_in_stripe(
+                0,
+                start,
+                start,
+                end,
+                shadow.fed_mapping(),
+                cards_own.as_deref().unwrap_or(&[]),
+                &mut made,
+            ) {
+                Ok(dw) => dw,
+                Err(want) => {
+                    drop(stripe0);
+                    drop(feed);
+                    drop(made.take());
+                    match want.make() {
+                        Some(m) => {
+                            made = Some(m);
+                            continue;
+                        }
+                        None => {
+                            no_upload_memory();
+                            return false;
+                        }
                     }
                 }
             }
@@ -939,6 +1135,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
+        let _ = FED_HEAP.set((start, end, shadow.clone()));
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
@@ -1064,6 +1261,100 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    if !check_on_runtime() {
+        loop {
+            let Some((heap_start, heap_end, shadow)) = FED_HEAP.get() else {
+                drop(made);
+                count(DROPPED, 1);
+                count(DROPPED + 1, len as u64);
+                return;
+            };
+            let (heap_start, heap_end) = (*heap_start, *heap_end);
+            let from = at.max(heap_start);
+            let to = end.min(heap_end);
+            let mut wanted: Option<(Want, usize)> = None;
+            let mut direct_stack: [Option<DeferredWrite>; 8] = [const { None }; 8];
+            let mut direct_len = 0usize;
+            let mut direct_spill: Vec<DeferredWrite> = Vec::new();
+            if from < to {
+                let mapped = shadow.fed_mapping();
+                let mut kept = 0usize;
+                with_cards_own(|cards_own| {
+                    let mut pieces_stack = [(0usize, 0usize); 8];
+                    let mut spill = None;
+                    let pieces: &[(usize, usize)] = if !intersects_sorted(from, to, cards_own) {
+                        pieces_stack[0] = (from, to);
+                        &pieces_stack[..1]
+                    } else {
+                        let n = outside_small(from, to, cards_own, &mut pieces_stack, &mut spill);
+                        match spill.as_ref() {
+                            Some(v) => v.as_slice(),
+                            None => &pieces_stack[..n],
+                        }
+                    };
+                    'pieces: for &(a, b) in pieces {
+                        let mut cur = a;
+                        while cur < b {
+                            let rel_cur = cur - heap_start;
+                            let next_boundary = heap_start + ((rel_cur & !(STRIPE_SIZE - 1)) + STRIPE_SIZE);
+                            let sub_end = b.min(next_boundary);
+                            let stripe_idx = (rel_cur >> STRIPE_SHIFT) & (STRIPES - 1);
+                            let mut stripe = FEED_STRIPES[stripe_idx].0.lock().unwrap_or_else(|e| e.into_inner());
+                            match stripe.queue_in_stripe(stripe_idx, heap_start, cur, sub_end, mapped, cards_own, &mut made) {
+                                Ok(dw) => {
+                                    drop(stripe);
+                                    if let Some(dw) = dw {
+                                        if direct_len < direct_stack.len() {
+                                            direct_stack[direct_len] = Some(dw);
+                                            direct_len += 1;
+                                        } else {
+                                            direct_spill.push(dw);
+                                        }
+                                    }
+                                    let sub_len = sub_end - cur;
+                                    kept += sub_len;
+                                    count(2 * event as usize, 1);
+                                    count(2 * event as usize + 1, sub_len as u64);
+                                    cur = sub_end;
+                                }
+                                Err(want) => {
+                                    drop(stripe);
+                                    wanted = Some((want, cur));
+                                    break 'pieces;
+                                }
+                            }
+                        }
+                    }
+                });
+                let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+                if kept < passed {
+                    if !refused {
+                        count(REFUSED, 1);
+                        refused = true;
+                    }
+                    count(REFUSED + 1, (passed - kept) as u64);
+                }
+            }
+            for slot in &mut direct_stack[..direct_len] {
+                if let Some(dw) = slot.take() {
+                    dw.execute();
+                }
+            }
+            for dw in direct_spill {
+                dw.execute();
+            }
+            drop(made.take());
+            let Some((want, a)) = wanted else { return };
+            match want.make() {
+                Some(m) => made = Some(m),
+                None => {
+                    no_upload_memory();
+                    return;
+                }
+            }
+            at = a;
+        }
+    }
     loop {
         let mut feed = feed();
         let held = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
@@ -1082,9 +1373,11 @@ pub fn written(address: usize, len: usize, event: Event) {
         let mut direct_len = 0usize;
         let mut direct_spill: Vec<DeferredWrite> = Vec::new();
         if from < to {
+            let cards_own = cards_own_snapshot();
+            let cards_slice = cards_own.as_deref().unwrap_or(&[]);
             let mut kept = 0;
-            if !intersects_sorted(from, to, feed.cards_own_slice()) {
-                match feed.queue(start, from, to, &mut made) {
+            if !intersects_sorted(from, to, cards_slice) {
+                match feed.queue(start, from, to, cards_slice, &mut made) {
                     Ok(dw) => {
                         if let Some(dw) = dw {
                             direct_stack[0] = Some(dw);
@@ -1105,13 +1398,13 @@ pub fn written(address: usize, len: usize, event: Event) {
             } else {
                 let mut stack = [(0usize, 0usize); 8];
                 let mut spill = None;
-                let n = outside_small(from, to, feed.cards_own_slice(), &mut stack, &mut spill);
+                let n = outside_small(from, to, cards_slice, &mut stack, &mut spill);
                 let pieces: &[(usize, usize)] = match spill.as_ref() {
                     Some(v) => v.as_slice(),
                     None => &stack[..n],
                 };
                 for &(a, b) in pieces {
-                    match feed.queue(start, a, b, &mut made) {
+                    match feed.queue(start, a, b, cards_slice, &mut made) {
                         Ok(dw) => {
                             if let Some(dw) = dw {
                                 if direct_len < direct_stack.len() {
@@ -1199,7 +1492,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = (!joined.is_empty()).then(|| Arc::from(joined));
+    let next: Option<Arc<[(usize, usize)]>> = (!joined.is_empty()).then(|| Arc::from(joined));
+    *CARDS_OWN.write().unwrap_or_else(|e| e.into_inner()) = next;
+    CARDS_OWN_GEN.fetch_add(1, Ordering::Release);
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1260,8 +1555,9 @@ fn check() {
     // The bytes that differ, by named part; the last count is of those in
     // none.
     let mut by_part = vec![0u64; feed.regions.len() + 1];
+    let cards_own_snap = cards_own_snapshot();
     let own = |at: usize| {
-        let slice = feed.cards_own_slice();
+        let slice = cards_own_snap.as_deref().unwrap_or(&[]);
         let i = slice.partition_point(|&(_, b)| b <= at);
         slice.get(i).is_some_and(|&(a, _)| a <= at)
     };
@@ -1895,7 +2191,8 @@ fn compare(ranges: &[(u64, u64, Asker)], sent: Sent) {
         READS[at].fetch_add(n, Ordering::Relaxed);
     };
     let mut feed = feed();
-    let Feed { heap, model, follow, cards_own, regions, .. } = &mut *feed;
+    let Feed { heap, model, follow, regions, .. } = &mut *feed;
+    let cards_own = cards_own_snapshot();
     let (Some(heap), Some(model)) = (heap.as_ref(), model.as_ref()) else { return };
     let transient = (TRANSIENT[0].load(Ordering::Relaxed) as usize, TRANSIENT[1].load(Ordering::Relaxed) as usize);
     let late = FLIPS.load(Ordering::Relaxed).saturating_sub(sent.recorded);
@@ -2217,67 +2514,72 @@ fn lie_line(frames: f64) {
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire)
+    STRIPE_QUEUED.load(Ordering::Acquire) != 0 || QUEUED.load(Ordering::Acquire)
+}
+
+fn mark_batch_queued(batch: &PendingBatch) {
+    match batch {
+        PendingBatch::Large(q) => direct::queued(q.at as usize, (q.at + q.len) as usize),
+        PendingBatch::Small { writes, .. } => {
+            for w in writes {
+                direct::queued(w.at as usize, w.at as usize + w.len as usize);
+            }
+        }
+    }
 }
 
 fn requeue_remaining_batches(
-    guard: &mut Feed,
+    orig_idx: usize,
     remaining_small: Option<(Vec<SmallWrite>, Vec<u8>)>,
-    mut tail: std::collections::VecDeque<PendingBatch>,
+    mut tail: std::collections::VecDeque<(usize, PendingBatch)>,
 ) {
     if let Some((writes, _)) = &remaining_small {
         for w in writes {
             direct::queued(w.at as usize, w.at as usize + w.len as usize);
         }
     }
-    for batch in &tail {
-        match batch {
-            PendingBatch::Large(q) => direct::queued(q.at as usize, (q.at + q.len) as usize),
-            PendingBatch::Small { writes, .. } => {
-                for w in writes {
-                    direct::queued(w.at as usize, w.at as usize + w.len as usize);
-                }
-            }
-        }
-    }
-    while let Some(b) = tail.pop_back() {
-        guard.ready_batches.push_front(b);
+    for (_, batch) in &tail {
+        mark_batch_queued(batch);
     }
     if let Some((writes, scratch)) = remaining_small
         && !writes.is_empty()
     {
-        guard.ready_batches.push_front(PendingBatch::Small { writes, scratch });
+        tail.push_front((orig_idx, PendingBatch::Small { writes, scratch }));
     }
-    QUEUED.store(!guard.ready_batches.is_empty() || !guard.pending_small.is_empty(), Ordering::Release);
+    while let Some((idx, batch)) = tail.pop_back() {
+        if idx < STRIPES {
+            let mut s = FEED_STRIPES[idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            s.ready_batches.push_front(batch);
+            STRIPE_QUEUED.fetch_or(1 << idx, Ordering::Release);
+        } else {
+            let mut g = feed();
+            g.ready_batches.push_front(batch);
+            QUEUED.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Drains sealed/pending batches unlocked (allocating upload memory and running
-/// WC copies outside `FEED`) and returns `(queued, card_buffer)` for submission `number`.
+/// WC copies outside `FEED`/`FEED_STRIPES`) and returns `(queued, card_buffer)` for submission `number`.
 fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (mut batches, cards_own, heap_start, card_buf, check_active, pre_copy_epoch, held) = {
-        let mut guard = feed();
-        let held = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
-            .then(std::time::Instant::now);
-        guard.seal_pending_small();
-        let batches = std::mem::take(&mut guard.ready_batches);
-        QUEUED.store(false, Ordering::Release);
-        if batches.is_empty() {
-            drop(guard);
-            if let Some(held) = held {
-                count(HELD_US, held.elapsed().as_micros() as u64);
-            }
-            return None;
-        }
-        let Some(heap) = &guard.heap else {
-            drop(guard);
-            if let Some(held) = held {
-                count(HELD_US, held.elapsed().as_micros() as u64);
-            }
-            return None;
-        };
-        // P1 race fix: mark every queued range as sent under `FEED` before
-        // dropping `FEED` so later announcements see `COPY = number`.
-        for batch in &batches {
+    let mut mask = STRIPE_QUEUED.load(Ordering::Acquire);
+    let feed_queued = QUEUED.load(Ordering::Acquire);
+    if mask == 0 && !feed_queued {
+        return None;
+    }
+    let Some((heap_start, _heap_end, shadow)) = FED_HEAP.get() else {
+        return None;
+    };
+    let heap_start = *heap_start;
+    let card_buf = shadow.buffer.clone();
+    let mut batches: std::collections::VecDeque<(usize, PendingBatch)> = std::collections::VecDeque::new();
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let mut stripe = FEED_STRIPES[idx].0.lock().unwrap_or_else(|e| e.into_inner());
+        stripe.seal_pending_small();
+        let sb = std::mem::take(&mut stripe.ready_batches);
+        for batch in &sb {
             match batch {
                 PendingBatch::Large(q) => direct::sent(std::iter::once((q.at, q.len)), number),
                 PendingBatch::Small { writes, .. } => {
@@ -2285,26 +2587,41 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                 }
             }
         }
-        let pre_copy_epoch = direct::in_use().then(direct::flush_epoch_locked);
-        let cards_own = guard.cards_own.clone();
-        let heap_start = heap.start;
-        let card_buf = heap.shadow.buffer.clone();
-        let check_active = {
-            #[cfg(feature = "diagnostics")]
-            {
-                guard.model.is_some()
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                false
-            }
-        };
-        drop(guard);
-        (batches, cards_own, heap_start, card_buf, check_active, pre_copy_epoch, held)
-    };
-    if let Some(held) = held {
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        STRIPE_QUEUED.fetch_and(!(1 << idx), Ordering::Release);
+        drop(stripe);
+        for batch in sb {
+            batches.push_back((idx, batch));
+        }
     }
+    #[allow(unused_mut)]
+    let mut check_active = false;
+    if feed_queued {
+        let mut guard = feed();
+        guard.seal_pending_small();
+        let fb = std::mem::take(&mut guard.ready_batches);
+        QUEUED.store(false, Ordering::Release);
+        for batch in &fb {
+            match batch {
+                PendingBatch::Large(q) => direct::sent(std::iter::once((q.at, q.len)), number),
+                PendingBatch::Small { writes, .. } => {
+                    direct::sent(writes.iter().map(|w| (w.at, u64::from(w.len))), number);
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            check_active = guard.model.is_some();
+        }
+        drop(guard);
+        for batch in fb {
+            batches.push_back((usize::MAX, batch));
+        }
+    }
+    if batches.is_empty() {
+        return None;
+    }
+    let pre_copy_epoch = direct::in_use().then(direct::flush_epoch_locked);
+    let cards_own = cards_own_snapshot();
 
     thread_local! {
         static DRAIN_TLS: std::cell::RefCell<(Vec<CoalescedBlock>, Vec<u8>)> =
@@ -2314,11 +2631,11 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let max_gap = if cards_slice.is_empty() || check_active { 0 } else { coalesce_gap() };
     let mut made: Option<Made> = None;
     let mut out_queued: Vec<Queued> = Vec::new();
-    let mut recycled_small: Vec<(Vec<SmallWrite>, Vec<u8>)> = Vec::new();
+    let mut recycled_small: Vec<(usize, Vec<SmallWrite>, Vec<u8>)> = Vec::new();
 
     DRAIN_TLS.with(|cell| {
         let (blocks, block_buf) = &mut *cell.borrow_mut();
-        while let Some(batch) = batches.pop_front() {
+        while let Some((orig_idx, batch)) = batches.pop_front() {
             match batch {
                 PendingBatch::Large(q) => out_queued.push(q),
                 PendingBatch::Small { mut writes, mut scratch } => {
@@ -2350,8 +2667,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                                             let rem_writes = std::mem::take(&mut writes);
                                             let rem_scratch = std::mem::take(&mut scratch);
                                             let rem_batches = std::mem::take(&mut batches);
-                                            let mut guard = feed();
-                                            requeue_remaining_batches(&mut guard, Some((rem_writes, rem_scratch)), rem_batches);
+                                            requeue_remaining_batches(orig_idx, Some((rem_writes, rem_scratch)), rem_batches);
                                             oom = true;
                                             break None;
                                         }
@@ -2411,8 +2727,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                     if scratch.capacity() > SCRATCH_CAP {
                         scratch.shrink_to(SCRATCH_CAP / 2);
                     }
-                    if recycled_small.len() < 4 {
-                        recycled_small.push((writes, scratch));
+                    if recycled_small.len() < 8 {
+                        recycled_small.push((orig_idx, writes, scratch));
                     }
                 }
             }
@@ -2452,10 +2768,11 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         direct::wait_written(ep);
     }
     if !recycled_small.is_empty() {
-        let mut guard = feed();
-        for pair in recycled_small {
-            if guard.spare_small.len() < 4 {
-                guard.spare_small.push(pair);
+        for (orig_idx, writes, scratch) in recycled_small {
+            let idx = if orig_idx < STRIPES { orig_idx } else { 0 };
+            let mut stripe = FEED_STRIPES[idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            if stripe.spare_small.len() < 4 {
+                stripe.spare_small.push((writes, scratch));
             }
         }
     }
@@ -2930,5 +3247,60 @@ mod coalesce_tests {
             }
         }
         assert_eq!(out, vec![1024, 2048, 0]);
+    }
+
+    #[test]
+    fn stripe_sharding_splits_64k_boundary_and_restores_oom_bitset() {
+        let heap_start = 0x1000_0000usize;
+        let a = heap_start + STRIPE_SIZE - 64;
+        let b = heap_start + STRIPE_SIZE + 64;
+        let mut subs = Vec::new();
+        let mut cur = a;
+        while cur < b {
+            let rel_cur = cur - heap_start;
+            let next_boundary = heap_start + ((rel_cur & !(STRIPE_SIZE - 1)) + STRIPE_SIZE);
+            let sub_end = b.min(next_boundary);
+            let stripe_idx = (rel_cur >> STRIPE_SHIFT) & (STRIPES - 1);
+            subs.push((stripe_idx, cur - heap_start, sub_end - heap_start));
+            cur = sub_end;
+        }
+        assert_eq!(subs, vec![(0, STRIPE_SIZE - 64, STRIPE_SIZE), (1, STRIPE_SIZE, STRIPE_SIZE + 64)]);
+
+        // Verify per-stripe FIFO order and OOM bitset restore on isolated stripe 15.
+        let mut buf = vec![0u8; 64];
+        let src_ptr = buf.as_mut_ptr() as usize;
+        let idx = 15usize;
+        {
+            let mut s = FEED_STRIPES[idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            s.ready_batches.clear();
+            s.pending_small.clear();
+            STRIPE_QUEUED.fetch_and(!(1 << idx), Ordering::Release);
+            buf.fill(0xAA);
+            assert!(s.queue_in_stripe(idx, src_ptr, src_ptr, src_ptr + 16, None, &[], &mut None).is_ok());
+            buf.fill(0xBB);
+            assert!(s.queue_in_stripe(idx, src_ptr, src_ptr + 16, src_ptr + 32, None, &[], &mut None).is_ok());
+            assert_ne!(STRIPE_QUEUED.load(Ordering::Acquire) & (1 << idx), 0);
+            s.seal_pending_small();
+            let drained = std::mem::take(&mut s.ready_batches);
+            STRIPE_QUEUED.fetch_and(!(1 << idx), Ordering::Release);
+            drop(s);
+
+            let mut tail = std::collections::VecDeque::new();
+            for batch in drained {
+                tail.push_back((idx, batch));
+            }
+            requeue_remaining_batches(idx, None, tail);
+            assert_ne!(STRIPE_QUEUED.load(Ordering::Acquire) & (1 << idx), 0);
+
+            let mut s = FEED_STRIPES[idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            let restored = std::mem::take(&mut s.ready_batches);
+            assert_eq!(restored.len(), 1);
+            if let PendingBatch::Small { writes, .. } = &restored[0] {
+                assert_eq!(writes.iter().map(|w| w.at).collect::<Vec<_>>(), vec![0, 16]);
+            } else {
+                panic!("expected Small batch");
+            }
+            STRIPE_QUEUED.fetch_and(!(1 << idx), Ordering::Release);
+        }
     }
 }

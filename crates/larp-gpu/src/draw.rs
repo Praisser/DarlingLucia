@@ -8462,17 +8462,99 @@ impl State {
             if standing_info.is_none() { w6::event(2); }
             let _build = (!fast_hit).then(|| w6::span(3));
             if !fast_hit {
-            // Only lock the persistent table's rewrite guard when we actually
-            // fall through to `stand()` / `view_entry()` and read table memory.
-            let _table = match described {
-                Described::Persistent(i) => crate::list::table_reading(i),
-                _ => None,
-            };
-            let lent = self.lent.take().unwrap_or_default();
-            let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
-            self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
-            stood?;
+                let cached_hit = if let Described::Persistent(i) = described
+                    && persistent_table_cache_on()
+                {
+                    let slot = &PERSISTENT_CACHE[i as usize % PERSISTENT_SLOTS];
+                    let guard = slot.0.read().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .as_ref()
+                        .filter(|c| c.id == i && c.writes == writes && c.heap_key == heap_key && c.moved == now.moved)
+                        .cloned()
+                } else {
+                    None
+                };
+                let cached_hit = cached_hit.filter(|_| {
+                    let Described::Persistent(i) = described else {
+                        return false;
+                    };
+                    crate::tablefill::writes(i) == writes && crate::descriptor::stage::moved() == now.moved
+                });
+                if let Some(cached) = cached_hit {
+                    let lent = self.lent.take().unwrap_or_default();
+                    let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+                    built.words.clear();
+                    built.words.extend_from_slice(&cached.words);
+                    built.entries.clear();
+                    built.entries.extend_from_slice(&cached.entries);
+                    built.bytes.clear();
+                    built.bytes.extend_from_slice(&cached.bytes);
+                    built.at.clear();
+                    built.at.extend_from_slice(&cached.at);
+                    built.records.clear();
+                    built.records.extend_from_slice(&cached.records);
+                    built.found.clear();
+                    built.count = cached.count;
+                    built.part = part;
+                    built.list = list_id;
+                    built.live = live_serial;
+                    built.heap = heap_key;
+                    built.writes = writes;
+                    built.counts = now;
+                    built.layout = 0;
+                    built.prior = false;
+                    built.made = true;
+                    built.owe();
+                    let placed = self.put(list, heap_key, host, &built.words);
+                    let stood = if let Some((chunk, offset)) = placed {
+                        built.chunk = chunk;
+                        built.offset = offset;
+                        let in_heap = entries_in(heap, table);
+                        let _ = self.stand_work(list, table, in_heap, first, reads, &mut built);
+                        Some(())
+                    } else {
+                        built.made = false;
+                        None
+                    };
+                    self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+                    stood?;
+                } else {
+                    // Only lock the persistent table's rewrite guard when we actually
+                    // fall through to `stand()` / `view_entry()` and read table memory.
+                    let _table = match described {
+                        Described::Persistent(i) => crate::list::table_reading(i),
+                        _ => None,
+                    };
+                    let lent = self.lent.take().unwrap_or_default();
+                    let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+                    let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+                    if stood.is_some()
+                        && let Described::Persistent(i) = described
+                        && persistent_table_cache_on()
+                        && built.made
+                        && built.bytes.is_empty()
+                        && crate::tablefill::writes(i) == writes
+                        && crate::descriptor::stage::moved() == now.moved
+                        && built.entries.iter().all(|&e| matches!(Own::of(e), Own::None | Own::Place))
+                    {
+                        let entry = std::sync::Arc::new(CachedPersistent {
+                            id: i,
+                            writes,
+                            heap_key,
+                            moved: now.moved,
+                            count: built.count,
+                            words: built.words.as_slice().into(),
+                            entries: prepare_persistent_entries(&built.entries, &built.words, host.title_null()),
+                            bytes: built.bytes.as_slice().into(),
+                            at: built.at.as_slice().into(),
+                            records: built.records.as_slice().into(),
+                        });
+                        let slot = &PERSISTENT_CACHE[i as usize % PERSISTENT_SLOTS];
+                        *slot.0.write().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+                    }
+                    self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+                    stood?;
+                }
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             twins.clear();
@@ -8982,7 +9064,31 @@ impl State {
         }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
-        let mut worked = 0;
+        let worked = self.stand_work(list, table, in_heap, first, reads, built);
+        if !stands {
+            // (A list just built: not a bind of a standing list.)
+        } else if worked == 0 {
+            tablefill::add(N::Found, 1);
+        } else {
+            tablefill::add(N::Worked, 1);
+            tablefill::add(N::WorkedEntries, worked);
+        }
+        Some(())
+    }
+
+    fn stand_work(
+        &mut self,
+        list: &HostList,
+        table: u64,
+        in_heap: u32,
+        first: u32,
+        reads: Reads<'_>,
+        built: &mut Built,
+    ) -> u64 {
+        let title = |k: u32| (k < in_heap).then_some(first + k);
+        let handle = |k: u32| table + u64::from(k) * 32;
+        let mut worked = 0u64;
+        let single_read = stand_single_read_on();
         let mut work = |state: &mut Self, built: &mut Built, k: u32| {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
@@ -8993,7 +9099,7 @@ impl State {
                 built.words[k as usize],
                 handle(k),
                 entry_kind(e),
-                if stand_single_read_on() { built.records.get(i).copied().flatten() } else { None },
+                if single_read { built.records.get(i).copied().flatten() } else { None },
             ) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts_mask |= 1u8 << (lasts as u8);
@@ -9014,15 +9120,7 @@ impl State {
             }
         }
         built.found.clear();
-        if !stands {
-            // (A list just built: not a bind of a standing list.)
-        } else if worked == 0 {
-            tablefill::add(N::Found, 1);
-        } else {
-            tablefill::add(N::Worked, 1);
-            tablefill::add(N::WorkedEntries, worked);
-        }
-        Some(())
+        worked
     }
 
     /// Diagnostics builds: the word a build finds
@@ -11887,6 +11985,38 @@ mod view_cut_and_root_zero_tests {
     use super::*;
 
     #[test]
+    fn persistent_table_cache_requires_exact_match_and_sets_owed_bits() {
+        const TITLE_NULL: u32 = 0x7FFF_FFFF;
+        let words = [10u32, TITLE_NULL, 20u32];
+        let entries = [0u32, 1u32, 2u32 | BYTES];
+        let prepared = prepare_persistent_entries(&entries, &words, TITLE_NULL);
+        assert_ne!(prepared[0] & OWED, 0, "non-null non-BYTES entry must have OWED set");
+        assert_eq!(prepared[1] & OWED, 0, "null entry must not have OWED set");
+        assert_eq!(prepared[2] & OWED, 0, "BYTES entry must not have OWED set");
+
+        let cached = std::sync::Arc::new(CachedPersistent {
+            id: 42,
+            writes: 7,
+            heap_key: 0x1000,
+            moved: 3,
+            count: 3,
+            words: words.into(),
+            entries: prepared,
+            bytes: Box::new([]),
+            at: Box::new([1, 2, 3]),
+            records: Box::new([None, None, None]),
+        });
+        let matches = |c: &CachedPersistent, id: u32, writes: u64, heap_key: usize, moved: u64| {
+            c.id == id && c.writes == writes && c.heap_key == heap_key && c.moved == moved
+        };
+        assert!(matches(&cached, 42, 7, 0x1000, 3));
+        assert!(!matches(&cached, 43, 7, 0x1000, 3));
+        assert!(!matches(&cached, 42, 8, 0x1000, 3));
+        assert!(!matches(&cached, 42, 7, 0x2000, 3));
+        assert!(!matches(&cached, 42, 7, 0x1000, 4));
+    }
+
+    #[test]
     fn a_vertex_or_index_view_is_cut_to_its_host_copy() {
         for (size, left, expected) in [
             (64, 4096, 64),
@@ -12175,6 +12305,57 @@ fn inline_table_cache_on() -> bool {
 fn inline_root_consts_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| env_on_by_default("LARP_INLINE_ROOT_CONSTS"))
+}
+
+#[inline(always)]
+fn persistent_table_cache_on() -> bool {
+    if cfg!(feature = "diagnostics") {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PERSISTENT_TABLE_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+const PERSISTENT_SLOTS: usize = 128;
+
+#[repr(align(64))]
+struct PersistentSlot(std::sync::RwLock<Option<std::sync::Arc<CachedPersistent>>>);
+
+static PERSISTENT_CACHE: [PersistentSlot; PERSISTENT_SLOTS] =
+    [const { PersistentSlot(std::sync::RwLock::new(None)) }; PERSISTENT_SLOTS];
+
+struct CachedPersistent {
+    id: u32,
+    writes: u64,
+    heap_key: usize,
+    moved: u64,
+    count: u32,
+    words: Box<[u32]>,
+    /// Entries with `OWED` set for every non-null/non-`BYTES` entry so a fresh
+    /// `HostList` runs `read_entry()` ONLY for entries its stage actually reads.
+    entries: Box<[u32]>,
+    bytes: Box<[TableSlot]>,
+    at: Box<[u16]>,
+    records: Box<[Option<[u64; 4]>]>,
+}
+
+fn prepare_persistent_entries(entries: &[u32], words: &[u32], title_null: u32) -> Box<[u32]> {
+    entries
+        .iter()
+        .map(|&e| {
+            let idx = (e & crate::tablefill::INDEX) as usize;
+            if e & BYTES == 0 && words.get(idx).is_some_and(|&w| w != title_null) {
+                (e & !(3 << LASTS_SHIFT)) | OWED
+            } else {
+                e & !OWED
+            }
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
 }
 
 #[inline]

@@ -175,9 +175,22 @@ fn tls_cache_enabled() -> bool {
     })
 }
 
+/// Retention window in frames for [`TlsByteViewCache`] (`LARP_BYTEVIEW_TLS_FRAMES`, default `64`, `1..=512`).
+#[inline(always)]
+fn tls_retention_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("LARP_BYTEVIEW_TLS_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(64, |v| v.clamp(1, 512))
+    })
+}
+
 const BYTEVIEW_CACHE_CAP: u32 = 4096;
-const TLS_BYTEVIEW_CAP: u32 = 1024;
-const TLS_FILTER_LEN: usize = 512;
+const TLS_BYTEVIEW_CAP: u32 = 4096;
+const TLS_FILTER_LEN: usize = 2048;
+const TLS_KEPT_CAP: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct ByteViewKey {
@@ -205,7 +218,7 @@ enum TlsProbe {
 }
 
 struct TlsByteViewCache {
-    frame: u64,
+    reset_frame: u64,
     epoch: u16,
     device_ptr: usize,
     filter: [(u64, u16); TLS_FILTER_LEN],
@@ -221,7 +234,7 @@ struct TlsByteViewCache {
 impl TlsByteViewCache {
     fn new() -> Self {
         Self {
-            frame: u64::MAX,
+            reset_frame: u64::MAX,
             epoch: 1,
             device_ptr: 0,
             filter: [(0, 0); TLS_FILTER_LEN],
@@ -236,9 +249,13 @@ impl TlsByteViewCache {
     }
 
     #[inline]
-    fn sync_frame(&mut self, frame: u64) {
-        if self.frame != frame {
-            self.frame = frame;
+    fn sync_frame(&mut self, frame: u64, retention: u64) {
+        if frame < self.reset_frame
+            || frame.saturating_sub(self.reset_frame) >= retention
+            || self.next_slot >= TLS_BYTEVIEW_CAP
+            || self.kept.len() >= TLS_KEPT_CAP
+        {
+            self.reset_frame = frame;
             self.map.clear();
             self.kept.clear();
             self.kept_ptrs.clear();
@@ -255,6 +272,7 @@ impl TlsByteViewCache {
     fn sync_device(&mut self, device_ptr: usize) {
         if self.device_ptr != device_ptr {
             self.device_ptr = device_ptr;
+            self.reset_frame = u64::MAX;
             self.heap = None;
             self.cpu_base = 0;
             self.step = 0;
@@ -488,12 +506,13 @@ pub(crate) fn srv(
             Promote(u32, D3D12_CPU_DESCRIPTOR_HANDLE),
             Uncached,
         }
+        let retention = tls_retention_frames();
         let action = TLS_BYTEVIEW_CACHE
             .try_with(|cell| {
                 let mut opt = cell.borrow_mut();
                 let tls = opt.get_or_insert_with(TlsByteViewCache::new);
                 tls.sync_device(dev_ptr);
-                tls.sync_frame(frame);
+                tls.sync_frame(frame, retention);
                 match tls.probe(&key) {
                     TlsProbe::Hit(slot) => Action::Hit(tls.cpu(slot)),
                     TlsProbe::FirstStrike => Action::Uncached,
@@ -523,8 +542,9 @@ pub(crate) fn srv(
                     let _ = TLS_BYTEVIEW_CACHE.try_with(|cell| {
                         let mut opt = cell.borrow_mut();
                         if let Some(tls) = opt.as_mut()
-                            && tls.frame == frame
                             && tls.device_ptr == dev_ptr
+                            && frame >= tls.reset_frame
+                            && tls.next_slot > slot
                         {
                             if tls.kept_ptrs.insert(key.ptr) {
                                 tls.kept.push(buffer.clone());
@@ -691,7 +711,7 @@ mod tests {
     fn tls_byteview_cache_two_strike_filter_and_frame_reset() {
         let mut tls = TlsByteViewCache::new();
         tls.sync_device(0x1234);
-        tls.sync_frame(10);
+        tls.sync_frame(10, 64);
         let key = ByteViewKey {
             ptr: 0xBEEF,
             offset: 0,
@@ -700,12 +720,25 @@ mod tests {
             format: 0,
         };
         assert_eq!(tls.probe(&key), TlsProbe::FirstStrike);
+        tls.sync_frame(11, 64);
         assert_eq!(tls.probe(&key), TlsProbe::Promote);
+        tls.next_slot = 1;
         tls.map.insert(key, 7);
-        assert_eq!(tls.probe(&key), TlsProbe::Hit(7));
+        for f in 12..=73 {
+            tls.sync_frame(f, 64);
+            assert_eq!(tls.probe(&key), TlsProbe::Hit(7), "frame {f} should retain");
+        }
 
-        tls.sync_frame(11);
+        // Frame N+64 resets the retention window.
+        tls.sync_frame(74, 64);
         assert_eq!(tls.next_slot, 0);
+        assert_eq!(tls.reset_frame, 74);
         assert_eq!(tls.probe(&key), TlsProbe::FirstStrike);
+
+        // Regressing frame (< reset_frame) also resets cleanly.
+        tls.next_slot = 1;
+        tls.sync_frame(5, 64);
+        assert_eq!(tls.next_slot, 0);
+        assert_eq!(tls.reset_frame, 5);
     }
 }

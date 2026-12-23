@@ -899,6 +899,10 @@ struct Entry {
     /// Of an entry of [`PLACED_TABLE`]: the generation it is given out at
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
+    /// Inline copy of `kept.key` (`(generation << 32) | ...` or full 64-bit
+    /// placed-table words) stored before `view` and `key` so
+    /// [`kept_answering`] validates without chasing `*const Kept`.
+    kept_words: AtomicU64,
 }
 const _: () = assert!(std::mem::size_of::<Entry>() <= 64);
 const PAGE: usize = 1 << 12;
@@ -1581,19 +1585,35 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
     if !answers(key, generation) {
         return None;
     }
+    let kw = e.kept_words.load(Acquire);
+    let words_ok = match words {
+        Some(w) => kw == w,
+        None => (kw >> 32) as u32 == generation,
+    };
+    if !words_ok {
+        return None;
+    }
     let kept = e.view.load(Acquire).cast_const();
-    (!kept.is_null() && kept_answers(live_ref(kept), key, generation, words)).then_some(kept)
+    std::sync::atomic::fence(Acquire);
+    if kept.is_null() || e.key.load(Acquire) != key {
+        return None;
+    }
+    debug_assert!(kept_answers(live_ref(kept), key, generation, words));
+    Some(kept)
 }
 
 /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
-/// key `new`: its place first, then the key, so a bind that reads the key
-/// finds the place. The view it replaces, if any: it answers no more once
-/// this returns, and the caller retires it ([`retire`]).
+/// key `new`: its inline key words and place first, then the key, so a
+/// bind that reads the key finds the place. The view it replaces, if any:
+/// it answers no more once this returns, and the caller retires it ([`retire`]).
 fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
+    let was = e.key.swap(0, AcqRel);
+    std::sync::atomic::fence(Release);
+    e.kept_words.store(kept.key, Release);
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
-    let was = e.key.swap(new, AcqRel);
+    e.key.store(new, Release);
     if was != 0 && was != new {
         moved_now();
     }
@@ -2332,9 +2352,10 @@ fn sweep_table_incremental(
                 continue;
             }
             e.used.store(0, Relaxed);
-            // Its key cleared, then its place: it answers no more, and
+            // Its key cleared, then its place and inline words: it answers no more, and
             // ends.
             e.view.store(std::ptr::null_mut(), Release);
+            e.kept_words.store(0, Release);
             if let Some(kept) = held.take() {
                 count(let_go);
                 if kept.range.is_some()

@@ -329,7 +329,7 @@ fn persistent() -> Option<&'static Persistent> {
 
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
-    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+    PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(std::sync::atomic::Ordering::Acquire))
 }
 
 /// The device is about to write the view descriptors `[dst, dst + len)`
@@ -368,7 +368,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
+            p.writes[t.index as usize].fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 }

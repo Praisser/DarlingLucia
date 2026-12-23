@@ -3934,16 +3934,118 @@ static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::ne
 
 type Buffers = BTreeMap<(u64, usize), Entry>;
 
+#[derive(Clone)]
+struct FlatBuffer {
+    start: u64,
+    end: u64,
+    max_end_prefix: u64,
+    resource: usize,
+    has_object: bool,
+    shadow: Option<Arc<Shadow>>,
+}
+
+static FLAT_BUFFERS: RwLock<Option<(u64, Arc<[FlatBuffer]>)>> = RwLock::new(None);
+static BUFFERS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static TLS_FLAT: std::cell::RefCell<(u64, Arc<[FlatBuffer]>)> =
+        std::cell::RefCell::new((0, Arc::from([])));
+}
+
+fn build_flat_buffers(map: &Buffers) -> Arc<[FlatBuffer]> {
+    let mut flat = Vec::with_capacity(map.len());
+    let mut max_end = 0u64;
+    for (&(start, resource), entry) in map {
+        max_end = max_end.max(entry.end);
+        flat.push(FlatBuffer {
+            start,
+            end: entry.end,
+            max_end_prefix: max_end,
+            resource,
+            has_object: entry.object.is_some(),
+            shadow: entry.shadow.clone(),
+        });
+    }
+    Arc::from(flat)
+}
+
+fn publish_flat_buffers(map: &Buffers) {
+    let snapshot = build_flat_buffers(map);
+    let epoch = BUFFERS_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut slot = FLAT_BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    *slot = Some((epoch, snapshot));
+}
+
+fn with_flat_buffers<R>(f: impl FnOnce(&[FlatBuffer]) -> R) -> R {
+    let cur = BUFFERS_EPOCH.load(Ordering::Acquire);
+    TLS_FLAT.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        if tls.0 != cur {
+            let guard = FLAT_BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+            if let Some((epoch, ref slice)) = *guard {
+                *tls = (epoch, slice.clone());
+            } else {
+                drop(guard);
+                let map = buffers();
+                let snapshot = build_flat_buffers(&map);
+                let epoch = BUFFERS_EPOCH.load(Ordering::Acquire);
+                *tls = (epoch, snapshot);
+            }
+        }
+        f(&tls.1)
+    })
+}
+
+fn lookup_flat(slice: &[FlatBuffer], address: u64, end: u64) -> Option<(usize, u64, u64)> {
+    let idx = slice.partition_point(|b| b.start <= address);
+    let until = slice.get(idx).map_or(u64::MAX, |b| b.start);
+    let mut from: Option<u64> = None;
+    let mut passed = 0u64;
+    for i in (0..idx).rev() {
+        let b = &slice[i];
+        if b.max_end_prefix < end {
+            break;
+        }
+        let from_start = *from.get_or_insert(b.start);
+        if b.end >= end {
+            return Some((i, from_start.max(passed), until));
+        }
+        passed = passed.max(b.end);
+    }
+    None
+}
+
+struct BuffersGuard(std::sync::RwLockWriteGuard<'static, Buffers>);
+
+impl std::ops::Deref for BuffersGuard {
+    type Target = Buffers;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for BuffersGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for BuffersGuard {
+    fn drop(&mut self) {
+        publish_flat_buffers(&self.0);
+    }
+}
+
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
+fn buffers_mut() -> BuffersGuard {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
-    map
+    BuffersGuard(map)
 }
 
 /// How often the table of title buffers was opened for a change
@@ -4635,8 +4737,7 @@ pub(crate) fn has_registered(address: u64, len: u64) -> bool {
     if crate::pieces::holds(address, len) {
         return true;
     }
-    let map = buffers();
-    holding_span(&map, address, end).is_some()
+    with_flat_buffers(|slice| lookup_flat(slice, address, end).is_some())
 }
 
 /// The copy of the innermost title buffer holding `[address, address +
@@ -5144,6 +5245,30 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
     let mut upload: Option<crate::staging::Made> = None;
+    if let Some(hit) = with_flat_buffers(|slice| {
+        let (idx, from, until) = lookup_flat(slice, address, end)?;
+        let b = &slice[idx];
+        if b.has_object {
+            return None;
+        }
+        let shadow = b.shadow.as_ref()?;
+        if shadow.fed {
+            #[cfg(feature = "diagnostics")]
+            KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+            keep(Kept {
+                opened: OPENED.load(Ordering::Acquire),
+                from,
+                until,
+                end: b.end,
+                copy: std::rc::Rc::new(shadow.clone()),
+            });
+        } else {
+            note_small(shadow);
+        }
+        Some(shadow.clone())
+    }) {
+        return Some(hit);
+    }
     'ask: loop {
         // Most asks find the buffer's copy made and its class as it was:
         // under the read lock, which all recording threads share. Else what
@@ -6173,5 +6298,66 @@ mod take_stored_tests {
         });
         assert!(res.is_err());
         assert_eq!(super::OWNED_WRITING.load(super::Ordering::Acquire), before);
+    }
+
+    #[test]
+    fn flat_buffers_matches_nested_and_invalidates_on_unregister() {
+        let mut map = super::Buffers::new();
+        map.insert(
+            (0, 1),
+            super::Entry {
+                end: 1000,
+                shadow: None,
+                taken: false,
+                object: None,
+                upload: false,
+            },
+        );
+        map.insert(
+            (100, 2),
+            super::Entry {
+                end: 200,
+                shadow: None,
+                taken: false,
+                object: None,
+                upload: false,
+            },
+        );
+        map.insert(
+            (200, 3),
+            super::Entry {
+                end: 400,
+                shadow: None,
+                taken: false,
+                object: None,
+                upload: false,
+            },
+        );
+
+        let flat = super::build_flat_buffers(&map);
+        // Query [300, 301): [200, 400) is innermost.
+        let (idx, _, _) = super::lookup_flat(&flat, 300, 301).expect("innermost [200, 400)");
+        assert_eq!((flat[idx].start, flat[idx].end, flat[idx].resource), (200, 400, 3));
+        assert_eq!(
+            super::holding_span(&map, 300, 301).map(|(k, _, _)| k),
+            Some((200, 3))
+        );
+
+        // Query [300, 500): skips [200, 400) and [100, 200), finds outer [0, 1000).
+        let (idx, _, _) = super::lookup_flat(&flat, 300, 500).expect("outer [0, 1000)");
+        assert_eq!((flat[idx].start, flat[idx].end, flat[idx].resource), (0, 1000, 1));
+        assert_eq!(
+            super::holding_span(&map, 300, 500).map(|(k, _, _)| k),
+            Some((0, 1))
+        );
+
+        // Query [1000, 1001): outside all intervals.
+        assert!(super::lookup_flat(&flat, 1000, 1001).is_none());
+
+        // Real unregister path bumps BUFFERS_EPOCH and invalidates TLS_FLAT.
+        let ep0 = super::BUFFERS_EPOCH.load(super::Ordering::Acquire);
+        super::unregister(0xDEAD_BEEF, 0x1234_0000);
+        let ep1 = super::BUFFERS_EPOCH.load(super::Ordering::Acquire);
+        assert!(ep1 > ep0);
     }
 }

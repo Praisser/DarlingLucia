@@ -224,6 +224,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MERGE_MAX_DRAWS",
     "LARP_BYTEVIEW_TLS_CACHE",
     "LARP_LARGE_PAGES",
+    // Commit W20 (Cache: NONE)
+    "LARP_BYTEVIEW_TLS_FRAMES",
+    "LARP_PERSISTENT_TABLE_CACHE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
