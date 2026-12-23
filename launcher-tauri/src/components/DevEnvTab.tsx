@@ -59,6 +59,7 @@ const ENV_CATALOG: EnvEntry[] = [
   { key: 'LARP_DLSS_INT8', category: 'GPU & Shaders', cache: 'NONE', description: 'Force/enable DLSS INT8 SR standby guard on RTX 20/30 (auto-detects unlocker DLLs).', placeholder: 'auto', options: ['', '1', '0'] },
   { key: 'LARP_LIST_STATE_SHADOW', category: 'CPU & Pacing', cache: 'NONE', description: 'Per-HostList D3D12 COM state shadow with auto-invalidation on raw() (default 1).', placeholder: '1', options: ['', '0', '1'] },
   { key: 'LARP_NOP_CLWB', category: 'CPU & Pacing', cache: 'NONE', description: 'NOP console CLWB cache-line flushes on coherent PC RAM (default 1).', placeholder: '1', options: ['', '0', '1'] },
+  { key: 'LARP_PATCH_CLZERO', category: 'CPU & Pacing', cache: 'NONE', description: 'Statically rewrite Zen 2 CLZERO instructions to GPR zeroing thunks when host CPU lacks CLZERO (default 1).', placeholder: '1', options: ['', '1', '0'] },
   { key: 'LARP_STAND_PREFETCH', category: 'CPU & Pacing', cache: 'NONE', description: 'Prefetch staged descriptor entries and StagedMemo sets 3 slots ahead (default 1).', placeholder: '1', options: ['', '1', '0'] },
   { key: 'LARP_DESCRIPTOR_COARSE_STRIPES', category: 'CPU & Pacing', cache: 'NONE', description: 'Share descriptor sequence stripes across 8 adjacent slots to cut atomic fences.', placeholder: '0', options: ['', '0', '1'] },
   { key: 'LARP_AUDIO_TAIL_SMT', category: 'CPU & Pacing', cache: 'NONE', description: 'Prefer tail SMT siblings via SetThreadIdealProcessor for audio threads (default 1 on <=12T).', placeholder: '1', options: ['', '1', '0'] },

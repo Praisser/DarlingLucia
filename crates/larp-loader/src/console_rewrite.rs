@@ -6,7 +6,7 @@
 //! prologue check sees original bytes first, and never touches `.text` data/jump tables
 //! or detoured `E9` prologues.
 
-use iced_x86::{Code, Decoder, DecoderOptions};
+use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, Register};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RewriteStats {
@@ -15,6 +15,8 @@ pub struct RewriteStats {
     pub mwaitx_patched: usize,
     pub insertq_extrq_patched: usize,
     pub clwb_nopped: usize,
+    pub clzero_patched: usize,
+    pub clzero_skipped: usize,
     pub skipped_detoured: usize,
 }
 
@@ -70,6 +72,23 @@ pub fn patch_insertq_enabled() -> bool {
     !std::env::var("LARP_PATCH_INSERTQ")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+pub fn patch_clzero_enabled() -> bool {
+    !std::env::var("LARP_PATCH_CLZERO")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn has_clzero() -> bool {
+    let cpuid = core::arch::x86_64::__cpuid(0x8000_0008);
+    (cpuid.ebx & 1) != 0
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn has_clzero() -> bool {
+    false
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -166,6 +185,7 @@ struct NearTrampolinePool {
     base: *mut u8,
     cap: usize,
     used: usize,
+    clzero_add64: Option<usize>,
 }
 
 #[cfg(windows)]
@@ -191,7 +211,7 @@ impl NearTrampolinePool {
                 if !p.is_null() {
                     let diff = (p as isize).wrapping_sub(anchor as isize);
                     if (-0x7fff_0000..=0x7fff_0000).contains(&diff) {
-                        return Some(Self { base: p.cast(), cap: size, used: 0 });
+                        return Some(Self { base: p.cast(), cap: size, used: 0, clzero_add64: None });
                     }
                     unsafe {
                         windows_sys::Win32::System::Memory::VirtualFree(
@@ -268,6 +288,111 @@ impl NearTrampolinePool {
         self.used += (c.len() + 15) & !15;
         Some(start as usize)
     }
+
+    /// Shared GPR-only thunk for `clzero; add rax, 0x40` (`0F 01 FC 48 83 C0 40`).
+    /// Preserves all GPRs except `rax` (+0x40) and all XMM/YMM registers, and sets
+    /// exact architectural RFLAGS via `add rax, 0x40` right before `ret`.
+    fn emit_clzero_add64_thunk(&mut self) -> Option<usize> {
+        if let Some(addr) = self.clzero_add64 {
+            return Some(addr);
+        }
+        const CODE: [u8; 49] = [
+            0x51, // push rcx
+            0x52, // push rdx
+            0x48, 0x89, 0xc1, // mov rcx, rax
+            0x48, 0x83, 0xe1, 0xc0, // and rcx, -64
+            0x31, 0xd2, // xor edx, edx
+            0x48, 0x89, 0x11, // mov [rcx + 0x00], rdx
+            0x48, 0x89, 0x51, 0x08, // mov [rcx + 0x08], rdx
+            0x48, 0x89, 0x51, 0x10, // mov [rcx + 0x10], rdx
+            0x48, 0x89, 0x51, 0x18, // mov [rcx + 0x18], rdx
+            0x48, 0x89, 0x51, 0x20, // mov [rcx + 0x20], rdx
+            0x48, 0x89, 0x51, 0x28, // mov [rcx + 0x28], rdx
+            0x48, 0x89, 0x51, 0x30, // mov [rcx + 0x30], rdx
+            0x48, 0x89, 0x51, 0x38, // mov [rcx + 0x38], rdx
+            0x5a, // pop rdx
+            0x59, // pop rcx
+            0x48, 0x83, 0xc0, 0x40, // add rax, 0x40
+            0xc3, // ret
+        ];
+        if self.used + CODE.len() + 16 > self.cap {
+            return None;
+        }
+        let start = unsafe { self.base.add(self.used) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(CODE.as_ptr(), start, CODE.len());
+        }
+        self.used += (CODE.len() + 15) & !15;
+        let addr = start as usize;
+        self.clzero_add64 = Some(addr);
+        Some(addr)
+    }
+
+    /// General GPR-only thunk for `clzero` fused with a safe following instruction:
+    /// saves/restores RFLAGS around the zeroing stores so `next_bytes` sees exact
+    /// guest RFLAGS and updates RFLAGS naturally before `ret`.
+    fn emit_clzero_fused_thunk(&mut self, next_bytes: &[u8]) -> Option<usize> {
+        const PREFIX: [u8; 46] = [
+            0x9c, // pushfq
+            0x51, // push rcx
+            0x52, // push rdx
+            0x48, 0x89, 0xc1, // mov rcx, rax
+            0x48, 0x83, 0xe1, 0xc0, // and rcx, -64
+            0x31, 0xd2, // xor edx, edx
+            0x48, 0x89, 0x11, // mov [rcx + 0x00], rdx
+            0x48, 0x89, 0x51, 0x08, // mov [rcx + 0x08], rdx
+            0x48, 0x89, 0x51, 0x10, // mov [rcx + 0x10], rdx
+            0x48, 0x89, 0x51, 0x18, // mov [rcx + 0x18], rdx
+            0x48, 0x89, 0x51, 0x20, // mov [rcx + 0x20], rdx
+            0x48, 0x89, 0x51, 0x28, // mov [rcx + 0x28], rdx
+            0x48, 0x89, 0x51, 0x30, // mov [rcx + 0x30], rdx
+            0x48, 0x89, 0x51, 0x38, // mov [rcx + 0x38], rdx
+            0x5a, // pop rdx
+            0x59, // pop rcx
+            0x9d, // popfq
+        ];
+        let total = PREFIX.len() + next_bytes.len() + 1;
+        if self.used + total + 16 > self.cap {
+            return None;
+        }
+        let start = unsafe { self.base.add(self.used) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(PREFIX.as_ptr(), start, PREFIX.len());
+            std::ptr::copy_nonoverlapping(next_bytes.as_ptr(), start.add(PREFIX.len()), next_bytes.len());
+            start.add(PREFIX.len() + next_bytes.len()).write(0xc3);
+        }
+        self.used += (total + 15) & !15;
+        Some(start as usize)
+    }
+}
+
+#[cfg(windows)]
+fn clzero_next_fusable(insn: &Instruction, info_factory: &mut InstructionInfoFactory) -> bool {
+    if insn.len() < 2
+        || insn.flow_control() != FlowControl::Next
+        || insn.is_ip_rel_memory_operand()
+        || insn.mnemonic() == Mnemonic::Clwb
+        || matches!(
+            insn.code(),
+            Code::Clzeroq
+                | Code::Clzerod
+                | Code::Insertq_xmm_xmm_imm8_imm8
+                | Code::Extrq_xmm_imm8_imm8
+                | Code::Extrq_xmm_xmm
+                | Code::Monitorxq
+                | Code::Monitorxd
+                | Code::Mwaitx
+        )
+    {
+        return false;
+    }
+    let info = info_factory.info(insn);
+    !info.used_registers().iter().any(|r| {
+        matches!(
+            r.register(),
+            Register::RSP | Register::ESP | Register::SP | Register::SPL
+        )
+    })
 }
 
 #[cfg(windows)]
@@ -294,7 +419,9 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
     }
     let waitpkg = has_waitpkg();
     let sse4a = has_sse4a();
+    let clzero = has_clzero();
     let want_insertq = patch_insertq_enabled() && !sse4a;
+    let want_clzero = patch_clzero_enabled() && !clzero;
     let want_clwb = nop_clwb_enabled();
 
     #[cfg(windows)]
@@ -303,11 +430,14 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
         use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-        let mut pool = if want_insertq {
-            unsafe { NearTrampolinePool::alloc_near(base, 64 * 1024) }
+        let mut pool = if want_clzero || want_insertq {
+            unsafe { NearTrampolinePool::alloc_near(base, 256 * 1024) }
         } else {
             None
         };
+        let mut info_factory = InstructionInfoFactory::new();
+        let mut fn_insns: Vec<Instruction> = Vec::new();
+        let mut branch_targets: Vec<usize> = Vec::new();
 
         let mut prev_end = 0usize;
         for rf in funcs {
@@ -368,71 +498,200 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
 
             let mut decoder = Decoder::with_ip(64, bytes, (base + begin) as u64, DecoderOptions::NONE);
             let mut patches: Vec<(usize, Vec<u8>)> = Vec::new();
-            while decoder.can_decode() {
-                let insn = decoder.decode();
-                let off = (insn.ip() as usize).saturating_sub(base + begin);
-                if off + insn.len() > len {
-                    break;
+            let may_have_clzero = want_clzero && bytes.windows(3).any(|w| w == [0x0f, 0x01, 0xfc]);
+            if may_have_clzero {
+                fn_insns.clear();
+                branch_targets.clear();
+                while decoder.can_decode() {
+                    let insn = decoder.decode();
+                    let off = (insn.ip() as usize).saturating_sub(base + begin);
+                    if off + insn.len() > len {
+                        break;
+                    }
+                    let target = insn.near_branch_target();
+                    if target != 0 {
+                        let t_off = (target as usize).wrapping_sub(base + begin);
+                        if t_off < len {
+                            branch_targets.push(t_off);
+                        }
+                    }
+                    fn_insns.push(insn);
                 }
-                match insn.code() {
-                    Code::Monitorxq | Code::Monitorxd => {
-                        patches.push((off, vec![0x0f, 0x1f, 0x00])); // nop dword [rax]
-                        stats.monitorx_patched += 1;
-                    }
-                    Code::Mwaitx => {
-                        patches.push((off, vec![0xf3, 0x90, 0x90])); // pause; nop
-                        stats.mwaitx_patched += 1;
-                    }
-                    _ if want_clwb && insn.mnemonic() == iced_x86::Mnemonic::Clwb => {
-                        patches.push((off, nop_bytes(insn.len())));
-                        stats.clwb_nopped += 1;
-                    }
-                    Code::Extrq_xmm_imm8_imm8 if want_insertq && insn.len() >= 5 => {
-                        if let Some(ref mut p) = pool
-                            && let Some(dst) = xmm_index(insn.op0_register())
-                            && let Some(target) = p.emit_sse4a_thunk(
-                                dst,
-                                None,
-                                insn.immediate8(),
-                                insn.immediate8_2nd(),
-                            )
-                        {
-                            let site_end = base + begin + off + 5;
-                            let rel = (target as isize).wrapping_sub(site_end as isize);
-                            if let Ok(rel32) = i32::try_from(rel) {
-                                let mut repl = Vec::with_capacity(insn.len());
-                                repl.push(0xe8);
-                                repl.extend_from_slice(&rel32.to_le_bytes());
-                                repl.resize(insn.len(), 0x90);
-                                patches.push((off, repl));
-                                stats.insertq_extrq_patched += 1;
+                branch_targets.sort_unstable();
+                branch_targets.dedup();
+                let mut idx = 0usize;
+                while idx < fn_insns.len() {
+                    let insn = fn_insns[idx];
+                    let off = (insn.ip() as usize).saturating_sub(base + begin);
+                    match insn.code() {
+                        Code::Clzeroq => {
+                            if idx + 1 < fn_insns.len() {
+                                let next = fn_insns[idx + 1];
+                                let next_off = off + 3;
+                                if next_off + next.len() <= len
+                                    && branch_targets.binary_search(&next_off).is_err()
+                                    && clzero_next_fusable(&next, &mut info_factory)
+                                    && let Some(ref mut p) = pool
+                                {
+                                    let is_add64 = next.len() == 4
+                                        && bytes[next_off..next_off + 4] == [0x48, 0x83, 0xc0, 0x40];
+                                    let target = if is_add64 {
+                                        p.emit_clzero_add64_thunk()
+                                    } else {
+                                        p.emit_clzero_fused_thunk(&bytes[next_off..next_off + next.len()])
+                                    };
+                                    if let Some(target) = target {
+                                        let site_end = base + begin + off + 5;
+                                        let rel = (target as isize).wrapping_sub(site_end as isize);
+                                        if let Ok(rel32) = i32::try_from(rel) {
+                                            let total_len = 3 + next.len();
+                                            let mut repl = Vec::with_capacity(total_len);
+                                            repl.push(0xe8);
+                                            repl.extend_from_slice(&rel32.to_le_bytes());
+                                            if total_len > 5 {
+                                                repl.extend_from_slice(&nop_bytes(total_len - 5));
+                                            }
+                                            patches.push((off, repl));
+                                            stats.clzero_patched += 1;
+                                            idx += 2;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            stats.clzero_skipped += 1;
+                        }
+                        Code::Clzerod => {
+                            stats.clzero_skipped += 1;
+                        }
+                        Code::Monitorxq | Code::Monitorxd => {
+                            patches.push((off, vec![0x0f, 0x1f, 0x00]));
+                            stats.monitorx_patched += 1;
+                        }
+                        Code::Mwaitx => {
+                            patches.push((off, vec![0xf3, 0x90, 0x90]));
+                            stats.mwaitx_patched += 1;
+                        }
+                        _ if want_clwb && insn.mnemonic() == Mnemonic::Clwb => {
+                            patches.push((off, nop_bytes(insn.len())));
+                            stats.clwb_nopped += 1;
+                        }
+                        Code::Extrq_xmm_imm8_imm8 if want_insertq && insn.len() >= 5 => {
+                            if let Some(ref mut p) = pool
+                                && let Some(dst) = xmm_index(insn.op0_register())
+                                && let Some(target) = p.emit_sse4a_thunk(
+                                    dst,
+                                    None,
+                                    insn.immediate8(),
+                                    insn.immediate8_2nd(),
+                                )
+                            {
+                                let site_end = base + begin + off + 5;
+                                let rel = (target as isize).wrapping_sub(site_end as isize);
+                                if let Ok(rel32) = i32::try_from(rel) {
+                                    let mut repl = Vec::with_capacity(insn.len());
+                                    repl.push(0xe8);
+                                    repl.extend_from_slice(&rel32.to_le_bytes());
+                                    repl.resize(insn.len(), 0x90);
+                                    patches.push((off, repl));
+                                    stats.insertq_extrq_patched += 1;
+                                }
                             }
                         }
-                    }
-                    Code::Insertq_xmm_xmm_imm8_imm8 if want_insertq && insn.len() >= 5 => {
-                        if let Some(ref mut p) = pool
-                            && let Some(dst) = xmm_index(insn.op0_register())
-                            && let Some(src) = xmm_index(insn.op1_register())
-                            && let Some(target) = p.emit_sse4a_thunk(
-                                dst,
-                                Some(src),
-                                insn.immediate8(),
-                                insn.immediate8_2nd(),
-                            )
-                        {
-                            let site_end = base + begin + off + 5;
-                            let rel = (target as isize).wrapping_sub(site_end as isize);
-                            if let Ok(rel32) = i32::try_from(rel) {
-                                let mut repl = Vec::with_capacity(insn.len());
-                                repl.push(0xe8);
-                                repl.extend_from_slice(&rel32.to_le_bytes());
-                                repl.resize(insn.len(), 0x90);
-                                patches.push((off, repl));
-                                stats.insertq_extrq_patched += 1;
+                        Code::Insertq_xmm_xmm_imm8_imm8 if want_insertq && insn.len() >= 5 => {
+                            if let Some(ref mut p) = pool
+                                && let Some(dst) = xmm_index(insn.op0_register())
+                                && let Some(src) = xmm_index(insn.op1_register())
+                                && let Some(target) = p.emit_sse4a_thunk(
+                                    dst,
+                                    Some(src),
+                                    insn.immediate8(),
+                                    insn.immediate8_2nd(),
+                                )
+                            {
+                                let site_end = base + begin + off + 5;
+                                let rel = (target as isize).wrapping_sub(site_end as isize);
+                                if let Ok(rel32) = i32::try_from(rel) {
+                                    let mut repl = Vec::with_capacity(insn.len());
+                                    repl.push(0xe8);
+                                    repl.extend_from_slice(&rel32.to_le_bytes());
+                                    repl.resize(insn.len(), 0x90);
+                                    patches.push((off, repl));
+                                    stats.insertq_extrq_patched += 1;
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                    idx += 1;
+                }
+            } else {
+                while decoder.can_decode() {
+                    let insn = decoder.decode();
+                    let off = (insn.ip() as usize).saturating_sub(base + begin);
+                    if off + insn.len() > len {
+                        break;
+                    }
+                    match insn.code() {
+                        Code::Monitorxq | Code::Monitorxd => {
+                            patches.push((off, vec![0x0f, 0x1f, 0x00])); // nop dword [rax]
+                            stats.monitorx_patched += 1;
+                        }
+                        Code::Mwaitx => {
+                            patches.push((off, vec![0xf3, 0x90, 0x90])); // pause; nop
+                            stats.mwaitx_patched += 1;
+                        }
+                        _ if want_clwb && insn.mnemonic() == Mnemonic::Clwb => {
+                            patches.push((off, nop_bytes(insn.len())));
+                            stats.clwb_nopped += 1;
+                        }
+                        Code::Extrq_xmm_imm8_imm8 if want_insertq && insn.len() >= 5 => {
+                            if let Some(ref mut p) = pool
+                                && let Some(dst) = xmm_index(insn.op0_register())
+                                && let Some(target) = p.emit_sse4a_thunk(
+                                    dst,
+                                    None,
+                                    insn.immediate8(),
+                                    insn.immediate8_2nd(),
+                                )
+                            {
+                                let site_end = base + begin + off + 5;
+                                let rel = (target as isize).wrapping_sub(site_end as isize);
+                                if let Ok(rel32) = i32::try_from(rel) {
+                                    let mut repl = Vec::with_capacity(insn.len());
+                                    repl.push(0xe8);
+                                    repl.extend_from_slice(&rel32.to_le_bytes());
+                                    repl.resize(insn.len(), 0x90);
+                                    patches.push((off, repl));
+                                    stats.insertq_extrq_patched += 1;
+                                }
+                            }
+                        }
+                        Code::Insertq_xmm_xmm_imm8_imm8 if want_insertq && insn.len() >= 5 => {
+                            if let Some(ref mut p) = pool
+                                && let Some(dst) = xmm_index(insn.op0_register())
+                                && let Some(src) = xmm_index(insn.op1_register())
+                                && let Some(target) = p.emit_sse4a_thunk(
+                                    dst,
+                                    Some(src),
+                                    insn.immediate8(),
+                                    insn.immediate8_2nd(),
+                                )
+                            {
+                                let site_end = base + begin + off + 5;
+                                let rel = (target as isize).wrapping_sub(site_end as isize);
+                                if let Ok(rel32) = i32::try_from(rel) {
+                                    let mut repl = Vec::with_capacity(insn.len());
+                                    repl.push(0xe8);
+                                    repl.extend_from_slice(&rel32.to_le_bytes());
+                                    repl.resize(insn.len(), 0x90);
+                                    patches.push((off, repl));
+                                    stats.insertq_extrq_patched += 1;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             if !patches.is_empty() {
@@ -464,9 +723,12 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
         mwaitx = stats.mwaitx_patched,
         insertq_extrq_patched = stats.insertq_extrq_patched,
         clwb_nopped = stats.clwb_nopped,
+        clzero_patched = stats.clzero_patched,
+        clzero_skipped = stats.clzero_skipped,
         skipped_detoured = stats.skipped_detoured,
         waitpkg,
         sse4a,
+        clzero,
         "console_rewrite: .pdata Zen 2 static rewrite pass complete"
     );
     stats
@@ -618,5 +880,85 @@ mod tests {
         assert_eq!(&code[16..20], &[0x0f, 0x1f, 0x40, 0x00]); // 4-byte nop
         assert_eq!(&code[29..32], &[0x0f, 0xae, 0xf8]); // sfence preserved
         assert_eq!(code[32], 0xc3); // ret preserved
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn clzero_add64_and_general_fused_thunks_preserve_state_and_rflags() {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        #[repr(align(64))]
+        struct Buf([u8; 192]);
+
+        let mut tramp_pool =
+            unsafe { NearTrampolinePool::alloc_near(nop_bytes as *const () as usize, 64 * 1024) }
+                .expect("near pool");
+        let add64_thunk = tramp_pool.emit_clzero_add64_thunk().expect("add64 thunk");
+        // General fused thunk with `adc r8d, 0x10` (41 83 D0 10) which reads CF and updates RFLAGS.
+        let fused_thunk = tramp_pool
+            .emit_clzero_fused_thunk(&[0x41, 0x83, 0xd0, 0x10])
+            .expect("fused thunk");
+        unsafe {
+            FlushInstructionCache(GetCurrentProcess(), tramp_pool.base.cast(), tramp_pool.used);
+        }
+
+        // 1. Test `clzero; add rax, 0x40` with unaligned `rax` (base + 64 + 19).
+        let mut buf = Buf([0xAAu8; 192]);
+        let target_ptr = unsafe { buf.0.as_mut_ptr().add(64 + 19) } as u64;
+        let mut out_rax: u64;
+        let mut out_rcx: u64 = 0x1122_3344_5566_7788;
+        let mut out_rdx: u64 = 0x99AA_BBCC_DDEE_FF00;
+        let mut out_flags: u64;
+        let xmm0_in: core::arch::x86_64::__m128i =
+            unsafe { core::mem::transmute([0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64]) };
+        let mut xmm0_out = xmm0_in;
+        unsafe {
+            core::arch::asm!(
+                "call {f}",
+                "pushfq",
+                "pop {flags}",
+                f = in(reg) add64_thunk,
+                inout("rax") target_ptr => out_rax,
+                inout("rcx") out_rcx,
+                inout("rdx") out_rdx,
+                inout("xmm0") xmm0_out,
+                flags = out(reg) out_flags,
+            );
+        }
+        assert_eq!(out_rax, target_ptr + 0x40);
+        assert_eq!(out_rcx, 0x1122_3344_5566_7788);
+        assert_eq!(out_rdx, 0x99AA_BBCC_DDEE_FF00);
+        let xmm_words: [u64; 2] = unsafe { core::mem::transmute(xmm0_out) };
+        assert_eq!(xmm_words, [0x0123_4567_89AB_CDEFu64, 0xFEDC_BA98_7654_3210u64]);
+        assert!(buf.0[..64].iter().all(|&b| b == 0xAA), "prefix must be untouched");
+        assert!(buf.0[64..128].iter().all(|&b| b == 0x00), "64B line must be zeroed");
+        assert!(buf.0[128..].iter().all(|&b| b == 0xAA), "suffix must be untouched");
+        assert_eq!(out_flags & 1, 0, "CF must be 0 for non-wrapping add");
+
+        // 2. Test general fused thunk (`clzero; adc r8d, 0x10`) with CF=1 before call.
+        buf.0.fill(0x55);
+        let target2 = unsafe { buf.0.as_mut_ptr().add(64 + 7) } as u64;
+        let mut out_r8: u64 = 5;
+        let mut out_rax2: u64;
+        unsafe {
+            core::arch::asm!(
+                "stc",
+                "call {f}",
+                f = in(reg) fused_thunk,
+                inout("rax") target2 => out_rax2,
+                inout("r8") out_r8,
+            );
+        }
+        assert_eq!(out_rax2, target2, "rax must be preserved when next doesn't touch rax");
+        assert_eq!(out_r8, 5 + 0x10 + 1, "adc must observe CF=1 preserved through popfq");
+        assert!(buf.0[..64].iter().all(|&b| b == 0x55));
+        assert!(buf.0[64..128].iter().all(|&b| b == 0x00));
+        assert!(buf.0[128..].iter().all(|&b| b == 0x55));
+
+        unsafe {
+            VirtualFree(tramp_pool.base.cast(), 0, MEM_RELEASE);
+        }
     }
 }

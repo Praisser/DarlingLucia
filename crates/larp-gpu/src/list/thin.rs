@@ -990,10 +990,7 @@ fn start() {
                 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadIdealProcessor};
                 // SAFETY: sets a soft scheduling hint for this worker thread only.
                 unsafe { SetThreadIdealProcessor(GetCurrentThread(), cpu) };
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::info!(cpus, ideal_cpu = cpu, "deferred lists: larp-list-* workers prefer primary physical cores (SetThreadIdealProcessor)");
-                });
+                tracing::info!(worker = i, cpus, ideal_cpu = cpu, "deferred lists: larp-list-* worker prefers primary physical core (SetThreadIdealProcessor)");
             }
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
@@ -2690,6 +2687,22 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                         ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
                     } else if let Some((h, s)) = state_and_host!() {
                         s.dispatch_mesh(h, x);
+                    }
+                    true
+                }
+                n if n == Plain::EXECUTE_INDIRECT as u64 => {
+                    super::count_draw();
+                    if let Some((h, s)) = state_and_host!() {
+                        super::execute_indirect_with_state(
+                            h,
+                            s,
+                            w[0] as This,
+                            w[1] as u32,
+                            w[2] as This,
+                            w[3],
+                            w[4] as This,
+                            w[5],
+                        );
                     }
                     true
                 }

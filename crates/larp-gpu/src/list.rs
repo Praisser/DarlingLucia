@@ -2665,8 +2665,9 @@ fn count_draw() {
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
-extern "system" fn execute_indirect(
-    this: This,
+pub(super) fn execute_indirect_with_state(
+    list: &crate::host::HostList,
+    s: &mut crate::draw::State,
     signature: This,
     max: u32,
     arguments: This,
@@ -2674,8 +2675,6 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
-    count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2688,9 +2687,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-        });
+        ran = s.execute_indirect(list, (kind, stride, max), address, counter);
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
@@ -2716,6 +2713,22 @@ extern "system" fn execute_indirect(
             "indirect execution: dropped (said once per signature)"
         );
     }
+}
+
+extern "system" fn execute_indirect(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    count_draw();
+    with_state(this, |list, s| {
+        execute_indirect_with_state(list, s, signature, max, arguments, offset, count, count_offset);
+    });
 }
 
 /// Indirect executions dropped since the last call.
