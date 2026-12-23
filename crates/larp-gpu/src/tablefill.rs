@@ -76,7 +76,7 @@ thread_local! {
 #[inline]
 fn tablefill_cache_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_TABLEFILL_CACHE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("LARP_TABLEFILL_CACHE").as_deref() == Ok("1"))
 }
 
 #[derive(Clone, Default)]

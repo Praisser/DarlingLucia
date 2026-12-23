@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::{
 #[inline]
 pub(crate) fn fused_card_fetch_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_FUSED_CARD_FETCH").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("LARP_FUSED_CARD_FETCH").as_deref() == Ok("1"))
 }
 
 #[inline]

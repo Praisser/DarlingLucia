@@ -1427,10 +1427,15 @@ fn live() -> Arc<Live> {
             .unwrap_or_default();
         (at, live)
     };
-    // (in the order of the title addresses: the map's)
-    let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
+    // Deduplicate raw COM pointers before cloning so we avoid redundant AddRef/Release.
+    let mut raw_ptrs: Vec<(usize, usize)> = live
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (e.2.as_raw() as usize, idx))
+        .collect();
+    raw_ptrs.sort_unstable_by_key(|&(ptr, _)| ptr);
+    raw_ptrs.dedup_by_key(|&mut (ptr, _)| ptr);
+    let buffers: Vec<ID3D12Resource> = raw_ptrs.into_iter().map(|(_, idx)| live[idx].2.clone()).collect();
     let leases = live.iter().filter_map(|e| e.4.clone()).collect();
     let spans = live.iter().filter_map(|e| e.5.clone()).collect();
     let live = Arc::new(Live {
@@ -2153,6 +2158,12 @@ struct Slots {
 unsafe impl Send for Slots {}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+/// Bumped on every RT heap slot mutation (`show`, `shown_built`, `Remake::drop`, stale eviction).
+static HEAP_SLOTS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn bump_heap_slots_epoch() {
+    HEAP_SLOTS_EPOCH.fetch_add(1, Ordering::Release);
+}
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2205,6 +2216,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
         crate::host::retire(old);
     }
+    bump_heap_slots_epoch();
     Some(resource)
 }
 
@@ -2239,6 +2251,7 @@ fn shown_built(
                     crate::host::retire(old);
                 }
             }
+            bump_heap_slots_epoch();
             return;
         }
     }
@@ -2289,6 +2302,7 @@ impl Drop for Remake {
         for handle in now {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
         }
+        bump_heap_slots_epoch();
     }
 }
 
@@ -2305,6 +2319,10 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     list.note_rt_read();
+    let epoch = HEAP_SLOTS_EPOCH.load(Ordering::Acquire);
+    if list.rt_heap_epoch() == epoch && fallback.is_none() {
+        return true;
+    }
     if let Some(fb) = fallback {
         list.keep(&fb.empty);
     }
@@ -2325,6 +2343,9 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             if crate::descriptor::structure_view_at(h) != Some(t) {
                 stale.push(h);
             }
+        }
+        if !stale.is_empty() {
+            bump_heap_slots_epoch();
         }
         for &h in stale.iter() {
             if let Some((_, Some(old))) = s.by_handle.remove(&h) {
@@ -2395,6 +2416,8 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
                  shows a structure: a slot its records name holds no structure view of the layer's"
             );
         });
+    } else if !had_unmade {
+        list.set_rt_heap_epoch(epoch);
     }
     true
 }
@@ -3338,19 +3361,42 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
     // SAFETY: a live buffer of ours; its address is only compared with null by the prebuild.
     let stand_in = ready.empty_gpu;
+    thread_local! {
+        static PREBUILD_GEOMS: std::cell::RefCell<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
     let sized = header(inputs).and_then(|h| {
-        let mut geometries = Vec::new();
-        if !h.top {
+        if h.top {
+            let info = tlas_prebuild_info(ready, h.flags, h.count, stand_in);
+            return Ok((true, Some(h.count), info));
+        }
+        PREBUILD_GEOMS.with(|cell| {
+            let mut geometries = cell.borrow_mut();
+            geometries.clear();
             for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
-        }
-        let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        Ok((h.top, h.top.then_some(h.count), info))
+            let key = blas_prebuild_key(h.flags, &geometries);
+            if let Some(info) = BLAS_PREBUILD_CACHE
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|m| m.get(&key).copied())
+            {
+                return Ok((false, None, info));
+            }
+            let inputs = host_inputs(false, key.0, h.count, &geometries, 0);
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            let map = cache.get_or_insert_with(crate::host::FastMap::default);
+            if map.len() >= 4096 {
+                map.clear();
+            }
+            map.insert(key, info);
+            Ok((false, None, info))
+        })
     });
     match sized {
         Ok((top, top_count, info)) => {
@@ -3844,7 +3890,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
-    let rt_dedup = std::env::var("LARP_RT_BLAS_DEDUP").as_deref() != Ok("0");
+    let rt_dedup = std::env::var("LARP_RT_BLAS_DEDUP").as_deref() == Ok("1");
     let mut seen_batch_builds: std::collections::HashSet<(u64, bool, u32, u64)> =
         std::collections::HashSet::new();
     {
@@ -6297,5 +6343,38 @@ mod recorded_destination_tests {
         assert!(!build_fits(2049, 4096, Some(2048)));
         assert!(build_fits(4096, 4096, Some(65536)));
         assert!(!build_fits(8192, 4096, Some(65536)));
+    }
+
+    #[test]
+    fn blas_prebuild_key_is_sensitive_to_geometry_and_flags() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
+        };
+        let mut g1 = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        g1.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        g1.Anonymous.Triangles.VertexCount = 100;
+        g1.Anonymous.Triangles.IndexCount = 300;
+        g1.Anonymous.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        g1.Anonymous.Triangles.IndexFormat = DXGI_FORMAT_R16_UINT;
+        let mut g2 = g1;
+        g2.Anonymous.Triangles.Transform3x4 = 0x1000;
+        let k1 = super::blas_prebuild_key(0, &[g1]);
+        let k1_again = super::blas_prebuild_key(0, &[g1]);
+        let k2 = super::blas_prebuild_key(0, &[g2]);
+        let k3 = super::blas_prebuild_key(4, &[g1]);
+        assert_eq!(k1, k1_again);
+        assert_ne!(k1, k2, "transform presence must change key");
+        assert_ne!(k1, k3, "flags must change key");
+    }
+
+    #[test]
+    fn heap_slots_epoch_bumps_on_mutation() {
+        let e0 = super::HEAP_SLOTS_EPOCH.load(super::Ordering::Acquire);
+        super::bump_heap_slots_epoch();
+        let e1 = super::HEAP_SLOTS_EPOCH.load(super::Ordering::Acquire);
+        assert!(e1 > e0);
     }
 }

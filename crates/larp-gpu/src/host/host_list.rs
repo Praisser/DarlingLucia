@@ -130,6 +130,7 @@ impl HostList {
             self.clear();
         }
         self.shadow_invalidate();
+        self.rt_heap_epoch.store(0, Ordering::Relaxed);
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -139,6 +140,7 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        self.rt_heap_epoch.store(0, Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -215,6 +217,7 @@ impl HostList {
         self.has_barrier.store(false, Ordering::Relaxed);
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
+        self.rt_heap_epoch.store(0, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
@@ -801,6 +804,16 @@ impl HostList {
     /// writing ray-tracing structures or positions is ordered against it.
     pub(crate) fn note_rt_read(&self) {
         self.rt_read.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn rt_heap_epoch(&self) -> u64 {
+        self.rt_heap_epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn set_rt_heap_epoch(&self, epoch: u64) {
+        self.rt_heap_epoch.store(epoch, Ordering::Relaxed);
     }
 
     /// Notes a ray-tracing structure / positions write on this list, so another queue's

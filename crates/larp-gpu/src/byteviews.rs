@@ -157,11 +157,11 @@ fn safe_null_buffer_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
 /// refuses writes a null buffer view, says so once, and returns `false`.
-/// Per-frame `byteviews::srv` cache kill-switch (`LARP_BYTEVIEW_CACHE=0` disables).
+/// Per-frame `byteviews::srv` cache opt-in (`LARP_BYTEVIEW_CACHE=1` enables).
 #[inline(always)]
 fn byteview_cache_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_BYTEVIEW_CACHE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("LARP_BYTEVIEW_CACHE").as_deref() == Ok("1"))
 }
 
 const BYTEVIEW_CACHE_CAP: u32 = 4096;

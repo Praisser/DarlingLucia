@@ -298,9 +298,15 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
-            let low_prio = std::env::var("LARP_DSTORAGE_LOW_IO_PRIO")
+            let low_prio = match std::env::var("LARP_DSTORAGE_LOW_IO_PRIO")
                 .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("0" | "off" | "false" | "no") => false,
+                Some("1" | "on" | "true" | "yes") => true,
+                _ => std::thread::available_parallelism().map_or(12, |n| n.get()) <= 12,
+            };
             if low_prio {
                 use windows_sys::Win32::System::Threading::{
                     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,

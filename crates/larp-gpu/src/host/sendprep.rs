@@ -70,14 +70,27 @@ fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -
     max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
 }
 
+fn mode_from_env_and_threads(raw: Option<&str>, threads: usize) -> u8 {
+    match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "0" | "off" => OFF,
+        "report" => REPORT,
+        "" => {
+            if threads <= 12 {
+                OFF
+            } else {
+                LIVE
+            }
+        }
+        _ => LIVE,
+    }
+}
+
 fn mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let m = match std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-            "0" | "off" => OFF,
-            "report" => REPORT,
-            _ => LIVE,
-        };
+        let threads = std::thread::available_parallelism().map_or(12, |n| n.get());
+        let env_val = std::env::var("LARP_SEND_AS_PREPARED").ok();
+        let m = mode_from_env_and_threads(env_val.as_deref(), threads);
         if m != OFF {
             tracing::info!(
                 mode = name(m),
@@ -979,6 +992,17 @@ mod tests {
         assert!(scratch.seen.is_empty() && scratch.written.is_empty() && scratch.by_copy.is_empty());
         assert_eq!(capacities, (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity()));
         assert!(scratch.seen.insert(list));
+    }
+
+    #[test]
+    fn send_as_prepared_defaults_off_on_12_or_fewer_threads() {
+        assert_eq!(mode_from_env_and_threads(None, 8), OFF);
+        assert_eq!(mode_from_env_and_threads(None, 12), OFF);
+        assert_eq!(mode_from_env_and_threads(Some(""), 12), OFF);
+        assert_eq!(mode_from_env_and_threads(None, 16), LIVE);
+        assert_eq!(mode_from_env_and_threads(Some("1"), 12), LIVE);
+        assert_eq!(mode_from_env_and_threads(Some("0"), 16), OFF);
+        assert_eq!(mode_from_env_and_threads(Some("report"), 12), REPORT);
     }
 }
 

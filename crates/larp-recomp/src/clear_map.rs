@@ -63,7 +63,7 @@ unsafe fn clear_hash_buckets_scalar(ctx: *mut u8) -> *mut u8 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe extern "win64" fn clear_hash_buckets_avx2(ctx: *mut u8) -> *mut u8 {
-    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, __m256i};
+
     // SAFETY: guest `ctx` and `map` follow the verified `0x55ae100` layout.
     unsafe {
         let map = *(ctx.add(0xf0010) as *const *mut u8);
@@ -73,31 +73,49 @@ unsafe extern "win64" fn clear_hash_buckets_avx2(ctx: *mut u8) -> *mut u8 {
             let buckets = *(map as *const *mut *mut u8);
             let mut freelist = *(map.add(0x28) as *const *mut u8);
             let mut i = 0usize;
-            while i + 8 <= cap && rem != 0 {
+
+            use std::arch::x86_64::{
+                _MM_HINT_T0, __m256i, _mm_prefetch, _mm256_castsi256_pd, _mm256_cmpeq_epi64,
+                _mm256_loadu_si256, _mm256_movemask_pd, _mm256_or_si256, _mm256_setzero_si256,
+                _mm256_testz_si256,
+            };
+            let zero = _mm256_setzero_si256();
+            while i + 16 <= cap && rem != 0 {
+                if i + 64 < cap {
+                    _mm_prefetch(buckets.add(i + 64) as *const i8, _MM_HINT_T0);
+                }
                 let v0 = _mm256_loadu_si256(buckets.add(i) as *const __m256i);
                 let v1 = _mm256_loadu_si256(buckets.add(i + 4) as *const __m256i);
-                let combined = _mm256_or_si256(v0, v1);
+                let v2 = _mm256_loadu_si256(buckets.add(i + 8) as *const __m256i);
+                let v3 = _mm256_loadu_si256(buckets.add(i + 12) as *const __m256i);
+                let combined = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
                 if _mm256_testz_si256(combined, combined) != 0 {
-                    i += 8;
+                    i += 16;
                     continue;
                 }
-                for j in i..(i + 8) {
+                let m0 = ((!_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v0, zero)))) as u32) & 0xF;
+                let m1 = ((!_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v1, zero)))) as u32) & 0xF;
+                let m2 = ((!_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v2, zero)))) as u32) & 0xF;
+                let m3 = ((!_mm256_movemask_pd(_mm256_castsi256_pd(_mm256_cmpeq_epi64(v3, zero)))) as u32) & 0xF;
+                let mut mask = m0 | (m1 << 4) | (m2 << 8) | (m3 << 12);
+                while mask != 0 {
+                    let b = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let j = i + b;
                     let mut node = *buckets.add(j);
-                    if !node.is_null() {
-                        *buckets.add(j) = std::ptr::null_mut();
-                        while !node.is_null() {
-                            let next = *(node.add(0x20) as *const *mut u8);
-                            *(node as *mut *mut u8) = freelist;
-                            freelist = node;
-                            rem = rem.wrapping_sub(1);
-                            node = next;
-                        }
-                        if rem == 0 {
-                            break;
-                        }
+                    *buckets.add(j) = std::ptr::null_mut();
+                    while !node.is_null() {
+                        let next = *(node.add(0x20) as *const *mut u8);
+                        *(node as *mut *mut u8) = freelist;
+                        freelist = node;
+                        rem = rem.wrapping_sub(1);
+                        node = next;
+                    }
+                    if rem == 0 {
+                        break;
                     }
                 }
-                i += 8;
+                i += 16;
             }
             while i < cap && rem != 0 {
                 let mut node = *buckets.add(i);
@@ -218,7 +236,7 @@ mod tests {
 
     #[test]
     fn clear_hash_buckets_avx2_matches_scalar_across_capacities() {
-        for &cap in &[0usize, 1, 7, 8, 9, 15, 16, 17, 64] {
+        for cap in 0usize..=64 {
             // Empty map
             let s = run_case(cap, &[], 0, false);
             let a = run_case(cap, &[], 0, true);
@@ -227,21 +245,46 @@ mod tests {
             assert_eq!(a.3, 0x3000);
 
             if cap > 0 {
-                // Sparse multi-node chains + early stop (rem=3 stops before last bucket)
+                // Sparse multi-node chains + early stop (leaves later buckets untouched)
                 let mut chains = vec![Vec::new(); cap];
                 chains[0] = vec![0, 1];
                 if cap > 6 {
                     chains[6] = vec![2];
                 }
-                if cap > 8 {
-                    chains[8] = vec![3, 4];
+                if cap > 14 {
+                    chains[14] = vec![3, 4];
                 }
-                let rem = if cap > 8 { 3 } else { 2 };
+                if cap > 16 {
+                    chains[16] = vec![5];
+                }
+                if cap > 31 {
+                    chains[31] = vec![6, 7];
+                }
+                let rem = if cap > 14 { 3 } else { 2 };
                 let s = run_case(cap, &chains, rem, false);
                 let a = run_case(cap, &chains, rem, true);
                 assert_eq!(s, a, "sparse cap={cap} rem={rem}");
                 assert_eq!(a.2, 0);
                 assert_eq!(a.3, 0x3000);
+                if cap > 16 {
+                    assert!(a.1.contains(&16), "bucket 16 past early-stop must stay untouched (cap={cap})");
+                }
+
+                // Dense chains clearing all populated nodes
+                let mut dense = vec![Vec::new(); cap];
+                let mut total = 0u32;
+                let mut next_node = 0usize;
+                for b in 0..cap {
+                    if next_node < 15 && b % 2 == 0 {
+                        dense[b] = vec![next_node];
+                        next_node += 1;
+                        total += 1;
+                    }
+                }
+                let s_dense = run_case(cap, &dense, total, false);
+                let a_dense = run_case(cap, &dense, total, true);
+                assert_eq!(s_dense, a_dense, "dense cap={cap}");
+                assert!(a_dense.1.is_empty());
             }
         }
     }

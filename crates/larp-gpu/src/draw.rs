@@ -633,6 +633,10 @@ pub(crate) struct State {
     last_bind: [Option<LastBind>; 2],
     /// Per-`State` cache for [`State::table_lists`], including persistent tables.
     table_lists_cache: Vec<TableListsCache>,
+    /// Last `table_epoch[c]` recorded in `table_lists_cache` for O(1) miss skip.
+    table_lists_cache_epoch: [u64; 2],
+    /// Frame stamp (`frame::current() + 1`) cached once per `stage_lists` call.
+    stage_now: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -657,7 +661,7 @@ struct LastBind {
 #[inline]
 fn delta_bind_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_DELTA_BIND").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("LARP_DELTA_BIND").as_deref() == Ok("1"))
 }
 
 #[inline]
@@ -1116,6 +1120,7 @@ impl State {
         self.resolved_pipeline = None;
         self.last_bind = [None; 2];
         self.table_lists_cache.clear();
+        self.table_lists_cache_epoch = [0; 2];
         self.table_const_raw_srv.clear();
         self.table_const_raw_epoch = ((0, 0), 0);
         if self.tables_gone && self.dynamic.is_empty() {
@@ -3508,6 +3513,8 @@ impl State {
             resolved_pipeline,
             last_bind,
             table_lists_cache,
+            table_lists_cache_epoch,
+            stage_now: _,
         } = self;
         crate::descriptor::release_dynamic_batch(dynamic);
         dynamic.clear();
@@ -3598,6 +3605,7 @@ impl State {
         *resolved_pipeline = None;
         *last_bind = [None; 2];
         table_lists_cache.clear();
+        *table_lists_cache_epoch = [0; 2];
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -7843,6 +7851,7 @@ impl State {
         if !self.tables_gone
             && view_heap != 0
             && live_serial != 0
+            && self.table_lists_cache_epoch[c] == self.table_epoch[c]
             && let Some(cached) = self.table_lists_cache.iter().find(|e| {
                 e.matches(
                     compute,
@@ -7938,6 +7947,7 @@ impl State {
                         made: MadeInline::from_slice(&made[made_start..]),
                     });
                 }
+                self.table_lists_cache_epoch[c] = self.table_epoch[c];
             } else {
                 cache_safe = false;
             }
@@ -8048,6 +8058,7 @@ impl State {
             self.staged_here_cache = (heap_key, v);
             v
         };
+        self.stage_now = crate::descriptor::stage::now();
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
         // readable stands while the state stays live.
@@ -9193,8 +9204,9 @@ impl State {
                 crate::nullviews::note(crate::nullviews::buffer_why(crate::nullviews::last()), 0, 0, _view);
             }
         };
+        let stage_now = if self.stage_now != 0 { self.stage_now } else { stage::now() };
         let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+            Some(r) if staged_here => match stage::take_at(&r, &self.live, stage_now) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
@@ -10643,10 +10655,11 @@ fn readable(
     let fresh_placed;
     let placed = match kept {
         Some(kept) => kept.placed.as_ref(),
-        None => {
+        None if staged.is_none_or(crate::descriptor::stage::Taken::is_texture) => {
             fresh_placed = crate::descriptor::host::placed_texture(view);
             fresh_placed.as_ref()
         }
+        None => None,
     };
     let view = placed.unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
