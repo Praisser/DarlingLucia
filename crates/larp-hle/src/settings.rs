@@ -1079,6 +1079,10 @@ unsafe fn applying_state(s: &mut State, block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let upscaler_active = s
+        .opts
+        .iter()
+        .any(|o| o.def.target == Target::Upscaler && o.written().is_some_and(|v| v > 0.0));
     let mut ours = Vec::new();
     let mut frame_rate_over_30 = false;
     let mut sync_interval_written = false;
@@ -1112,6 +1116,19 @@ unsafe fn applying_state(s: &mut State, block: *mut u8) {
                 if first {
                     o.title = Some(was);
                 }
+                if o.def.key == "taa"
+                    && v == 0.0
+                    && upscaler_active
+                    && std::env::var("LARP_ALLOW_TAA_OFF").as_deref() != Ok("1")
+                {
+                    static GUARDED: std::sync::Once = std::sync::Once::new();
+                    GUARDED.call_once(|| {
+                        tracing::info!(
+                            "taa=0 guarded while upscaler active; set LARP_ALLOW_TAA_OFF=1 to override"
+                        );
+                    });
+                    continue;
+                }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
                 if first {
@@ -1132,17 +1149,17 @@ unsafe fn applying_state(s: &mut State, block: *mut u8) {
     }
     // Issue #14: On Xbox Series profiles the title's default `video.vSync` (sync_interval,
     // +0x664) is 2 (half-refresh 30 FPS). When the user raises frame_rate above 30 without
-    // explicitly pinning sync_interval, drop sync_interval to 1 so the title does not
-    // quantize frames to 33.3 ms (30 FPS) / 66.7 ms (15 FPS base with 2x FG).
+    // explicitly pinning sync_interval, drop sync_interval to 0 (matching tearing=true flip-model
+    // presentation) so the title does not quantize frames to 33.3 ms / 66.7 ms (20 FPS snap).
     if frame_rate_over_30 && !sync_interval_written {
         if let Some(target) = sync_interval_target {
             // SAFETY: caller's writable settings block; target offset is verified in the table.
             let was = unsafe { get(block, target) };
-            if was.is_some_and(|w| w > 1.0) {
+            if was.is_some_and(|w| w > 0.0) {
                 // SAFETY: as above.
-                unsafe { put(block, target, 1.0) };
+                unsafe { put(block, target, 0.0) };
                 if first {
-                    ours.push(format!("sync_interval 1 (the title's {})", was.unwrap_or(2.0) as u32));
+                    ours.push(format!("sync_interval 0 (the title's {})", was.unwrap_or(2.0) as u32));
                 }
             }
         }
@@ -1554,5 +1571,96 @@ mod tests {
 
         let written = unsafe { get(block.as_ptr().cast_mut(), sync_def.target) };
         assert_eq!(written, Some(0.0));
+    }
+
+    #[test]
+    fn frame_rate_over_30_with_unset_sync_interval_writes_zero_and_respects_explicit_one() {
+        let sync_def = SETTINGS.iter().find(|s| s.key == "sync_interval").expect("sync_interval");
+        let fps_def = SETTINGS.iter().find(|s| s.key == "frame_rate").expect("frame_rate");
+        let idx_1 = sync_def.choices.iter().position(|c| c.text == "1").expect("1 choice");
+        let idx_60 = fps_def.choices.iter().position(|c| c.text == "60").expect("60 choice");
+
+        let make_state = |sync_choice: Option<usize>| State {
+            path: PathBuf::new(),
+            file: file::File::parse("frame_rate = 60\n"),
+            opts: vec![
+                Opt {
+                    def: sync_def,
+                    wanted: sync_choice,
+                    running: sync_choice,
+                    queued: None,
+                    title: None,
+                    env: None,
+                    env_locked: false,
+                },
+                Opt {
+                    def: fps_def,
+                    wanted: Some(idx_60),
+                    running: Some(idx_60),
+                    queued: None,
+                    title: None,
+                    env: None,
+                    env_locked: false,
+                },
+            ],
+            menu: menu::Menu::default(),
+            sync: sync::SyncLog::new(Path::new(""), false),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let mut block = vec![0u8; BLOCK_SIZE];
+        unsafe { put(block.as_mut_ptr(), sync_def.target, 2.0) };
+        let mut s_unset = make_state(None);
+        unsafe { super::applying_state(&mut s_unset, block.as_mut_ptr()) };
+        assert_eq!(unsafe { get(block.as_ptr(), sync_def.target) }, Some(0.0));
+
+        unsafe { put(block.as_mut_ptr(), sync_def.target, 2.0) };
+        let mut s_one = make_state(Some(idx_1));
+        unsafe { super::applying_state(&mut s_one, block.as_mut_ptr()) };
+        assert_eq!(unsafe { get(block.as_ptr(), sync_def.target) }, Some(1.0));
+    }
+
+    #[test]
+    fn taa_zero_is_guarded_when_upscaler_active() {
+        let taa_def = SETTINGS.iter().find(|s| s.key == "taa").expect("taa");
+        let up_def = SETTINGS.iter().find(|s| s.key == "upscaler").expect("upscaler");
+        let idx_taa_off = taa_def.choices.iter().position(|c| c.value == 0.0).expect("taa 0");
+        let idx_dlss = up_def.choices.iter().position(|c| c.value > 0.0).expect("active upscaler");
+
+        let mut s = State {
+            path: PathBuf::new(),
+            file: file::File::parse("taa = 0\nupscaler = dlss\n"),
+            opts: vec![
+                Opt {
+                    def: taa_def,
+                    wanted: Some(idx_taa_off),
+                    running: Some(idx_taa_off),
+                    queued: None,
+                    title: None,
+                    env: None,
+                    env_locked: false,
+                },
+                Opt {
+                    def: up_def,
+                    wanted: Some(idx_dlss),
+                    running: Some(idx_dlss),
+                    queued: None,
+                    title: None,
+                    env: None,
+                    env_locked: false,
+                },
+            ],
+            menu: menu::Menu::default(),
+            sync: sync::SyncLog::new(Path::new(""), false),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let mut block = vec![0u8; BLOCK_SIZE];
+        unsafe { put(block.as_mut_ptr(), taa_def.target, 1.0) };
+        unsafe { super::applying_state(&mut s, block.as_mut_ptr()) };
+        assert_eq!(unsafe { get(block.as_ptr(), taa_def.target) }, Some(1.0));
     }
 }

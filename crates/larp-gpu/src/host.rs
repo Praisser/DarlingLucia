@@ -14013,6 +14013,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     vblanks::set_last_present_accepted(result.0 == 0);
     if result.0 == 0 {
         crate::overlay::perf::presented();
+        crate::byteviews::reset_frame();
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());

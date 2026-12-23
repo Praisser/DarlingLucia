@@ -88,7 +88,7 @@ fn detect_dxgi_gpu() -> Option<(String, String, f64)> {
 }
 
 #[cfg(windows)]
-fn detect_memory_gb() -> (f64, f64) {
+pub(crate) fn detect_memory_gb() -> (f64, f64) {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -104,7 +104,7 @@ fn detect_memory_gb() -> (f64, f64) {
 }
 
 #[cfg(not(windows))]
-fn detect_memory_gb() -> (f64, f64) {
+pub(crate) fn detect_memory_gb() -> (f64, f64) {
     (16.0, 16.0)
 }
 

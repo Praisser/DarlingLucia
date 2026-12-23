@@ -2360,7 +2360,7 @@ struct Picks {
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: crate::host::FastMap<(u64, u64), crate::host::FastSet<u32>>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -2379,8 +2379,8 @@ struct Picks {
     stale_taken_skipped: std::collections::HashSet<u32>,
     scratch_slots: Vec<u32>,
     scratch_out: Vec<(u32, Option<Picked>, bool)>,
-    spare_watch_sets: Vec<std::collections::BTreeSet<u32>>,
-    spare_span_maps: Vec<(std::collections::BTreeMap<u64, u32>, std::collections::BTreeMap<u64, u32>)>,
+    spare_watch_sets: Vec<crate::host::FastSet<u32>>,
+    spare_span_maps: Vec<(Vec<(u64, u32)>, Vec<(u64, u32)>)>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -2741,17 +2741,33 @@ fn claim_heap_pass(claimed: &AtomicU64, frame: u64) -> bool {
 /// they cover is from the lowest beginning to the highest end.
 struct Span {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
-    from: std::collections::BTreeMap<u64, u32>,
-    to: std::collections::BTreeMap<u64, u32>,
+    from: Vec<(u64, u32)>,
+    to: Vec<(u64, u32)>,
 }
 
 impl Span {
     fn min_from(&self) -> Option<u64> {
-        self.from.keys().next().copied()
+        self.from.first().map(|&(addr, _)| addr)
     }
 
     fn max_to(&self) -> Option<u64> {
-        self.to.keys().next_back().copied()
+        self.to.last().map(|&(addr, _)| addr)
+    }
+
+    fn inc(ends: &mut Vec<(u64, u32)>, at: u64) {
+        match ends.binary_search_by_key(&at, |&(addr, _)| addr) {
+            Ok(i) => ends[i].1 += 1,
+            Err(i) => ends.insert(i, (at, 1)),
+        }
+    }
+
+    fn dec(ends: &mut Vec<(u64, u32)>, at: u64) {
+        if let Ok(i) = ends.binary_search_by_key(&at, |&(addr, _)| addr) {
+            ends[i].1 -= 1;
+            if ends[i].1 == 0 {
+                ends.remove(i);
+            }
+        }
     }
 }
 
@@ -2839,6 +2855,54 @@ mod stale_taken_slot_tests {
         assert!(!resolve_stale_taken_skip(&mut skipped, slot, true, None, |_, _| unreachable!(), |_, _| unreachable!()));
         assert!(!skipped.contains(&slot));
     }
+
+    #[test]
+    fn picks_pool_retains_capacity_across_put_take() {
+        let mut picks = super::Picks::default();
+        for slot in 0..8u32 {
+            picks.put(
+                slot,
+                super::Picked {
+                    entry: None,
+                    watch: (0x1000, 0x2000),
+                    copy: None,
+                },
+            );
+        }
+        for slot in 0..8u32 {
+            assert!(picks.take(slot).is_some());
+        }
+        assert_eq!(picks.spare_watch_sets.len(), 1);
+        assert!(picks.spare_watch_sets[0].capacity() > 0);
+        picks.put(
+            0,
+            super::Picked {
+                entry: None,
+                watch: (0x3000, 0x4000),
+                copy: None,
+            },
+        );
+        assert!(picks.spare_watch_sets.is_empty());
+        assert!(picks.by_watch.get(&(0x3000, 0x4000)).unwrap().capacity() > 0);
+
+        let mut span_from = Vec::new();
+        let mut span_to = Vec::new();
+        for i in 0..4u64 {
+            super::Span::inc(&mut span_from, i * 64);
+            super::Span::inc(&mut span_to, (i + 1) * 64);
+        }
+        assert_eq!(span_from.first().map(|&(a, _)| a), Some(0));
+        assert_eq!(span_to.last().map(|&(a, _)| a), Some(256));
+        for i in 0..4u64 {
+            super::Span::dec(&mut span_from, i * 64);
+            super::Span::dec(&mut span_to, (i + 1) * 64);
+        }
+        assert!(span_from.is_empty() && span_from.capacity() > 0);
+        assert!(span_to.is_empty() && span_to.capacity() > 0);
+        picks.spare_span_maps.push((span_from, span_to));
+        let (reused_from, reused_to) = picks.spare_span_maps.pop().unwrap();
+        assert!(reused_from.capacity() > 0 && reused_to.capacity() > 0);
+    }
 }
 
 impl Picks {
@@ -2850,14 +2914,8 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
-                    if let Some(n) = ends.get_mut(at) {
-                        *n -= 1;
-                        if *n == 0 {
-                            ends.remove(at);
-                        }
-                    }
-                }
+                Span::dec(&mut span.from, *from);
+                Span::dec(&mut span.to, *to);
                 if span.from.is_empty() {
                     if let Some(mut old) = self.spans.remove(&key) {
                         old.from.clear();
@@ -2900,8 +2958,8 @@ impl Picks {
                     to: to_map,
                 }
             });
-            *span.from.entry(*from).or_default() += 1;
-            *span.to.entry(*to).or_default() += 1;
+            Span::inc(&mut span.from, *from);
+            Span::inc(&mut span.to, *to);
             self.views += 1;
             self.spans_dirty = true;
             self.spans_cache.clear();

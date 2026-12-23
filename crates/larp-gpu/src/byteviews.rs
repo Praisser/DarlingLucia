@@ -26,7 +26,7 @@
 //! from one that does not (a view ending past 4 GiB is then refused again).
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -157,7 +157,168 @@ fn safe_null_buffer_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
 /// refuses writes a null buffer view, says so once, and returns `false`.
+/// Per-frame `byteviews::srv` cache kill-switch (`LARP_BYTEVIEW_CACHE=0` disables).
+#[inline(always)]
+fn byteview_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_BYTEVIEW_CACHE").as_deref() != Ok("0"))
+}
+
+const BYTEVIEW_CACHE_CAP: u32 = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct ByteViewKey {
+    ptr: usize,
+    offset: u64,
+    size: u32,
+    stride: u32,
+    format: u32,
+}
+
+struct ByteViewCache {
+    map: crate::host::FastMap<ByteViewKey, u32>,
+    heap: Option<ID3D12DescriptorHeap>,
+    cpu_base: usize,
+    step: usize,
+    next_slot: u32,
+    cap: u32,
+}
+
+// SAFETY: `ID3D12DescriptorHeap` (CPU-only staging heap) is only accessed under the `CACHE` mutex.
+unsafe impl Send for ByteViewCache {}
+
+impl ByteViewCache {
+    fn new(cap: u32) -> Self {
+        Self {
+            map: crate::host::FastMap::default(),
+            heap: None,
+            cpu_base: 0,
+            step: 0,
+            next_slot: 0,
+            cap,
+        }
+    }
+
+    fn ensure_heap(&mut self, device: &ID3D12Device) -> bool {
+        if self.heap.is_some() {
+            return true;
+        }
+        // SAFETY: creating a CPU-only CBV/SRV/UAV staging heap of `self.cap` descriptors.
+        let Ok(heap) = (unsafe {
+            device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: self.cap,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }) else {
+            return false;
+        };
+        // SAFETY: valid heap created above.
+        self.cpu_base = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        // SAFETY: valid device.
+        self.step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+        self.heap = Some(heap);
+        true
+    }
+
+    #[inline]
+    fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu_base + slot as usize * self.step,
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, key: &ByteViewKey) -> Option<u32> {
+        self.map.get(key).copied()
+    }
+
+    #[inline]
+    fn alloc_slot(&mut self) -> Option<u32> {
+        if self.next_slot >= self.cap {
+            return None;
+        }
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        Some(slot)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: ByteViewKey, slot: u32) {
+        self.map.insert(key, slot);
+    }
+
+    fn reset(&mut self) {
+        self.map.clear();
+        self.next_slot = 0;
+    }
+}
+
+fn cache() -> &'static Mutex<ByteViewCache> {
+    static CACHE: OnceLock<Mutex<ByteViewCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ByteViewCache::new(BYTEVIEW_CACHE_CAP)))
+}
+
+/// Clears the per-frame `byteviews::srv` descriptor cache without freeing heap capacity.
+pub(crate) fn reset_frame() {
+    if !byteview_cache_enabled() {
+        return;
+    }
+    cache().lock().unwrap_or_else(|e| e.into_inner()).reset();
+}
+
 pub(crate) fn srv(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    element: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    let offset_bytes = view.FirstElement.saturating_mul(element);
+    let size_bytes = u64::from(view.NumElements).saturating_mul(element);
+    if byteview_cache_enabled() && element > 0 && size_bytes <= u64::from(u32::MAX) {
+        let key = ByteViewKey {
+            ptr: buffer.as_raw() as usize,
+            offset: offset_bytes,
+            size: size_bytes as u32,
+            stride: view.StructureByteStride,
+            format: desc.Format.0 as u32,
+        };
+        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.lookup(&key) {
+            let src = guard.cpu(slot);
+            drop(guard);
+            // SAFETY: `src` is in our CPU-only staging heap and `at` is a live destination slot.
+            unsafe {
+                device.CopyDescriptorsSimple(1, at, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            crate::shows::wrote(at, Some(buffer), "as a cached buffer view");
+            return true;
+        }
+        if guard.ensure_heap(device)
+            && let Some(slot) = guard.alloc_slot()
+        {
+            let src = guard.cpu(slot);
+            drop(guard);
+            if srv_uncached(device, buffer, desc, element, src) {
+                cache().lock().unwrap_or_else(|e| e.into_inner()).insert(key, slot);
+                // SAFETY: `src` was just populated and `at` is a live destination slot.
+                unsafe {
+                    device.CopyDescriptorsSimple(1, at, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+                crate::shows::wrote(at, Some(buffer), "as a buffer view");
+                return true;
+            }
+            // Refused view: fall through to write null view into `at`.
+        }
+    }
+    srv_uncached(device, buffer, desc, element, at)
+}
+
+fn srv_uncached(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
@@ -266,5 +427,35 @@ mod tests {
         assert_eq!(buf.NumElements, 1);
         assert_eq!(buf.StructureByteStride, 16);
         assert_eq!(buf.Flags, D3D12_BUFFER_SRV_FLAG_RAW);
+    }
+
+    #[test]
+    fn byteview_cache_dedups_identical_keys_and_resets_cleanly() {
+        let mut c = ByteViewCache::new(16);
+        let key = ByteViewKey {
+            ptr: 0xDEAD_BEEF,
+            offset: 4096,
+            size: 1024,
+            stride: 16,
+            format: 41,
+        };
+        assert_eq!(c.lookup(&key), None);
+        let slot0 = c.alloc_slot().expect("slot0");
+        c.insert(key, slot0);
+        assert_eq!(c.lookup(&key), Some(slot0));
+        assert_eq!(c.next_slot, 1);
+
+        let key2 = ByteViewKey { offset: 8192, ..key };
+        let slot1 = c.alloc_slot().expect("slot1");
+        c.insert(key2, slot1);
+        assert_ne!(slot0, slot1);
+        assert_eq!(c.lookup(&key), Some(slot0));
+        assert_eq!(c.lookup(&key2), Some(slot1));
+
+        let cap_before = c.map.capacity();
+        c.reset();
+        assert_eq!(c.next_slot, 0);
+        assert_eq!(c.lookup(&key), None);
+        assert_eq!(c.map.capacity(), cap_before);
     }
 }

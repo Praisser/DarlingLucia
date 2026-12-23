@@ -1299,6 +1299,8 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static CHECK_SCRATCH: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static ALIGNED_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn with_scratch<T>(
@@ -1563,15 +1565,26 @@ fn retry_zlib_uncached(request: &Request, out: &mut [u8]) -> Option<usize> {
         return None;
     }
     let alloc = span.checked_add(ALIGN - 1)?;
-    let mut buf = Vec::<u8>::new();
-    buf.try_reserve_exact(alloc).ok()?;
-    buf.resize(alloc, 0);
-    let pad = buf.as_ptr().align_offset(ALIGN);
-    let aligned = buf.get_mut(pad..pad.checked_add(span)?)?;
-    if reader.seek_read(aligned, start).ok()? < end {
-        return None;
-    }
-    inflate(&aligned[skip..end], out).ok()
+    ALIGNED_SCRATCH.with_borrow_mut(|buf| {
+        if buf.len() < alloc {
+            buf.try_reserve(alloc - buf.len()).ok()?;
+            buf.resize(alloc, 0);
+        }
+        let pad = buf.as_ptr().align_offset(ALIGN);
+        let aligned = buf.get_mut(pad..pad.checked_add(span)?)?;
+        let ok = reader.seek_read(aligned, start).ok().is_some_and(|n| n >= end);
+        let res = if ok {
+            inflate(&aligned[skip..end], out).ok()
+        } else {
+            None
+        };
+        const MAX_RETAINED_ALIGNED: usize = 16 * 1024 * 1024;
+        if buf.capacity() > MAX_RETAINED_ALIGNED {
+            buf.clear();
+            buf.shrink_to(MAX_RETAINED_ALIGNED);
+        }
+        res
+    })
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
