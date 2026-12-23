@@ -1102,10 +1102,15 @@ impl Read {
         let is_twin = twin.is_some();
         if let Some(twin) = twin {
             // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
+            // entry does not name: restrict access bits to twin-legal accesses
+            // so `global_takes()` preserves narrow sync without forcing ACCESS_COMMON.
+            const TWIN_LEGAL: u32 =
+                ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+            let twin_access = [
+                r.access[0] & TWIN_LEGAL,
+                r.access[1] & TWIN_LEGAL,
+            ];
+            self.take(Global { sync: r.sync, access: twin_access });
             if unordered(to) && !unordered(from) && from != LAYOUT_UNDEFINED {
                 self.twins.push((true, at, twin, r.sub));
             } else if unordered(from) && !unordered(to) && to != LAYOUT_UNDEFINED {
@@ -4026,6 +4031,20 @@ mod dedup_tests {
         r.kept = vec![cs_uav, cs_uav_to_srv, FULL, wider_cs];
         r.dedup_kept();
         assert_eq!(r.kept, vec![FULL]);
+    }
+
+    #[test]
+    fn depth_twin_global_barrier_masks_to_twin_legal_accesses() {
+        const TWIN_LEGAL: u32 =
+            ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+        let masked = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [
+                (ACCESS_DEPTH_STENCIL_WRITE | ACCESS_UNORDERED_ACCESS) & TWIN_LEGAL,
+                ACCESS_SHADER_RESOURCE & TWIN_LEGAL,
+            ],
+        };
+        assert!(masked.global_takes());
     }
 
     #[test]

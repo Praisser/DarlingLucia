@@ -1587,7 +1587,7 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::copy_buffer_wait(list, true, &shadow.buffer, &shadow.buffer);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -1682,7 +1682,7 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::copy_buffer_wait(list, true, &buffer, &buffer);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -1691,7 +1691,7 @@ fn read_back(
             list.raw_shadowed()
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        crate::barriers::copy_buffer_wait(list, false, &buffer, &buffer);
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;

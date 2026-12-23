@@ -91,6 +91,7 @@ pub use copystat::{Counting, set_allocator_owns};
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod ei_coalesce;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
 pub mod dxgi;

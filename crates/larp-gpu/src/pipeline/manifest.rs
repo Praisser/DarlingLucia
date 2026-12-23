@@ -209,6 +209,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DELTA_BIND",
     "LARP_THIN_EARLY_HANDOVER",
     "LARP_TABLEFILL_CACHE",
+    "LARP_FUSED_CARD_FETCH",
+    "LARP_SPLIT_CARD_INFLIGHT",
+    "LARP_RT_BLAS_DEDUP",
+    "LARP_EI_COALESCE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

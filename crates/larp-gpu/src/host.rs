@@ -4013,13 +4013,22 @@ fn trim_spare_from<T>(
     evicted
 }
 
-/// Trims pooled scratch buffers in [`SPARE`] when physical RAM gets tight.
+/// Trims pooled scratch buffers in [`SPARE`] when physical RAM or WDDM VRAM budget gets tight.
 fn trim_spare() {
-    let max_bytes = match available_physical_ram() {
+    static VRAM_CHECK_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut max_bytes = match available_physical_ram() {
         Some(avail) if avail < (2 << 30) => 0,
         Some(avail) if avail < (4 << 30) => 32 << 20,
         _ => SPARE_MOST,
     };
+    if max_bytes > (24 << 20)
+        && VRAM_CHECK_TICK.fetch_add(1, Ordering::Relaxed).is_multiple_of(32)
+        && let Some([budget, usage, _, _]) = host().and_then(|h| h.video_memory())
+        && budget > 0
+        && usage > (budget * 85 / 100)
+    {
+        max_bytes = max_bytes.min(24 << 20);
+    }
     let evicted = trim_spare_from(&SPARE, max_bytes, &ALIVE);
     drop(evicted);
 }
@@ -4114,6 +4123,7 @@ struct CardWork {
 struct CardInflight {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    fused: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// PC memory, mapped (buffer, mapping, bytes): dword 0 the counter of
     /// tickets, then one dword per dword of `CardWork::differs`, the entry
     /// of that piece.
@@ -5531,7 +5541,13 @@ struct Shared {
 /// [`Host::graphics_send`] and the compute queue's wait for the sends), so
 /// what both do there is the title's commands, ordered by its fences as on
 /// the console. They are counted.
-fn meet(a: &Touch, b: &Touch) -> Shared {
+#[inline]
+fn split_card_inflight_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SPLIT_CARD_INFLIGHT").as_deref() == Ok("1"))
+}
+
+fn meet_with_split(a: &Touch, b: &Touch, split_inflight: bool) -> Shared {
     let mut s = Shared::default();
     for (k, u) in &a.textures {
         let Some(v) = b.textures.get(k) else { continue };
@@ -5556,7 +5572,7 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
             s.order = true;
         }
     }
-    if !a.card.is_empty() && !b.card.is_empty() {
+    if !split_inflight && !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
     }
     // Ray-tracing structure / positions writes are ordered against the other queue's
@@ -5566,6 +5582,10 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
     s
+}
+
+fn meet(a: &Touch, b: &Touch) -> Shared {
+    meet_with_split(a, b, split_card_inflight_on())
 }
 
 /// The textures of submission `t` that the layer takes to a copy layout
@@ -9032,9 +9052,13 @@ impl Host {
                     },
                     ..Default::default()
                 })?;
+                let fused = card_fetch::fused_card_fetch_on()
+                    .then(|| card_fetch::compile_fused(&self.device))
+                    .flatten();
                 Ok(CardInflight {
                     root,
                     pso,
+                    fused,
                     table: (table, table_data as usize, 4 + results),
                     fetched: (fetched, fetched_data as usize, slots),
                     landed: 0,
@@ -9389,48 +9413,90 @@ impl Host {
                         std::iter::once(&work.differs.0)
                             .chain(compares.iter().map(|run| &plan.ranges[run.owner].shadow.buffer)),
                     );
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for run in &compares {
-                        let r = &plan.ranges[run.owner];
-                        let Some((_, Some(before), size)) = r.shadow.card_sides() else {
-                            continue;
-                        };
-                        let store = flown;
-                        let constants = [run.first, run.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(run.pieces, 1, 1);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    // The fetch inside the flight (`inflight_fetch`): behind
-                    // every compare of the list, the pieces they flagged go
-                    // to slots in the PC's memory.
-                    if flown && let Some(inflight) = &work.inflight {
-                        record_targeted_uav_barriers(list, std::iter::once(&work.differs.0));
-                        list.SetComputeRootSignature(&inflight.root);
-                        list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
-                        let mut every = true;
+                    let use_fused = flown
+                        && card_fetch::fused_card_fetch_on()
+                        && work.inflight.as_ref().is_some_and(|inf| inf.fused.is_some())
+                        && compares.iter().all(|run| {
+                            plan.ranges[run.owner]
+                                .shadow
+                                .card_sides()
+                                .is_some_and(|(_, before, size)| before.is_some() && card_fetch::all_16_aligned(size as u64))
+                        });
+                    if use_fused && let Some(inflight) = &work.inflight && let Some((f_root, f_pso)) = &inflight.fused {
+                        list.SetComputeRootSignature(f_root);
+                        list.SetPipelineState(f_pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(4, inflight.table.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(5, inflight.fetched.0.GetGPUVirtualAddress());
                         for run in &compares {
                             let r = &plan.ranges[run.owner];
-                            let Some((_, Some(_), size)) = r.shadow.card_sides() else {
-                                every = false;
+                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                                 continue;
                             };
                             let groups = run.pieces.clamp(1, 65535);
-                            let constants =
-                                [run.first, run.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
-                            list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                            let constants = [
+                                run.first,
+                                run.skew,
+                                size as u32,
+                                run.pieces,
+                                run.at * 4,
+                                inflight.landed,
+                                inflight.fetched.2,
+                                groups,
+                                2u32,
+                            ];
+                            list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
-                        plan.inflight = every;
+                        plan.inflight = true;
                         plan.inflight_landed = inflight.landed;
+                    } else {
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for run in &compares {
+                            let r = &plan.ranges[run.owner];
+                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
+                                continue;
+                            };
+                            let store = flown;
+                            let constants = [run.first, run.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
+                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            list.Dispatch(run.pieces, 1, 1);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        // The fetch inside the flight (`inflight_fetch`): behind
+                        // every compare of the list, the pieces they flagged go
+                        // to slots in the PC's memory.
+                        if flown && let Some(inflight) = &work.inflight {
+                            record_targeted_uav_barriers(list, std::iter::once(&work.differs.0));
+                            list.SetComputeRootSignature(&inflight.root);
+                            list.SetPipelineState(&inflight.pso);
+                            list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                            let mut every = true;
+                            for run in &compares {
+                                let r = &plan.ranges[run.owner];
+                                let Some((_, Some(_), size)) = r.shadow.card_sides() else {
+                                    every = false;
+                                    continue;
+                                };
+                                let groups = run.pieces.clamp(1, 65535);
+                                let constants =
+                                    [run.first, run.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                                list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                                list.Dispatch(groups, 1, 1);
+                            }
+                            plan.inflight = every;
+                            plan.inflight_landed = inflight.landed;
+                        }
                     }
                     crate::cardzones::layer_close(list);
                     list.Close()?;
@@ -11848,6 +11914,7 @@ impl Host {
     }
 }
 
+mod card_fetch;
 mod host_list;
 mod record_buf;
 
@@ -14297,5 +14364,21 @@ mod host_submit_fast_tests {
         let runs = copy_runs_core(copies.len(), |i| copies[i]);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0], vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn split_card_inflight_disjoint_vs_overlapping() {
+        let mut a = Touch::default();
+        let mut b = Touch::default();
+        a.card.insert(0x1000);
+        b.card.insert(0x2000);
+        // Default (split_inflight = false): unconditional serialization.
+        assert!(meet_with_split(&a, &b, false).order);
+        // Opt-in (split_inflight = true): disjoint card flights do not serialize.
+        assert!(!meet_with_split(&a, &b, true).order);
+        // Overlapping write/read ranges still serialize even when split_inflight = true.
+        a.writes.entry(0x3000).or_default().push((0, 64));
+        b.reads.entry(0x3000).or_default().push((32, 96));
+        assert!(meet_with_split(&a, &b, true).order);
     }
 }
