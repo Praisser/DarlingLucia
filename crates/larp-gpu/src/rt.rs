@@ -3844,6 +3844,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let rt_dedup = std::env::var("LARP_RT_BLAS_DEDUP").as_deref() != Ok("0");
+    let mut seen_batch_builds: std::collections::HashSet<(u64, bool, u32, u64)> =
+        std::collections::HashSet::new();
     {
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = tables[k].as_ref();
@@ -3874,6 +3877,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 )
             });
             let geom_sig = geom_signature(job.top, job.count, &job.geometries);
+            if rt_dedup
+                && !job.top
+                && job.posts.is_empty()
+                && !seen_batch_builds.insert((job.dest, job.top, job.flags, geom_sig))
+            {
+                continue;
+            }
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             // An update in place only over a structure built with ALLOW_UPDATE, the same
