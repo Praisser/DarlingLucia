@@ -402,6 +402,100 @@ fn xmm_index(reg: iced_x86::Register) -> Option<u8> {
     (idx < 16).then_some(idx as u8)
 }
 
+#[cfg(windows)]
+fn patch_clzero_in_slice(
+    bytes: &[u8],
+    slice_ip: u64,
+    pool: &mut NearTrampolinePool,
+    info_factory: &mut InstructionInfoFactory,
+    fn_insns: &mut Vec<Instruction>,
+    branch_targets: &mut Vec<usize>,
+    require_full_valid: bool,
+) -> (Vec<(usize, Vec<u8>)>, usize) {
+    let len = bytes.len();
+    let base_ip = slice_ip as usize;
+    let mut decoder = Decoder::with_ip(64, bytes, slice_ip, DecoderOptions::NONE);
+    fn_insns.clear();
+    branch_targets.clear();
+    let mut has_clzero_insn = false;
+    while decoder.can_decode() {
+        let insn = decoder.decode();
+        let off = (insn.ip() as usize).saturating_sub(base_ip);
+        if off + insn.len() > len || insn.code() == Code::INVALID {
+            if require_full_valid {
+                return (Vec::new(), 0);
+            }
+            break;
+        }
+        if insn.mnemonic() == Mnemonic::Clzero {
+            has_clzero_insn = true;
+        }
+        let target = insn.near_branch_target();
+        if target != 0 {
+            let t_off = (target as usize).wrapping_sub(base_ip);
+            if t_off < len {
+                branch_targets.push(t_off);
+            }
+        }
+        fn_insns.push(insn);
+    }
+    if require_full_valid && !has_clzero_insn {
+        return (Vec::new(), 0);
+    }
+    branch_targets.sort_unstable();
+    branch_targets.dedup();
+    let mut patches = Vec::new();
+    let mut skipped = 0usize;
+    let mut idx = 0usize;
+    while idx < fn_insns.len() {
+        let insn = fn_insns[idx];
+        let off = (insn.ip() as usize).saturating_sub(base_ip);
+        match insn.code() {
+            Code::Clzeroq => {
+                if idx + 1 < fn_insns.len() {
+                    let next = fn_insns[idx + 1];
+                    let next_off = off + 3;
+                    if next_off + next.len() <= len
+                        && branch_targets.binary_search(&next_off).is_err()
+                        && clzero_next_fusable(&next, info_factory)
+                    {
+                        let is_add64 = next.len() == 4
+                            && bytes[next_off..next_off + 4] == [0x48, 0x83, 0xc0, 0x40];
+                        let target = if is_add64 {
+                            pool.emit_clzero_add64_thunk()
+                        } else {
+                            pool.emit_clzero_fused_thunk(&bytes[next_off..next_off + next.len()])
+                        };
+                        if let Some(target) = target {
+                            let site_end = base_ip + off + 5;
+                            let rel = (target as isize).wrapping_sub(site_end as isize);
+                            if let Ok(rel32) = i32::try_from(rel) {
+                                let total_len = 3 + next.len();
+                                let mut repl = Vec::with_capacity(total_len);
+                                repl.push(0xe8);
+                                repl.extend_from_slice(&rel32.to_le_bytes());
+                                if total_len > 5 {
+                                    repl.extend_from_slice(&nop_bytes(total_len - 5));
+                                }
+                                patches.push((off, repl));
+                                idx += 2;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                skipped += 1;
+            }
+            Code::Clzerod => {
+                skipped += 1;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    (patches, skipped)
+}
+
 /// Scans `.pdata` functions in `[base, base + image_size)` and applies static
 /// Zen 2 rewrites (`monitorx`/`mwaitx`/`extrq`/`insertq`) safely without touching detoured `E9` prologues.
 ///
@@ -443,7 +537,7 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
         for rf in funcs {
             let begin = rf.begin_rva as usize;
             let end = rf.end_rva as usize;
-            if want_clwb && prev_end > 0 && prev_end < begin && begin <= image_size {
+            if (want_clwb || want_clzero) && prev_end > 0 && prev_end < begin && begin <= image_size {
                 let mut gap_start = prev_end;
                 let gap_slice = unsafe { std::slice::from_raw_parts((base + gap_start) as *const u8, begin - gap_start) };
                 let skip = gap_slice.iter().take_while(|&&b| b == 0xcc || b == 0x90).count();
@@ -453,7 +547,8 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
                     .iter()
                     .rposition(|&b| b != 0xcc)
                     .map_or(0, |i| i + 1);
-                if code_len >= 4
+                if want_clwb
+                    && code_len >= 4
                     && code_len <= 256
                     && trimmed[0] != 0xe9
                     && trimmed[..code_len].windows(3).any(|w| w == [0x66, 0x0f, 0xae])
@@ -473,6 +568,41 @@ pub unsafe fn apply(base: usize, image_size: usize) -> RewriteStats {
                                 FlushInstructionCache(GetCurrentProcess(), ptr.cast(), code_len);
                             }
                             stats.clwb_nopped += n;
+                        }
+                    }
+                }
+                if want_clzero
+                    && code_len >= 6
+                    && code_len <= 4096
+                    && trimmed[0] != 0xe9
+                    && trimmed[..code_len].windows(3).any(|w| w == [0x0f, 0x01, 0xfc])
+                    && let Some(ref mut p) = pool
+                {
+                    let (patches, skipped) = patch_clzero_in_slice(
+                        &trimmed[..code_len],
+                        (base + gap_start) as u64,
+                        p,
+                        &mut info_factory,
+                        &mut fn_insns,
+                        &mut branch_targets,
+                        true,
+                    );
+                    stats.clzero_skipped += skipped;
+                    if !patches.is_empty() {
+                        let ptr = (base + gap_start) as *mut u8;
+                        let mut old = 0u32;
+                        if unsafe { VirtualProtect(ptr.cast(), code_len, PAGE_EXECUTE_READWRITE, &mut old) } != 0 {
+                            for (off, repl) in &patches {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(repl.as_ptr(), ptr.add(*off), repl.len());
+                                }
+                            }
+                            let mut ignored = 0u32;
+                            unsafe {
+                                VirtualProtect(ptr.cast(), code_len, old, &mut ignored);
+                                FlushInstructionCache(GetCurrentProcess(), ptr.cast(), code_len);
+                            }
+                            stats.clzero_patched += patches.len();
                         }
                     }
                 }
@@ -956,6 +1086,75 @@ mod tests {
         assert!(buf.0[..64].iter().all(|&b| b == 0x55));
         assert!(buf.0[64..128].iter().all(|&b| b == 0x00));
         assert!(buf.0[128..].iter().all(|&b| b == 0x55));
+
+        unsafe {
+            VirtualFree(tramp_pool.base.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn gap_clzero_scanner_patches_frameless_leaf_sequences_and_ignores_call_operand() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+
+        let mut tramp_pool =
+            unsafe { NearTrampolinePool::alloc_near(nop_bytes as *const () as usize, 64 * 1024) }
+                .expect("near pool");
+        let mut info_factory = InstructionInfoFactory::new();
+        let mut fn_insns = Vec::new();
+        let mut branch_targets = Vec::new();
+
+        // 1. 0x4e8aa70..0x4e8ab2d pattern: clzero; add rax, 0x40; cmp rax, r10; jb -12
+        let seq1: [u8; 12] = [0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4];
+        let (p1, s1) = patch_clzero_in_slice(
+            &seq1,
+            tramp_pool.base as u64,
+            &mut tramp_pool,
+            &mut info_factory,
+            &mut fn_insns,
+            &mut branch_targets,
+            true,
+        );
+        assert_eq!(s1, 0);
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].0, 0);
+        assert_eq!(p1[0].1.len(), 7);
+        assert_eq!(p1[0].1[0], 0xe8);
+        assert_eq!(&p1[0].1[5..7], &[0x66, 0x90]);
+
+        // 2. 0x4e8ab53..0x4e8abb4 pattern: mov rax, r10; add r10, 0x40; clzero; cmp r10, r11; jb -15
+        let seq2: [u8; 15] = [
+            0x4c, 0x89, 0xd0, 0x49, 0x83, 0xc2, 0x40, 0x0f, 0x01, 0xfc, 0x4d, 0x39, 0xda, 0x72, 0xf1,
+        ];
+        let (p2, s2) = patch_clzero_in_slice(
+            &seq2,
+            tramp_pool.base as u64,
+            &mut tramp_pool,
+            &mut info_factory,
+            &mut fn_insns,
+            &mut branch_targets,
+            true,
+        );
+        assert_eq!(s2, 0);
+        assert_eq!(p2.len(), 1);
+        assert_eq!(p2[0].0, 7);
+        assert_eq!(p2[0].1.len(), 6);
+        assert_eq!(p2[0].1[0], 0xe8);
+        assert_eq!(p2[0].1[5], 0x90);
+
+        // 3. False-positive call rel32 whose immediate contains 0F 01 FC: mov rdi, rcx; call rel32; add rdi, 0x50
+        let seq_fp: [u8; 12] = [0x48, 0x89, 0xcf, 0xe8, 0x46, 0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc7, 0x50];
+        let (p3, s3) = patch_clzero_in_slice(
+            &seq_fp,
+            tramp_pool.base as u64,
+            &mut tramp_pool,
+            &mut info_factory,
+            &mut fn_insns,
+            &mut branch_targets,
+            true,
+        );
+        assert_eq!(s3, 0);
+        assert!(p3.is_empty(), "call rel32 immediate containing 0f 01 fc must never match");
 
         unsafe {
             VirtualFree(tramp_pool.base.cast(), 0, MEM_RELEASE);
