@@ -900,6 +900,7 @@ struct Entry {
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
 }
+const _: () = assert!(std::mem::size_of::<Entry>() <= 64);
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
@@ -962,6 +963,7 @@ pub(crate) fn prefetch_entry(r: &super::Record) {
 }
 
 /// Whether the entry key `key` answers for records of `generation`.
+#[inline(always)]
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
 }
@@ -1550,6 +1552,7 @@ pub(crate) fn now() -> u64 {
 
 /// A use at frame `now` noted in `used`: written only if it is another
 /// frame's, so a view's word is written once a frame, not at every use.
+#[inline(always)]
 fn touch(used: &AtomicU64, now: u64) {
     if used.load(Relaxed) != now {
         used.store(now, Relaxed);
@@ -1559,6 +1562,7 @@ fn touch(used: &AtomicU64, now: u64) {
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
+#[inline(always)]
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
         && k.staged.index == key as u32
@@ -1572,6 +1576,7 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
 /// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
 /// with no lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
+#[inline(always)]
 fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
     if !answers(key, generation) {
         return None;

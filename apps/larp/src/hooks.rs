@@ -1442,7 +1442,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            for _ in 0..64 {
+            for _ in 0..512 {
                 if is_block_written(index) {
                     return original(context, block);
                 }

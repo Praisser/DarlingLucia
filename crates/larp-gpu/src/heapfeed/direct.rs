@@ -358,6 +358,11 @@ pub(super) fn cut_locked(number: u64) -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }
 
+/// Advances `EPOCH` under `FEED` for pre-copy `wait_written` barriers in `drain_for_send`.
+pub(super) fn flush_epoch_locked() -> u64 {
+    EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+}
+
 /// Submission `number`'s lists were handed to the card: from here on a write
 /// decided in place is first seen by a later submission, so the post-cut
 /// window closes. Fired on every path past the cut (a guard in
@@ -455,6 +460,13 @@ mod tests {
         super::finish_in_flight(Some(g3), e3);
         let (g4, e4) = super::try_begin_in_flight(0, 64).expect("stripe freed after finish");
         super::finish_in_flight(Some(g4), e4);
+    }
+
+    #[test]
+    fn flush_epoch_locked_advances_monotonically() {
+        let e0 = super::flush_epoch_locked();
+        let e1 = super::flush_epoch_locked();
+        assert_eq!(e1, e0 + 1);
     }
 
     #[test]
