@@ -14,21 +14,27 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_PARAMETER, HANDLE, INVALID_HANDLE_VALUE,
-    SetLastError,
+    CloseHandle, ERROR_COMMITMENT_LIMIT, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, GetLastError,
+    HANDLE, INVALID_HANDLE_VALUE, LUID, SetLastError,
+};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE,
-    UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
+    CreateFileMappingW, GetLargePageMinimum, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_FREE, MEM_LARGE_PAGES, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemExtendedParameterAddressRequirements,
+    PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, SEC_LARGE_PAGES, SEC_RESERVE, UnmapViewOfFile2,
+    VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
     PROCESS_MEMORY_COUNTERS,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
@@ -1015,7 +1021,84 @@ const XMEM_2MB_CLUSTERS: u64 = 0x2000_0000;
 /// Then its bytes, which of its places hold a page, and how the section
 /// is used: an alias pool commits on CPU access; clustered pages have a
 /// fixed backing order so the same frames can be mapped at either size.
-struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, SectionKind);
+struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, SectionKind, bool);
+
+fn parse_large_pages_flag(raw: Option<&str>, wine: bool, total_phys: u64) -> bool {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => !wine && total_phys > (16u64 << 30),
+    }
+}
+
+fn phys_memory_status() -> (u64, u64) {
+    let mut ms = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: sized MEMORYSTATUSEX for GlobalMemoryStatusEx.
+    if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
+        (ms.ullTotalPhys, ms.ullAvailPhys)
+    } else {
+        (0, 0)
+    }
+}
+
+fn large_pages_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let (total_phys, _) = phys_memory_status();
+        let wanted = parse_large_pages_flag(
+            std::env::var("LARP_LARGE_PAGES").ok().as_deref(),
+            on_wine(),
+            total_phys,
+        );
+        if !wanted {
+            tracing::info!("xmem: 2 MiB large pages unavailable (disabled by LARP_LARGE_PAGES/RAM/Wine); using standard 4 KiB sections");
+            return false;
+        }
+        // SAFETY: pure system query.
+        let min_page = unsafe { GetLargePageMinimum() };
+        if min_page != CLUSTER_SIZE {
+            tracing::info!(min_page, "xmem: 2 MiB large pages unavailable (GetLargePageMinimum mismatch); using standard 4 KiB sections");
+            return false;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: current process handle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) } == 0 {
+            tracing::info!("xmem: 2 MiB large pages unavailable (OpenProcessToken failed); using standard 4 KiB sections");
+            return false;
+        }
+        let mut luid = LUID::default();
+        let priv_name: Vec<u16> = "SeLockMemoryPrivilege\0".encode_utf16().collect();
+        // SAFETY: null-terminated UTF-16 privilege name.
+        let ok_lookup = unsafe { LookupPrivilegeValueW(std::ptr::null(), priv_name.as_ptr(), &mut luid) } != 0;
+        let ok_adjust = if ok_lookup {
+            let mut tp = TOKEN_PRIVILEGES {
+                PrivilegeCount: 1,
+                Privileges: [windows_sys::Win32::Security::LUID_AND_ATTRIBUTES {
+                    Luid: luid,
+                    Attributes: SE_PRIVILEGE_ENABLED,
+                }],
+            };
+            // SAFETY: valid token and single-privilege TOKEN_PRIVILEGES struct.
+            unsafe {
+                AdjustTokenPrivileges(token, 0, &mut tp, 0, std::ptr::null_mut(), std::ptr::null_mut()) != 0
+                    && GetLastError() == ERROR_SUCCESS
+            }
+        } else {
+            false
+        };
+        // SAFETY: closes opened token handle.
+        unsafe { CloseHandle(token) };
+        if ok_adjust {
+            tracing::info!("xmem: 2 MiB large pages enabled for clustered sections (SeLockMemoryPrivilege active)");
+        } else {
+            tracing::info!("xmem: 2 MiB large pages unavailable (SeLockMemoryPrivilege not granted); using standard 4 KiB sections");
+        }
+        ok_adjust
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SectionKind {
@@ -1393,20 +1476,47 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // Always SEC_RESERVE (#526): views are committed on map for Ordinary and
-    // Clustered sections, or on first touch for Alias pool sections, avoiding
-    // charging multi-GiB sections against the host commit limit upfront.
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            PAGE_READWRITE | SEC_RESERVE,
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
+    // Clustered 2 MiB sections can use SEC_LARGE_PAGES when SeLockMemoryPrivilege
+    // is active and non-pageable large pages fit comfortably within half of
+    // available physical RAM; otherwise fall back to SEC_RESERVE.
+    let mut large_pages = false;
+    let mut handle: HANDLE = std::ptr::null_mut();
+    if clustered && large_pages_available() {
+        let (_, avail_phys) = phys_memory_status();
+        if (size as u64) <= avail_phys / 2 {
+            // SAFETY: plain large-page section creation.
+            let lp = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE | SEC_COMMIT | SEC_LARGE_PAGES,
+                    (size as u64 >> 32) as u32,
+                    size as u32,
+                    std::ptr::null(),
+                )
+            };
+            if !lp.is_null() {
+                handle = lp;
+                large_pages = true;
+            }
+        }
+    }
+    if handle.is_null() {
+        // Always SEC_RESERVE (#526): views are committed on map for Ordinary and
+        // Clustered sections, or on first touch for Alias pool sections, avoiding
+        // charging multi-GiB sections against the host commit limit upfront.
+        // SAFETY: plain section creation.
+        handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_RESERVE,
+                (size as u64 >> 32) as u32,
+                size as u32,
+                std::ptr::null(),
+            )
+        };
+    }
     if handle.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
@@ -1417,6 +1527,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
+        large_pages,
         "XMemAllocatePhysicalPages: allocated"
     );
     let pool = !clustered && n == ALIAS_POOL_PAGES.load(Ordering::Relaxed);
@@ -1430,7 +1541,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     } else {
         SectionKind::Ordinary
     };
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), kind));
+    let section = Arc::new(Section(handle, committed, size, Mutex::default(), kind, large_pages));
     PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = if clustered {
@@ -2004,6 +2115,11 @@ fn join_split(physical: &mut Physical, base: usize, len: usize, spared: [bool; 2
 /// view cut, a neighbour joined), and the GPU side is told nothing of it
 /// but the view.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (usize, usize)) -> bool {
+    let large = slice.section.5
+        && base.is_multiple_of(CLUSTER_SIZE)
+        && len.is_multiple_of(CLUSTER_SIZE)
+        && (slice.index * PAGE).is_multiple_of(CLUSTER_SIZE);
+    let map_flags = MEM_REPLACE_PLACEHOLDER | if large { MEM_LARGE_PAGES } else { 0 };
     // SAFETY: maps the section in place of the placeholder that is exactly
     // the range; changes nothing where there is none.
     // (Timed with larp_gpu's memory-map calls in diagnostics builds.)
@@ -2015,7 +2131,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
                 base as *const c_void,
                 (slice.index * PAGE) as u64,
                 len,
-                MEM_REPLACE_PLACEHOLDER,
+                map_flags,
                 slice.protect,
                 std::ptr::null_mut(),
                 0,
@@ -2056,12 +2172,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     if view.Value as usize != base && len > PAGE && join(physical, base, len) {
         view = replace();
     }
-    // Still not: page by page, each inside the placeholder that holds it.
-    if view.Value as usize != base && len > PAGE {
-        larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Placeholders, len / PAGE);
-        return (0..len / PAGE).all(|k| {
-            let slice = Slice { index: slice.index + k, ..slice.clone() };
-            map(physical, base + k * PAGE, PAGE, slice, fresh)
+    // Still not: page by page (or cluster by cluster for large pages), each inside the placeholder that holds it.
+    let step_size = if large { CLUSTER_SIZE } else { PAGE };
+    let step_pages = step_size / PAGE;
+    if view.Value as usize != base && len > step_size {
+        larp_gpu::title_memory_view_short(larp_gpu::ViewShort::Placeholders, len / step_size);
+        return (0..len / step_size).all(|k| {
+            let slice = Slice { index: slice.index + k * step_pages, ..slice.clone() };
+            map(physical, base + k * step_size, step_size, slice, fresh)
         });
     }
     if view.Value as usize != base {
@@ -2104,7 +2222,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
 fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     use std::sync::atomic::Ordering::{Acquire, Release};
     let pages = slice.index..slice.index + len.div_ceil(PAGE);
-    if slice.section.4 == SectionKind::Alias {
+    if slice.section.4 == SectionKind::Alias || slice.section.5 {
         return true;
     }
     let committed = &slice.section.1;
@@ -2768,5 +2886,24 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    #[test]
+    fn parse_large_pages_flag_and_clustered_alloc_fallback() {
+        assert!(!super::parse_large_pages_flag(None, true, 64 << 30));
+        assert!(!super::parse_large_pages_flag(None, false, 16 << 30));
+        assert!(super::parse_large_pages_flag(None, false, 32 << 30));
+        assert!(super::parse_large_pages_flag(Some("1"), true, 8 << 30));
+        assert!(!super::parse_large_pages_flag(Some("0"), false, 64 << 30));
+
+        // Clustered 2 MiB allocation must always succeed seamlessly (via SEC_LARGE_PAGES or fallback).
+        let mut count = super::CLUSTER_PAGES;
+        let mut pages = vec![0usize; super::CLUSTER_PAGES];
+        assert_eq!(
+            super::XMemAllocatePhysicalPages(super::XMEM_2MB_CLUSTERS, &mut count, pages.as_mut_ptr()),
+            1
+        );
+        assert_eq!(count, super::CLUSTER_PAGES);
+        assert_eq!(super::XMemFreePhysicalPages(count, pages.as_ptr()), 1);
     }
 }

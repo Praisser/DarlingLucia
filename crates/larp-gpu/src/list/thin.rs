@@ -332,7 +332,11 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        drain_upload_ops(&self.words);
         self.words.clear();
+        if !self.unrecorded.is_empty() {
+            recycle_uploads(std::mem::take(&mut self.unrecorded));
+        }
         self.retained_set = [0; 64];
         self.shadow.clear();
         if !self.refs.is_empty() {
@@ -349,7 +353,9 @@ impl Front {
         }
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
-        self.unrecorded.clear();
+        if !self.unrecorded.is_empty() {
+            recycle_uploads(std::mem::take(&mut self.unrecorded));
+        }
         self.closed = false;
         self.submitted = false;
         self.shadow.pipeline = Some(pipeline as usize);
@@ -900,6 +906,12 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (words, _) in &inner.chunks {
+            drain_upload_ops(words);
+        }
+        for words in &inner.kept {
+            drain_upload_ops(words);
+        }
         give_back(inner.chunks.drain(..).map(|(words, _)| words).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -1303,12 +1315,21 @@ fn merge_submit_lists_on() -> bool {
     *ON.get_or_init(|| meter::switch("LARP_MERGE_SUBMIT_LISTS", true))
 }
 
-const MERGE_MAX_DRAWS: usize = 64;
+fn merge_max_draws() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LARP_MERGE_MAX_DRAWS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map_or(256, |n| n.clamp(16, 1024))
+    })
+}
 
 /// Scans `words` of an un-handed single-chunk `Front` (`handed == 0`).
 /// Returns `Some(draw_count)` if it contains no wait, bottom-of-pipe write,
 /// query, or sync op that requires a separate `HostList` boundary.
 fn small_merge_draws(words: &[u64]) -> Option<usize> {
+    let max_draws = merge_max_draws();
     let mut i = 0;
     let mut draws = 0usize;
     while i < words.len() {
@@ -1329,7 +1350,7 @@ fn small_merge_draws(words: &[u64]) -> Option<usize> {
         }
         if category(op) == 0 {
             draws += 1;
-            if draws > MERGE_MAX_DRAWS {
+            if draws > max_draws {
                 return None;
             }
         }
@@ -1347,7 +1368,8 @@ fn coalesce_small_fronts(lists: &[This]) -> Vec<bool> {
     if !merge_submit_lists_on() || lists.len() < 2 {
         return absorbed;
     }
-    let max_words = chunk().saturating_mul(4);
+    let max_draws = merge_max_draws();
+    let max_words = chunk().saturating_mul(8);
     let mut i = 0;
     while i < lists.len() {
         let l0 = lists[i];
@@ -1390,7 +1412,7 @@ fn coalesce_small_fronts(lists: &[This]) -> Vec<bool> {
             let Some(d) = small_merge_draws(&fj.words) else {
                 break;
             };
-            if total_draws + d > MERGE_MAX_DRAWS {
+            if total_draws + d > max_draws {
                 break;
             }
             // Strip trailing CLOSE from f0.words.
@@ -2030,9 +2052,91 @@ extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _fl
     list_reset(this, allocator, pipeline)
 }
 
-/// A block handed out by [`allocate_upload`]: ours until the list of ours
-/// takes it (its stream's `UPLOAD`).
-struct Upload(Vec<u8>, u64, u64);
+const TLS_UPLOADS_MAX: usize = 8;
+const GLOBAL_UPLOADS_MAX: usize = 64;
+const RECYCLED_UPLOAD_MAX_CAP: usize = 256 << 10;
+
+thread_local! {
+    static TLS_UPLOADS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+static GLOBAL_UPLOADS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn pop_matching_upload(pool: &mut Vec<Vec<u8>>, len: usize, max_cap: usize) -> Option<Vec<u8>> {
+    let idx = pool.iter().position(|b| b.capacity() >= len && b.capacity() <= max_cap)?;
+    Some(pool.swap_remove(idx))
+}
+
+fn take_upload_buf(len: usize) -> Vec<u8> {
+    let max_cap = len.max(4096).saturating_mul(4);
+    if let Ok(Some(mut buf)) = TLS_UPLOADS.try_with(|c| pop_matching_upload(&mut c.borrow_mut(), len, max_cap)) {
+        buf.resize(len, 0);
+        buf.fill(0);
+        return buf;
+    }
+    if let Some(mut buf) = pop_matching_upload(&mut GLOBAL_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()), len, max_cap) {
+        buf.resize(len, 0);
+        buf.fill(0);
+        return buf;
+    }
+    vec![0u8; len]
+}
+
+fn recycle_upload_buf(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > RECYCLED_UPLOAD_MAX_CAP {
+        return;
+    }
+    buf.clear();
+    let pushed = TLS_UPLOADS
+        .try_with(|c| {
+            let mut local = c.borrow_mut();
+            if local.len() < TLS_UPLOADS_MAX {
+                local.push(buf.clone_into_empty());
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !pushed {
+        let mut g = GLOBAL_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() < GLOBAL_UPLOADS_MAX {
+            g.push(buf);
+        }
+    }
+}
+
+trait VecEmptyMove {
+    fn clone_into_empty(&mut self) -> Vec<u8>;
+}
+impl VecEmptyMove for Vec<u8> {
+    fn clone_into_empty(&mut self) -> Vec<u8> {
+        std::mem::take(self)
+    }
+}
+
+pub(super) fn recycle_uploads(bufs: Vec<Vec<u8>>) {
+    for buf in bufs {
+        recycle_upload_buf(buf);
+    }
+}
+
+/// Reconstructs and recycles raw `Vec<u8>` allocations embedded in untranslated
+/// `UPLOAD` records so abandoned or left `Front`/`Recording` streams never leak.
+fn drain_upload_ops(words: &[u64]) {
+    let mut i = 0usize;
+    while i < words.len() {
+        let head = words[i];
+        let op = head & 0xffff;
+        let argc = (head >> 16) as usize;
+        if op == UPLOAD && argc >= 5 && i + 5 < words.len() {
+            let w = &words[i + 1..i + 6];
+            // SAFETY: raw parts packed by `allocate_upload` and not yet consumed by `translate`.
+            let block = unsafe { Vec::from_raw_parts(w[0] as *mut u8, w[1] as usize, w[2] as usize) };
+            recycle_upload_buf(block);
+        }
+        i += 1 + argc;
+    }
+}
 
 /// As [`super::allocate_upload`]: the block is made now (the title writes
 /// it at once); the list of ours keeps it and its state is told its range
@@ -2046,7 +2150,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         return std::ptr::null_mut();
     }
     let f = front(this);
-    let mut block = vec![0u8; len];
+    let mut block = take_upload_buf(len);
     let start = block.as_mut_ptr();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let place = unsafe { start.add(start.align_offset(align)) };
@@ -2056,9 +2160,17 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         f.unrecorded.push(block);
         return place;
     }
-    // (Moving the vector keeps its heap block where it is.)
-    let upload = Box::new(Upload(block, place as u64, size));
-    f.put(UPLOAD, &[Box::into_raw(upload) as u64]);
+    let mut raw = std::mem::ManuallyDrop::new(block);
+    f.put(
+        UPLOAD,
+        &[
+            raw.as_mut_ptr() as u64,
+            raw.len() as u64,
+            raw.capacity() as u64,
+            place as u64,
+            size,
+        ],
+    );
     place
 }
 
@@ -2536,8 +2648,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             skip = abandoned.load(Acquire);
         }
         if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+            // SAFETY: raw parts packed by `allocate_upload`, named once.
+            let block = unsafe { Vec::from_raw_parts(w[0] as *mut u8, w[1] as usize, w[2] as usize) };
+            let (place, size) = (w[3], w[4]);
             back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
             if !skip && let Some((_, s)) = state_and_host!() {
                 s.upload_block(place, size);
@@ -3233,5 +3346,39 @@ mod upload_tests {
         for t in [t1, t2, t3, t4] {
             front(t).leave();
         }
+    }
+
+    #[test]
+    fn allocate_upload_inline_round_trips_recycles_and_frees_on_abandoned_drop() {
+        let mut rec = super::thin::Recording::new(0);
+        let mut block1 = super::thin::take_upload_buf(4096);
+        let cap1 = block1.capacity();
+        let ptr1 = block1.as_mut_ptr();
+        let mut raw1 = std::mem::ManuallyDrop::new(block1);
+        let stream1 = vec![
+            super::thin::UPLOAD | (5u64 << 16),
+            raw1.as_mut_ptr() as u64,
+            raw1.len() as u64,
+            raw1.capacity() as u64,
+            ptr1 as u64,
+            4096,
+        ];
+        // Simulate Recording::drop draining untranslated UPLOAD chunks without leaking.
+        rec.inner.get_mut().unwrap().chunks.push_back((stream1, None));
+        drop(rec);
+
+        // Next take_upload_buf(4096) reuses the recycled buffer capacity without allocating.
+        let reused = super::thin::take_upload_buf(4096);
+        assert_eq!(reused.capacity(), cap1);
+        assert_eq!(reused.as_ptr(), ptr1);
+        super::thin::recycle_uploads(vec![reused]);
+
+        // Also verify Front::leave drains un-handed UPLOAD ops cleanly.
+        let list = closed_list();
+        let f_box: This = (&*list as *const List).cast();
+        super::thin::front(f_box).begin(0, std::ptr::null());
+        let p = super::thin::allocate_upload(f_box, 1024, 64);
+        assert!(!p.is_null());
+        super::thin::front(f_box).leave();
     }
 }

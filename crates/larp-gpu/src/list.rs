@@ -376,7 +376,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 state.clear();
                 states.push(state);
             }
-            drop(_uploads);
+            if let Some(arc) = _uploads
+                && let Ok(bufs) = std::sync::Arc::try_unwrap(arc)
+            {
+                thin::recycle_uploads(bufs);
+            }
             if !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -427,7 +431,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 spare.push(state);
             }
         }
-        drop(_uploads);
+        if let Some(arc) = _uploads
+            && let Ok(bufs) = std::sync::Arc::try_unwrap(arc)
+        {
+            thin::recycle_uploads(bufs);
+        }
         if !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -1012,7 +1020,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let drained = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    if !drained.is_empty() {
+        thin::recycle_uploads(drained);
+    }
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     let fresh_state = {

@@ -219,6 +219,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_THREADS",
     // Commit W17 (Cache: NONE)
     "LARP_PATCH_CLZERO",
+    // Commit W19 (Cache: NONE)
+    "LARP_DSTORAGE_STORE_WRITES",
+    "LARP_MERGE_MAX_DRAWS",
+    "LARP_BYTEVIEW_TLS_CACHE",
+    "LARP_LARGE_PAGES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

@@ -157,14 +157,27 @@ fn safe_null_buffer_desc(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
 /// refuses writes a null buffer view, says so once, and returns `false`.
-/// Per-frame `byteviews::srv` cache opt-in (`LARP_BYTEVIEW_CACHE=1` enables).
+/// Per-frame `byteviews::srv` global cache opt-in (`LARP_BYTEVIEW_CACHE=1` enables).
 #[inline(always)]
 fn byteview_cache_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_BYTEVIEW_CACHE").as_deref() == Ok("1"))
 }
 
+/// Lockless 2-strike TLS `byteviews::srv` cache (`LARP_BYTEVIEW_TLS_CACHE=0` disables).
+#[inline(always)]
+fn tls_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_BYTEVIEW_TLS_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 const BYTEVIEW_CACHE_CAP: u32 = 4096;
+const TLS_BYTEVIEW_CAP: u32 = 1024;
+const TLS_FILTER_LEN: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct ByteViewKey {
@@ -173,6 +186,139 @@ struct ByteViewKey {
     size: u32,
     stride: u32,
     format: u32,
+}
+
+#[inline]
+fn hash_byteview_key(k: &ByteViewKey) -> u64 {
+    let mut h = (k.ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h = (h ^ k.offset).rotate_left(17).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= u64::from(k.size) | (u64::from(k.stride) << 32);
+    h = (h ^ u64::from(k.format)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TlsProbe {
+    Hit(u32),
+    FirstStrike,
+    Promote,
+}
+
+struct TlsByteViewCache {
+    frame: u64,
+    epoch: u16,
+    device_ptr: usize,
+    filter: [(u64, u16); TLS_FILTER_LEN],
+    heap: Option<ID3D12DescriptorHeap>,
+    cpu_base: usize,
+    step: usize,
+    next_slot: u32,
+    map: crate::host::FastMap<ByteViewKey, u32>,
+    kept: Vec<ID3D12Resource>,
+    kept_ptrs: crate::host::FastSet<usize>,
+}
+
+impl TlsByteViewCache {
+    fn new() -> Self {
+        Self {
+            frame: u64::MAX,
+            epoch: 1,
+            device_ptr: 0,
+            filter: [(0, 0); TLS_FILTER_LEN],
+            heap: None,
+            cpu_base: 0,
+            step: 0,
+            next_slot: 0,
+            map: crate::host::FastMap::default(),
+            kept: Vec::new(),
+            kept_ptrs: crate::host::FastSet::default(),
+        }
+    }
+
+    #[inline]
+    fn sync_frame(&mut self, frame: u64) {
+        if self.frame != frame {
+            self.frame = frame;
+            self.map.clear();
+            self.kept.clear();
+            self.kept_ptrs.clear();
+            self.next_slot = 0;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.epoch = 1;
+                self.filter.fill((0, 0));
+            }
+        }
+    }
+
+    #[inline]
+    fn sync_device(&mut self, device_ptr: usize) {
+        if self.device_ptr != device_ptr {
+            self.device_ptr = device_ptr;
+            self.heap = None;
+            self.cpu_base = 0;
+            self.step = 0;
+            self.map.clear();
+            self.kept.clear();
+            self.kept_ptrs.clear();
+            self.next_slot = 0;
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.epoch = 1;
+                self.filter.fill((0, 0));
+            }
+        }
+    }
+
+    #[inline]
+    fn probe(&mut self, key: &ByteViewKey) -> TlsProbe {
+        if let Some(&slot) = self.map.get(key) {
+            return TlsProbe::Hit(slot);
+        }
+        let h = hash_byteview_key(key);
+        let idx = (h as usize) & (TLS_FILTER_LEN - 1);
+        if self.filter[idx] == (h, self.epoch) {
+            TlsProbe::Promote
+        } else {
+            self.filter[idx] = (h, self.epoch);
+            TlsProbe::FirstStrike
+        }
+    }
+
+    fn ensure_heap(&mut self, device: &ID3D12Device) -> bool {
+        if self.heap.is_some() {
+            return true;
+        }
+        // SAFETY: creating a CPU-only CBV/SRV/UAV staging heap of `TLS_BYTEVIEW_CAP` descriptors.
+        let Ok(heap) = (unsafe {
+            device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: TLS_BYTEVIEW_CAP,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }) else {
+            return false;
+        };
+        // SAFETY: valid heap created above.
+        self.cpu_base = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        // SAFETY: valid device.
+        self.step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+        self.heap = Some(heap);
+        true
+    }
+
+    #[inline]
+    fn cpu(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu_base + slot as usize * self.step,
+        }
+    }
+}
+
+thread_local! {
+    static TLS_BYTEVIEW_CACHE: std::cell::RefCell<Option<TlsByteViewCache>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 struct ByteViewCache {
@@ -327,6 +473,75 @@ pub(crate) fn srv(
             }
             // Refused view: fall through to write null view into `at`.
         }
+    } else if tls_cache_enabled() && element > 0 && size_bytes <= u64::from(u32::MAX) {
+        let key = ByteViewKey {
+            ptr: buffer.as_raw() as usize,
+            offset: offset_bytes,
+            size: size_bytes as u32,
+            stride: view.StructureByteStride,
+            format: desc.Format.0 as u32,
+        };
+        let frame = crate::frame::current();
+        let dev_ptr = device.as_raw() as usize;
+        enum Action {
+            Hit(D3D12_CPU_DESCRIPTOR_HANDLE),
+            Promote(u32, D3D12_CPU_DESCRIPTOR_HANDLE),
+            Uncached,
+        }
+        let action = TLS_BYTEVIEW_CACHE
+            .try_with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let tls = opt.get_or_insert_with(TlsByteViewCache::new);
+                tls.sync_device(dev_ptr);
+                tls.sync_frame(frame);
+                match tls.probe(&key) {
+                    TlsProbe::Hit(slot) => Action::Hit(tls.cpu(slot)),
+                    TlsProbe::FirstStrike => Action::Uncached,
+                    TlsProbe::Promote => {
+                        if tls.next_slot < TLS_BYTEVIEW_CAP && tls.ensure_heap(device) {
+                            let slot = tls.next_slot;
+                            tls.next_slot += 1;
+                            Action::Promote(slot, tls.cpu(slot))
+                        } else {
+                            Action::Uncached
+                        }
+                    }
+                }
+            })
+            .unwrap_or(Action::Uncached);
+        match action {
+            Action::Hit(src) => {
+                // SAFETY: `src` is in this thread's CPU-only staging heap and `at` is live.
+                unsafe {
+                    device.CopyDescriptorsSimple(1, at, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+                crate::shows::wrote(at, Some(buffer), "as a tls-cached buffer view");
+                return true;
+            }
+            Action::Promote(slot, src) => {
+                if srv_uncached(device, buffer, desc, element, src) {
+                    let _ = TLS_BYTEVIEW_CACHE.try_with(|cell| {
+                        let mut opt = cell.borrow_mut();
+                        if let Some(tls) = opt.as_mut()
+                            && tls.frame == frame
+                            && tls.device_ptr == dev_ptr
+                        {
+                            if tls.kept_ptrs.insert(key.ptr) {
+                                tls.kept.push(buffer.clone());
+                            }
+                            tls.map.insert(key, slot);
+                        }
+                    });
+                    // SAFETY: `src` was just populated and `at` is live.
+                    unsafe {
+                        device.CopyDescriptorsSimple(1, at, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    }
+                    crate::shows::wrote(at, Some(buffer), "as a buffer view");
+                    return true;
+                }
+            }
+            Action::Uncached => {}
+        }
     }
     srv_uncached(device, buffer, desc, element, at)
 }
@@ -470,5 +685,27 @@ mod tests {
         assert_eq!(c.next_slot, 0);
         assert_eq!(c.lookup(&key), None);
         assert_eq!(c.map.capacity(), cap_before);
+    }
+
+    #[test]
+    fn tls_byteview_cache_two_strike_filter_and_frame_reset() {
+        let mut tls = TlsByteViewCache::new();
+        tls.sync_device(0x1234);
+        tls.sync_frame(10);
+        let key = ByteViewKey {
+            ptr: 0xBEEF,
+            offset: 0,
+            size: 512,
+            stride: 4,
+            format: 0,
+        };
+        assert_eq!(tls.probe(&key), TlsProbe::FirstStrike);
+        assert_eq!(tls.probe(&key), TlsProbe::Promote);
+        tls.map.insert(key, 7);
+        assert_eq!(tls.probe(&key), TlsProbe::Hit(7));
+
+        tls.sync_frame(11);
+        assert_eq!(tls.next_slot, 0);
+        assert_eq!(tls.probe(&key), TlsProbe::FirstStrike);
     }
 }
