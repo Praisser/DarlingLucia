@@ -59,17 +59,17 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// Request CPU-mapped card memory by default when `GPU_UPLOAD` is supported
-/// (`LARP_HEAP_DIRECT=0|off|false|no` falls back to the copy-queue staging path).
+/// Request CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|yes` enables;
+/// default OFF/`0` for maximum stability and zero staging contention).
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
 }
 
 fn requested(value: Option<&str>) -> bool {
-    value.is_none_or(|v| {
+    value.is_some_and(|v| {
         let v = v.trim();
-        !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
     })
 }
 
@@ -580,20 +580,20 @@ mod tests {
     }
 
     #[test]
-    fn direct_is_automatic_unless_disabled() {
-        assert!(super::requested(None));
-        for value in ["auto", "1", "on", " TRUE "] {
-            assert!(super::requested(Some(value)), "{value}");
-        }
-        for value in ["0", "off", " false ", "OFF", "no"] {
-            assert!(!super::requested(Some(value)), "{value}");
-        }
-    }
-
-    #[test]
     fn no_upload_heaps_falls_back_to_the_copy_queue() {
         assert!(!mapped_heap_allowed(false));
         assert!(mapped_heap_allowed(true));
+    }
+
+    #[test]
+    fn heap_direct_defaults_off_and_respects_explicit_override() {
+        assert!(!super::requested(None));
+        for value in ["0", "off", " false ", "OFF", "no", "auto"] {
+            assert!(!super::requested(Some(value)), "{value}");
+        }
+        for value in ["1", "on", " TRUE ", "yes"] {
+            assert!(super::requested(Some(value)), "{value}");
+        }
     }
 
     #[test]

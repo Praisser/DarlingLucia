@@ -43,7 +43,7 @@ impl Default for GraphicsConfig {
             console_profile: "series-s".into(),
             stream_budget_mb: 2048,
             lod_scale: "0.5".into(),
-            texture_detail: "1 level down".into(),
+            texture_detail: "full".into(),
             recording_workers: "6".into(),
             reverb: "dry".into(),
             ray_tracing: false,

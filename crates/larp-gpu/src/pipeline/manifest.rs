@@ -219,6 +219,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_THREADS",
     // Commit W17 (Cache: NONE)
     "LARP_PATCH_CLZERO",
+    // Clean perf/v2.5.0-clean (W19 selective + defaults)
+    "LARP_DSTORAGE_STORE_WRITES",
+    "LARP_HEAP_AHEAD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
