@@ -588,6 +588,7 @@ impl HostList {
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn shadow_is_redundant_pso(&self, ptr: usize) -> bool {
         if !crate::list_shadow::enabled() {
@@ -596,6 +597,7 @@ impl HostList {
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_pso(ptr)
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn shadow_is_redundant_gfx_root_sig(&self, ptr: usize) -> bool {
         if !crate::list_shadow::enabled() {
@@ -604,6 +606,7 @@ impl HostList {
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_gfx_root_sig(ptr)
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn shadow_is_redundant_cmp_root_sig(&self, ptr: usize) -> bool {
         if !crate::list_shadow::enabled() {
@@ -620,6 +623,7 @@ impl HostList {
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_topology(topo)
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn shadow_is_redundant_ibv(&self, va: u64, size: u32, fmt: u32) -> bool {
         if !crate::list_shadow::enabled() {
@@ -851,6 +855,7 @@ impl HostList {
                 return;
             }
             ptrs.push(pso_ptr);
+            return;
         }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {

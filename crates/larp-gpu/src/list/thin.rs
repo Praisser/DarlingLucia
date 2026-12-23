@@ -298,6 +298,12 @@ impl Drop for Front {
     }
 }
 
+#[inline]
+fn early_handover_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_THIN_EARLY_HANDOVER").as_deref() != Ok("0"))
+}
+
 impl Front {
     /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
     /// until this recording finishes translating or drops, preventing UAF on
@@ -443,6 +449,7 @@ impl Front {
         if merge_submit_lists_on()
             && self.recording.as_ref().is_some_and(|r| r.handed.load(Acquire) == 0)
             && !self.words.is_empty()
+            && (!early_handover_on() || self.words.len() < 256)
         {
             return;
         }
@@ -2608,6 +2615,65 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                         } else {
                             s.clear_vertex_buffers(start, cnt);
                         }
+                    }
+                    true
+                }
+                n if n == Plain::SET_PIPELINE as u64 => {
+                    let pipeline = w[0] as This;
+                    crate::pipeline::bound(pipeline);
+                    if let Some((_, s)) = state_and_host!() {
+                        s.set_pipeline(pipeline);
+                    }
+                    true
+                }
+                n if n == Plain::DRAW as u64 => {
+                    super::count_draw();
+                    if let Some((h, s)) = state_and_host!() {
+                        s.draw(h, w[0] as u32, w[1] as u32, w[2] as u32, w[3] as u32);
+                    }
+                    true
+                }
+                n if n == Plain::DRAW_INDEXED as u64 => {
+                    super::count_draw();
+                    if let Some((h, s)) = state_and_host!() {
+                        s.draw_indexed(h, w[0] as u32, w[1] as u32, w[2] as u32, w[3] as u32 as i32, w[4] as u32);
+                    }
+                    true
+                }
+                n if n == Plain::DISPATCH as u64 => {
+                    super::count_dispatch();
+                    if let Some((h, s)) = state_and_host!() {
+                        s.dispatch(h, w[0] as u32, w[1] as u32, w[2] as u32, false);
+                    }
+                    true
+                }
+                n if n == Plain::DISPATCH_X as u64 => {
+                    super::count_dispatch();
+                    if let Some((h, s)) = state_and_host!() {
+                        s.dispatch(h, w[0] as u32, w[1] as u32, w[2] as u32, (w[3] as u32) & super::USE_THREAD_DIMENSIONS != 0);
+                    }
+                    true
+                }
+                n if n == Plain::DISPATCH_MESH as u64 => {
+                    super::count_draw();
+                    let (x, y, z) = (w[0] as u32, w[1] as u32, w[2] as u32);
+                    if y * z != 1 {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
+                    }
+                    if let Some((h, s)) = state_and_host!() {
+                        s.dispatch_mesh(h, x);
+                    }
+                    true
+                }
+                n if n == Plain::DISPATCH_MESH_X as u64 => {
+                    super::count_draw();
+                    let (x, indirect) = (w[0] as u32, w[2]);
+                    if indirect != 0 {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
+                    } else if let Some((h, s)) = state_and_host!() {
+                        s.dispatch_mesh(h, x);
                     }
                     true
                 }

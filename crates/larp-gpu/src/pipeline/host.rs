@@ -500,6 +500,13 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// Title root slot masks (< 64 && < SLOT_RTAS) for W12.1 delta-bind.
+    pub(crate) table_root_mask: u64,
+    pub(crate) indexed_const_mask: u64,
+    #[allow(dead_code)]
+    pub(crate) view_root_mask: u64,
+    pub(crate) user_data_mask: u64,
+    pub(crate) all_roots_mask: u64,
 }
 
 /// One table of a [`Plan`].
@@ -535,7 +542,15 @@ pub(crate) struct TablePlan {
 impl Plan {
     pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
-        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_ADDRESS, USER_VIEW_BIAS, sites};
+        #[inline(always)]
+        fn title_slot_bit(slot: u32) -> u64 {
+            if slot < 64 && slot < u32::from(sites::SLOT_RTAS) {
+                1u64 << slot
+            } else {
+                0
+            }
+        }
         let host = &t.host;
         let mut biased = [0u64; 4];
         for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
@@ -559,7 +574,7 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let tables = slots
+        let tables: Vec<TablePlan> = slots
             .into_iter()
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
@@ -609,6 +624,29 @@ impl Plan {
                 }
             })
             .collect();
+        let mut table_root_mask = 0u64;
+        let mut indexed_const_mask = 0u64;
+        for tp in &tables {
+            table_root_mask |= title_slot_bit(u32::from(tp.slot));
+            for idx in &tp.indexed {
+                indexed_const_mask |= title_slot_bit(u32::from(idx.constant_slot));
+            }
+        }
+        let mut view_root_mask = 0u64;
+        for &s in host.root_cbvs.iter().chain(host.root_srvs.iter()).chain(host.root_uavs.iter()) {
+            view_root_mask |= title_slot_bit(u32::from(s));
+        }
+        let mut user_data_mask = 0u64;
+        for u in &host.user_data {
+            let tracked = matches!(u.root, RootType::Table | RootType::Constants)
+                || u.root == RootType::Other(USER_VIEW_BIAS)
+                || u.root == RootType::Other(USER_VIEW_ADDRESS)
+                || u.root == RootType::Other(USER_VIEW_ADDRESS + 1);
+            if tracked {
+                user_data_mask |= title_slot_bit(u32::from(u.slot));
+            }
+        }
+        let all_roots_mask = table_root_mask | indexed_const_mask | view_root_mask | user_data_mask;
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
@@ -617,6 +655,11 @@ impl Plan {
             structure_user,
             table_used,
             tables,
+            table_root_mask,
+            indexed_const_mask,
+            view_root_mask,
+            user_data_mask,
+            all_roots_mask,
         }
     }
 

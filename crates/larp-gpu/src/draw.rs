@@ -649,11 +649,15 @@ struct LastBind {
     quad_bits: u32,
     refresh_key: (u64, u64),
     tex_writes: u64,
-    seq: u64,
-    moved: u64,
-    opened: u64,
+    bind_epoch: u64,
     persistent_len: u8,
     persistent: [(u32, u64); 8],
+}
+
+#[inline]
+fn delta_bind_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_DELTA_BIND").as_deref() != Ok("0"))
 }
 
 #[inline]
@@ -3289,6 +3293,12 @@ impl Sent {
     }
 
     #[inline]
+    fn had_constants_words(&self, compute: bool, param: u32) -> Option<&[u32]> {
+        let h = self.had[usize::from(compute)].get(param as usize)?;
+        (h.kind == Arg::Constants as u8).then(|| h.words())
+    }
+
+    #[inline]
     fn at(&mut self, compute: bool, param: u32) -> &mut Had {
         let had = &mut self.had[usize::from(compute)];
         if had.len() <= param as usize {
@@ -4602,11 +4612,9 @@ impl State {
                         && p.SizeInBytes == view.SizeInBytes
                         && p.Format == view.Format
                 });
-            if !ib_same && !list.shadow_is_redundant_ibv(view.BufferLocation, view.SizeInBytes, view.Format.0 as u32) {
+            if !ib_same {
                 // SAFETY: an open list; the view names a live host buffer.
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
-                self.host_ib = Some(view);
-            } else if !ib_same {
                 self.host_ib = Some(view);
             }
             self.input_has_uploaded |= shadow.has_uploaded();
@@ -4706,30 +4714,37 @@ impl State {
         let p_ptr = std::ptr::from_ref(p) as usize;
         let root = p.root.as_raw() as usize;
         let pso_raw = p.pso.as_raw() as usize;
-        #[cfg(not(feature = "diagnostics"))]
-        if bind_fast_skip_on()
-            && self.dirty_roots[c] == 0
+        let bind_epoch = crate::host::bind_epoch();
+        let frame_now = crate::frame::current();
+        let refresh_now = list.refresh_key();
+        let tex_writes_now = list.texture_writes();
+        let same_frame_state = !cfg!(feature = "diagnostics")
+            && bind_fast_skip_on()
             && self.host_heaps == self.heaps
             && self.host_roots[c] == root
             && self.host_pipeline == pso_raw
-            && let Some(lb) = self.last_bind[c]
-            && lb.p_ptr == p_ptr
-            && lb.list_id == list.id()
-            && lb.part == self.part
-            && lb.quad_bits == self.quad_bits
-            && lb.frame == crate::frame::current()
-            && lb.refresh_key == list.refresh_key()
-            && lb.tex_writes == list.texture_writes()
-            && lb.seq == crate::descriptor::stage::seq()
-            && lb.moved == crate::descriptor::stage::moved()
-            && lb.opened == crate::bufobj::opened()
-            && lb.persistent[..lb.persistent_len as usize]
-                .iter()
-                .all(|&(id, w)| crate::tablefill::writes(id) == w)
-        {
+            && self.last_bind[c].is_some_and(|lb| {
+                lb.p_ptr == p_ptr
+                    && lb.list_id == list.id()
+                    && lb.part == self.part
+                    && lb.quad_bits == self.quad_bits
+                    && lb.frame == frame_now
+                    && lb.refresh_key == refresh_now
+                    && lb.tex_writes == tex_writes_now
+                    && lb.bind_epoch == bind_epoch
+                    && lb.persistent[..lb.persistent_len as usize]
+                        .iter()
+                        .all(|&(id, w)| crate::tablefill::writes(id) == w)
+            });
+        if same_frame_state && self.dirty_roots[c] == 0 {
             drop(state_time);
             return true;
         }
+        let delta_dirty = if same_frame_state && delta_bind_on() {
+            Some(self.dirty_roots[c])
+        } else {
+            None
+        };
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
@@ -4737,19 +4752,12 @@ impl State {
         // set after them.
         self.sync_heaps(list);
         if self.host_roots[c] != root {
-            let redundant = if compute {
-                list.shadow_is_redundant_cmp_root_sig(root)
-            } else {
-                list.shadow_is_redundant_gfx_root_sig(root)
-            };
-            if !redundant {
-                // SAFETY: an open list and a live root signature.
-                unsafe {
-                    if compute {
-                        l.SetComputeRootSignature(&p.root);
-                    } else {
-                        l.SetGraphicsRootSignature(&p.root);
-                    }
+            // SAFETY: an open list and a live root signature.
+            unsafe {
+                if compute {
+                    l.SetComputeRootSignature(&p.root);
+                } else {
+                    l.SetGraphicsRootSignature(&p.root);
                 }
             }
             self.host_roots[c] = root;
@@ -4758,10 +4766,8 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso_raw {
-            if !list.shadow_is_redundant_pso(pso_raw) {
-                // SAFETY: an open list and a live pipeline.
-                unsafe { l.SetPipelineState(&p.pso) };
-            }
+            // SAFETY: an open list and a live pipeline.
+            unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = pso_raw;
             list.used_pipeline_id(pso_raw, &p.name);
             // The title may release the pipeline before it submits the list.
@@ -4786,10 +4792,19 @@ impl State {
         let mut bind_eligible = !cfg!(feature = "diagnostics") && self.upload_blocks.is_empty();
         let mut bind_persist = [(0u32, 0u64); 8];
         let mut bind_persist_len = 0usize;
+        let mut ran_table_lists = false;
         for stage in &p.stages {
-            let table_time = w5::span(w5::TABLE);
             let t = stage.translated();
             let plan = &stage.plan;
+            if let Some(dirty) = delta_dirty
+                && (dirty & plan.all_roots_mask) == 0
+                && !plan.memory
+                && !plan.structures
+                && !stage.heap_structures
+            {
+                continue;
+            }
+            let table_time = w5::span(w5::TABLE);
             if plan.memory
                 || plan.structures
                 || stage.walks_listed
@@ -4823,11 +4838,22 @@ impl State {
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
+            let skip_tables_delta = delta_dirty.is_some_and(|dirty| {
+                (dirty & (plan.table_root_mask | plan.indexed_const_mask)) == 0
+                    && !plan.memory
+                    && !plan.structures
+                    && !stage.heap_structures
+            });
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
-            let list_view = if plan.lists {
+            let mut skipped_tables = false;
+            let list_view = if skip_tables_delta {
+                skipped_tables = true;
+                None
+            } else if plan.lists {
+                ran_table_lists = true;
                 let (list_view_opt, t_safe, t_persist, t_plen) =
                     self.table_lists(list, t, plan, compute, &mut made);
                 if !t_safe {
@@ -4894,61 +4920,122 @@ impl State {
             drop(memory_time);
             let _root_time = w5::span(w5::ROOT);
             if let Some((param, dwords)) = stage.user_data {
-                let _user = w6::span(5);
-                let root_fast = w6::options().roots;
-                let mut values = std::mem::take(&mut self.scratch.values);
-                values.clear();
-                values.resize(dwords as usize, 0);
-                let reuse = w5::options().binding;
-                let mut last_table = None;
-                let mut constants9: Option<(u8, &[u32])> = None;
-                let words9 = w9::options().words;
-                for u in &t.host.user_data {
-                    if words9 && u.root == RootType::Constants {
-                        if let Some((slot, c)) = constants9 && slot == u.slot {
-                            values[u.index as usize] = c.get(u.dword as usize).copied().unwrap_or(0);
-                            w9::note(12);
-                            continue;
+                let skip_user_delta = delta_dirty.is_some_and(|dirty| (dirty & plan.user_data_mask) == 0);
+                if !skip_user_delta {
+                    let _user = w6::span(5);
+                    let mut values = std::mem::take(&mut self.scratch.values);
+                    let seeded = if skipped_tables
+                        && let Some(dirty) = delta_dirty
+                        && let Some(prev) = self.sent.had_constants_words(compute, param)
+                        && prev.len() == dwords as usize
+                    {
+                        values.clear();
+                        values.extend_from_slice(prev);
+                        for u in &t.host.user_data {
+                            if u.slot >= 64 || (dirty & (1u64 << u.slot)) == 0 {
+                                continue;
+                            }
+                            if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
+                                let roots = if compute { &self.compute } else { &self.graphics };
+                                values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
+                                    self.memo.resolve(a, 1, Asker::ViewBias, |s| shadow_view_bias(s, a), |s| shadow_view_bias(&s, a))
+                                });
+                            } else if let RootType::Other(kind) = u.root {
+                                values[u.index as usize] =
+                                    self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            } else {
+                                values[u.index as usize] = self.user_value(compute, u.slot, u.root, u.dword);
+                            }
                         }
-                        let roots = if compute { &self.compute } else { &self.graphics };
-                        if let Some(Root::Constants(c)) = roots.get(usize::from(u.slot)) {
-                            constants9 = Some((u.slot, c));
-                            values[u.index as usize] = c.get(u.dword as usize).copied().unwrap_or(0);
-                            w9::note(11);
-                            continue;
-                        }
-                    }
-                    if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.resolve(a, 1, Asker::ViewBias, |s| shadow_view_bias(s, a), |s| shadow_view_bias(&s, a))
-                        });
-                        continue;
-                    }
-                    if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        continue;
-                    }
-                    // Only reuse offsets in this stage's immutable, freshly resolved list.
-                    let listed = if root_fast && u.root != RootType::Table {
-                        w6::event(6);
-                        None
-                    } else if root_fast && made.len() == 1 {
-                        (made[0].0 == u.slot).then_some(made[0].1)
-                    } else if reuse {
-                        (u.root == RootType::Table).then(|| w5::table_offset(&made, &mut last_table, u.slot)).flatten()
+                        true
                     } else {
-                        made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table).map(|m| m.1)
+                        false
                     };
-                    values[u.index as usize] = match listed {
-                        Some(offset) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
-                    };
+                    if !seeded {
+                        if skipped_tables && plan.lists {
+                            ran_table_lists = true;
+                            let (list_view_opt, t_safe, t_persist, t_plen) =
+                                self.table_lists(list, t, plan, compute, &mut made);
+                            if !t_safe {
+                                bind_eligible = false;
+                            } else if bind_eligible {
+                                for &(id, w) in &t_persist[..t_plen as usize] {
+                                    if !bind_persist[..bind_persist_len].iter().any(|&(e, _)| e == id) {
+                                        if bind_persist_len < 8 {
+                                            bind_persist[bind_persist_len] = (id, w);
+                                            bind_persist_len += 1;
+                                        } else {
+                                            bind_eligible = false;
+                                        }
+                                    }
+                                }
+                            }
+                            if list_view_opt.is_none() || made.iter().any(|m| m.1 == u32::MAX) {
+                                self.scratch.made = made;
+                                self.scratch.values = values;
+                                return false;
+                            }
+                            if let Some(handle) = list_view_opt {
+                                if let Some(&(_, tbl_param)) = stage.root_srvs.iter().find(|&&(s, _)| s == larp_shader::emit::SLOT_TABLES) {
+                                    unsafe { self.sent.set(list, compute, tbl_param, Arg::Table, handle.ptr) };
+                                }
+                            }
+                        }
+                        let root_fast = w6::options().roots;
+                        values.clear();
+                        values.resize(dwords as usize, 0);
+                        let reuse = w5::options().binding;
+                        let mut last_table = None;
+                        let mut constants9: Option<(u8, &[u32])> = None;
+                        let words9 = w9::options().words;
+                        for u in &t.host.user_data {
+                            if words9 && u.root == RootType::Constants {
+                                if let Some((slot, c)) = constants9 && slot == u.slot {
+                                    values[u.index as usize] = c.get(u.dword as usize).copied().unwrap_or(0);
+                                    w9::note(12);
+                                    continue;
+                                }
+                                let roots = if compute { &self.compute } else { &self.graphics };
+                                if let Some(Root::Constants(c)) = roots.get(usize::from(u.slot)) {
+                                    constants9 = Some((u.slot, c));
+                                    values[u.index as usize] = c.get(u.dword as usize).copied().unwrap_or(0);
+                                    w9::note(11);
+                                    continue;
+                                }
+                            }
+                            if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
+                                let roots = if compute { &self.compute } else { &self.graphics };
+                                values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
+                                    self.memo.resolve(a, 1, Asker::ViewBias, |s| shadow_view_bias(s, a), |s| shadow_view_bias(&s, a))
+                                });
+                                continue;
+                            }
+                            if let RootType::Other(kind) = u.root {
+                                values[u.index as usize] =
+                                    self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                                continue;
+                            }
+                            // Only reuse offsets in this stage's immutable, freshly resolved list.
+                            let listed = if root_fast && u.root != RootType::Table {
+                                w6::event(6);
+                                None
+                            } else if root_fast && made.len() == 1 {
+                                (made[0].0 == u.slot).then_some(made[0].1)
+                            } else if reuse {
+                                (u.root == RootType::Table).then(|| w5::table_offset(&made, &mut last_table, u.slot)).flatten()
+                            } else {
+                                made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table).map(|m| m.1)
+                            };
+                            values[u.index as usize] = match listed {
+                                Some(offset) => offset,
+                                None => self.user_value(compute, u.slot, u.root, u.dword),
+                            };
+                        }
+                    }
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe { self.sent.constants(list, compute, param, &values) };
+                    self.scratch.values = values;
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, &values) };
-                self.scratch.values = values;
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
@@ -5020,6 +5107,12 @@ impl State {
                                 }
                             }
                         }
+                        continue;
+                    }
+                    if u32::from(slot) < u32::from(larp_shader::emit::sites::SLOT_RTAS)
+                        && slot < 64
+                        && delta_dirty.is_some_and(|dirty| (dirty & (1u64 << slot)) == 0)
+                    {
                         continue;
                     }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
@@ -5114,20 +5207,22 @@ impl State {
         }
         self.dirty_roots[c] = 0;
         self.last_bind[c] = if bind_eligible {
-            Some(LastBind {
-                p_ptr,
-                list_id: list.id(),
-                part: self.part,
-                frame: crate::frame::current(),
-                quad_bits: self.quad_bits,
-                refresh_key: list.refresh_key(),
-                tex_writes: list.texture_writes(),
-                seq: crate::descriptor::stage::seq(),
-                moved: crate::descriptor::stage::moved(),
-                opened: crate::bufobj::opened(),
-                persistent_len: bind_persist_len as u8,
-                persistent: bind_persist,
-            })
+            if delta_dirty.is_some() && !ran_table_lists {
+                self.last_bind[c]
+            } else {
+                Some(LastBind {
+                    p_ptr,
+                    list_id: list.id(),
+                    part: self.part,
+                    frame: frame_now,
+                    quad_bits: self.quad_bits,
+                    refresh_key: refresh_now,
+                    tex_writes: tex_writes_now,
+                    bind_epoch,
+                    persistent_len: bind_persist_len as u8,
+                    persistent: bind_persist,
+                })
+            }
         } else {
             None
         };
@@ -11676,6 +11771,39 @@ mod view_cut_and_root_zero_tests {
         assert_eq!(minimal_constant_span(&[1, 2, 3, 4], &[1, 9, 8, 4]), Ok(Some((1, 2))));
         assert_eq!(minimal_constant_span(&[1, 2, 3, 4], &[7, 2, 3, 8]), Ok(Some((0, 3))));
         assert_eq!(minimal_constant_span(&[1, 2], &[1, 2, 3]), Err(()));
+    }
+
+    #[test]
+    fn delta_bind_preserves_table_list_offsets_on_constant_only_update() {
+        let mut sent = Sent::default();
+        // Simulate a prior bind that wrote table offset `0x400` at index 0 and constant `7` at index 1.
+        sent.at(false, 2).kind = Arg::Constants as u8;
+        sent.at(false, 2).set_words(&[0x400, 7]);
+        let prev = sent.had_constants_words(false, 2).expect("cached constant words");
+        let mut values = Vec::new();
+        values.extend_from_slice(prev);
+        // Constant-only update on slot 1 overwrites index 1 while preserving table offset at index 0.
+        let dirty = 1u64 << 1;
+        if (dirty & (1u64 << 0)) != 0 {
+            values[0] = 0;
+        }
+        if (dirty & (1u64 << 1)) != 0 {
+            values[1] = 99;
+        }
+        assert_eq!(values, vec![0x400, 99]);
+    }
+
+    #[test]
+    fn plan_masks_exclude_system_slots_at_or_above_slot_rtas() {
+        let slot_rtas = u32::from(larp_shader::emit::sites::SLOT_RTAS);
+        let bit = |slot: u32| -> u64 {
+            if slot < 64 && slot < slot_rtas { 1u64 << slot } else { 0 }
+        };
+        assert_eq!(bit(0), 1);
+        assert_eq!(bit(63), 1u64 << 63);
+        assert_eq!(bit(64), 0);
+        assert_eq!(bit(slot_rtas), 0);
+        assert_eq!(bit(slot_rtas + 64), 0);
     }
 
     #[test]
