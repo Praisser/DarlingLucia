@@ -115,6 +115,15 @@ pub(crate) fn opt_sweep_idle() -> bool {
     env_bool_default_on(&ON, "LARP_OPT_SWEEP_IDLE", "sweep keeps pooled objects in use")
 }
 
+/// Default ON (`LARP_OPT_POOL_BURST=0|off|false` to disable): raise the
+/// lowered stream pool budget for a short time when it is full and the card
+/// has room, instead of refusing the title's loads. Default: ON.
+#[inline]
+pub(crate) fn opt_pool_burst() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_OPT_POOL_BURST", "short raise of a full stream pool")
+}
+
 /// Whether to install the title's native fence wait detour on supported builds
 /// (default on; `LARP_OPT_FENCE_WAIT=0|off|false` skips it).
 pub fn opt_fence_wait() -> bool {
