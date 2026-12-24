@@ -1723,7 +1723,7 @@ pub(crate) fn owned_copies() -> [u64; 3] {
 /// length) and whether it is a window outside buffers. Read only.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn owned_in(from: u64, to: u64) -> Vec<(u64, u64, bool)> {
-    let mut seen = FastSet::default();
+    let mut seen = crate::host::FastSet::default();
     let mut out = Vec::new();
     let mut add = |s: &Arc<Shadow>| {
         if s.owned && !s.taken && !s.fed && !s.pieces && s.uploaded.is_none() && seen.insert(Arc::as_ptr(s) as usize) {
@@ -2053,7 +2053,7 @@ pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
-        let mut seen = FastSet::default();
+        let mut seen = crate::host::FastSet::default();
         let bytes: u64 = loose
             .values()
             .filter(|s| seen.insert(Arc::as_ptr(s) as usize))

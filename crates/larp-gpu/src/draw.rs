@@ -3940,6 +3940,15 @@ impl State {
         }
     }
 
+    fn bound_heaps(&mut self, heaps: [usize; 2]) {
+        self.host_heaps = heaps;
+        self.host_roots = [0; 2];
+    }
+
+    fn root_bound(&self, index: usize, root: usize) -> bool {
+        self.host_heaps == self.heaps && self.host_roots[index] == root
+    }
+
     fn sync_heaps(&mut self, list: &HostList) {
         if self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
@@ -3957,8 +3966,7 @@ impl State {
             }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { list.raw_shadowed().SetDescriptorHeaps(&heaps[..n]) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
+            self.bound_heaps(self.heaps);
         }
     }
 
@@ -3988,8 +3996,7 @@ impl State {
             // SAFETY: an open list and a live shader-visible view heap.
             unsafe { list.raw_shadowed().SetDescriptorHeaps(&[Some(host_heap.heap.clone())]) };
             // Mark bound heaps dirty so the next draw/dispatch restores `self.heaps`.
-            self.host_heaps = [usize::MAX; 2];
-            self.host_roots = [0; 2];
+            self.bound_heaps([usize::MAX; 2]);
             (h, host_heap)
         };
         let index = self.single(heap_key, host_heap)?;
@@ -4413,8 +4420,9 @@ impl State {
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
-        self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
+        // A foreign pass can leave heaps bound even when the title
+        // expects none. Force the next bind to restore the empty set too.
+        self.bound_heaps([usize::MAX; 2]);
         self.input_vertex = None;
         self.input_index = None;
         self.host_vb_valid = 0;
@@ -4868,8 +4876,7 @@ impl State {
         let tex_writes_now = list.texture_writes();
         let same_frame_state = !cfg!(feature = "diagnostics")
             && bind_fast_skip_on()
-            && self.host_heaps == self.heaps
-            && self.host_roots[c] == root
+            && self.root_bound(c, root)
             && self.host_pipeline == pso_raw
             && self.last_bind[c].is_some_and(|lb| {
                 lb.p_ptr == p_ptr
@@ -4899,7 +4906,9 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         self.sync_heaps(list);
-        if self.host_roots[c] != root {
+        if !self.root_bound(c, root) {
+            // Only State owns root validity. A heap switch can require the
+            // identical root pointer to be bound again.
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -6460,13 +6469,24 @@ impl State {
         }else{None};
         let mut writes=if p.compute{Vec::new()}else{self.targets.to_vec()};
         let mut reads=Vec::new();
-        if p.compute || screen {
+        if p.compute || screen || crate::neon::signs() {
             for st in &p.stages {
                 for u in &st.plan.table_used {
                     if !matches!(u.kind,ResourceType::Srv|ResourceType::Uav){continue;}
-                    if let Some(r)=self.resolve_table_resource(p.compute,u.slot,u.table_offset_dwords)
-                        && r!=0 && crate::resource::buffer_bytes(r as This).is_none(){
-                        if u.kind==ResourceType::Uav {writes.push(r)} else{reads.push(r)}
+                    let Some(&Root::Table(table)) = self.roots_ref(p.compute).get(usize::from(u.slot)) else { continue };
+                    let Some(view) = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) else { continue };
+                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                    let (r, mips) = match view {
+                        View::Shader(r, desc) => (r, desc.filter(|d| matches!(d[1], 2..=5 | 8..=10)).map(|d| [d[4], d[5]])),
+                        View::Unordered(r, ..) => (r, None),
+                        _ => continue,
+                    };
+                    if r != 0 && crate::resource::buffer_bytes(r as This).is_none() {
+                        if u.kind == ResourceType::Uav {
+                            writes.push(r);
+                        } else if reads.len() < 32 {
+                            reads.push((r, mips));
+                        }
                     }
                 }
             }
@@ -7991,12 +8011,11 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
-        let c = usize::from(compute);
-        let plan_ptr = std::ptr::from_ref(plan) as usize;
-        let list_id = list.id();
-        let part = self.part;
-        let view_heap = self.heaps[0];
-        let live_serial = self.live.serial();
+        #[cfg(not(feature = "diagnostics"))]
+        let (c, plan_ptr, list_id, part, view_heap, live_serial) = (
+            usize::from(compute), std::ptr::from_ref(plan) as usize, list.id(),
+            self.part, self.heaps[0], self.live.serial(),
+        );
         let now_counts = {
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
@@ -8042,6 +8061,7 @@ impl State {
         starts.clear();
         own_pending.clear();
         let lists = (&mut words, &mut starts, &mut selected, &mut twins, &mut viewed, &mut kinds, &mut own_pending);
+        #[cfg(not(feature = "diagnostics"))]
         let made_start = made.len();
         let mut cache_safe = true;
         let handle = self.stage_lists(list, t, plan, compute, made, lists, now_counts, &mut cache_safe);
@@ -8052,8 +8072,10 @@ impl State {
         self.scratch.viewed = viewed;
         self.scratch.kinds = kinds;
         self.scratch.own_pending = own_pending;
-        let mut persist = [(0u32, 0u64); 4];
-        let mut persist_len = 0u8;
+        #[cfg(feature = "diagnostics")]
+        let (persist, persist_len) = ([(0u32, 0u64); 4], 0u8);
+        #[cfg(not(feature = "diagnostics"))]
+        let (mut persist, mut persist_len) = ([(0u32, 0u64); 4], 0u8);
         #[cfg(not(feature = "diagnostics"))]
         if let Some(h) = handle
             && cache_safe
@@ -9048,10 +9070,7 @@ impl State {
         // frame began, or the set was full): a build makes the view again
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
-        let record = match predecoded {
-            Some((_, r)) => r,
-            None => crate::descriptor::staged_record(handle),
-        };
+        let record = crate::descriptor::staged_record(handle);
         if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
             tablefill::add(N::CarrySetEnded, 1);
             return;
@@ -11222,6 +11241,35 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
         && a.iter()
             .zip(b)
             .all(|(x, y)| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom)
+}
+
+#[test]
+fn root_validity_follows_heap_and_foreign_bindings() {
+    let mut state = State::default();
+    state.heaps = [1, 2];
+    state.bound_heaps(state.heaps);
+    state.host_roots[0] = 7;
+    assert!(state.root_bound(0, 7));
+    assert!(!state.root_bound(1, 7));
+    state.host_roots[1] = 7;
+    state.host_compute_lost();
+    assert!(state.root_bound(0, 7));
+    assert!(!state.root_bound(1, 7));
+    state.heaps = [1, 3];
+    assert!(!state.root_bound(0, 7));
+    state.bound_heaps(state.heaps);
+    assert!(!state.root_bound(0, 7));
+    for heaps in [[1, 3], [0; 2]] {
+        state.heaps = heaps;
+        state.host_roots = [7; 2];
+        state.bound_heaps([usize::MAX; 2]);
+        assert_ne!(state.host_heaps, heaps);
+        state.bound_heaps(heaps);
+        assert!(!state.root_bound(0, 7) && !state.root_bound(1, 7));
+    }
+    state.host_roots = [7; 2];
+    state.reset(std::ptr::null());
+    assert!(!state.root_bound(0, 7) && !state.root_bound(1, 7));
 }
 
 #[cfg(test)]

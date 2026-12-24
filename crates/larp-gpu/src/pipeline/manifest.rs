@@ -51,6 +51,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 << 20;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, audio/thread tuning, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    "LARP_STREAMLINE_DIR",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -201,6 +202,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HITCH_MS",
     "LARP_MFG_UNLOCK",
     "LARP_MFG_PATH",
+    "LARP_MFG_TRUST_SHA256",
+    "LARP_PIPELINE_FREEZE_MS",
+    // Numbers the title's world is run with; no pipeline is described by them.
+    "LARP_LOD_SCALE",
+    "LARP_DRAW_SCALE",
+    "LARP_CROWD_DENSITY",
+    "LARP_TRAFFIC_DENSITY",
     // Commit W11 (Cache: NONE)
     "LARP_BYTEVIEW_CACHE",
     "LARP_ALLOW_TAA_OFF",
@@ -624,6 +632,16 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 
 const PIPELINE_FORMAT_VERSION: &[u8] = b"pipeline-format-v1";
 
+/// The sources in this crate that a blob's name follows from: how a pipeline
+/// is described, its samplers' places and the name itself. The translator's
+/// are in [`larp_shader::sources`]. A change to one starts a fresh manifest
+/// without waiting for the next release's stamp.
+const DESCRIPTION_SOURCES: &[&str] = &[
+    include_str!("host.rs"),
+    include_str!("samplers.rs"),
+    include_str!("blobs.rs"),
+];
+
 /// What a blob's name follows from, beyond the title pipeline's key.
 #[derive(Clone)]
 struct Parts {
@@ -643,7 +661,8 @@ struct Parts {
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
-    /// The loaded D3D12 runtime's modules: path, size and time.
+    /// The loaded D3D12 runtime's modules, by their contents: the same
+    /// runtime in another install folder keeps the manifest.
     modules: [Vec<u8>; 2],
     /// The `LARP_` and `VKD3D_` variables that may change a description.
     env: Vec<(Vec<u8>, Vec<u8>)>,
@@ -685,7 +704,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
     // The release stamp, not the crates' version (0.1.0 in every build): every
     // release can change how pipelines are described in this crate, which the
     // translator's sources do not cover, so each release starts a fresh manifest.
-    let exe = pipeline_code_hash(larp_shader::sources(), RELEASE_STAMP);
+    let sources: Vec<&str> = larp_shader::sources().iter().chain(DESCRIPTION_SOURCES).copied().collect();
+    let exe = pipeline_code_hash(&sources, RELEASE_STAMP);
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
@@ -774,8 +794,7 @@ fn pipeline_code_hash(sources: &[&str], pkg_version: &str) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// The loaded module `name`: its path, size and modification time, or that
-/// it is not loaded.
+/// The loaded module `name`: its contents' hash, or that it is not loaded.
 fn module(name: &str) -> Vec<u8> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -796,18 +815,22 @@ fn module(name: &str) -> Vec<u8> {
         out.extend_from_slice(b": no path");
         return out;
     };
-    let path = PathBuf::from(OsString::from_wide(path));
-    out.extend_from_slice(b": ");
-    out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            out.extend_from_slice(&meta.len().to_le_bytes());
-            let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            out.extend_from_slice(&time.map_or(0, |t| t.as_nanos()).to_le_bytes());
-        }
-        Err(e) => out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes()),
-    }
+    out.extend_from_slice(&module_contents(&PathBuf::from(OsString::from_wide(path))));
     out
+}
+
+/// What tells one build of a module from another: the hash of its file. One
+/// that cannot be read is told by its path, as every folder's was before.
+fn module_contents(path: &Path) -> Vec<u8> {
+    match std::fs::read(path) {
+        Ok(bytes) => [b": blake3 ".as_slice(), blake3::hash(&bytes).as_bytes()].concat(),
+        Err(e) => {
+            let mut out = b": ".to_vec();
+            out.extend_from_slice(path.as_os_str().as_encoded_bytes());
+            out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
+            out
+        }
+    }
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
@@ -891,14 +914,32 @@ mod tests {
     }
 
     #[test]
+    fn a_module_is_known_by_its_contents_wherever_it_is() {
+        let dir = std::env::temp_dir().join(format!("larp-manifest-module-{}", std::process::id()));
+        let (a, b) = (dir.join("a").join("D3D12Core.dll"), dir.join("b").join("D3D12Core.dll"));
+        for file in [&a, &b] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"one build").unwrap();
+        }
+        assert_eq!(module_contents(&a), module_contents(&b), "the folder changed it");
+        std::fs::write(&b, b"two build").unwrap();
+        assert_ne!(module_contents(&a), module_contents(&b), "same length, other contents");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(module_contents(&a), module_contents(&b), "unreadable ones stay apart");
+    }
+
+    #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_DRAWN_PIPELINE_LIMIT",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD",
+            "LARP_LOG_FILE", "LARP_LOG_STALL_MS", "LARP_STREAMLINE_DIR", "LARP_DLSS_PATH",
+            "LARP_CARD_TIMES", "LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD",
             "LARP_SCREENSHOT_DIR", "LARP_TRACY_FINE", "LARP_TRACY_WAIT", "LARP_DYNAMIC_VRAM",
-            "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX", "LARP_SHADER_REPLACE",
+            "LARP_PIPELINE_FREEZE_MS", "LARP_MFG_TRUST_SHA256",
+            "LARP_LOD_SCALE", "LARP_DRAW_SCALE", "LARP_CROWD_DENSITY", "LARP_TRAFFIC_DENSITY",
+            "LARP_THIN_COMPARE", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX", "LARP_SHADER_REPLACE",
             "LARP_NVIDIA_SHADOW_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "LARP_CAPTUREX",
             "Larp_Pipeline_Blobs",
             "LARP_WAVE8_PRIORITY", "LARP_PREP_METER", "LARP_THIN_THREADS",
@@ -933,6 +974,7 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_SCREENSHOT_DIR", "D:\\Shots"),
             ("LARP_DYNAMIC_VRAM", "0"),
+            ("LARP_LOD_SCALE", "0.5"),
         ] {
             let mut recording = base.clone();
             recording

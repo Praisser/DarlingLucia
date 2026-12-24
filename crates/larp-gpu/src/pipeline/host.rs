@@ -282,6 +282,14 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// Whether the draws are the scene's own geometry: colour written against
+    /// a depth buffer, drawn anew every frame. Depth alone is left out (a
+    /// shadow map may be kept for many frames), and so is what has no depth
+    /// buffer (it may be composed once and kept).
+    pub(crate) fn scene_geometry(&self) -> bool {
+        self.targets.NumRenderTargets > 0 && self.depth_format != DXGI_FORMAT_UNKNOWN && !self.screen_pass()
+    }
+
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
     pub(crate) fn describe(&self) -> String {
@@ -1951,6 +1959,21 @@ mod tests {
         let mut h = blake3::Hasher::new();
         g.hash_description(&mut h);
         assert_eq!(h.finalize(), expected);
+    }
+
+    #[test]
+    fn only_colour_geometry_with_depth_is_the_scenes_own() {
+        let state = |targets, depth_format, tested: bool| {
+            let mut g = GraphicsState { depth_format, ..GraphicsState::default() };
+            g.targets.NumRenderTargets = targets;
+            g.depth.DepthEnable = tested.into();
+            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            g
+        };
+        assert!(state(4, DXGI_FORMAT_D32_FLOAT, true).scene_geometry());
+        assert!(!state(0, DXGI_FORMAT_D32_FLOAT, true).scene_geometry(), "a shadow map's");
+        assert!(!state(1, DXGI_FORMAT_UNKNOWN, true).scene_geometry(), "no depth buffer");
+        assert!(!state(1, DXGI_FORMAT_D32_FLOAT, false).scene_geometry(), "a pass over the screen");
     }
 
     #[test]

@@ -236,6 +236,19 @@ pub(crate) fn init() {
     });
 }
 
+// Streamline initializes NGX before the independent Super Resolution probe.
+// Its first path must remain the verified interposer's plugin directory.
+fn plugin_paths(dir: &Path, model: Option<&Path>) -> Vec<Vec<u16>> {
+    let mut paths = vec![wide(dir)];
+    if let Some(model) = model
+        && !model.as_os_str().eq_ignore_ascii_case(dir.as_os_str())
+        && model.join("nvngx_dlss.dll").is_file()
+    {
+        paths.push(wide(model));
+    }
+    paths
+}
+
 fn load_and_init() -> Result<(), String> {
     crate::dlssfg::load_mfg_unlocker();
     let dir = dir().ok_or_else(|| {
@@ -253,8 +266,12 @@ fn load_and_init() -> Result<(), String> {
     let loaded = load(&path)?;
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
-    let dir_wide = wide(&dir);
-    let paths = [dir_wide.as_ptr()];
+    let model = crate::dlss::model_dir();
+    let folders = plugin_paths(&dir, model.as_deref());
+    // Keep both the UTF-16 buffers and their pointer array alive through slInit.
+    let paths: Vec<_> = folders.iter().map(|path| path.as_ptr()).collect();
+    tracing::info!(plugin_dir = %dir.display(), model_dir = ?model, paths = paths.len(),
+        bundled_sr = dir.join("nvngx_dlss.dll").is_file(), "Streamline: NGX discovery");
     let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
@@ -263,7 +280,7 @@ fn load_and_init() -> Result<(), String> {
         show_console: false,
         log_level: if log_dir.is_some() { abi::LOG_VERBOSE } else { abi::LOG_DEFAULT },
         paths_to_plugins: paths.as_ptr(),
-        num_paths_to_plugins: 1,
+        num_paths_to_plugins: paths.len() as u32,
         path_to_logs_and_data: log_wide.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
         allocate_callback: std::ptr::null(),
         release_callback: std::ptr::null(),
@@ -668,6 +685,7 @@ struct State {
     generated: u32,
     /// The most the card generates, as DLSS-G said (0 not asked yet).
     most: u32,
+    last_request: u32,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -675,6 +693,12 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static ACTIVE: AtomicU32 = AtomicU32::new(0);
+static CAPACITY: AtomicU32 = AtomicU32::new(3);
+
+pub(crate) fn active() -> u32 { ACTIVE.load(Acquire) }
+pub(crate) fn capacity() -> u32 { CAPACITY.load(Acquire) }
+
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
@@ -793,7 +817,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
-    if on && state.most == 0 {
+    let changed = wanted != state.last_request;
+    state.last_request = wanted;
+    if on && (state.most == 0 || changed || PRESENTS.load(Relaxed).is_multiple_of(120)) {
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
         options.num_back_buffers = buffers();
         options.color_width = size[0];
@@ -802,6 +828,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         if raise_most(&mut state.most, code, s.num_frames_to_generate_max) {
+            CAPACITY.store(state.most, Release);
             tracing::info!(most = state.most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
         }
     }
@@ -822,6 +849,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     if dlssg_result_ok(code) {
         state.on = on;
         state.generated = generated;
+        ACTIVE.store(generated, Release);
         if !on {
             FG_PER.store(1, Relaxed);
         }
@@ -872,22 +900,25 @@ pub(crate) fn after_present() {
 
 /// Before the swap chain's buffers are made again: frame generation off
 /// (asked on again at the next present).
-pub(crate) fn resizing() {
-    if !live() {
-        return;
-    }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+pub(crate) fn resizing() -> bool {
+    if !live() { return true; }
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
+    if state.as_ref().is_some_and(|s| s.on) {
+        let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return false };
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
-        s.previous_sizes = None;
-        FG_PER.store(1, Relaxed);
+        // SAFETY: populated options for the active viewport.
+        let code = unsafe { set_options(&viewport, &options) };
+        if !dlssg_result_ok(code) {
+            once!(warn, code, "Streamline: resize deferred until disable succeeds");
+            return false;
+        }
     }
+    *state = None;
+    ACTIVE.store(0, Release);
+    CAPACITY.store(3, Release);
+    FG_PER.store(1, Relaxed);
+    true
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -938,6 +969,22 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{abi, dlssg_result_ok, raise_most};
+
+    #[test]
+    fn ngx_search_keeps_plugins_first_and_accepts_only_distinct_model_folders() {
+        let root = std::env::temp_dir().join(format!("larp-ngx-paths-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let plugins = root.join("streamline");
+        let sr = root.join("dlss");
+        std::fs::create_dir(&sr).unwrap();
+        std::fs::write(sr.join("nvngx_dlssg.dll"), []).unwrap();
+        assert_eq!(super::plugin_paths(&plugins, Some(&sr)), [super::wide(&plugins)]);
+        std::fs::write(sr.join("nvngx_dlss.dll"), [1]).unwrap();
+        assert_eq!(super::plugin_paths(&plugins, Some(&sr)), [super::wide(&plugins), super::wide(&sr)]);
+        assert_eq!(super::plugin_paths(&sr, Some(&sr)), [super::wide(&sr)]);
+        assert_eq!(super::plugin_paths(&sr, None), [super::wide(&sr)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn dlssg_result_accepts_ok_and_out_of_vram_warning() {

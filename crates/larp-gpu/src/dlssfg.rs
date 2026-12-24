@@ -221,14 +221,30 @@ fn chosen() -> Generator {
     }
 }
 
-fn find_mfg_unlocker() -> Option<std::path::PathBuf> {
+/// The first `MFGUnlocker.dll` found whose bytes are trusted
+/// ([`crate::mfgtrust`]), looked for and checked once. It stays open, so it
+/// cannot be replaced before it is loaded.
+fn find_mfg_unlocker() -> Option<&'static crate::mfgtrust::Approved> {
+    static FOUND: OnceLock<Option<crate::mfgtrust::Approved>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            mfg_unlocker_candidates().into_iter().filter(|p| p.is_file()).find_map(|dll| {
+                crate::mfgtrust::approve(&dll)
+                    .map_err(|why| tracing::warn!(dll = %dll.display(), "frame generation: MFG Unlocker not loaded: {why}"))
+                    .ok()
+            })
+        })
+        .as_ref()
+}
+
+fn mfg_unlocker_candidates() -> Vec<std::path::PathBuf> {
     use std::path::PathBuf;
     if std::env::var("LARP_MFG_UNLOCK").is_ok_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
     }) {
-        return None;
+        return Vec::new();
     }
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(9);
     if let Ok(raw) = std::env::var("LARP_MFG_PATH") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -258,7 +274,7 @@ fn find_mfg_unlocker() -> Option<std::path::PathBuf> {
         candidates.push(base.join("mfg-unlocker").join("MFGUnlocker.dll"));
         candidates.push(base.join("mfg").join("MFGUnlocker.dll"));
     }
-    candidates.into_iter().find(|p| p.is_file())
+    candidates
 }
 
 pub(crate) fn mfg_unlocker_present() -> bool {
@@ -280,7 +296,7 @@ pub(crate) fn load_mfg_unlocker() {
             tracing::info!("frame generation: MFG Unlocker disabled by LARP_MFG_UNLOCK");
             return;
         }
-        let Some(dll) = find_mfg_unlocker() else {
+        let Some(dll) = find_mfg_unlocker().map(crate::mfgtrust::Approved::path) else {
             return;
         };
         let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
@@ -354,7 +370,9 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
 pub fn status() -> String {
     // Intel's swap chain generates in this run (`crate::xefg`, chosen at startup):
     // F10 frame-generation entries apply in a run without it.
-    if crate::xefg::presents() {
+    let state = crate::host::presenter::current();
+    if state.owner == crate::host::presenter::Owner::XeSs {
+        if state.requested == 0 { return "XeSS rejected the requested multiplier. Generation is off.".into(); }
         let cap_note = match crate::xefg::capped() {
             Some((req, cap)) => format!(" ({req}x requested; Intel caps XeSS FG at {cap}x on non-Intel GPUs — 3x/4x require Intel Arc)"),
             None => String::new(),
@@ -363,8 +381,12 @@ pub fn status() -> String {
             Some((version, shown)) => {
                 format!("Intel XeSS {version} {shown}x generates (chosen at startup){cap_note}; these entries count in a run without it.")
             }
-            None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
+            None => format!("Intel XeSS active {}x, shown {}x{cap_note}. Multiplier changes apply on restart.", state.accepted + 1, state.observed + 1),
         };
+    }
+    if state.owner == crate::host::presenter::Owner::Streamline {
+        return format!("DLSS-G via Streamline: requested {}x, active {}x, shown {}x (swap chain {}).",
+            asked_count() + 1, state.accepted + 1, state.observed + 1, state.generation);
     }
     let asked = asked();
     if asked == 0 {
@@ -373,7 +395,7 @@ pub fn status() -> String {
     if ASKED_GENERATOR.load(Relaxed) == 5 {
         return "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed.".to_owned();
     }
-    if let Some(said) = crate::slfg::status() {
+    if allows_streamline() && let Some(said) = crate::slfg::status() {
         return said;
     }
     let (generator, most) = match offered() {
@@ -396,6 +418,9 @@ pub fn status() -> String {
             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
         }
     };
+    if generated_each() > 0 {
+        said.push_str(&format!(" Last generated multiplier {}x.", observed() + 1));
+    }
     if asked > most {
         said.push(' ');
         said.push_str(&larp_core::i18n::format("status.fg_most", &[&(most + 1)]));
@@ -420,6 +445,7 @@ pub(crate) fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    if ASKED_GENERATOR.load(Relaxed) == 5 { return (generator, 0); }
     match OFFERED[generator.index()].get() {
         Some(Ok(most)) if can(generator) => (generator, asked().min(*most)),
         _ => (generator, 0),
@@ -439,7 +465,7 @@ fn reserved_generated_each(running: u32, asked: u32, offered: Option<Result<u32,
 /// (0 when off or probed unavailable). Used by `cardmem` so NGX/Streamline
 /// VRAM headroom is reserved during world load before the first present.
 pub(crate) fn active_or_wanted_generated_each() -> u32 {
-    if ASKED_GENERATOR.load(Relaxed) == 3 {
+    if ASKED_GENERATOR.load(Relaxed) == 5 {
         return generated_each();
     }
     let generator = chosen();
@@ -454,6 +480,21 @@ pub(crate) fn active_or_wanted_generated_each() -> u32 {
 /// [`switch`], under the lock of [`PRESENTING`], which holds a presenting
 /// side exactly while they are not 0.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
+static OBSERVED: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn observed() -> u32 { OBSERVED.load(Relaxed) }
+
+/// Number of generated frames offered by this run's active backend.
+/// Restart-only selections stay editable for the next launch.
+pub fn menu_limit() -> usize {
+    if crate::slfg::live() {
+        crate::slfg::capacity().clamp(1, 3) as usize
+    } else if requires_restart(false, false) {
+        3
+    } else {
+        offered().map_or(3, |(_, most)| most.min(3) as usize)
+    }
+}
 static RUNNING: AtomicU32 = AtomicU32::new(0);
 
 /// The frames generated to each of the title's now (0: off).
@@ -636,7 +677,7 @@ struct InputCopies {
 }
 
 /// A frame's inputs, from its dispatch to its present.
-struct Inputs {
+pub(crate) struct Inputs {
     copies: Arc<InputCopies>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
@@ -679,10 +720,74 @@ fn copy_slot_idle(slot: &CopySlot) -> bool {
 
 static COPIES: Mutex<VecDeque<CopySlot>> = Mutex::new(VecDeque::new());
 
-/// Inputs by the title list their dispatch was recorded into, until that
-/// list is submitted; and whether there are any.
-static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
-static PENDING_ANY: AtomicBool = AtomicBool::new(false);
+// Identity is local to the owning list. A detached batch owns its inputs
+// outright and never looks up a recycled list by address.
+static INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+struct Recorded<T> {
+    generation: u64,
+    epoch: u64,
+    value: T,
+}
+
+pub(crate) struct Slot<T> {
+    generation: u64,
+    populated: AtomicBool,
+    pending: Mutex<Option<Box<Recorded<T>>>>,
+}
+
+pub(crate) type RecordingInputs = Slot<Inputs>;
+
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self { generation: 0, populated: AtomicBool::new(false), pending: Mutex::new(None) }
+    }
+}
+
+impl<T> Slot<T> {
+    fn record(&self, value: T) {
+        *held(&self.pending) = Some(Box::new(Recorded {
+            generation: self.generation, epoch: INPUT_EPOCH.load(Relaxed), value,
+        }));
+        self.populated.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn take(&self) -> Option<Box<Recorded<T>>> {
+        if !self.populated.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let mut pending = held(&self.pending);
+        self.populated.store(false, Relaxed);
+        pending.take().filter(|p| p.generation == self.generation)
+    }
+
+    pub(crate) fn discard(&self) {
+        if self.take().is_some() {
+            UNSUBMITTED.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.discard();
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+#[test]
+fn recycled_recording_cannot_promote_abandoned_inputs() {
+    let mut slot = Slot::default();
+    slot.record(1);
+    slot.reset();
+    assert!(slot.take().is_none());
+    slot.record(2);
+    let accepted = slot.take().unwrap();
+    slot.reset();
+    slot.record(3);
+    assert_ne!(accepted.generation, slot.generation);
+    assert_eq!(accepted.value, 2);
+    assert_eq!(slot.take().unwrap().value, 3);
+    assert!(slot.take().is_none());
+}
 
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
@@ -829,9 +934,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline (`crate::slfg`) and Intel XeSS (`crate::xefg`) tag the same copies,
     // and Reflex 2 Frame Warp (`crate::framewarp`) consumes the depth + view.
-    if generated_each() == 0
-        && !(crate::slfg::live() && asked() != 0)
-        && !crate::xefg::presents()
+    if crate::host::presenter::current().reserve() == 0
         && !crate::framewarp::wants_inputs()
     {
         return;
@@ -878,46 +981,50 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
         consumed: crate::framewarp::snapshot_consumed(),
     };
-    let warp = crate::framewarp::active().then(|| {
-        let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
-        (view, inputs.consumed)
-    });
-    let key = crate::list::submitted_as(title_list) as usize;
-    let mut pending = held(&PENDING);
-    // A list recorded again without having been submitted, and lists the
-    // title threw away.
-    pending.retain(|(k, _)| *k != key);
-    if pending.len() >= 8 {
-        pending.remove(0);
-        UNSUBMITTED.fetch_add(1, Relaxed);
-    }
-    let cut = inputs.reset;
-    pending.push((key, inputs));
-    PENDING_ANY.store(true, Relaxed);
-    if let Some((view, consumed)) = warp {
-        crate::framewarp::publish_view(view.filter(|_| !cut), consumed);
+    if let Some(slot) = crate::list::recording_inputs(crate::list::submitted_as(title_list)) {
+        slot.record(inputs);
     }
 }
 
-/// The title submits `lists`, in this order, on the thread that presents:
-/// on the card's queue now, or held by their queue and run by the next
-/// present at the latest (`crate::queue::release_held`).
-pub(crate) fn submitted(lists: &[This]) {
-    if !PENDING_ANY.load(Relaxed) {
-        return;
+pub(crate) struct BatchInputs(Vec<Recorded<Inputs>>);
+
+// Each slot can be taken once. Walk backward so that A, B, A gives
+// A the final camera and still carries a history reset from B.
+fn submission_order<T>(lists: &[This], mut take: impl FnMut(This) -> Option<T>) -> Vec<T> {
+    let mut accepted: Vec<_> = lists.iter().rev().copied().filter_map(&mut take).collect();
+    accepted.reverse();
+    accepted
+}
+
+#[test]
+fn repeated_recording_uses_its_final_position() {
+    let (a, b, c) = (1usize as This, 2usize as This, 3usize as This);
+    let mut slots = [None, Some(1), Some(2), Some(3)];
+    let ordered = submission_order(&[a, b, c, b, a], |p| slots[p as usize].take());
+    assert_eq!(ordered, [3, 2, 1]);
+}
+
+impl BatchInputs {
+    pub(crate) fn take(lists: &[This]) -> Self {
+        Self(submission_order(lists, |p| crate::list::recording_inputs(p)?.take().map(|v| *v)))
     }
-    let mut pending = held(&PENDING);
-    for &list in lists {
-        if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
-            let (_, mut inputs) = pending.remove(i);
-            mark_copies_host(&inputs.copies, crate::host::started());
+
+    pub(crate) fn publish(self) {
+        for recorded in self.0 {
             let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
+            if recorded.epoch != INPUT_EPOCH.load(Relaxed) {
+                continue;
+            }
+            let mut inputs = recorded.value;
+            mark_copies_host(&inputs.copies, crate::host::started());
             inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            if crate::framewarp::active() {
+                let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
+                crate::framewarp::publish_view(view, inputs.consumed);
+            }
             *submitted = Some(inputs);
         }
     }
-    PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
 /// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next: our copies of its depth
@@ -1801,8 +1908,7 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
-    held(&PENDING).clear();
-    PENDING_ANY.store(false, Relaxed);
+    INPUT_EPOCH.fetch_add(1, Relaxed);
     *held(&SUBMITTED) = None;
     held(&COPIES).clear();
 }
@@ -1886,6 +1992,7 @@ pub(crate) fn present(
     // since its last present, if any, is it (`crate::hudless`). Consumed
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
+    OBSERVED.store(0, Relaxed);
     let hudless = crate::hudless::presented(&shown.texture);
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
@@ -2201,6 +2308,7 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    OBSERVED.store(each, Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -2365,7 +2473,17 @@ pub(crate) fn report(frames: f64) {
 /// three), for Streamline's frame generation (`crate::slfg`), which says
 /// itself what the card gives.
 pub(crate) fn asked_count() -> u32 {
-    asked()
+    if allows_streamline() { asked() } else { 0 }
+}
+
+pub(crate) fn allows_streamline() -> bool {
+    ASKED_GENERATOR.load(Relaxed) <= 1
+}
+
+/// A proxy owns the swap chain until the next launch.
+pub fn requires_restart(generator: bool, selecting_xess: bool) -> bool {
+    selecting_xess || crate::xefg::on() || ASKED_GENERATOR.load(Relaxed) == 5
+        || (generator && crate::slfg::ready())
 }
 
 /// A frame's inputs for Streamline's frame generation: the copies of its

@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
       # The version and components pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -59,11 +61,29 @@ jobs:
           Write-Host "Using DXC: $working"
           "DXC=$working" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Report Rust headroom and shader cache impact
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          $base = $env:BASE_SHA
+          if (-not $base -or $base -match '^0+$') { $base = 'HEAD^' }
+          $report = cargo xtask impact --base $base
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report
+          $report | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
       - name: Policy check
         run: cargo xtask policy
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: GPU lifecycle and telemetry regressions (no GPU required)
+        run: cargo test --locked -p larp-gpu --lib -- lifecycle root_validity failed_replacement recycled_recording repeated_recording three_way_miss interval_weights switching_triggers
+
+      - name: Benchmark, cache impact and staging checks
+        run: cargo test --locked -p xtask
 
       - name: Tests
         run: cargo test --workspace --locked
@@ -88,9 +108,13 @@ jobs:
         working-directory: launcher-tauri
       - run: npx tsc --noEmit -p .
         working-directory: launcher-tauri
+      - name: Simulate offline updates, cancellation and settings revisions
+        run: node scripts/test-bridge.js
+        working-directory: launcher-tauri
       - run: npm run build
         working-directory: launcher-tauri
       - run: cargo clippy --locked --all-targets -- -D warnings
         working-directory: launcher-tauri/src-tauri
-      - run: cargo test --locked
+      - name: Launcher migration, recovery, installer lifecycle and telemetry tests
+        run: cargo test --locked
         working-directory: launcher-tauri/src-tauri

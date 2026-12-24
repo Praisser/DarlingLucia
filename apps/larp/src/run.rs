@@ -428,13 +428,18 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     Ok(hooked && dlss::rr_at_start())
 }
 
-fn rr_bypass_enabled(rr_active: bool) -> bool {
-    if !rr_active {
-        return false;
+// The startup patch persists even if a later frame falls back to SR.
+fn rr_bypass_enabled(rr_active: bool, setting: Option<&str>) -> bool {
+    rr_active && setting.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+#[test]
+fn rr_bypass_requires_explicit_opt_in_and_startup_rr() {
+    for value in [None, Some(""), Some("0"), Some("invalid")] {
+        assert!(!rr_bypass_enabled(true, value));
     }
-    !std::env::var("LARP_RR_BYPASS")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    assert!(!rr_bypass_enabled(false, Some("1")));
+    assert!(rr_bypass_enabled(true, Some("ON")));
 }
 
 fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
@@ -447,7 +452,7 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
     } else if setting == "1" {
         ("", &[])
-    } else if rr_bypass_enabled(rr_active) {
+    } else if rr_bypass_enabled(rr_active, std::env::var("LARP_RR_BYPASS").ok().as_deref()) {
         ("DLSS Ray Reconstruction", &[build.denoiser_filters])
     } else {
         ("", &[])

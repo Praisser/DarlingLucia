@@ -235,18 +235,11 @@ fn submit_cut(this: This, lists: &[This]) {
     if crate::submitahead::on() {
         let began = std::time::Instant::now();
         let ahead = Ahead::take(this, lists);
-        crate::dlssfg::submitted(lists);
         crate::submitahead::push_lists(ahead, began);
         return;
     }
-    let first = if lock(&queue(this).held).is_empty() {
-        lists
-            .iter()
-            .position(|&l| crate::list::cut_list(l))
-            .unwrap_or(lists.len())
-    } else {
-        0
-    };
+    let held = !lock(&queue(this).held).is_empty();
+    let first = immediate_prefix(lists, held, crate::list::cut_list);
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
         let named: Vec<String> = lists
@@ -263,12 +256,19 @@ fn submit_cut(this: This, lists: &[This]) {
         )
     });
     let late = first > 0 && crate::host::late();
-    let sent = late && crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
+    let mut spares = if late {
+        crate::list::Reservations::new(lists, first)
+    } else {
+        crate::list::Reservations::new(&lists[first..], 0)
+    };
+    let sent = late && crate::host::sendprep::execute(
+        host, &lists[..first], crate::queues::for_kind(queue(this).kind), &mut spares,
+    );
     if late && !sent {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
+        let (taken, order) = crate::list::detach(&lists[..first], &mut spares);
         host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
     } else if first > 0 && !late {
         let now: Vec<_> = lists[..first]
@@ -283,12 +283,8 @@ fn submit_cut(this: This, lists: &[This]) {
         // (one run: 3,143 of 15,942 tables refused in one frame).
         crate::list::tables_done(&lists[..first]);
     }
-    // An upscaler dispatch among them is the one the next present's frame
-    // generation goes by, whether its list runs now or is held at a wait:
-    // the present runs what the queues still hold before it shows anything.
-    crate::dlssfg::submitted(lists);
     if first < lists.len() {
-        let parts = crate::list::detach_parts(&lists[first..]);
+        let parts = crate::list::detach_parts(&lists[first..], &mut spares);
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::debug!(
@@ -312,9 +308,42 @@ fn submit_cut(this: This, lists: &[This]) {
             waiting.push(this as usize);
         }
     }
+    // Publish inputs only once the prefix and any held tail are accepted.
+    // Present drains held work before tagging.
+    crate::dlssfg::BatchInputs::take(lists).publish();
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);
+}
+
+fn immediate_prefix<T>(lists: &[T], held: bool, waits: impl Fn(T) -> bool) -> usize
+where
+    T: Copy,
+{
+    if held { 0 } else { lists.iter().copied().position(waits).unwrap_or(lists.len()) }
+}
+
+#[test]
+fn lifecycle_ahead_and_inline_keep_fifo_at_every_wait_boundary() {
+    let lists = [0, 1, 2, 3, 4];
+    for mask in 0..32 {
+        let waits = |i: usize| mask & (1 << i) != 0;
+        for held in [false, true] {
+            let inline = immediate_prefix(&lists, held, waits);
+            let ahead = immediate_prefix(&lists, false, waits);
+            assert_eq!(inline, if held { 0 } else { ahead });
+            assert!(lists[..inline].iter().all(|&i| !waits(i)));
+            if !held && inline < lists.len() { assert!(waits(lists[inline])); }
+            let (head, tail) = lists.split_at(ahead);
+            let mut pending = Vec::new();
+            let mut issued = Vec::new();
+            if held { pending.extend_from_slice(head); } else { issued.extend_from_slice(head); }
+            pending.extend_from_slice(tail);
+            assert_eq!(issued, lists[..inline]);
+            issued.extend(pending);
+            assert_eq!(issued, lists);
+        }
+    }
 }
 
 /// Detached title submission run off the title's thread (`crate::submitahead`).
@@ -324,6 +353,7 @@ pub(crate) enum Ahead {
         to: usize,
         head: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
         tail: crate::list::Parts,
+        inputs: crate::dlssfg::BatchInputs,
         lists: usize,
     },
     /// Kicked `thin` batch whose translation finishes on `larp-submit-ahead`.
@@ -351,14 +381,16 @@ impl Ahead {
     }
 
     fn take(this: This, lists: &[This]) -> Ahead {
-        let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
-        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut])] } else { Vec::new() };
-        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
+        let cut = immediate_prefix(lists, false, crate::list::cut_list);
+        let mut spares = crate::list::Reservations::new(lists, cut);
+        let head = if cut > 0 { vec![crate::list::detach(&lists[..cut], &mut spares)] } else { Vec::new() };
+        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..], &mut spares) } else { Vec::new() };
         Ahead::Detached {
             queue: this as usize,
             to: crate::queues::for_kind(queue(this).kind),
             head,
             tail,
+            inputs: crate::dlssfg::BatchInputs::take(lists),
             lists: lists.len(),
         }
     }
@@ -375,7 +407,6 @@ impl Ahead {
             Ahead::PendingThin { queue: q, mut batch } => {
                 let this = q as This;
                 let lists = batch.finish();
-                crate::dlssfg::submitted(&lists);
                 let detached = Ahead::take(this, &lists);
                 // All Back lists are now detached; offload Recording::drop (WORDS/BACKS/COM Release) off submit thread.
                 if offlock_reap_on() {
@@ -385,7 +416,7 @@ impl Ahead {
                 }
                 detached.run();
             }
-            Ahead::Detached { queue: q, to, head, tail, .. } => {
+            Ahead::Detached { queue: q, to, head, tail, inputs, .. } => {
                 let this = q as This;
                 let Some(host) = crate::host::host() else {
                     return;
@@ -417,6 +448,7 @@ impl Ahead {
                         waiting.push(this as usize);
                     }
                 }
+                inputs.publish();
                 release_held(false, Releaser::Queue);
             }
         }
@@ -859,7 +891,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         }
         crate::submitahead::drain(crate::submitahead::Drain::Other);
         let kept = hold(this, || {
-            let (taken, order) = crate::list::detach(lists);
+            let (taken, order) = crate::list::detach(lists, &mut crate::list::Reservations::new(lists, 0));
             Held::Run(taken, order, [0; 2])
         });
         // Diagnostics: the order submissions are made in, next to the
@@ -885,6 +917,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .flat_map(|&l| crate::list::host_lists_of(l))
             .collect();
         host.execute(&host_lists);
+        crate::dlssfg::BatchInputs::take(lists).publish();
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.

@@ -91,7 +91,16 @@ pub fn load_mfg() {
         }
         return;
     };
-    match load_library(&dll) {
+    // Held until it is loaded: what runs is what was checked.
+    let approved = match larp_gpu::mfgtrust::approve(&dll) {
+        Ok(approved) => approved,
+        Err(why) => {
+            tracing::warn!(path = %dll.display(), "MFG Unlocker not loaded: {why}");
+            eprintln!("MFG Unlocker not loaded ({}): {why}", dll.display());
+            return;
+        }
+    };
+    match load_library(approved.path()) {
         Ok(_) => {
             MFG_LOADED.store(true, Ordering::Relaxed);
             tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");

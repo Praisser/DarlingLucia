@@ -443,7 +443,10 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
 
     let d3d12_installed = bin_dir.join("D3D12").join("D3D12Core.dll").is_file();
 
-    let mut dlss_candidates = vec![bin_dir.join("dlss"), bin_dir.join("streamline")];
+    let mut dlss_candidates = vec![
+        bin_dir.join("dlss"), bin_dir.join("streamline"), bin_dir.clone(),
+        bin_dir.join("nvidia-sdk").join("Streamline").join("bin").join("x64"),
+    ];
     let mut fsr_candidates = vec![bin_dir.join("fsr")];
     let mut mfg_candidates = vec![bin_dir.join("mfg"), bin_dir.join("mfg-unlocker")];
     for h in &homes {
@@ -453,14 +456,7 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         mfg_candidates.push(h.join("mfg-unlocker"));
     }
 
-    let dlss_path = dlss_candidates
-        .iter()
-        .find_map(|d| {
-            ["nvngx_dlss.dll", "sl.dlss.dll", "sl.interposer.dll"]
-                .into_iter()
-                .map(|f| d.join(f))
-                .find(|p| p.is_file())
-        })
+    let dlss_path = dlss_model(&dlss_candidates)
         .map(|p| p.to_string_lossy().to_string());
     let dlss_installed = dlss_path.is_some();
     let dlss_rr_installed = bin_dir.join("nvngx_dlssd.dll").is_file()
@@ -538,7 +534,7 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         );
     }
 
-    let s = crate::config::load_settings();
+    let s = crate::config::load_settings().unwrap_or_default();
     if s.graphics.fg_enabled && rtss_running() {
         issues.push(
             "RivaTuner Statistics Server (RTSS.exe) is running while Frame Generation is enabled — RTSS can cause DXGI/FG stutters or crashes."
@@ -885,8 +881,26 @@ fn import_latewarp_dll_sync(source_path: &str, runtime_exe: &str) -> Result<Stri
     Ok(format!("Imported nvngx_latewarp.dll to {}", dst.display()))
 }
 
+// File presence only. NGX reports actual GPU support when the runtime starts.
+fn dlss_model(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().map(|dir| dir.join("nvngx_dlss.dll")).find(|p| p.is_file())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dlss_requires_the_super_resolution_model() {
+        let root = std::env::temp_dir().join(format!("dl-sr-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        for name in ["sl.interposer.dll", "sl.dlss.dll", "nvngx_dlssg.dll"] {
+            std::fs::write(root.join(name), []).unwrap();
+        }
+        assert_eq!(super::dlss_model(std::slice::from_ref(&root)), None);
+        let model = root.join("nvngx_dlss.dll");
+        std::fs::write(&model, [1]).unwrap();
+        assert_eq!(super::dlss_model(std::slice::from_ref(&root)), Some(model));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     use super::{is_xbox_title_pe, resolve_game_exe};
     use std::fs;
 

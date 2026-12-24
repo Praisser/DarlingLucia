@@ -136,7 +136,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     description: 'Swapchain output target resolution prior to upscaler pass.',
   },
   {
-    key: 'frame_rate',
+    key: 'display_mode',
     label: 'Display Mode',
     group: 'Display & Picture',
     kind: 'select',
@@ -190,7 +190,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     description: 'Present sync interval. Keep Off (0) on G-SYNC / FreeSync displays.',
   },
   {
-    key: 'desired_fps',
+    key: 'frame_rate',
     label: 'Frame Rate Cap',
     group: 'Display & Picture',
     kind: 'select',
@@ -210,7 +210,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     applyTiming: 'now',
     perfImpact: 'Medium',
     iniSection: 'Display',
-    iniKey: 'desired_fps',
+    iniKey: 'frame_rate',
     description: 'High-precision QPC frame pacer ceiling.',
   },
   {
@@ -282,6 +282,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
       { value: 'dlss', label: 'NVIDIA DLSS Super Resolution' },
       { value: 'fsr3', label: 'AMD FidelityFX FSR 3.1' },
       { value: 'xess', label: 'Intel XeSS 3.0.2 Super Resolution' },
+      { value: 'dittosr', label: 'DittoSR' },
       { value: 'off', label: 'Off (Native / TAA)' },
     ],
     applyTiming: 'reset',
@@ -304,6 +305,8 @@ export const F10_SCHEMA: F10ItemSchema[] = [
       { value: 'balanced', label: 'Balanced (58% scale)' },
       { value: 'quality', label: 'Quality (67% scale)' },
       { value: 'dlaa', label: 'DLAA / Native AA (100%)' },
+      { value: 'ultra quality', label: 'Ultra Quality (77% scale)' },
+      { value: 'ultra performance', label: 'Ultra Performance (33% scale)' },
     ],
     applyTiming: 'now',
     perfImpact: 'High',
@@ -628,15 +631,15 @@ export const F10_SCHEMA: F10ItemSchema[] = [
   },
   {
     key: 'lod_scale',
-    label: 'Geometry Mesh LOD Bias',
+    label: 'Object Detail Distance',
     group: 'World & LOD',
-    kind: 'slider',
-    defaultValue: '0.9',
-    recommendedValue: '0.8',
-    min: 0.5,
-    max: 1.5,
-    step: 0.05,
-    unit: '×',
+    kind: 'select',
+    defaultValue: 'default',
+    recommendedValue: '0.5',
+    options: [
+      { value: 'default', label: 'Default' },
+      ...['0.25', '0.5', '0.75', '1', '1.5', '2', '4'].map(value => ({ value, label: value + '×' })),
+    ],
     applyTiming: 'now',
     perfImpact: 'High',
     iniSection: 'World',
@@ -734,19 +737,16 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     description: 'Controls instanced blade count in wetlands and highway medians.',
   },
   {
-    key: 'subrender_workers',
+    key: 'LARP_SUBRENDER_WORKERS',
     label: 'Subrender Command Workers',
     group: 'World & LOD',
     kind: 'select',
-    defaultValue: 'auto',
+    defaultValue: 'default',
     recommendedValue: '6',
     recommended: true,
     options: [
       { value: 'default', label: 'Default (Auto)' },
-      { value: '4', label: '4 Threads (6-Core CPU)' },
-      { value: '6', label: '6 Threads (8-Core CPU)' },
-      { value: '8', label: '8 Threads (12+ Core CPU)' },
-      { value: '12', label: '12 Threads (16+ Core CPU)' },
+      ...['4', '5', '6', '7', '8', '12'].map(value => ({ value, label: value + ' Threads' })),
     ],
     applyTiming: 'start',
     perfImpact: 'High',
@@ -1163,15 +1163,16 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     description: 'Uses dedicated DMA copy engine for probe & mipmap uploads.',
   },
   {
-    key: 'dsp_convolve',
+    key: 'LARP_DSP_CONVOLVE',
     label: 'Audio Convolution Reverb',
     group: 'Lighting & Volumetrics',
     kind: 'select',
-    defaultValue: 'off',
-    recommendedValue: 'off',
+    defaultValue: 'default',
+    recommendedValue: 'dry',
     options: [
       { value: 'default', label: 'Default' },
-      { value: 'off', label: 'Off (Save 1–2 CPU Cores)' },
+      { value: 'dry', label: 'Dry (keep routed audio)' },
+      { value: 'off', label: 'Off (silence routed audio)' },
       { value: 'on', label: 'On (Full Acoustic IR)' },
     ],
     applyTiming: 'start',
@@ -1197,7 +1198,9 @@ export const F10_SCHEMA: F10ItemSchema[] = [
       { value: 'default', label: 'Default (Auto)' },
       { value: 'auto', label: 'Auto (70% Free VRAM)' },
       { value: '2048', label: '2048 MiB (6 GB GPU)' },
+      { value: '2500', label: '2500 MiB' },
       { value: '3072', label: '3072 MiB (8 GB GPU)' },
+      { value: '4096', label: '4096 MiB' },
       { value: '4608', label: '4608 MiB (12 GB GPU)' },
       { value: '6144', label: '6144 MiB (16+ GB GPU)' },
     ],
@@ -1205,18 +1208,23 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     perfImpact: 'Extreme',
     iniSection: 'LauncherEnv',
     iniKey: 'stream_budget',
-    envVar: 'DL_STREAM_BUDGET_MB',
+    envVar: 'LARP_STREAM_BUDGET_MB',
     description: 'Residency pool cap. Over-allocating triggers PCIe paging stutter.',
   },
   {
     key: 'texture_detail',
-    label: 'Base Albedo & Normal Resolution',
+    label: 'Streamed Texture Detail',
     group: 'Textures & Streaming',
     kind: 'select',
-    defaultValue: 'high',
-    recommendedValue: 'medium',
-    options: QUALITY_OPTS,
-    applyTiming: 'reset',
+    defaultValue: 'default',
+    recommendedValue: '1 level down',
+    options: [
+      { value: 'default', label: 'Default' },
+      { value: 'full', label: 'Full' },
+      { value: '1 level down', label: '1 level down' },
+      { value: '2 levels down', label: '2 levels down' },
+    ],
+    applyTiming: 'now',
     perfImpact: 'High',
     iniSection: 'Textures',
     iniKey: 'texture_detail',
@@ -1900,8 +1908,29 @@ const F10_TO_RES_QUICK: Record<string, LauncherSettings['resolution']> = {
 export function applyQuickDockToF10(
   currentF10: F10Values,
   settings: LauncherSettings,
+  previous?: LauncherSettings,
 ): F10Values {
   const next = { ...currentF10 }
+  if (previous) {
+    // A quick control can represent fewer values than F10. Preserve all
+    // unrelated advanced rows, including explicit resets and custom modes.
+    const projected = applyQuickDockToF10(currentF10, settings)
+    const fields: [keyof LauncherSettings, string[]][] = [
+      ['resolution', ['resolution']], ['consoleProfile', ['console']],
+      ['displayMode', ['display_mode']], ['fpsCap', ['frame_rate', 'desired_fps']],
+      ['upscaler', ['upscaler', 'upscaler_mode']], ['fgBackend', ['frame_generator']],
+      ['dlssRayReconstruction', ['dlss_rr']], ['nvapiCpuVisibleVram', ['nvapi_cvv']],
+    ]
+    for (const [field, keys] of fields) {
+      if (settings[field] !== previous[field]) {
+        for (const key of keys) next[key] = projected[key]
+      }
+    }
+    return next
+  }
+  next.frame_generator = settings.fgBackend === 'auto' ? 'default' : settings.fgBackend
+  next.dlss_rr = settings.dlssRayReconstruction ? 'on' : 'off'
+  next.nvapi_cvv = settings.nvapiCpuVisibleVram ? 'on' : 'off'
   next.resolution = RES_QUICK_TO_F10[settings.resolution] ?? '1920x1080'
   next.console = settings.consoleProfile
   next.display_mode = settings.displayMode
@@ -1957,6 +1986,11 @@ export function deriveQuickDockPatchFromF10(
   allF10: F10Values,
 ): Partial<LauncherSettings> {
   const patch: Partial<LauncherSettings> = { specPreset: 'custom' }
+  if (key === 'frame_generator') {
+    patch.fgBackend = value === 'default' ? 'auto' : value as LauncherSettings['fgBackend']
+  }
+  if (key === 'dlss_rr') patch.dlssRayReconstruction = value === 'on'
+  if (key === 'nvapi_cvv') patch.nvapiCpuVisibleVram = value === 'on'
   if (key === 'resolution' && F10_TO_RES_QUICK[value]) {
     patch.resolution = F10_TO_RES_QUICK[value]
   }

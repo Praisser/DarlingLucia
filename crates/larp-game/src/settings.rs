@@ -466,7 +466,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG (any card, up to 4x), DittoSR's (its ini's frame_gen=1), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\; takes effect on restart).",
+        about: "Switching generators with a proxy swap chain requires restarting. Available generators: NVIDIA DLSS frame generation, AMD FSR's, MVFG (any card, up to 4x), DittoSR's (its ini's frame_gen=1), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\; takes effect on restart).",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xess", 5.0)],
         when: When::Now,

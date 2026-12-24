@@ -19,7 +19,6 @@ pub(crate) fn sweep_and_pin() {
     use std::collections::HashSet;
     use std::ffi::c_void;
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -35,15 +34,9 @@ pub(crate) fn sweep_and_pin() {
         fn GetThreadDescription(thread: *mut c_void, desc: *mut *mut u16) -> i32;
     }
 
-    static LAST_SWEEP: Mutex<(Option<Instant>, Option<HashSet<u32>>)> = Mutex::new((None, None));
-    let mut state = LAST_SWEEP.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    if let Some(prev) = state.0
-        && now.duration_since(prev) < Duration::from_secs(4)
-    {
-        return;
-    }
-    state.0 = Some(now);
+    // The background scanner schedules both walks on the same cadence.
+    static SEEN: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+    let mut state = SEEN.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut mask = bg_mask();
     if mask == 0 {
@@ -75,7 +68,7 @@ pub(crate) fn sweep_and_pin() {
         dwSize: size_of::<THREADENTRY32>() as u32,
         ..unsafe { std::mem::zeroed() }
     };
-    let seen = state.1.get_or_insert_with(HashSet::new);
+    let seen = state.get_or_insert_with(HashSet::new);
     if unsafe { Thread32First(snap, &mut entry) } != 0 {
         loop {
             if entry.th32OwnerProcessID == pid && !seen.contains(&entry.th32ThreadID) {

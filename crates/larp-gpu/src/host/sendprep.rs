@@ -8,10 +8,10 @@
 //! reads nor consume writes produced by an earlier group's flight. Duplicate
 //! title lists use the original batch so they share their detached recording.
 //!
-//! `LARP_SEND_AS_PREPARED` defaults to off in RC1. Set it to `0` or `off` to disable
-//! splitting, or `report` to time proposed cuts in a single submission.
-//! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
-//! target a quarter, a quarter and a half of the batch's preparation weight.
+//! Splitting is enabled by default. LARP_SEND_AS_PREPARED=0 or off
+//! disables it, and report times proposed cuts in a single submission.
+//! LARP_SEND_AS_PREPARED_PARTS sets two or three groups. The three-way
+//! targets are a quarter, a quarter and a half of the preparation weight.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -154,7 +154,11 @@ const LATER_BLOCKED: usize = 17;
 const UNMATCHED: usize = 18;
 const ORDER_BAD: usize = 19;
 const DEP_UNSENT: usize = 20;
-const N: usize = 21;
+const ATTEMPTS: usize = 21;
+const FALLBACK: usize = 22;
+const RESCUED: usize = 23;
+const UNSPLIT: usize = 24;
+const N: usize = 25;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -441,7 +445,7 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
             })
             .collect()
     };
-    let bounds = cut_bounds_with_fallback(&sums, parts(), threshold);
+    let bounds = cut_bounds_with(&sums, parts(), threshold);
     Plan {
         bounds,
         hosts: counts,
@@ -455,24 +459,8 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
     cut_bounds_with(sums, groups, 256)
 }
 
-fn cut_bounds_with_fallback(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize> {
-    let bounds = cut_bounds_with(sums, groups, threshold);
-    if bounds.len() <= 2 && groups > 2 {
-        let total: u64 = sums.iter().map(|s| s.weight).sum();
-        if total >= threshold {
-            return cut_bounds_with(sums, 2, threshold);
-        }
-    }
-    bounds
-}
-
-fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize> {
+fn cut_bounds_try(sums: &[Summary], groups: usize, total: u64) -> (Vec<usize>, usize) {
     let n = sums.len();
-    let total: u64 = sums.iter().map(|s| s.weight).sum();
-    if total < threshold {
-        add(SMALL, 1);
-        return vec![0, n];
-    }
     let targets: Vec<u64> = (1..groups).map(|k| total >> (groups - k)).collect();
     let mut bounds = vec![0];
     let mut t = 0;
@@ -508,9 +496,36 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
             }
         }
     }
-    add(MISSED, (targets.len() - t) as u64);
+    let missed = targets.len() - t;
     bounds.push(n);
+    (bounds, missed)
+}
+
+fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize> {
+    let n = sums.len();
+    let total: u64 = sums.iter().map(|s| s.weight).sum();
+    if total < threshold {
+        add(SMALL, 1);
+        return vec![0, n];
+    }
+    let (bounds, outcome) = split_outcome(sums, groups, total);
+    for (counter, value) in outcome {
+        if value != 0 { add(counter, value); }
+    }
     bounds
+}
+
+fn split_outcome(sums: &[Summary], groups: usize, total: u64) -> (Vec<usize>, [(usize, u64); 5]) {
+    let (mut bounds, missed) = cut_bounds_try(sums, groups, total);
+    let attempted = groups > 2 && bounds.len() == 2;
+    if attempted {
+        bounds = cut_bounds_try(sums, 2, total).0;
+    }
+    let unsplit = bounds.len() == 2;
+    (bounds, [
+        (ATTEMPTS, 1), (MISSED, missed as u64), (FALLBACK, attempted.into()),
+        (RESCUED, (attempted && !unsplit).into()), (UNSPLIT, unsplit.into()),
+    ])
 }
 
 /// The call this thread is sending, for the hooks in `Host::submit`.
@@ -585,7 +600,7 @@ fn record_plan_outcome(split: bool) {
     });
 }
 
-pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool {
+pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, spares: &mut crate::list::Reservations) -> bool {
     let m = mode();
     if m == OFF {
         return false;
@@ -616,7 +631,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
     let _clear = Clear;
     if m == REPORT {
-        let (taken, order) = crate::list::detach(lists);
+        let (taken, order) = crate::list::detach(lists, spares);
         let mut run_ends = Vec::with_capacity(groups);
         let mut at = 0;
         for g in 0..groups {
@@ -666,7 +681,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
                 call.group = g;
             }
         });
-        let (taken, order) = crate::list::detach(&lists[plan.bounds[g]..plan.bounds[g + 1]]);
+        let (taken, order) = crate::list::detach(&lists[plan.bounds[g]..plan.bounds[g + 1]], spares);
         submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
     }
     drop(submitted);
@@ -810,9 +825,9 @@ fn check_sent(call: &Call, sent: &super::Sent, now: Instant) {
 }
 
 /// Logs one summary line per interval from `Host::meter`.
-pub(crate) fn line(frames: f64) {
+pub(super) fn line(frames: f64) -> String {
     if mode() == OFF {
-        return;
+        return "split_mode=off".into();
     }
     static SHOWN: Mutex<[u64; N]> = Mutex::new([0; N]);
     let total: [u64; N] = std::array::from_fn(|i| TOTAL[i].load(Relaxed));
@@ -822,7 +837,17 @@ pub(crate) fn line(frames: f64) {
         *shown = total;
         d
     };
-    say(&d, frames.max(1.0), "last 5 s");
+    say(&d, frames.max(1.0), "report interval");
+    let checked = cfg!(feature = "diagnostics") && mode() != REPORT;
+    format!(
+        "split_mode={} calls={} split_attempts={} split_calls={} original_misses={} fallback_attempts={} \
+         split_fallbacks={} unsplit_plans={} unsplit_calls={} submissions={} queue_lead_us={} \
+         order_violations={} dependency_violations={}",
+        name(mode()), d[CALLS], d[ATTEMPTS], d[SPLIT], d[MISSED], d[FALLBACK], d[RESCUED],
+        d[UNSPLIT], d[CALLS].saturating_sub(d[SPLIT]), d[SUBMITS], d[ADVANCE_US],
+        if mode() == REPORT { "-".into() } else { d[ORDER_BAD].to_string() },
+        if checked { d[DEP_UNSENT].to_string() } else { "-".into() },
+    )
 }
 
 fn say(d: &[u64; N], frames: f64, when: &str) {
@@ -831,11 +856,11 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
     let outside = if d[SUBMITS] == 0 { 0.0 } else { d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64 };
     tracing::info!(
         "send as prepared (LARP_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
-         groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
+         groups_per_frame={:.2} sent_early_per_frame={:.2} aggregate_queue_lead_ms_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
          read_fill={} read_host={} read_copy={} targets_missed={}; must be zero: order_violations={} \
-         sent_with_unsent_dependency={}",
+         sent_with_unsent_dependency={} fallback_attempts={} fallback_successes={} unsplit_plans={}",
         name(mode()),
         d[CALLS],
         d[SPLIT],
@@ -860,8 +885,9 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[CUT_READ_HOST],
         d[CUT_READ_COPY],
         d[MISSED],
-        d[ORDER_BAD],
-        d[DEP_UNSENT],
+        if mode() == REPORT { "-".into() } else { d[ORDER_BAD].to_string() },
+        if cfg!(feature = "diagnostics") && mode() != REPORT { d[DEP_UNSENT].to_string() } else { "-".into() },
+        d[FALLBACK], d[RESCUED], d[UNSPLIT],
     );
 }
 
@@ -918,8 +944,7 @@ mod tests {
             weight: 40,
             ..Summary::default()
         });
-        assert_eq!(cut_bounds_with(&sums, 3, 24), [0, 8]);
-        assert_eq!(cut_bounds_with_fallback(&sums, 3, 24), [0, 7, 8]);
+        assert_eq!(cut_bounds_with(&sums, 3, 24), [0, 7, 8]);
     }
 
     #[test]
@@ -992,6 +1017,50 @@ mod tests {
         assert!(scratch.seen.is_empty() && scratch.written.is_empty() && scratch.by_copy.is_empty());
         assert_eq!(capacities, (scratch.seen.capacity(), scratch.written.capacity(), scratch.by_copy.capacity()));
         assert!(scratch.seen.insert(list));
+    }
+
+    #[test]
+    fn lifecycle_split_groups_cover_every_list_once_in_order() {
+        for n in 2..=8 {
+            for mask in 0..(1 << n) {
+                let sums: Vec<_> = (0..n).map(|i| Summary {
+                    weight: 64, run: mask & (1 << i) != 0, ..Default::default()
+                }).collect();
+                for groups in [2, 3] {
+                    let (cuts, _) = split_outcome(&sums, groups, n as u64 * 64);
+                    let mut order = Vec::new();
+                    for pair in cuts.windows(2) {
+                        assert!(pair[0] < pair[1]);
+                        order.extend(pair[0]..pair[1]);
+                    }
+                    assert_eq!(order, (0..n).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn three_way_miss_falls_back_to_two_way_split() {
+        // total=400: 3-way target[0]=100 fails at j=1,2,3,4 (4 = MAX_TRIES) because list 4
+        // has `run = true`, aborting before j=5. Falling back to 2-way (target=200) starts
+        // checking at j=5 where rest [5..] is clean and splits into [0, 5, 7].
+        let seven = [
+            Summary { weight: 100, ..Summary::default() },
+            Summary { weight: 10, ..Summary::default() },
+            Summary { weight: 10, ..Summary::default() },
+            Summary { weight: 10, ..Summary::default() },
+            Summary { weight: 70, run: true, ..Summary::default() },
+            Summary { weight: 100, ..Summary::default() },
+            Summary { weight: 100, ..Summary::default() },
+        ];
+        let (bounds, counters) = split_outcome(&seven, 3, 400);
+        assert_eq!(bounds, [0, 5, 7]);
+        assert_eq!(counters, [(ATTEMPTS, 1), (MISSED, 2), (FALLBACK, 1), (RESCUED, 1), (UNSPLIT, 0)]);
+        assert_eq!(
+            cut_bounds_with(&seven, 3, 128),
+            [0, 5, 7],
+            "3-way miss must fall back to a clean 2-way split"
+        );
     }
 
     #[test]

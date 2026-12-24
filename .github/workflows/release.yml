@@ -31,6 +31,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -67,6 +69,16 @@ jobs:
           }
           Write-Host "Using DXC: $working"
           "DXC=$working" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Report Rust headroom and shader cache impact
+        shell: pwsh
+        run: |
+          $base = git tag --merged HEAD^ --sort=-version:refname --list "v*" | Select-Object -First 1
+          if (-not $base -or $base -match '^0+$') { $base = 'HEAD^' }
+          $report = cargo xtask impact --base $base
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report
+          $report | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Policy check
         run: cargo xtask policy
@@ -248,6 +260,7 @@ jobs:
           .\launcher-tauri\scripts\gen-icons.ps1
           New-Item -ItemType Directory -Force -Path 'launcher-tauri\src-tauri\resources\bin' | Out-Null
           Copy-Item 'target\release\DarlingLucia.exe' 'launcher-tauri\src-tauri\resources\bin\DarlingLucia.exe' -Force
+          Copy-Item 'target\release\DarlingLucia.exe' 'launcher-tauri\src-tauri\resources\bin\victory.exe' -Force
           # SDL3 (zlib license) beside the runtime: DualShock 4 / DualSense pads, rumble and triggers.
           $sdlZip = Join-Path $env:RUNNER_TEMP 'SDL3-3.4.22-win32-x64.zip'
           curl.exe -sSL --retry 3 -o $sdlZip 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip'
@@ -259,6 +272,9 @@ jobs:
           $sdlDll = Get-ChildItem -Path $sdlDir -Recurse -Filter 'SDL3.dll' | Select-Object -First 1
           if (-not $sdlDll) { throw 'SDL3.dll not found in the SDL3 archive' }
           Copy-Item $sdlDll.FullName 'launcher-tauri\src-tauri\resources\bin\SDL3.dll' -Force
+          $stage = 'launcher-tauri\src-tauri\resources\bin'
+          cargo xtask verify-stage --runtime 'target\release\DarlingLucia.exe' --bin $stage --sdl $sdlDll.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location 'launcher-tauri'
           npm ci
           if ($LASTEXITCODE -ne 0) { npm install }
@@ -267,7 +283,7 @@ jobs:
           npm run build
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           Pop-Location
-          cargo build --release --manifest-path launcher-tauri\src-tauri\Cargo.toml
+          cargo build --release --locked --manifest-path launcher-tauri\src-tauri\Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
           if (-not $makensis -and (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
@@ -282,7 +298,16 @@ jobs:
             $makensis = (Get-ChildItem -Path $nsisDir -Filter 'makensis.exe' -Recurse | Select-Object -First 1).FullName
           }
           if (-not $makensis -or -not (Test-Path $makensis)) { throw "makensis.exe not found" }
+          & 'launcher-tauri\scripts\test-installer.ps1' -MakeNsis $makensis
           $installer = Join-Path (Get-Location) "DarlingLucia-$tag-Setup.exe"
+          # Recheck the exact NSIS inputs after the launcher build.
+          cargo xtask verify-stage --runtime 'target\release\DarlingLucia.exe' --bin $stage --sdl $sdlDll.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runtimeHash = (Get-FileHash 'target\release\DarlingLucia.exe' -Algorithm SHA256).Hash
+          $verified = (Get-Content -Raw 'DarlingLucia.exe.sha256').Split(' ')[0]
+          if ($runtimeHash -ne $verified) { throw "Runtime changed after PE verification" }
+          $launcher = Get-Item -LiteralPath 'launcher-tauri\src-tauri\target\release\darlinglucia-launcher.exe' -ErrorAction Stop
+          if ($launcher.Length -eq 0) { throw "Empty launcher" }
           & $makensis "/DAPP_VERSION=$ver" "/DOUT_FILE=$installer" 'launcher-tauri\installer\installer.nsi'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -103,6 +103,7 @@ interface BackendAppearanceConfig {
 }
 
 interface BackendLauncherSettings {
+  revision: number
   runtimeExe: string
   gameDir: string
   dataDir?: string
@@ -487,7 +488,7 @@ function uiToBackendUpscaler(u: UpscalerQuickId): string {
     case 'fsr3-quality':
       return 'fsr-quality'
     case 'off':
-      return 'none'
+      return 'off'
   }
 }
 
@@ -663,7 +664,7 @@ function mapBackendSettingsToUi(
       ? g.dlssPreset
       : 'K') as DlssPresetLetter,
     dlssRayReconstruction: !!g.dlssRayReconstruction,
-    fgBackend: (['auto', 'dlss', 'fsr', 'mvfg'].includes(g.fgBackend)
+    fgBackend: (['auto', 'dlss', 'fsr', 'mvfg', 'ditto', 'xess'].includes(g.fgBackend)
       ? g.fgBackend
       : 'auto') as FgBackendId,
     developerMode: !!s.developerMode,
@@ -686,16 +687,6 @@ function mergeUiSettingsIntoBackend(
             ? 'video'
             : 'image'
           : 'preset:twilight'
-
-  saveUiPrefs({
-    theme: ui.theme,
-    backdropPlaying: ui.backdropPlaying,
-    sidebarPinned: ui.sidebarPinned,
-    destroyWebviewOnLaunch: ui.destroyWebviewOnLaunch,
-    dynamicWeatherFix: ui.dynamicWeatherFix,
-    nvidiaReflexSleep: ui.nvidiaReflexSleep,
-    activeBuildVersion: ui.activeBuildVersion,
-  })
 
   return {
     ...base,
@@ -773,22 +764,64 @@ export async function loadSettings(): Promise<LauncherSettings> {
       invoke<BackendLauncherSettings>('load_settings'),
       invoke<BackendAppPaths>('get_app_paths').catch(() => null),
     ])
-    cachedBackendSettings = raw
+    acknowledge(raw)
     cachedBackendPaths = paths
-    return mapBackendSettingsToUi(raw, paths)
+    return mapBackendSettingsToUi(cachedBackendSettings ?? raw, paths)
   }
   return DEFAULT_SETTINGS
 }
 
-export async function saveSettings(settings: LauncherSettings): Promise<void> {
-  if (isTauriRuntime()) {
-    const base =
-      cachedBackendSettings ??
-      (await invoke<BackendLauncherSettings>('load_settings'))
-    const merged = mergeUiSettingsIntoBackend(settings, base)
-    cachedBackendSettings = merged
-    await invoke('save_settings', { settings: merged })
-  }
+// Keep a quick-setting edit and its F10 projection in the same write queue.
+let writes = Promise.resolve()
+let latestWrite = writes
+
+function enqueueWrite(action: () => Promise<void>, selection = false): Promise<void> {
+  const next = writes.then(action)
+  // A rejected runtime selection leaves the prior runtime launchable.
+  // A failed settings edit still needs a successful save before launch.
+  if (!selection) latestWrite = next
+  writes = next.catch((e) => { emitLog('WARN', 'SETTINGS', String(e)) })
+  return next
+}
+
+function acknowledge(saved: BackendLauncherSettings): boolean {
+  if (cachedBackendSettings && saved.revision < cachedBackendSettings.revision) return false
+  cachedBackendSettings = saved
+  return true
+}
+
+export function saveSettings(
+  settings: LauncherSettings,
+  f10?: F10Values,
+  previous?: LauncherSettings,
+  previousF10?: F10Values,
+): Promise<void> {
+  return enqueueWrite(async () => {
+    if (!isTauriRuntime()) return
+    const raw = cachedBackendSettings ?? await invoke<BackendLauncherSettings>('load_settings')
+    // Compare the two UI snapshots on the same backend revision. Unchanged
+    // fields must not undo an exit event received while this edit was queued.
+    const base = previous ? mergeUiSettingsIntoBackend(previous, raw) : raw
+    const merged = mergeUiSettingsIntoBackend(settings, raw)
+    const values = f10 && cleanF10(f10)
+    if (values && previousF10) {
+      const old = cleanF10(previousF10)
+      for (const key of Object.keys(values)) {
+        if (values[key] === old[key]) delete values[key]
+      }
+    }
+    const saved = await invoke<BackendLauncherSettings>(values ? 'save_f10_all' : 'save_settings', {
+      base, settings: merged, ...(values ? { values } : {}),
+    })
+    if (acknowledge(saved)) saveUiPrefs({
+      theme: settings.theme,
+      backdropPlaying: settings.backdropPlaying,
+      sidebarPinned: settings.sidebarPinned,
+      destroyWebviewOnLaunch: settings.destroyWebviewOnLaunch,
+      dynamicWeatherFix: settings.dynamicWeatherFix,
+      nvidiaReflexSleep: settings.nvidiaReflexSleep,
+    })
+  })
 }
 
 export async function getAppPaths(): Promise<AppPaths> {
@@ -897,13 +930,21 @@ export async function getF10Schema(): Promise<F10ItemSchema[]> {
   return F10_SCHEMA
 }
 
+function projectF10(values: F10Values, settings?: LauncherSettings): F10Values {
+  const base = buildDefaultF10Values()
+  const merged = { ...(settings ? applyQuickDockToF10(base, settings) : base), ...values }
+  if (settings) merged.display_mode = settings.displayMode
+  if (merged.upscaler === 'fsr') merged.upscaler = 'fsr3'
+  if (merged.upscaler_mode === 'native') merged.upscaler_mode = 'dlaa'
+  return merged
+}
+
 export async function loadF10All(settings?: LauncherSettings): Promise<F10Values> {
   const base = buildDefaultF10Values()
   if (isTauriRuntime()) {
     try {
       const vals = await invoke<Record<string, string>>('load_f10_all')
-      const merged = { ...base, ...vals }
-      return settings ? applyQuickDockToF10(merged, settings) : merged
+      return projectF10(vals, settings)
     } catch {
       return settings ? applyQuickDockToF10(base, settings) : base
     }
@@ -912,35 +953,30 @@ export async function loadF10All(settings?: LauncherSettings): Promise<F10Values
 }
 
 const ALWAYS_PERSIST_F10_KEYS = new Set([
+  'frame_generation',
+  'frame_generator',
   'console',
   'resolution',
   'display_mode',
   'frame_rate',
-  'desired_fps',
   'upscaler',
   'upscaler_mode',
   'stream_budget',
 ])
 
-export async function saveF10All(values: F10Values): Promise<void> {
-  if (isTauriRuntime()) {
-    const cleaned: F10Values = {}
-    for (const item of F10_SCHEMA) {
-      const val = values[item.key]
-      if (val === undefined) continue
-      if (!ALWAYS_PERSIST_F10_KEYS.has(item.key) && val === item.defaultValue) {
-        cleaned[item.key] = 'default'
-      } else {
-        cleaned[item.key] = val
-      }
+function cleanF10(values: F10Values): F10Values {
+  // desired_fps is a secondary runtime hint, distinct from the visible cap.
+  const cleaned: F10Values = { desired_fps: values.desired_fps ?? 'default' }
+  for (const item of F10_SCHEMA) {
+    const val = values[item.key]
+    if (val === undefined) continue
+    if (!ALWAYS_PERSIST_F10_KEYS.has(item.key) && val === item.defaultValue) {
+      cleaned[item.key] = 'default'
+    } else {
+      cleaned[item.key] = val
     }
-    if (cachedBackendSettings) {
-      cachedBackendSettings.f10Overrides = { ...cleaned }
-    }
-    await invoke('save_f10_all', { values: cleaned }).catch((e) => {
-      emitLog('WARN', 'F10SYNC', String(e))
-    })
   }
+  return cleaned
 }
 
 export async function loadF10Menu(): Promise<ControlsConfig> {
@@ -1481,17 +1517,11 @@ export async function clearOldLogs(): Promise<StorageStats> {
 // ============================================================================
 // 4. Runner & Logs Commands
 // ============================================================================
-export async function launchGame(
-  settings: LauncherSettings,
-  f10: F10Values,
-): Promise<{ pid: number }> {
-  await saveSettings(settings)
-  await saveF10All(f10)
+export async function launchGame(): Promise<{ pid: number }> {
+  await Promise.all([latestWrite, writes])
 
   if (isTauriRuntime()) {
-    const backendSettings =
-      cachedBackendSettings ?? (await invoke<BackendLauncherSettings>('load_settings'))
-    await invoke('launch_game', { settings: backendSettings, preloadOnly: false })
+    await invoke('launch_game', { preloadOnly: false })
     await invoke('trim_working_set').catch(() => {})
     return { pid: 0 }
   }
@@ -1509,9 +1539,8 @@ export async function runRuntimeTool(
 ): Promise<string> {
   if (isTauriRuntime()) {
     if (tool === 'warm-shaders') {
-      const backendSettings =
-        cachedBackendSettings ?? (await invoke<BackendLauncherSettings>('load_settings'))
-      await invoke('launch_game', { settings: backendSettings, preloadOnly: true })
+      await Promise.all([latestWrite, writes])
+      await invoke('launch_game', { preloadOnly: true })
       return 'Shader pre-warm started'
     }
     if (tool === 'zip-logs') {
@@ -1777,7 +1806,10 @@ export async function fetchGithubReleases(
   return []
 }
 
-export async function downloadRelease(release: GithubReleaseItem): Promise<InstalledBuild[]> {
+export async function downloadRelease(release: GithubReleaseItem): Promise<
+  | { kind: 'installer' }
+  | { kind: 'exe'; path: string; builds: InstalledBuild[] }
+> {
   if (isTauriRuntime()) {
     const cached = cachedReleases.find((r) => r.tag === release.tagName)
     const isInstaller =
@@ -1796,15 +1828,17 @@ export async function downloadRelease(release: GithubReleaseItem): Promise<Insta
         currentRuntime,
       },
     )
-    if (result.kind === 'exe' && result.path && cachedBackendSettings) {
-      cachedBackendSettings.runtimeExe = result.path
-      await invoke('save_settings', { settings: cachedBackendSettings })
-    }
-    saveUiPrefs({ activeBuildVersion: release.tagName })
+    if (result.kind !== kind) throw new Error('Unexpected update result')
     emitLog('INFO', 'UPDATER', result.message)
-    return listInstalledBuilds()
+    if (result.kind === 'installer') return { kind: 'installer' }
+    if (result.kind !== 'exe' || !result.path) throw new Error('Missing downloaded runtime')
+    const builds = await listInstalledBuilds()
+    const active = builds.find((b) => b.version === release.tagName && b.path.toLowerCase() === result.path.toLowerCase())
+    if (!active) throw new Error('Downloaded runtime was not found')
+    await selectRuntime(active.version, active.path)
+    return { kind: 'exe', path: active.path, builds: builds.map((b) => ({ ...b, active: b === active })) }
   }
-  return []
+  throw new Error('Release downloads require the desktop launcher')
 }
 
 export async function cancelDownload(): Promise<void> {
@@ -1864,17 +1898,24 @@ export async function verifyOrCacheSha256(): Promise<{
   return { state: 'verified', hash: '' }
 }
 
+async function selectRuntime(version: string, path: string): Promise<void> {
+  await enqueueWrite(async () => {
+    const base = cachedBackendSettings ?? await invoke<BackendLauncherSettings>('load_settings')
+    const saved = await invoke<BackendLauncherSettings>('save_settings', {
+      base, settings: { ...base, runtimeExe: path },
+    })
+    acknowledge(saved)
+    if (cachedBackendSettings?.runtimeExe.toLowerCase() !== path.toLowerCase()) {
+      throw new Error('The selected runtime changed before activation')
+    }
+    saveUiPrefs({ activeBuildVersion: version })
+  }, true)
+}
+
 export async function switchActiveBuild(version: string): Promise<InstalledBuild[]> {
   const match = cachedBuilds.find((b) => b.tag === version)
-  if (isTauriRuntime() && match) {
-    const base =
-      cachedBackendSettings ?? (await invoke<BackendLauncherSettings>('load_settings'))
-    base.runtimeExe = match.exePath
-    cachedBackendSettings = base
-    await invoke('save_settings', { settings: base })
-    saveUiPrefs({ activeBuildVersion: version })
-    emitLog('INFO', 'BUILDS', `Switched active runtime -> ${version} (${match.exePath})`)
-  }
+  if (!isTauriRuntime() || !match) throw new Error('Selected runtime was not found')
+  await selectRuntime(version, match.exePath)
   return listInstalledBuilds()
 }
 
@@ -2146,6 +2187,27 @@ export interface SessionEndedEvent {
   nvHeapWarned: boolean
   logPath: string
   lastError: string | null
+}
+
+export async function subscribeSettingsSynced(
+  onSync: (settings: LauncherSettings, overrides: F10Values) => void,
+  onError: (message: string) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {}
+  const unsubscribe = await listen<{ settings: BackendLauncherSettings }>('settings-synced', (ev) => {
+    const raw = ev.payload.settings
+    if (!acknowledge(raw)) return
+    onSync(mapBackendSettingsToUi(raw, cachedBackendPaths), raw.f10Overrides)
+  })
+  const unsubscribeError = await listen<string>('settings-sync-failed', (ev) => onError(ev.payload))
+  return () => {
+    unsubscribe()
+    unsubscribeError()
+  }
+}
+
+export function applySyncedF10(current: F10Values, overrides: F10Values): F10Values {
+  return projectF10({ ...current, ...overrides })
 }
 
 export async function subscribeGameExited(

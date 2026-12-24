@@ -505,12 +505,64 @@ pub fn texture_drop() -> u32 {
 /// detail (and dynamic VRAM governor), or the per-frame streaming pressure's
 /// distance-based thinning where that asks for more ([`Pressure`]).
 pub fn band_drop(band: u32) -> u32 {
-    BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    let base = texture_drop();
+    let level = PRESSURE_LEVEL.load(Relaxed) as u32;
+    let drop = if effective_bands() { effective_drop(base, level, band) } else { base.max(adaptive_drop(level, band)) };
+    BANDS[band.saturating_sub(drop).min(3) as usize].fetch_add(1, Relaxed);
+    drop
 }
 
-/// Bands chosen since the start, for the pressure's periodic line.
-static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
+static BANDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+static WORLD_LOD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn note_world_lod(bits: u32) {
+    WORLD_LOD.store(bits, Relaxed);
+}
+
+pub(crate) fn world_lod() -> f32 {
+    f32::from_bits(WORLD_LOD.load(Relaxed))
+}
+
+pub(crate) fn band_counts() -> [u64; 4] {
+    std::array::from_fn(|i| BANDS[i].load(Relaxed))
+}
+
+fn effective_bands() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_EFFECTIVE_BANDS").as_deref() != Ok("0"))
+}
+
+fn pressure_limit(base: u32) -> u32 {
+    MOST_PRESSURE.saturating_sub(2 * base)
+}
+
+// Each step removes a reachable mip, preserving the nearest band longest.
+// With one level already removed, only bands 2 and 3 have detail left.
+fn effective_drop(base: u32, level: u32, band: u32) -> u32 {
+    match base {
+        0 => adaptive_drop(level, band),
+        1 => 1 + u32::from(level >= 2 || (level == 1 && band <= 2)),
+        _ => MOST_TEXTURE_DROP,
+    }
+}
+
+#[test]
+fn every_pressure_step_changes_an_effective_band() {
+    for user in 0..=2 {
+        for auto in 0..=2 {
+            let base = combine_texture_drop(user, auto);
+            let bands = |l| [0u32, 1, 2, 3].map(|b| b.saturating_sub(effective_drop(base, l, b)));
+            for l in 1..=MOST_PRESSURE {
+                let (before, after) = (bands(l - 1), bands(l));
+                assert_eq!(before != after, l <= pressure_limit(base));
+                assert!(before.iter().zip(after).all(|(&a, b)| a >= b));
+                assert!(after.is_sorted());
+            }
+            assert_eq!(bands(pressure_limit(base)), [0, 0, 0, 1]);
+        }
+    }
+}
 
 /// The levels the streaming pressure `level` takes off a texture in `band`:
 /// the farthest bands first, the nearest last, so what is in front of the
@@ -561,14 +613,25 @@ impl Default for Pressure {
 impl Pressure {
     const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
 
+    #[cfg(test)]
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+        self.step_to(s, MOST_PRESSURE)
+    }
+
+    fn step_to(&mut self, s: Sample, limit: u32) -> Option<u32> {
+        if self.level > limit {
+            self.level = limit;
+            self.hot = 0;
+            self.calm = 0;
+            return Some(limit);
+        }
         self.since_lower = self.since_lower.saturating_add(1);
         let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
         let pressed = s.refused > 0 || card_pressed;
         if pressed {
             self.calm = 0;
             self.hot = self.hot.saturating_add(1);
-            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
+            if self.hot >= RAISE_FRAMES && self.level < limit {
                 self.hot = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
@@ -614,18 +677,23 @@ pub(crate) fn pressure_tick(frame: u64) {
     *seen = refused_total;
     let card_over = figures().is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
+    let base = texture_drop();
+    let limit = if effective_bands() { pressure_limit(base) } else { MOST_PRESSURE };
     if frame.is_multiple_of(600) {
+        if p.level >= limit && (card_over || refused > 0) {
+            tracing::info!(base, limit, refused, "streaming pressure: no further band reduction possible");
+        }
         tracing::debug!(
             level = p.level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
             refused,
             card_over,
-            bands = BAND_CALLS.load(Relaxed),
+            bands = ?band_counts(),
             "streaming pressure"
         );
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if let Some(level) = p.step_to(Sample { refused, pool_milli, card_over }, limit) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -633,8 +701,8 @@ pub(crate) fn pressure_tick(frame: u64) {
             budget_mb = budget >> 20,
             refused,
             card_over,
-            "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
-             chooses); the nearest keep their detail longest"
+            base, limit, saturated = level == limit, bands = ?band_counts(),
+            "streaming pressure: level {level} of {limit}"
         );
     }
 }
@@ -718,8 +786,7 @@ fn active_feature_reserve() -> u64 {
     if !feature_reserve_enabled() {
         return 0;
     }
-    let fg_each =
-        crate::dlssfg::active_or_wanted_generated_each().max(crate::xefg::asked_generated_each());
+    let fg_each = crate::host::presenter::current().reserve();
     feature_reserve_bytes(crate::rr::ready(), fg_each)
 }
 

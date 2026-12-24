@@ -5,8 +5,10 @@ impl super::Meter {
     /// not say. The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
-    pub(super) fn intervals_line(&mut self) {
+    pub(super) fn intervals_line(&mut self) -> String {
         let mut times = std::mem::take(&mut self.intervals);
+        // Preserve chronological samples for pooled percentiles and stall counts.
+        let raw = times.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -30,5 +32,6 @@ impl super::Meter {
         }
         times.clear();
         self.intervals = times;
+        if raw.is_empty() { "-".into() } else { raw }
     }
 }

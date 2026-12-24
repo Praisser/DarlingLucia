@@ -77,6 +77,55 @@ const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"\xD0\xCF\x11\xE0", "MSI/OLE"),
 ];
 
+fn cache_input(path: &str) -> bool {
+    path.starts_with("crates/larp-shader/") || path.starts_with("shaders/replace/")
+}
+
+pub fn impact(root: &Path, base: &str) -> Result<()> {
+    let mut largest = Vec::new();
+    for path in list_files(root, false)? {
+        if path.ends_with(".rs") && root.join(&path).is_file() {
+            largest.push((std::fs::metadata(root.join(&path))?.len(), path));
+        }
+    }
+    largest.sort_unstable_by(|a, b| b.cmp(a));
+    println!("### Rust source headroom (limit {MAX_FILE_SIZE} bytes)");
+    for (size, path) in largest.iter().take(10) {
+        let left = (MAX_FILE_SIZE as u64).saturating_sub(*size);
+        println!("- {path} — {size} bytes, {left} remaining");
+    }
+    let git = |args: &[&str]| -> Result<Option<Vec<String>>> {
+        let result = Command::new("git").args(args).current_dir(root).output()?;
+        Ok(result.status.success().then(|| String::from_utf8_lossy(&result.stdout)
+            .split_terminator('\0').map(str::to_owned).collect()))
+    };
+    // Disable rename detection so moves out of either tree count as deletions.
+    let changes = git(&["diff", "--name-only", "--no-renames", "-z", "--end-of-options", base, "--"])?;
+    let new = git(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    if let (Some(paths), Some(new)) = (changes, new) {
+        let count = paths.iter().chain(&new).filter(|p| cache_input(p)).count();
+        let impact = if count == 0 { "NONE" } else { "FULL" };
+        println!("### Cache: {impact} ({count} changed shader inputs)");
+    } else {
+        println!("### Cache: UNKNOWN (comparison revision unavailable)");
+    }
+    Ok(())
+}
+
+pub fn verify_stage(runtime: &Path, bin: &Path, sdl: &Path) -> Result<()> {
+    for (source, names) in [(runtime, &["DarlingLucia.exe", "victory.exe"][..]), (sdl, &["SDL3.dll"][..])] {
+        let expected = std::fs::read(source).with_context(|| source.display().to_string())?;
+        anyhow::ensure!(!expected.is_empty(), "empty release input {}", source.display());
+        for name in names {
+            let path = bin.join(name);
+            let staged = std::fs::read(&path).with_context(|| path.display().to_string())?;
+            anyhow::ensure!(staged == expected, "stale or inconsistent staged {name}");
+        }
+    }
+    println!("Staged runtime, alias and SDL match release inputs");
+    Ok(())
+}
+
 pub fn run(root: &Path, staged: bool) -> Result<()> {
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
@@ -188,9 +237,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     } else {
         MAX_FILE_SIZE
     };
-    if content.len() > max_size {
+    if content.len() > max_size || (ext.as_deref() == Some("rs") && content.len() == max_size) {
         problems.push(format!(
-            "{} bytes exceeds the {max_size}-byte limit",
+            "{} bytes reaches or exceeds the {max_size}-byte limit",
             content.len()
         ));
     }
@@ -336,6 +385,38 @@ mod tests {
     #[test]
     fn repository_passes_policy() {
         super::run(&crate::workspace_root(), false).unwrap();
+    }
+
+    #[test]
+    fn release_staging_rejects_missing_and_stale_files() {
+        let root = std::env::temp_dir().join(format!("stage-policy-{}", std::process::id()));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let runtime = root.join("runtime");
+        let sdl = root.join("sdl");
+        std::fs::write(&runtime, b"fresh").unwrap();
+        std::fs::write(&sdl, b"companion").unwrap();
+        std::fs::copy(&runtime, bin.join("DarlingLucia.exe")).unwrap();
+        std::fs::copy(&sdl, bin.join("SDL3.dll")).unwrap();
+        assert!(super::verify_stage(&runtime, &bin, &sdl).is_err());
+        std::fs::write(bin.join("victory.exe"), b"stale").unwrap();
+        assert!(super::verify_stage(&runtime, &bin, &sdl).is_err());
+        std::fs::copy(&runtime, bin.join("victory.exe")).unwrap();
+        super::verify_stage(&runtime, &bin, &sdl).unwrap();
+        std::fs::write(bin.join("SDL3.dll"), b"").unwrap();
+        assert!(super::verify_stage(&runtime, &bin, &sdl).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_impact_and_source_size_boundaries() {
+        assert!(super::cache_input("crates/larp-shader/src/lib.rs"));
+        assert!(super::cache_input("shaders/replace/example.hlsl"));
+        assert!(!super::cache_input("crates/larp-gpu/src/host.rs"));
+        assert!(!super::cache_input("shaders/replacements/example.hlsl"));
+        let bytes = vec![b' '; super::MAX_FILE_SIZE];
+        assert!(!check("src/file.rs", &bytes).is_empty());
+        assert!(check("src/file.rs", &bytes[1..]).is_empty());
     }
 
     #[test]

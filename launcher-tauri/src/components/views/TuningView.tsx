@@ -111,8 +111,8 @@ export default function TuningView({
     else if (res.includes('1280')) gb -= 0.6
     if (f10Values.rt_directional_shadows && !['off', 'false', 'default', 'low'].includes(f10Values.rt_directional_shadows)) gb += 1.4
     if (f10Values.rt_local_shadows && !['off', 'false', 'default', 'low'].includes(f10Values.rt_local_shadows)) gb += 0.8
-    if (f10Values.texture_detail === 'ultra') gb += 1.1
-    else if (f10Values.texture_detail === 'low') gb -= 0.7
+    if (f10Values.texture_detail === 'full') gb += 1.1
+    else if (f10Values.texture_detail === '2 levels down') gb -= 0.7
     const clamped = Math.max(
       3.4,
       Math.min(hardware.vramTotalGb + 1.2, Math.round(gb * 10) / 10),

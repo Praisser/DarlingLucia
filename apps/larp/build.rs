@@ -42,27 +42,43 @@ fn main() {
     replacements();
 }
 
+/// What the runtime is built from, beside `shaders` ([`replacements`] watches
+/// it): a change to any of it can change whether the build is a commit's own.
+const BUILT_FROM: [&str; 6] = ["apps/larp", "crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo"];
+
+/// The commit, with `-dirty` when what the runtime is built from differs from
+/// it. `DARLINGLUCIA_GIT_SHA` names the build as it stands instead.
 fn emit_git_sha() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    let git_head = repo.join(".git");
-    if git_head.exists() {
-        println!("cargo:rerun-if-changed={}", git_head.display());
-    }
-    let sha = std::env::var("DARLINGLUCIA_GIT_SHA")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    let named = std::env::var("DARLINGLUCIA_GIT_SHA").ok().filter(|s| !s.trim().is_empty());
+    let sha = named
         .or_else(|| {
-            Command::new("git")
-                .args(["rev-parse", "--short=7", "HEAD"])
-                .current_dir(&repo)
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                .filter(|s| !s.is_empty())
+            // In a worktree `.git` is a file that never changes, and a commit
+            // leaves `HEAD` itself alone: its log is what each one writes to.
+            for name in ["logs/HEAD", "HEAD"] {
+                let at = git(&repo, &["rev-parse", "--git-path", name]).map(|p| repo.join(p));
+                if let Some(at) = at.filter(|p| p.is_file()) {
+                    println!("cargo:rerun-if-changed={}", at.display());
+                }
+            }
+            let sha = git(&repo, &["rev-parse", "--short=7", "HEAD"]).filter(|s| !s.is_empty())?;
+            for path in BUILT_FROM.iter().map(|p| repo.join(p)).filter(|p| p.exists()) {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+            let mut status = vec!["--no-optional-locks", "status", "--porcelain", "--", "shaders"];
+            status.extend(BUILT_FROM);
+            // Unknown is not clean.
+            let dirty = git(&repo, &status).is_none_or(|changes| !changes.is_empty());
+            Some(format!("{sha}{}", if dirty { "-dirty" } else { "" }))
         })
         .unwrap_or_else(|| "dev".to_owned());
     println!("cargo:rustc-env=DARLINGLUCIA_GIT_SHA={sha}");
+}
+
+/// What `git` prints for `args` in `repo`; `None` if it cannot say.
+fn git(repo: &Path, args: &[&str]) -> Option<String> {
+    let run = Command::new("git").args(args).current_dir(repo).output().ok()?;
+    run.status.success().then(|| String::from_utf8_lossy(&run.stdout).trim().to_owned())
 }
 
 /// A replacement's stage names and dxc's target profiles.

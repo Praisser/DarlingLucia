@@ -145,7 +145,12 @@ impl SyncLog {
         let mut tmp_os = self.path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp = PathBuf::from(tmp_os);
-        if let Err(e) = std::fs::write(&tmp, &payload).and_then(|()| std::fs::rename(&tmp, &self.path))
+        use std::io::Write;
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(payload.as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, &self.path))
         {
             let _ = std::fs::remove_file(&tmp);
             tracing::warn!(path = %self.path.display(), error = %e, "settings: could not write f10-sync.json");

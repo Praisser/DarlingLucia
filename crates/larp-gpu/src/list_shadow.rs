@@ -1,9 +1,5 @@
-//! Per-`HostList` D3D12 COM state shadow cache (`LARP_LIST_STATE_SHADOW=1`, default ON, `=0` disables).
-//! Any external raw `ID3D12GraphicsCommandList` access via [`HostList::raw`]
-//! unconditionally invalidates this shadow before returning the native list.
-//! Elides strictly identical `SetPipelineState`, `IASetPrimitiveTopology`, `IASetIndexBuffer`,
-//! and `Set{Graphics,Compute}RootSignature` COM calls while invalidating on `reset()` /
-//! `ExecuteIndirect` / `HostList::raw()` escape hatches.
+//! Per-list COM state shadow, on by default (LARP_LIST_STATE_SHADOW=0 disables).
+//! Reset on heap changes, list resets, and foreign recording.
 
 use std::sync::OnceLock;
 
@@ -17,8 +13,6 @@ pub(crate) fn enabled() -> bool {
 pub(crate) struct ListStateShadow {
     enabled: bool,
     pso: usize,
-    root_sig_gfx: usize,
-    root_sig_cmp: usize,
     topology: u32,
     ibv_va: u64,
     ibv_size: u32,
@@ -38,8 +32,6 @@ impl ListStateShadow {
         Self {
             enabled: enabled(),
             pso: 0,
-            root_sig_gfx: 0,
-            root_sig_cmp: 0,
             topology: u32::MAX,
             ibv_va: 0,
             ibv_size: 0,
@@ -54,8 +46,6 @@ impl ListStateShadow {
             return;
         }
         self.pso = 0;
-        self.root_sig_gfx = 0;
-        self.root_sig_cmp = 0;
         self.topology = u32::MAX;
         self.ibv_va = 0;
         self.ibv_size = 0;
@@ -74,34 +64,6 @@ impl ListStateShadow {
             return true;
         }
         self.pso = ptr;
-        false
-    }
-
-    #[inline]
-    pub(crate) fn is_redundant_gfx_root_sig(&mut self, ptr: usize) -> bool {
-        if !self.enabled || ptr == 0 {
-            self.root_sig_gfx = ptr;
-            return false;
-        }
-        if self.root_sig_gfx == ptr {
-            self.elided += 1;
-            return true;
-        }
-        self.root_sig_gfx = ptr;
-        false
-    }
-
-    #[inline]
-    pub(crate) fn is_redundant_cmp_root_sig(&mut self, ptr: usize) -> bool {
-        if !self.enabled || ptr == 0 {
-            self.root_sig_cmp = ptr;
-            return false;
-        }
-        if self.root_sig_cmp == ptr {
-            self.elided += 1;
-            return true;
-        }
-        self.root_sig_cmp = ptr;
         false
     }
 
@@ -149,6 +111,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lifecycle_shadow_never_carries_state_across_recordings() {
+        for enabled in [false, true] {
+            let mut s = ListStateShadow { enabled, ..Default::default() };
+            for _ in 0..8 {
+                assert!(!s.is_redundant_pso(7));
+                assert!(!s.is_redundant_ibv(16, 32, 57));
+                assert!(!s.is_redundant_topology(4));
+                assert_eq!(s.is_redundant_pso(7), enabled);
+                assert_eq!(s.is_redundant_topology(4), enabled);
+                assert_eq!(s.is_redundant_ibv(16, 32, 57), enabled);
+                assert!(!s.is_redundant_ibv(16, 64, 57));
+                assert!(!s.is_redundant_ibv(16, 64, 42));
+                assert!(!s.is_redundant_pso(0));
+                assert!(!s.is_redundant_pso(7));
+                s.invalidate();
+            }
+        }
+    }
+
+    #[test]
     fn shadow_elides_duplicates_and_resets_on_invalidate() {
         let mut s = ListStateShadow { enabled: true, ..ListStateShadow::new() };
         assert!(!s.is_redundant_pso(0x1000));
@@ -171,18 +153,11 @@ mod tests {
         off.invalidate();
         assert!(!off.is_redundant_pso(0x1000));
 
-        // Graphics & compute root signatures and shared PSO slot semantics.
-        assert!(!s.is_redundant_gfx_root_sig(0x100));
-        assert!(s.is_redundant_gfx_root_sig(0x100));
-        assert!(!s.is_redundant_cmp_root_sig(0x400));
-        assert!(s.is_redundant_cmp_root_sig(0x400));
         // Compute PSO shares the hardware PSO slot and invalidates graphics PSO.
         assert!(!s.is_redundant_pso(0x300));
         assert!(!s.is_redundant_pso(0x2000));
-        // Invalidate resets both root signatures and PSO.
+        // Invalidate resets the PSO.
         s.invalidate();
-        assert!(!s.is_redundant_gfx_root_sig(0x100));
-        assert!(!s.is_redundant_cmp_root_sig(0x400));
         assert!(!s.is_redundant_pso(0x2000));
     }
 }

@@ -1,6 +1,10 @@
 mod config;
+mod settings_store;
 mod f10sync;
+#[cfg(windows)]
+mod folder_trust;
 mod hardware;
+mod metrics;
 mod portwatch;
 mod preflight;
 mod runner;

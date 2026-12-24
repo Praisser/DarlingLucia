@@ -540,7 +540,7 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW) {
-        let n = s.opts[o].def.choices.len() + 1;
+        let n = s.opts[o].choice_count() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
@@ -566,7 +566,7 @@ fn act_on(s: &mut State, act: u32) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+            None => s.menu.edit = Some(index(s.opts[o].wanted).min(s.opts[o].choice_count())),
         }
     } else if act & BACK != 0 {
         close(s);

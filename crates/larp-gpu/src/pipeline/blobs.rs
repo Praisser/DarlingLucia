@@ -505,9 +505,9 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// This thread is making a pipeline a title thread waited for
-    /// ([`in_play`]).
-    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Only synchronous title-thread work contributes to in-play counters.
+    /// Worker observations share the timer and stay separate.
+    static CREATION: std::cell::Cell<Option<(bool, CreationTiming)>> = const { std::cell::Cell::new(None) };
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -560,27 +560,38 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Runs `f` counting the pipelines it creates as in play: made by a title
-/// thread that waited for them ([`super::make::wait_for`]).
-pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the thread's earlier state back, also if `f` unwinds.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IN_PLAY_NOW.with(|now| now.set(self.0));
-        }
-    }
-    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
-    f()
+/// Successful driver calls and any preceding rejected blob attempts in a
+/// single pipeline creation. Lookup includes validation of the blob.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct CreationTiming {
+    pub(crate) from_blob: Option<bool>,
+    pub(crate) lookup: Duration,
+    pub(crate) driver: Duration,
 }
 
-/// Counts a creation towards the in-play split when this thread is in
-/// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
-fn note_in_play(from_blob: bool, driver: Duration) {
-    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
-        return;
+pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> CreationTiming {
+    measure_creation(true, f)
+}
+
+pub(super) fn measure_creation<R>(local: bool, f: impl FnOnce() -> R) -> CreationTiming {
+    struct Restore(Option<(bool, CreationTiming)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CREATION.set(self.0);
+        }
     }
+    let _restore = Restore(CREATION.replace(Some((local, CreationTiming::default()))));
+    f();
+    CREATION.get().map(|(_, timing)| timing).unwrap_or_default()
+}
+
+fn note_in_play(from_blob: bool, lookup: Duration, driver: Duration, rejected: Duration) {
+    let Some((local, mut timing)) = CREATION.get() else { return };
+    timing.from_blob = Some(from_blob);
+    timing.lookup += lookup;
+    timing.driver += driver + rejected;
+    CREATION.set(Some((local, timing)));
+    if !local { return; }
     let counts = if from_blob {
         &COUNTS.in_play_from_blob
     } else {
@@ -762,7 +773,10 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let entry = store.map_or(Found::Absent, |store| read(store, name));
+    let lookup = began.elapsed();
+    let mut rejected = Duration::ZERO;
+    let (found, replace) = match entry {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -773,7 +787,7 @@ fn pipeline_in<T>(
                 Ok(pso) => {
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
-                    note_in_play(true, driver);
+                    note_in_play(true, lookup, driver, rejected);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -786,6 +800,7 @@ fn pipeline_in<T>(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    rejected = created.elapsed();
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -820,7 +835,7 @@ fn pipeline_in<T>(
     };
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
-    note_in_play(false, driver);
+    note_in_play(false, lookup, driver, rejected);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(

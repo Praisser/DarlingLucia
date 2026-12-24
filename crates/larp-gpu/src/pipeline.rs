@@ -865,8 +865,8 @@ struct Pipeline {
     packet: [u32; 8],
     /// Each used stage's container.
     shaders: Vec<Arc<Shader>>,
-    /// Whether a list has bound it yet (its shaders are logged then).
-    bound: std::sync::atomic::AtomicBool,
+    /// First bind logs once. A contended prefetch can retry at a later bind.
+    bound: std::sync::atomic::AtomicU8,
     /// What its host pipeline is made from, and the host pipeline once made
     /// (by a worker: the title may release the pipeline meanwhile).
     host: Arc<make::Pending>,
@@ -898,7 +898,20 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const DONE: u8 = 1;
+    const RETRY: u8 = 2;
+    if p.bound.load(Relaxed) == DONE {
+        return;
+    }
+    let previous = p.bound.swap(DONE, Relaxed);
+    if previous == DONE {
+        return;
+    }
+    if !p.builder && !p.skipped_by_env && make::on_bind(&p.host) {
+        p.bound.store(RETRY, Relaxed);
+    }
+    if previous == RETRY {
         return;
     }
     let frame = crate::frame::current();
@@ -1251,7 +1264,7 @@ fn hand_out(
         quad,
         builder,
         shaders,
-        bound: std::sync::atomic::AtomicBool::new(false),
+        bound: std::sync::atomic::AtomicU8::new(0),
         has_rt_off_fog,
         skipped_by_env,
     });
@@ -1438,6 +1451,7 @@ mod guard;
 pub(crate) mod hang_fallback;
 pub(crate) mod host;
 mod make;
+pub use make::history::set_play_log;
 pub(crate) use make::making_now;
 mod manifest;
 pub(crate) mod samplers;

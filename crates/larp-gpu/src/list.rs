@@ -133,6 +133,7 @@ struct List {
     syncs: std::sync::atomic::AtomicU32,
     /// True when `state` is an untouched `State::default()` or `spare_state()`.
     fresh_state: std::sync::atomic::AtomicBool,
+    fg: crate::dlssfg::RecordingInputs,
     /// With `LARP_DEFER_LISTS=1`/`auto`, of a title's list: its calls written
     /// down ([`thin`]); it has no host list then.
     thin: thin::Front,
@@ -224,7 +225,12 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 pub(crate) fn host_lists_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
     // SAFETY: the submitter owns the closed list throughout iteration.
     let list = unsafe { this.cast::<List>().as_ref() };
-    list.into_iter().flat_map(|l| l.earlier.iter().map(|p| &p.host).chain(l.host.as_ref()))
+    list.into_iter().flat_map(|l| {
+        // Inline submission collects the entire iterator before executing.
+        // A missing final part must fail even if earlier parts still exist.
+        let last = l.host.as_ref().unwrap_or_else(|| crate::host::fail(format_args!("missing recorded command list")));
+        l.earlier.iter().map(|p| &p.host).chain(std::iter::once(last))
+    })
 }
 
 /// Whether submission of this title list orders the whole batch behind
@@ -352,12 +358,109 @@ fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
 /// new one.
 fn spare_list(compute: bool) -> Option<crate::host::HostList> {
     idle_list(compute).or_else(|| {
-        crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list_for(compute).ok()?;
+        crate::host::host().map(|h| {
+            let mut list = h.new_closed_list_for(compute).unwrap_or_else(|e| {
+                crate::host::fail(format_args!("creating replacement command list (compute={compute}): {e}"))
+            });
             list.mark_title();
-            Some(list)
+            list
         })
     })
+}
+
+// Neither detach path may skip work. A prior split may already be on the
+// GPU, so retrying the batch here would also be incorrect.
+fn replace_recording<T>(slot: &mut Option<T>, spare: Option<T>) -> Result<T, &'static str> {
+    let recorded = slot.as_mut().ok_or("missing recorded command list")?;
+    Ok(std::mem::replace(recorded, spare.ok_or("missing replacement command list")?))
+}
+
+pub(crate) fn recording_inputs<'a>(this: This) -> Option<&'a crate::dlssfg::RecordingInputs> {
+    // SAFETY: callers hold the translated list through dispatch or submission.
+    unsafe { this.cast::<List>().as_ref() }.map(|list| &list.fg)
+}
+
+pub(crate) struct Reservations(std::vec::IntoIter<(This, crate::host::HostList)>);
+
+fn reserve<T>(lists: &[This], mut make: impl FnMut(This) -> Option<T>) -> Option<Vec<(This, T)>> {
+    let mut ready = Vec::with_capacity(lists.len());
+    for (i, &list) in lists.iter().enumerate() {
+        if !list.is_null() && !lists[..i].contains(&list) {
+            ready.push((list, make(list)?));
+        }
+    }
+    Some(ready)
+}
+
+fn compatible_repeats(lists: &[This], cut: usize, waits: impl Fn(This) -> bool) -> bool {
+    for (i, &p) in lists.iter().enumerate().skip(cut) {
+        if !p.is_null() && let Some(first) = lists[..i].iter().position(|&earlier| earlier == p)
+            && (first < cut || lists[first..i].iter().copied().any(&waits))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+impl Reservations {
+    pub(crate) fn new(lists: &[This], cut: usize) -> Self {
+        // Validate every wait boundary before the first group can be sent.
+        if !compatible_repeats(lists, cut, cut_list) {
+            crate::host::fail(format_args!("repeated recording across queue wait"));
+        }
+        let ready = reserve(lists, |this| spare_list(host_list(this)?.is_compute()))
+            .unwrap_or_else(|| crate::host::fail(format_args!("incomplete command list submission")));
+        Self(ready.into_iter())
+    }
+
+    fn take(&mut self, list: This) -> Option<crate::host::HostList> {
+        self.0.next().filter(|(key, _)| *key == list).map(|(_, spare)| spare)
+    }
+}
+
+#[test]
+fn lifecycle_reservation_failure_at_every_position_is_atomic() {
+    let lists = [1usize, 2, 2, 0, 3, 4].map(|id| id as This);
+    for failed in 1..=4 {
+        let mut slots = [Some(1), Some(2), Some(3), Some(4)];
+        let mut calls = Vec::new();
+        let transaction = reserve(&lists, |p| {
+            calls.push(p as usize);
+            (p as usize != failed).then_some(99)
+        });
+        if let Some(ready) = transaction {
+            for (p, spare) in ready {
+                replace_recording(&mut slots[p as usize - 1], Some(spare)).unwrap();
+            }
+        }
+        assert_eq!(calls, (1..=failed).collect::<Vec<_>>());
+        assert_eq!(slots, [Some(1), Some(2), Some(3), Some(4)]);
+    }
+    let ready = reserve(&lists, |p| Some(p as usize)).unwrap();
+    assert_eq!(ready.iter().map(|(_, id)| *id).collect::<Vec<_>>(), [1, 2, 3, 4]);
+}
+
+#[test]
+fn failed_replacement_cannot_publish_a_partial_batch() {
+    let a = 1usize as This;
+    let b = 2usize as This;
+    let c = 3usize as This;
+    let lists = [a, std::ptr::null(), a, b, c];
+    assert!(compatible_repeats(&lists, 3, |p| p == b));
+    assert!(!compatible_repeats(&[a, b, a], 1, |p| p == b));
+    assert!(!compatible_repeats(&[a, b, a], 0, |p| p == b));
+    assert!(compatible_repeats(&[b, a, a], 0, |p| p == b));
+    let mut slots = [Some(1), Some(2), Some(3)];
+    let mut submit = |fail| {
+        let ready = reserve(&lists, |p| (p != fail).then_some(p as usize + 3))?;
+        slots.iter_mut().zip(ready).map(|(slot, (_, spare))| replace_recording(slot, Some(spare)).ok())
+            .collect::<Option<Vec<_>>>()
+    };
+    assert_eq!(submit(b), None);
+    assert_eq!(submit(c), None);
+    assert_eq!(submit(std::ptr::null()), Some(vec![1, 2, 3]));
+    assert_eq!(slots, [Some(4), Some(5), Some(6)]);
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -679,8 +782,8 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// last.
 /// shortcut: a list the submission names a second time runs again only if
 /// it has no wait and its host lists are in the entry being filled;
-/// otherwise the second naming is dropped (logged once).
-pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+/// incompatible repeats are rejected before any group is submitted.
+pub(crate) fn detach_parts(lists: &[This], spares: &mut Reservations) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
@@ -692,28 +795,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
                 Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
-                _ => {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!(
-                            "command lists: a list named twice by a submission that waits for memory values runs once \
-                             (said once)"
-                        )
-                    });
-                }
+                _ => crate::host::fail(format_args!("incompatible repeated recording after reservation")),
             }
             continue;
         }
-        let compute = host_list(this).is_some_and(crate::host::HostList::is_compute);
-        let Some(fresh) = spare_list(compute) else {
-            continue;
-        };
+        let fresh = spares.take(this);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
+        let host = replace_recording(&mut list.host, fresh)
+            .unwrap_or_else(|why| crate::host::fail(format_args!("detaching command list: {why}")));
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
@@ -789,7 +880,7 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// and which of them run in what order. A list cut at its bottom-of-pipe
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
-pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+pub(crate) fn detach(lists: &[This], spares: &mut Reservations) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::new();
     // The lists taken, with the places of their host lists in `taken`.
     let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
@@ -802,16 +893,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let compute = host_list(this).is_some_and(crate::host::HostList::is_compute);
-        let Some(fresh) = spare_list(compute) else {
-            continue;
-        };
+        let fresh = spares.take(this);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
+        let host = replace_recording(&mut list.host, fresh)
+            .unwrap_or_else(|why| crate::host::fail(format_args!("detaching command list: {why}")));
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -978,6 +1065,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         fresh_state: std::sync::atomic::AtomicBool::new(true),
+        fg: Default::default(),
         thin: thin::Front::default(),
     })
 }
@@ -1030,6 +1118,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.fg.reset();
         list.earlier.clear();
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);

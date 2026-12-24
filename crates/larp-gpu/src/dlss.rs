@@ -148,7 +148,7 @@ fn asked_upscaler() -> u32 {
     if fell_back_to_fsr {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Relaxed) {
-            tracing::info!("DLSS unavailable on this GPU; falling back to FSR");
+            tracing::info!("DLSS Super Resolution unavailable; falling back to FSR (see startup capability result)");
         }
     }
     resolved
@@ -791,6 +791,16 @@ fn preset_name(preset: u32) -> String {
     }
 }
 
+pub(crate) fn model_dir() -> Option<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
+        return Some(path.into());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    [bin.join("dlss"), bin.join("streamline"), bin.to_owned()]
+        .into_iter().find(|dir| dir.join("nvngx_dlss.dll").is_file())
+}
+
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
@@ -827,7 +837,7 @@ pub fn prepare() -> Result<String, String> {
         )
     };
     // The model's folder (plus any Reflex 2 latewarp folder), searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    let model = model_dir().map(|dir| dir.to_string_lossy().into_owned());
     let mut extra_dirs: Vec<String> = Vec::new();
     for extra in [
         std::env::var("LARP_LATEWARP_PATH").ok(),
@@ -899,8 +909,13 @@ pub fn prepare() -> Result<String, String> {
         return Err("DLSS needs a newer driver".to_owned());
     }
     if available != Some(1) {
+        let reason = match init_result.map(|v| v as u32) {
+            Some(0xbad00004) => "FeatureNotFound 0xBAD00004, check nvngx_dlss.dll and the Streamline search paths",
+            Some(0xbad00001) => "FeatureNotSupported 0xBAD00001",
+            _ => "NGX capability check failed",
+        };
         return Err(format!(
-            "DLSS is not available (SuperSampling.Available {available:?}, FeatureInitResult {init_result:?}; \
+            "DLSS is not available ({reason}, SuperSampling.Available {available:?}, FeatureInitResult {init_result:?}; \
              model folder {})",
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
@@ -1760,6 +1775,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut ran = false;
         crate::list::with_state(title_list, |list, state| {
             ran = true;
+            let reset = reset || crate::rr::switching(crate::rr::Denoiser::XeSs);
             let asked = crate::xess::Dispatch {
                 color,
                 depth,
@@ -1777,6 +1793,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 return;
             }
             code = FFX_OK;
+            crate::rr::took(crate::rr::Denoiser::XeSs);
             crate::dlssfg::dispatched(
                 list,
                 title_list,
@@ -1863,7 +1880,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let wtv = guides.view.map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
-                let rr_reset = reset || crate::rr::switching(true);
+                let rr_reset = reset || crate::rr::switching(crate::rr::Denoiser::Rr);
                 let (result, rr_reset) = {
                     let _held = lock();
                     let rr_reset = rr_feature.needs_reset(dispatch_id, rr_reset);
@@ -1905,7 +1922,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             crate::cardmem::figures().is_none_or(|f| keep_sr_room(f.budget, f.used))
                         })
                     });
-                    crate::rr::took(true);
+                    crate::rr::took(crate::rr::Denoiser::Rr);
                     crate::rr::eval_succeeded();
                     EVALUATED.fetch_add(1, Relaxed);
                     RESETS.fetch_add(u64::from(rr_reset), Relaxed);
@@ -1934,17 +1951,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 }
                 once_failed("evaluating RR", result);
                 crate::rr::eval_failed(result);
-                crate::rr::took(false);
             } else if rr_made {
                 state.after_foreign(list);
                 crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
                 crate::rr::creation_failed();
-                crate::rr::took(false);
-            } else {
-                crate::rr::took(false);
             }
-        } else {
-            crate::rr::took(false);
         }
 
         let sr_request = FeatureRequest { render: wanted_render, output: upscale, auto_exposure, packed: None };
@@ -1965,9 +1976,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             jitter != safe_jitter || scale != safe_scale || pre_exposure != safe_pre_exposure || frame_ms != safe_frame_ms);
         if let Some(id) = capture {
             crate::neon::guides(list,id,title_depth,title_vectors);
-            if crate::shader_replace::neon()[9] { crate::neon::record(list, title_color, id, false, render); }
+            if crate::shader_replace::neon()[9] || crate::neon::signs() { crate::neon::record(list, title_color, id, false, render); }
         }
-        let sr_reset = reset || crate::rr::switching(false);
+        let sr_reset = reset || crate::rr::switching(crate::rr::Denoiser::Sr);
         let (result, sr_reset) = {
             let _held = lock();
             let sr_reset = feature.needs_reset(dispatch_id, sr_reset);
@@ -2001,10 +2012,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         list.hold(Box::new(feature));
         if succeeded(result) {
             EVALUATED.fetch_add(1, Relaxed);
+            crate::rr::took(crate::rr::Denoiser::Sr);
             RESETS.fetch_add(u64::from(sr_reset), Relaxed);
             code = FFX_OK;
             if let Some(id) = capture {
-                if crate::shader_replace::neon()[9] { crate::neon::record(list, title_out, id, true, upscale); }
+                if crate::shader_replace::neon()[9] || crate::neon::signs() { crate::neon::record(list, title_out, id, true, upscale); }
             }
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame

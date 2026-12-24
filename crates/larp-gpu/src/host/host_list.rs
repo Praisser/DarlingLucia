@@ -600,23 +600,6 @@ impl HostList {
 
     #[allow(dead_code)]
     #[inline(always)]
-    pub(crate) fn shadow_is_redundant_gfx_root_sig(&self, ptr: usize) -> bool {
-        if !crate::list_shadow::enabled() {
-            return false;
-        }
-        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_gfx_root_sig(ptr)
-    }
-
-    #[allow(dead_code)]
-    #[inline(always)]
-    pub(crate) fn shadow_is_redundant_cmp_root_sig(&self, ptr: usize) -> bool {
-        if !crate::list_shadow::enabled() {
-            return false;
-        }
-        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_cmp_root_sig(ptr)
-    }
-
-    #[inline(always)]
     pub(crate) fn shadow_is_redundant_topology(&self, topo: u32) -> bool {
         if !crate::list_shadow::enabled() {
             return false;

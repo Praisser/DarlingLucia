@@ -115,6 +115,8 @@ pub struct LastRunStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LauncherSettings {
+    #[serde(default)]
+    pub revision: u64,
     pub runtime_exe: String,
     pub game_dir: String,
     #[serde(default)]
@@ -247,6 +249,7 @@ fn discover_game_dir() -> String {
 impl Default for LauncherSettings {
     fn default() -> Self {
         Self {
+            revision: 0,
             runtime_exe: default_bundled_runtime(),
             game_dir: discover_game_dir(),
             data_dir: String::new(),
@@ -312,19 +315,19 @@ pub fn effective_logs_dir(settings: &LauncherSettings) -> PathBuf {
 }
 
 pub fn current_cache_dir() -> PathBuf {
-    effective_cache_dir(&load_settings())
+    effective_cache_dir(&load_settings().unwrap_or_default())
 }
 
 pub fn current_logs_dir() -> PathBuf {
-    effective_logs_dir(&load_settings())
+    effective_logs_dir(&load_settings().unwrap_or_default())
 }
 
 pub fn current_saves_dir() -> PathBuf {
-    effective_saves_dir(&load_settings())
+    effective_saves_dir(&load_settings().unwrap_or_default())
 }
 
 pub fn current_data_dir() -> PathBuf {
-    effective_data_dir(&load_settings())
+    effective_data_dir(&load_settings().unwrap_or_default())
 }
 
 /// Whether `runtime` is the game of another launcher install (its folder, the
@@ -350,45 +353,50 @@ fn runs_another_install(runtime: &str, own: &str) -> bool {
     !same(rt, Path::new(own))
 }
 
-fn settings_file() -> PathBuf {
-    data_root().join("launcher-settings.json")
+#[test]
+fn migration_is_idempotent_and_preserves_user_paths_and_overrides() {
+    let mut raw = serde_json::to_value(LauncherSettings::default()).unwrap();
+    raw.as_object_mut().unwrap().remove("revision");
+    raw["lastKnownGood"] = "v2.2.0".into();
+    raw["cacheDir"] = "custom-cache".into();
+    raw["f10Overrides"] = serde_json::json!({"future_option":"pending"});
+    let mut cfg: LauncherSettings = serde_json::from_value(raw).unwrap();
+    normalize(&mut cfg);
+    let once = serde_json::to_value(&cfg).unwrap();
+    normalize(&mut cfg);
+    assert_eq!(serde_json::to_value(&cfg).unwrap(), once);
+    assert_eq!(cfg.revision, 0);
+    assert_eq!(cfg.last_known_good, concat!("v", env!("CARGO_PKG_VERSION")));
+    assert_eq!(cfg.cache_dir, "custom-cache");
+    assert_eq!(cfg.f10_overrides["future_option"], "pending");
+}
+
+pub(crate) fn normalize(parsed: &mut LauncherSettings) {
+    let own = default_bundled_runtime();
+    if parsed.runtime_exe.is_empty()
+        || !Path::new(&parsed.runtime_exe).is_file()
+        || runs_another_install(&parsed.runtime_exe, &own)
+    {
+        parsed.runtime_exe = own;
+    }
+    if parsed.last_known_good == "v2.2.0" {
+        parsed.last_known_good = concat!("v", env!("CARGO_PKG_VERSION")).into();
+    }
 }
 
 #[tauri::command]
-pub fn load_settings() -> LauncherSettings {
-    let path = settings_file();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(mut parsed) = serde_json::from_str::<LauncherSettings>(&raw) {
-            let own = default_bundled_runtime();
-            if parsed.runtime_exe.is_empty()
-                || !Path::new(&parsed.runtime_exe).is_file()
-                || runs_another_install(&parsed.runtime_exe, &own)
-            {
-                parsed.runtime_exe = own;
-            }
-            // The old built-in fallback, shown when the game's version could not be read.
-            if parsed.last_known_good == "v2.2.0" {
-                parsed.last_known_good = concat!("v", env!("CARGO_PKG_VERSION")).into();
-            }
-            return parsed;
-        }
-    }
-    LauncherSettings::default()
+pub fn load_settings() -> Result<LauncherSettings, String> {
+    crate::settings_store::read()
 }
 
 #[tauri::command]
-pub fn save_settings(settings: LauncherSettings) -> Result<(), String> {
-    let path = settings_file();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+pub fn save_settings(settings: LauncherSettings, base: LauncherSettings) -> Result<LauncherSettings, String> {
+    crate::settings_store::save(base, settings, None)
 }
 
 #[tauri::command]
 pub fn get_app_paths() -> serde_json::Value {
-    let s = load_settings();
+    let s = load_settings().unwrap_or_default();
     let root = effective_data_dir(&s);
     let saves = effective_saves_dir(&s);
     let cache = effective_cache_dir(&s);

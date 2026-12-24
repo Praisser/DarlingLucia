@@ -71,6 +71,14 @@ impl Opt {
         self.env.is_some() && self.env_locked
     }
 
+    fn choice_count(&self) -> usize {
+        if self.def.target == Target::FrameGeneration {
+            self.def.choices.len().min(1 + larp_gpu::dlssfg::menu_limit())
+        } else {
+            self.def.choices.len()
+        }
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -82,6 +90,13 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        let generator = self.def.target == Target::FrameGenerator;
+        if (generator || self.def.target == Target::FrameGeneration)
+            && larp_gpu::dlssfg::requires_restart(generator,
+                generator && self.wanted.is_some_and(|i| self.def.choices[i].value == 5.0))
+        {
+            return When::Start("changing the frame generation swap chain requires restarting");
+        }
         match self.def.when {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
@@ -800,6 +815,7 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// (no hook of it in this build).
 pub fn lod_scale_once() {
     let want = LOD_WANT.load(Ordering::Relaxed);
+    larp_gpu::cardmem::note_world_lod(want);
     let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
     };

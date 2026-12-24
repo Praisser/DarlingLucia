@@ -109,6 +109,7 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod compare;
 
 /// `LARP_DEFER_LISTS=auto` ([`adapt`]).
 static AUTO: OnceLock<bool> = OnceLock::new();
@@ -124,6 +125,10 @@ fn deferring() -> bool {
 /// A frame the title presented (`crate::host`'s meter): with
 /// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
 pub(crate) fn frame(now: std::time::Instant) {
+    if let Some(counts) = compare::counts() {
+        compare_frame(now, counts);
+        return;
+    }
     if !AUTO.get().copied().unwrap_or(false) {
         return;
     }
@@ -144,6 +149,35 @@ pub(crate) fn frame(now: std::time::Instant) {
             if v.defer { "threads of ours" } else { "the title's threads" },
             adapt::HOLD.as_secs(),
         );
+    }
+}
+
+/// `LARP_THIN_COMPARE`: changes how many threads translate when a turn ends,
+/// and logs the turn.
+fn compare_frame(now: std::time::Instant, counts: [usize; 2]) {
+    static TURNS: Mutex<Option<compare::Turns>> = Mutex::new(None);
+    let mut turns = held(&TURNS);
+    let first = turns.is_none();
+    let turns = turns.get_or_insert_with(|| compare::Turns::new(counts, now));
+    let before = turns.threads();
+    if let Some(t) = turns.frame(now, crate::draw::drawn()) {
+        tracing::info!(
+            threads = t.threads,
+            frames = t.frames,
+            draws_per_frame = t.draws_per_frame,
+            mean_us = t.mean_us,
+            median_us = t.median_us,
+            p95_us = t.p95_us,
+            over_60ms = t.over_60ms,
+            "larp_thin_turn_v1"
+        );
+    }
+    let threads = turns.threads();
+    if first || threads != before {
+        // Under the lock the threads wait with, so none misses the change.
+        let _ready = held(&READY);
+        compare::set_active(threads);
+        PARKED.notify_all();
     }
 }
 
@@ -574,6 +608,8 @@ fn give_back(streams: Vec<Vec<u64>>) {
 /// Recordings with words to translate, waiting for a thread.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+/// Where the threads whose turn it is not wait (`LARP_THIN_COMPARE`).
+static PARKED: Condvar = Condvar::new();
 static ARRIVALS: AtomicU64 = AtomicU64::new(0);
 /// Number of `larp-list-*` workers currently sleeping in `WORK.wait()` (mutated only under `READY`).
 static IDLE_WORKERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -907,6 +943,24 @@ impl Recording {
     }
 }
 
+#[test]
+fn lifecycle_front_reuse_only_abandons_unsubmitted_work() {
+    let mut front = Front::default();
+    for submitted in [false, true, true, false] {
+        front.begin(0, std::ptr::null());
+        let old = front.recording.as_ref().unwrap().clone();
+        front.submitted = submitted;
+        front.begin(1, std::ptr::null());
+        let next = front.recording.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&old, next));
+        assert_eq!(old.abandoned.load(Acquire), !submitted);
+        assert!(!next.abandoned.load(Acquire));
+        assert!(!front.submitted);
+        assert_eq!(front.words.len(), 2);
+        assert_eq!(front.words[0] & 0xffff, RESET);
+    }
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -921,6 +975,9 @@ impl Drop for Recording {
             if !inner.closed {
                 // Left in the middle.
                 super::close(inner.back as This);
+            }
+            if let Some(fg) = super::recording_inputs(inner.back as This) {
+                fg.discard();
             }
             const BACKS_MOST: usize = 256;
             let pushed_tls = TLS_BACKS
@@ -980,6 +1037,9 @@ fn default_threads_for_cpus(cpus: usize) -> usize {
 }
 
 fn threads() -> usize {
+    if let Some([a, b]) = compare::counts() {
+        return a.max(b);
+    }
     let requested = std::env::var("LARP_THIN_THREADS");
     if let Ok(raw) = requested
         && let Ok(n) = raw.trim().parse::<usize>()
@@ -1017,6 +1077,15 @@ fn start() {
                 let (recording, depth) = {
                     let mut ready = held(&READY);
                     loop {
+                        if compare::parked(i) {
+                            // It may have taken a wake meant for a thread
+                            // that translates: passed on before it parks.
+                            if !ready.is_empty() {
+                                WORK.notify_one();
+                            }
+                            ready = PARKED.wait(ready).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
                         if let Some(r) = pick(&mut ready, &mut streak, cfg.priority) {
                             break (r, ready.len() + 1);
                         }
@@ -1086,7 +1155,7 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
     match &front(this).recording {
         Some(recording) => recording.back(),
-        None => this,
+        None => std::ptr::null(),
     }
 }
 
@@ -3149,6 +3218,7 @@ mod upload_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             fresh_state: std::sync::atomic::AtomicBool::new(true),
+            fg: Default::default(),
             thin: thin::Front::default(),
         });
         list.thin.closed = true;
@@ -3257,6 +3327,7 @@ mod upload_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             fresh_state: std::sync::atomic::AtomicBool::new(true),
+            fg: Default::default(),
             thin: thin::Front::default(),
         });
         let back_this: This = (&*back as *const List).cast();

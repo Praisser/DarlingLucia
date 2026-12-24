@@ -15,7 +15,8 @@
 //! 4. Kill-switch: `LARP_THROTTLE_D3D_BG=0` disables completely.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 /// Minimum in-world frames (`draws > 100`) before throttling starts.
 pub(crate) const MIN_IN_WORLD_FRAMES: u64 = 120;
@@ -24,6 +25,7 @@ pub(crate) const MIN_IN_WORLD_DRAWS: u64 = 100;
 /// Sweep interval once in-world (milliseconds).
 const SWEEP_INTERVAL_MS: u64 = 4_000;
 
+static SWEEPS: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
 static WARMUP_DONE: AtomicBool = AtomicBool::new(false);
 static IN_WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
 static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
@@ -43,7 +45,50 @@ pub(crate) fn enabled() -> bool {
 
 /// Signals that startup/preload pipeline warmup has finished.
 pub(crate) fn mark_warmup_done() {
-    WARMUP_DONE.store(true, Ordering::Release);
+    // Called by the pipeline progress thread. Even thread creation stays off Present.
+    if enabled() {
+        SWEEPS.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            match std::thread::Builder::new().name("larp-driver-scan".into()).spawn(move || scan_loop(rx)) {
+                Ok(_) => Some(tx),
+                Err(error) => {
+                    tracing::warn!(%error, "driver thread scans disabled: worker unavailable");
+                    None
+                }
+            }
+        });
+        WARMUP_DONE.store(true, Ordering::Release);
+    }
+}
+
+fn scan_loop(rx: mpsc::Receiver<()>) {
+    while !crate::pipeline::exiting() {
+        match rx.recv_timeout(Duration::from_secs(4)) {
+            Ok(()) if !crate::pipeline::exiting() => {
+                let start = Instant::now();
+                sweep_priorities();
+                let priorities = start.elapsed();
+                crate::driverthreads::sweep_and_pin();
+                let elapsed = start.elapsed();
+                tracing::info!(priority_ms = priorities.as_millis() as u64,
+                    pin_ms = (elapsed - priorities).as_millis() as u64,
+                    "driver thread scans completed in background");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            _ => break,
+        }
+    }
+}
+
+fn request_scan(tx: &mpsc::SyncSender<()>, last: &AtomicU64, now_ms: u64) {
+    // Zero is the initial sentinel. Coalesce slow sweeps and never wait on the worker.
+    let stamp = now_ms.saturating_add(1);
+    let prev = last.load(Ordering::Relaxed);
+    if (prev == 0 || stamp.saturating_sub(prev) >= SWEEP_INTERVAL_MS)
+        && last.compare_exchange(prev, stamp, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let _ = tx.try_send(());
+    }
 }
 
 /// Pure helper: decides if a thread description identifies a driver shader compiler thread.
@@ -102,17 +147,19 @@ pub(crate) fn tick_present() {
             return;
         }
     }
-    sweep_if_due();
-    crate::driverthreads::sweep_and_pin();
+    static START: OnceLock<Instant> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if let Some(Some(tx)) = SWEEPS.get() {
+        request_scan(tx, &LAST, START.get_or_init(Instant::now).elapsed().as_millis() as u64);
+    }
 }
 
-fn sweep_if_due() {
+fn sweep_priorities() {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use std::collections::HashSet;
         use std::ffi::c_void;
         use std::sync::Mutex;
-        use std::time::Instant;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
@@ -145,21 +192,7 @@ fn sweep_if_due() {
             fn GetThreadDescription(thread: *mut c_void, description: *mut *mut u16) -> i32;
         }
 
-        static START: OnceLock<Instant> = OnceLock::new();
-        static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
         static SEEN: OnceLock<Mutex<(HashSet<u32>, HashSet<u32>)>> = OnceLock::new();
-
-        let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
-        let prev_ms = LAST_SWEEP_MS.load(Ordering::Relaxed);
-        if prev_ms != 0 && now_ms.saturating_sub(prev_ms) < SWEEP_INTERVAL_MS {
-            return;
-        }
-        if LAST_SWEEP_MS
-            .compare_exchange(prev_ms, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
-            .is_err()
-        {
-            return;
-        }
 
         let me = unsafe { GetCurrentProcessId() };
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
@@ -317,6 +350,22 @@ mod tests {
         assert_eq!(module_is_compiler(r"C:\Windows\System32\nvwgf2umx.dll"), None);
         assert_eq!(module_is_compiler(r"C:\Windows\System32\d3d12core.dll"), None);
         assert_eq!(module_is_compiler(r"C:\Windows\System32\dxgi.dll"), None);
+    }
+
+    #[test]
+    fn scan_requests_are_rate_limited_and_coalesced() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let last = AtomicU64::new(0);
+        request_scan(&tx, &last, 0);
+        rx.try_recv().unwrap();
+        request_scan(&tx, &last, SWEEP_INTERVAL_MS - 1);
+        assert!(rx.try_recv().is_err());
+        request_scan(&tx, &last, SWEEP_INTERVAL_MS);
+        request_scan(&tx, &last, 2 * SWEEP_INTERVAL_MS);
+        rx.try_recv().unwrap();
+        assert!(rx.try_recv().is_err());
+        request_scan(&tx, &last, 3 * SWEEP_INTERVAL_MS);
+        rx.try_recv().unwrap();
     }
 
     #[test]

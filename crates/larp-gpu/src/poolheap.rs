@@ -497,11 +497,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
-    let mut final_heap: Vec<usize> = vec![0; ones.len()];
+    let mut final_heap = vec![None; ones.len()];
     let mut final_offset: Vec<u64> = offsets;
     let alignments: Vec<u64> = ones.iter().map(|o| o.alignment).collect();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
+        if there.is_empty() { continue; }
         let chunks = split_heap_bands(there, &alignments, MAX_ALIAS_HEAP_BYTES);
         for (chunk_idx, (chunk_items, top, alignment)) in chunks.into_iter().enumerate() {
             let mut desc = D3D12_HEAP_DESC {
@@ -522,23 +523,26 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 tracing::warn!(
                     error = ?made.err(),
                     bytes = desc.SizeInBytes,
-                    "alias pool: no heap for its host copies: each gets memory of its own"
+                    n, chunk_idx, members = chunk_items.len(),
+                    "alias pool: using individual allocations for failed chunk"
                 );
-                return Err(Why::NoHeap);
+                continue;
             };
             crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
             let heap_slot = heaps.len();
             crate::host::name(&heap, || {
                 format!("the alias pool {:#x}+{:#x}, heap {n}.{chunk_idx}", range.0, range.1 - range.0)
             });
-            for (from, _to, member_idx) in chunk_items {
-                final_heap[member_idx] = heap_slot;
-                final_offset[member_idx] = from;
-            }
+            install_chunk(&mut final_heap, &mut final_offset, heap_slot, &chunk_items);
             held += desc.SizeInBytes;
             heaps.push(heap);
         }
     }
+    if heaps.is_empty() {
+        return Err(Why::NoHeap);
+    }
+    let fallback: u64 = ones.iter().zip(&final_heap).filter(|(_, slot)| slot.is_none()).map(|(o, _)| o.size).sum();
+    held = held.saturating_add(fallback);
     let own: u64 = ones.iter().map(|o| o.size).sum();
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
@@ -547,7 +551,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let saved_mb = baseline_held.saturating_sub(held) >> 20;
     let msg = format!(
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s) (greedy baseline {} MB, saved {} MB), members overlapping only where the title \
+         own each, {} MB across {} heap(s) and {fallback} individual bytes (greedy baseline {} MB, saved {} MB), members overlapping only where the title \
          has them share a page",
         range.0,
         range.1 - range.0,
@@ -567,9 +571,33 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: final_heap[i], offset: final_offset[i], desc: o.desc }))
+        .filter_map(|(i, o)| Some((o.address, Place { heap: final_heap[i]?, offset: final_offset[i], desc: o.desc })))
         .collect();
     Ok(Layout { range, placement, heaps, places })
+}
+
+// Only complete chunks get slots. A hole is handled by the ordinary
+// committed-resource path and must never resolve to heap zero.
+fn install_chunk(slots: &mut [Option<usize>], offsets: &mut [u64], heap: usize, items: &[(u64, u64, usize)]) {
+    for &(from, _, member) in items {
+        slots[member] = Some(heap);
+        offsets[member] = from;
+    }
+}
+
+#[test]
+fn failed_middle_chunk_keeps_independent_aliases() {
+    let page = PAGE as u64;
+    let chunks = split_heap_bands(&[(0, page, 0), (0, page, 1), (page, page*2, 2), (page*2, page*3, 3)], &[page; 4], page);
+    let mut slots = [None; 4];
+    let mut offsets = [0; 4];
+    for ((items, _, _), allocated) in chunks.into_iter().zip([Some(0), None, Some(1)]) {
+        if let Some(heap) = allocated {
+            install_chunk(&mut slots, &mut offsets, heap, &items);
+        }
+    }
+    assert_eq!(slots, [Some(0), Some(0), None, Some(1)]);
+    assert_eq!(offsets, [0; 4]);
 }
 
 /// Splits a packed logical heap into one or more `<= cap` byte chunks at

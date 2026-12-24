@@ -27,6 +27,15 @@ fn apply_nv_shader_heap_sync(runtime_exe: String, heap_mb: u32) -> Result<String
 
     #[cfg(windows)]
     {
+        // The name says nothing about the file: what counts is that no other
+        // account could have put it, or a library it loads, there.
+        let exe = &crate::folder_trust::elevatable(exe).map_err(|why| {
+            format!(
+                "Not started as administrator, because another account could have replaced it: {why}. \
+                 Move the runtime to a folder only you can change (for example under %LOCALAPPDATA%), \
+                 or remove that write permission in the folder's Properties > Security."
+            )
+        })?;
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
