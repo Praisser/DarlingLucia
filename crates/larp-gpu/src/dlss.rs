@@ -1838,7 +1838,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
-        let raw = list.list.as_raw();
+        let raw = list.raw().as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         let safe_jitter = sanitize_jitter(jitter);

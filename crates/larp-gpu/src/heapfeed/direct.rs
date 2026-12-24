@@ -59,17 +59,17 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// Request CPU-mapped card memory by default when `GPU_UPLOAD` is supported
-/// (`LARP_HEAP_DIRECT=0|off|false|no` falls back to the copy-queue staging path).
+/// Request CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|yes` enables;
+/// default OFF/`0` for maximum stability and zero staging contention).
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
 }
 
 fn requested(value: Option<&str>) -> bool {
-    value.is_none_or(|v| {
+    value.is_some_and(|v| {
         let v = v.trim();
-        !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
     })
 }
 
@@ -186,13 +186,62 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// Serializes the card-buffer memcpys of writes decided in place, in
-/// announcement order. P1 (#5707): concurrent `written` calls otherwise race
-/// each other's write-combining stores over overlapping ranges. Taken while
-/// the feed's lock is still held (so memcpy order matches decision order)
-/// and released after the bytes land and drain; never the reverse order
-/// (the feed's lock is never acquired while this is held).
-static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[repr(align(64))]
+struct StripeLock(std::sync::Mutex<()>);
+
+/// 64 cache-line-padded stripe locks keyed by `(stripe & 63)`, replacing
+/// the single global lock so disjoint PCIe WC writes run in parallel and
+/// overlapping writes never block under `FEED`.
+static STRIPE_LOCKS: [StripeLock; 64] = [const { StripeLock(std::sync::Mutex::new(())) }; 64];
+
+pub(super) struct StripeGuards {
+    guards: [Option<std::sync::MutexGuard<'static, ()>>; 8],
+    len: usize,
+}
+
+impl Drop for StripeGuards {
+    fn drop(&mut self) {
+        for g in self.guards[..self.len].iter_mut().rev() {
+            g.take();
+        }
+    }
+}
+
+/// Attempts non-blocking `try_lock` on the ascending sorted unique stripe
+/// buckets `(stripe & 63)` covering `[from, to)`. Returns `None` if more than
+/// 8 stripes are spanned or any stripe is contended (caller falls back to the
+/// queued copy path, never blocking under `FEED`).
+pub(super) fn try_write_order(from: usize, to: usize) -> Option<StripeGuards> {
+    if from >= to {
+        return Some(StripeGuards { guards: [const { None }; 8], len: 0 });
+    }
+    let s0 = from / SPAN;
+    let s1 = (to - 1) / SPAN;
+    if s1.saturating_sub(s0) >= 8 {
+        return None;
+    }
+    let mut buckets = [0usize; 8];
+    let mut n = 0usize;
+    for s in s0..=s1 {
+        let b = s & 63;
+        if !buckets[..n].contains(&b) {
+            buckets[n] = b;
+            n += 1;
+        }
+    }
+    buckets[..n].sort_unstable();
+    let mut out = StripeGuards { guards: [const { None }; 8], len: 0 };
+    for &b in &buckets[..n] {
+        match STRIPE_LOCKS[b].0.try_lock() {
+            Ok(g) => {
+                out.guards[out.len] = Some(g);
+                out.len += 1;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(out)
+}
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
@@ -309,6 +358,11 @@ pub(super) fn cut_locked(number: u64) -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }
 
+/// Advances `EPOCH` under `FEED` for pre-copy `wait_written` barriers in `drain_for_send`.
+pub(super) fn flush_epoch_locked() -> u64 {
+    EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+}
+
 /// Submission `number`'s lists were handed to the card: from here on a write
 /// decided in place is first seen by a later submission, so the post-cut
 /// window closes. Fired on every path past the cut (a guard in
@@ -317,11 +371,18 @@ pub(super) fn executed(number: u64) {
     EXECUTED.fetch_max(number, Relaxed);
 }
 
-/// The card-buffer memcpy order of writes decided in place (P1, #5707):
-/// take while the feed's lock is still held, hold across the bytes landing
-/// and draining. Never acquire the feed's lock while this is held.
-pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+/// Acquires non-blocking stripe locks for `[from, to)` and reserves an epoch
+/// count in `WRITING[epoch & 1]`. Returns `None` if contended.
+pub(super) fn try_begin_in_flight(from: usize, to: usize) -> Option<(StripeGuards, u64)> {
+    let guards = try_write_order(from, to)?;
+    Some((guards, writing(1)))
+}
+
+/// Completes an unlocked direct WC write: drains WC buffers (`SFENCE`),
+/// decrements `WRITING[epoch & 1]`, and drops `guards` in reverse order.
+pub(super) fn finish_in_flight(guards: Option<StripeGuards>, epoch: u64) {
+    written(epoch, 1);
+    drop(guards);
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -384,6 +445,28 @@ mod tests {
         assert!(card[..at].iter().all(|&b| b == 0xAA));
         assert_eq!(&card[at..at + payload.len()], &payload);
         assert!(card[at + payload.len()..].iter().all(|&b| b == 0xAA));
+    }
+
+    #[test]
+    fn stripe_locks_reject_overlap_allow_disjoint_and_handle_wraparound() {
+        let (g1, e1) = super::try_begin_in_flight(0, SPAN).expect("first stripe");
+        assert!(super::try_begin_in_flight(0, 64).is_none(), "overlapping stripe must return None without blocking");
+        let (g2, e2) = super::try_begin_in_flight(SPAN, 2 * SPAN).expect("disjoint stripe must succeed");
+        super::finish_in_flight(Some(g2), e2);
+        super::finish_in_flight(Some(g1), e1);
+        // Multi-stripe wraparound across bucket 63 -> 0 (stripes 62..=65).
+        let (g3, e3) = super::try_begin_in_flight(62 * SPAN, 66 * SPAN).expect("wraparound 62..=65");
+        assert_eq!(g3.len, 4);
+        super::finish_in_flight(Some(g3), e3);
+        let (g4, e4) = super::try_begin_in_flight(0, 64).expect("stripe freed after finish");
+        super::finish_in_flight(Some(g4), e4);
+    }
+
+    #[test]
+    fn flush_epoch_locked_advances_monotonically() {
+        let e0 = super::flush_epoch_locked();
+        let e1 = super::flush_epoch_locked();
+        assert_eq!(e1, e0 + 1);
     }
 
     #[test]
@@ -497,20 +580,20 @@ mod tests {
     }
 
     #[test]
-    fn direct_is_automatic_unless_disabled() {
-        assert!(super::requested(None));
-        for value in ["auto", "1", "on", " TRUE "] {
-            assert!(super::requested(Some(value)), "{value}");
-        }
-        for value in ["0", "off", " false ", "OFF", "no"] {
-            assert!(!super::requested(Some(value)), "{value}");
-        }
-    }
-
-    #[test]
     fn no_upload_heaps_falls_back_to_the_copy_queue() {
         assert!(!mapped_heap_allowed(false));
         assert!(mapped_heap_allowed(true));
+    }
+
+    #[test]
+    fn heap_direct_defaults_off_and_respects_explicit_override() {
+        assert!(!super::requested(None));
+        for value in ["0", "off", " false ", "OFF", "no", "auto"] {
+            assert!(!super::requested(Some(value)), "{value}");
+        }
+        for value in ["1", "on", " TRUE ", "yes"] {
+            assert!(super::requested(Some(value)), "{value}");
+        }
     }
 
     #[test]

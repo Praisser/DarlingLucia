@@ -1492,18 +1492,30 @@ pub extern "system" fn XMemMapPhysicalPages(
     let empty = pages.is_null();
     // Validate reservation/clusters and check whether already shown or what
     // remapping range must be waited for, under `physical`.
-    enum MapPlan {
+    enum Expanded<'a> {
+        Raw(&'a [usize]),
+        Clustered(Vec<usize>),
+    }
+    impl Expanded<'_> {
+        fn as_slice(&self) -> &[usize] {
+            match self {
+                Self::Raw(s) => s,
+                Self::Clustered(v) => v.as_slice(),
+            }
+        }
+    }
+    enum MapPlan<'a> {
         Invalid,
         AlreadyShown(usize),
         Proceed {
             len: usize,
             clustered: bool,
             protect: u32,
-            expanded: Option<Vec<usize>>,
+            expanded: Option<Expanded<'a>>,
             range: (usize, usize),
         },
     }
-    let inspect = |physical: &Physical| -> MapPlan {
+    let inspect = |physical: &Physical| -> MapPlan<'_> {
         let reservation = physical.reservation(base);
         let clustered = reservation.is_some_and(|(_, r)| r.clustered);
         let page_size = if clustered { CLUSTER_SIZE } else { PAGE };
@@ -1530,12 +1542,12 @@ pub extern "system" fn XMemMapPhysicalPages(
                     };
                     out.extend(cluster);
                 }
-                Some(out)
+                Some(Expanded::Clustered(out))
             } else {
-                Some(raw.to_vec())
+                Some(Expanded::Raw(raw))
             }
         };
-        if let Some(wanted) = expanded.as_deref().filter(|p| !p.is_empty())
+        if let Some(wanted) = expanded.as_ref().map(Expanded::as_slice).filter(|p| !p.is_empty())
             && shown_already(physical, base, wanted)
         {
             return MapPlan::AlreadyShown(wanted.len());
@@ -1599,7 +1611,7 @@ pub extern "system" fn XMemMapPhysicalPages(
         }
     };
     unmap(&mut physical, base, len);
-    let Some(pages) = expanded.as_deref() else {
+    let Some(pages) = expanded.as_ref().map(Expanded::as_slice) else {
         return address;
     };
     // Pages mapped for the first time take their places by their
@@ -1635,7 +1647,14 @@ pub extern "system" fn XMemMapPhysicalPages(
             };
             larp_gpu::title_memory_view_short(why, 1);
         }
-        if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
+        let ok = if join_views_enabled() {
+            map_joined(&mut physical, base + i * PAGE, run * PAGE, first)
+        } else {
+            let at = base + i * PAGE;
+            let len = run * PAGE;
+            map(&mut physical, at, len, first, (at, at + len))
+        };
+        if !ok {
             return std::ptr::null_mut();
         }
         i += run;
@@ -1831,6 +1850,24 @@ const VIEW_MOST: usize = 64 * PAGE;
 /// of a process's views: 0.3 to 0.4 ms a call with 50,000 of them,
 /// in two runs). The caller's change of mapping holds the neighbours
 /// too ([`joins`]).
+fn parse_join_views(raw: Option<&str>, wine: bool) -> bool {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => wine,
+    }
+}
+
+/// Neighbor-view coalescing (`map_joined`/`joins`) is a Wine server view-list
+/// workaround; native Windows 11 maps/unmaps contiguous runs directly via kernel
+/// VAD without lifting adjacent views.
+fn join_views_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_join_views(std::env::var("LARP_XMEM_JOIN_VIEWS").ok().as_deref(), on_wine()))
+}
+
+/// Maps `[base, base + len)` onto `slice`, joining with the view that
+/// ends at `base` or the view that starts at `base + len` when enabled.
 fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slice: Slice) -> bool {
     let fresh = (base, base + len);
     let mut joined = 0;
@@ -1869,6 +1906,9 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
 /// [`map_joined`] may join: the view ending at `from` and the one starting
 /// at `to`, where they could still grow.
 fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
+    if !join_views_enabled() {
+        return (from, to);
+    }
     let mut reach = (from, to);
     if let Some((&at, &(size, _))) = physical.views.range(..from).next_back()
         && at + size == from
@@ -2238,12 +2278,25 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_PAGEFILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let last_ms = LAST_MS.load(Ordering::Relaxed);
+    let process = if last_ms != 0 && now_ms.saturating_sub(last_ms) < 100 {
+        LAST_PAGEFILE.load(Ordering::Relaxed)
+    } else {
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        let val = counters.PagefileUsage as u64;
+        LAST_PAGEFILE.store(val, Ordering::Relaxed);
+        LAST_MS.store(now_ms, Ordering::Relaxed);
+        val
+    } as usize;
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
     // What the title is told, logged at the first asking and at every 1,024th.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2253,7 +2306,6 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // recorded otherwise ([`tracking`]).
     let title = report_title_memory();
     let own = title.then(title_used).flatten();
-    let process = counters.PagefileUsage;
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
         title_used: told(own, process, title),

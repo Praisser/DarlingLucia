@@ -8,6 +8,7 @@ param(
     [switch]$ExportZst,
     [switch]$StageForLauncher,
 
+    [string]$TargetCpu = "",
     [string]$ProfileDir = "target\pgo-data",
     [string]$ProfilePath = ""
 )
@@ -53,7 +54,11 @@ function Build-EncodedRustflags([string[]]$ExtraArgs) {
     }
     if (-not $hasCpu) {
         [void]$parts.Add("-C")
-        [void]$parts.Add("target-cpu=x86-64-v3")
+        if ($TargetCpu) {
+            [void]$parts.Add("target-cpu=$TargetCpu")
+        } else {
+            [void]$parts.Add("target-cpu=x86-64-v3")
+        }
     }
     foreach ($arg in $ExtraArgs) {
         [void]$parts.Add($arg)

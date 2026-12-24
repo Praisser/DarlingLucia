@@ -802,7 +802,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5, placed: 
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     if placed {
         let list = host.new_list().ok()?;
-        let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
+        let l4 = list.raw().cast::<ID3D12GraphicsCommandList4>().ok()?;
         // SAFETY: an open list of ours and live buffers.
         unsafe {
             let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -1427,10 +1427,15 @@ fn live() -> Arc<Live> {
             .unwrap_or_default();
         (at, live)
     };
-    // (in the order of the title addresses: the map's)
-    let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
+    // Deduplicate raw COM pointers before cloning so we avoid redundant AddRef/Release.
+    let mut raw_ptrs: Vec<(usize, usize)> = live
+        .iter()
+        .enumerate()
+        .map(|(idx, e)| (e.2.as_raw() as usize, idx))
+        .collect();
+    raw_ptrs.sort_unstable_by_key(|&(ptr, _)| ptr);
+    raw_ptrs.dedup_by_key(|&mut (ptr, _)| ptr);
+    let buffers: Vec<ID3D12Resource> = raw_ptrs.into_iter().map(|(_, idx)| live[idx].2.clone()).collect();
     let leases = live.iter().filter_map(|e| e.4.clone()).collect();
     let spans = live.iter().filter_map(|e| e.5.clone()).collect();
     let live = Arc::new(Live {
@@ -2153,6 +2158,12 @@ struct Slots {
 unsafe impl Send for Slots {}
 
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
+/// Bumped on every RT heap slot mutation (`show`, `shown_built`, `Remake::drop`, stale eviction).
+static HEAP_SLOTS_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn bump_heap_slots_epoch() {
+    HEAP_SLOTS_EPOCH.fetch_add(1, Ordering::Release);
+}
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2205,6 +2216,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
         crate::host::retire(old);
     }
+    bump_heap_slots_epoch();
     Some(resource)
 }
 
@@ -2239,6 +2251,7 @@ fn shown_built(
                     crate::host::retire(old);
                 }
             }
+            bump_heap_slots_epoch();
             return;
         }
     }
@@ -2289,6 +2302,7 @@ impl Drop for Remake {
         for handle in now {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
         }
+        bump_heap_slots_epoch();
     }
 }
 
@@ -2305,6 +2319,10 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     }
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     list.note_rt_read();
+    let epoch = HEAP_SLOTS_EPOCH.load(Ordering::Acquire);
+    if list.rt_heap_epoch() == epoch && fallback.is_none() {
+        return true;
+    }
     if let Some(fb) = fallback {
         list.keep(&fb.empty);
     }
@@ -2325,6 +2343,9 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             if crate::descriptor::structure_view_at(h) != Some(t) {
                 stale.push(h);
             }
+        }
+        if !stale.is_empty() {
+            bump_heap_slots_epoch();
         }
         for &h in stale.iter() {
             if let Some((_, Some(old))) = s.by_handle.remove(&h) {
@@ -2395,6 +2416,8 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
                  shows a structure: a slot its records name holds no structure view of the layer's"
             );
         });
+    } else if !had_unmade {
+        list.set_rt_heap_epoch(epoch);
     }
     true
 }
@@ -2815,7 +2838,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let from_indices = from.indices.clone();
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+        let Ok(l4) = l.raw().cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
         };
@@ -2872,9 +2895,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             // the list holds them.
             unsafe {
                 let constants = [f.at as u32, r.at as u32, quads, groups * 64];
-                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
-                l.list.Dispatch(groups, 1, 1);
+                l.raw().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                l.raw().SetComputeRootUnorderedAccessView(1, copies.gpu);
+                l.raw().Dispatch(groups, 1, 1);
             }
             l.hold(Box::new([f.clone(), r.clone()]));
             state.host_compute_lost();
@@ -3338,19 +3361,42 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
     // SAFETY: a live buffer of ours; its address is only compared with null by the prebuild.
     let stand_in = ready.empty_gpu;
+    thread_local! {
+        static PREBUILD_GEOMS: std::cell::RefCell<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
     let sized = header(inputs).and_then(|h| {
-        let mut geometries = Vec::new();
-        if !h.top {
+        if h.top {
+            let info = tlas_prebuild_info(ready, h.flags, h.count, stand_in);
+            return Ok((true, Some(h.count), info));
+        }
+        PREBUILD_GEOMS.with(|cell| {
+            let mut geometries = cell.borrow_mut();
+            geometries.clear();
             for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
-        }
-        let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        Ok((h.top, h.top.then_some(h.count), info))
+            let key = blas_prebuild_key(h.flags, &geometries);
+            if let Some(info) = BLAS_PREBUILD_CACHE
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|m| m.get(&key).copied())
+            {
+                return Ok((false, None, info));
+            }
+            let inputs = host_inputs(false, key.0, h.count, &geometries, 0);
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            let map = cache.get_or_insert_with(crate::host::FastMap::default);
+            if map.len() >= 4096 {
+                map.clear();
+            }
+            map.insert(key, info);
+            Ok((false, None, info))
+        })
     });
     match sized {
         Ok((top, top_count, info)) => {
@@ -3685,13 +3731,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             unsafe {
                 let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
                 let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
-                l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                l.raw().SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                 if source != last_srv {
-                    l.list.SetComputeRootShaderResourceView(1, source);
+                    l.raw().SetComputeRootShaderResourceView(1, source);
                     last_srv = source;
                 }
-                l.list.SetComputeRootUnorderedAccessView(2, to);
-                l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
+                l.raw().SetComputeRootUnorderedAccessView(2, to);
+                l.raw().Dispatch(triangles.div_ceil(2).div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = to;
             }
             *at += decoded_indices(triangles);
@@ -3712,10 +3758,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [vertices, stride, bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, *base + *at);
-                    l.list.Dispatch(vertices.div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
+                    l.raw().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    l.raw().SetComputeRootShaderResourceView(1, source);
+                    l.raw().SetComputeRootUnorderedAccessView(2, *base + *at);
+                    l.raw().Dispatch(vertices.div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = *base + *at;
                 }
                 *at += (u64::from(vertices) * 12).next_multiple_of(256);
@@ -3776,24 +3822,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, (table.len() / 2) as u32, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
-            l.list.SetComputeRootUnorderedAccessView(
+            l.raw().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            l.raw().SetComputeRootShaderResourceView(1, source - u64::from(bias));
+            l.raw().SetComputeRootShaderResourceView(2, table_gpu);
+            l.raw().SetComputeRootShaderResourceView(3, offsets_gpu);
+            l.raw().SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            l.raw().SetComputeRootUnorderedAccessView(
                 5,
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
-            l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+            l.raw().SetComputeRootUnorderedAccessView(6, array_gpu);
             // Emit targeted UAV barriers once before the first TLAS dispatch, or again only if
             // two TLAS jobs alias the same `array.at`.
             if !tlas_barrier_done || seen_arrays.contains(&array.at) {
-                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
+                l.raw().ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
                 tlas_barrier_done = true;
             }
             seen_arrays.push(array.at);
-            l.list.Dispatch(job.count.div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
+            l.raw().Dispatch(job.count.div_ceil(64).clamp(1, MOST_GROUPS), 1, 1);
         }
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
@@ -3809,7 +3855,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
         // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
+        unsafe { l.raw().ResourceBarrier(&barriers) };
         for w in &written {
             l.keep(w);
         }
@@ -3844,6 +3890,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let rt_dedup = std::env::var("LARP_RT_BLAS_DEDUP").as_deref() == Ok("1");
+    let mut seen_batch_builds: std::collections::HashSet<(u64, bool, u32, u64)> =
+        std::collections::HashSet::new();
     {
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = tables[k].as_ref();
@@ -3874,6 +3923,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 )
             });
             let geom_sig = geom_signature(job.top, job.count, &job.geometries);
+            if rt_dedup
+                && !job.top
+                && job.posts.is_empty()
+                && !seen_batch_builds.insert((job.dest, job.top, job.flags, geom_sig))
+            {
+                continue;
+            }
             let mut flags = job.flags;
             let update = flags & 0x20 != 0;
             // An update in place only over a structure built with ALLOW_UPDATE, the same
@@ -4409,7 +4465,7 @@ fn give_sizes(
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
         unsafe {
-            l.list.ResourceBarrier(&[
+            l.raw().ResourceBarrier(&[
                 transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 uav_barrier(),
             ]);
@@ -4454,12 +4510,12 @@ fn give_sizes(
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            unsafe { l.raw().CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
     // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    unsafe { l.raw().ResourceBarrier(&[uav_barrier()]) };
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -4577,12 +4633,12 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             // SAFETY: an open list; the inputs live while the list holds them (their copies, the
             // call's decode buffer), the pool as long as the process.
             unsafe {
-                l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootShaderResourceView(1, vb);
-                l.list.SetComputeRootShaderResourceView(2, ib);
-                l.list.SetComputeRootShaderResourceView(3, tf);
-                l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
-                l.list.Dispatch(groups, 1, 1);
+                l.raw().SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                l.raw().SetComputeRootShaderResourceView(1, vb);
+                l.raw().SetComputeRootShaderResourceView(2, ib);
+                l.raw().SetComputeRootShaderResourceView(3, tf);
+                l.raw().SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
+                l.raw().Dispatch(groups, 1, 1);
             }
             first += triangles;
         }
@@ -4710,8 +4766,8 @@ impl Pass {
         l.shadow_invalidate();
         // SAFETY: an open list; the objects live as long as the process.
         unsafe {
-            l.list.SetComputeRootSignature(&self.root);
-            l.list.SetPipelineState(&self.pso);
+            l.raw().SetComputeRootSignature(&self.root);
+            l.raw().SetPipelineState(&self.pso);
         }
     }
 }
@@ -6287,5 +6343,40 @@ mod recorded_destination_tests {
         assert!(!build_fits(2049, 4096, Some(2048)));
         assert!(build_fits(4096, 4096, Some(65536)));
         assert!(!build_fits(8192, 4096, Some(65536)));
+    }
+
+    #[test]
+    fn blas_prebuild_key_is_sensitive_to_geometry_and_flags() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
+        };
+        let mut g1 = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            ..Default::default()
+        };
+        g1.Anonymous.Triangles.VertexCount = 100;
+        g1.Anonymous.Triangles.IndexCount = 300;
+        g1.Anonymous.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        g1.Anonymous.Triangles.IndexFormat = DXGI_FORMAT_R16_UINT;
+        let mut g2 = g1;
+        g2.Anonymous.Triangles.Transform3x4 = 0x1000;
+        let k1 = super::blas_prebuild_key(0, &[g1]);
+        let k1_again = super::blas_prebuild_key(0, &[g1]);
+        let k2 = super::blas_prebuild_key(0, &[g2]);
+        let k3 = super::blas_prebuild_key(4, &[g1]);
+        assert_eq!(k1, k1_again);
+        assert_ne!(k1, k2, "transform presence must change key");
+        assert_ne!(k1, k3, "flags must change key");
+    }
+
+    #[test]
+    fn heap_slots_epoch_bumps_on_mutation() {
+        let e0 = super::HEAP_SLOTS_EPOCH.load(super::Ordering::Acquire);
+        super::bump_heap_slots_epoch();
+        let e1 = super::HEAP_SLOTS_EPOCH.load(super::Ordering::Acquire);
+        assert!(e1 > e0);
     }
 }

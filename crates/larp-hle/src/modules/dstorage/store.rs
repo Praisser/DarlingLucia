@@ -244,6 +244,26 @@ fn parse_cap_bytes(raw: Option<&str>) -> Option<u64> {
     Some(gb.saturating_mul(1 << 30))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteMode {
+    GrowOnly,
+    Always,
+    Off,
+}
+
+fn parse_write_mode(raw: Option<&str>) -> WriteMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "always" | "wrap") => WriteMode::Always,
+        Some("0" | "off" | "readonly" | "read_only") => WriteMode::Off,
+        _ => WriteMode::GrowOnly,
+    }
+}
+
+fn write_mode() -> WriteMode {
+    static MODE: OnceLock<WriteMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_write_mode(std::env::var("LARP_DSTORAGE_STORE_WRITES").ok().as_deref()))
+}
+
 /// Disables further writes and drops any queued entries under `store.queue`'s
 /// lock so no racing producer can push an entry after the queue is cleared.
 fn stop_writing_with(store: &Store, writing: &AtomicBool) {
@@ -298,9 +318,15 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
-            let low_prio = std::env::var("LARP_DSTORAGE_LOW_IO_PRIO")
+            let low_prio = match std::env::var("LARP_DSTORAGE_LOW_IO_PRIO")
                 .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("0" | "off" | "false" | "no") => false,
+                Some("1" | "on" | "true" | "yes") => true,
+                _ => std::thread::available_parallelism().map_or(12, |n| n.get()) <= 12,
+            };
             if low_prio {
                 use windows_sys::Win32::System::Threading::{
                     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -311,6 +337,21 @@ pub(crate) fn open(dir: PathBuf) {
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
+                    let mode = write_mode();
+                    if mode == WriteMode::Off
+                        || (mode == WriteMode::GrowOnly
+                            && files.data_len >= store.cap.saturating_mul(98) / 100)
+                    {
+                        stop_writing_with(store, &WRITING);
+                        STATE.store(READY, Release);
+                        tracing::info!(
+                            ?mode,
+                            mb = files.data_len >> 20,
+                            cap_gb = store.cap >> 30,
+                            "dstorage store: read-only mode active; serving cached entries with zero disk writes"
+                        );
+                        return;
+                    }
                     STATE.store(READY, Release);
                     write(store, files);
                 }
@@ -581,20 +622,35 @@ fn write(store: &Store, mut files: Files) {
         {
             std::thread::sleep(Duration::from_millis(2));
         }
+        let mode = write_mode();
         for entry in &batch {
-            if let Err(error) = write_one(store, &mut files, entry) {
+            if let Err(error) = write_one_with(store, &mut files, entry, mode) {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
                 stop_writing_with(store, &WRITING);
+                return;
+            }
+            if !WRITING.load(Acquire) {
                 return;
             }
         }
     }
 }
 
+#[cfg(test)]
+fn write_one(store: &Store, files: &mut Files, entry: &Entry) -> std::io::Result<()> {
+    write_one_with(store, files, entry, WriteMode::Always)
+}
+
 /// Stores one entry not already stored: writes at `files.head` or wraps back
 /// to `HEADER` past `store.cap`, evicting in hysteresis windows on full stores
-/// to eliminate per-record `index.write()` lock contention.
-fn write_one(store: &Store, files: &mut Files, entry: &Entry) -> std::io::Result<()> {
+/// to eliminate per-record `index.write()` lock contention. In [`WriteMode::GrowOnly`],
+/// hitting `store.cap` switches cleanly to read-only without evicting or wrapping.
+fn write_one_with(
+    store: &Store,
+    files: &mut Files,
+    entry: &Entry,
+    mode: WriteMode,
+) -> std::io::Result<()> {
     let hash = entry.key.hash();
     if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&hash) {
         DUPLICATES.fetch_add(1, Relaxed);
@@ -614,6 +670,18 @@ fn write_one(store: &Store, files: &mut Files, entry: &Entry) -> std::io::Result
         return Ok(());
     }
     let turn = files.head + len > store.cap;
+    if turn && mode == WriteMode::GrowOnly {
+        stop_writing_with(store, &WRITING);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                mb = files.data_len >> 20,
+                cap_gb = store.cap >> 30,
+                "dstorage store: reached cap in grow_only mode; switched to read-only (zero evictions, zero disk writes)"
+            );
+        });
+        return Ok(());
+    }
     loc.offset = if turn { HEADER } else { files.head };
     let end = loc.offset + len;
     if end > files.data_len && !files.room() {
@@ -1339,5 +1407,51 @@ mod tests {
         assert_eq!(state.load(Acquire), FAILED);
         assert!(!writing.load(Acquire));
         assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn grow_only_switches_read_only_at_cap_without_evicting() {
+        let dir = std::env::temp_dir().join(format!("larp-store-grow-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let n = 4096;
+        let f = test_file();
+        let record = Loc {
+            key: Key::of(&f, &test_request(0, n as u32)),
+            offset: 0,
+            path_len: f.path.len() as u32,
+            len: n as u32,
+            crc: 0,
+        }
+        .record_len();
+        let cap = HEADER + 2 * record;
+        let (store, mut files) = reopen(&dir, cap);
+        let d0 = vec![0x11u8; n];
+        let d1 = vec![0x22u8; n];
+        let d2 = vec![0x33u8; n];
+
+        let mk_entry = |off: u64, data: &[u8]| Entry {
+            key: Key::of(&f, &test_request(off, n as u32)),
+            path: f.path.clone(),
+            bytes: Kept(data.to_vec()),
+        };
+
+        let writing = AtomicBool::new(true);
+        let turns_before = TURNS.load(Relaxed);
+        write_one_with(&store, &mut files, &mk_entry(0, &d0), WriteMode::GrowOnly).unwrap();
+        write_one_with(&store, &mut files, &mk_entry(4096, &d1), WriteMode::GrowOnly).unwrap();
+        assert_eq!(store.index.read().unwrap().len(), 2);
+
+        // Third record would wrap past cap: GrowOnly must stop writing without evicting d0 or d1.
+        assert!(enqueue_entry(&store, &writing, mk_entry(8192, &d2)));
+        let popped = store.queue.lock().unwrap().pop_front().unwrap();
+        write_one_with(&store, &mut files, &popped, WriteMode::GrowOnly).unwrap();
+        assert_eq!(store.index.read().unwrap().len(), 2);
+        assert_eq!(TURNS.load(Relaxed), turns_before);
+        assert_eq!(get_entry(&store, &f, 0, n as u32).as_deref(), Some(d0.as_slice()));
+        assert_eq!(get_entry(&store, &f, 4096, n as u32).as_deref(), Some(d1.as_slice()));
+        assert_eq!(get_entry(&store, &f, 8192, n as u32), None);
+        drop((store, files));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

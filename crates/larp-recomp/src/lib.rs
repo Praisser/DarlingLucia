@@ -8,6 +8,7 @@
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod alloc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod clear_map;
 pub mod clear_slots;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lod;
@@ -442,7 +443,8 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> usize {
         + lookup::targets().len()
         + spatial::targets().len()
         + sync::targets().len()
-        + clear_slots::targets().len();
+        + clear_slots::targets().len()
+        + clear_map::targets().len();
     let simd = detect_simd_tier();
     #[cfg(windows)]
     {
@@ -456,6 +458,7 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> usize {
         installed += unsafe { lod::apply(base, size, tls_verified, &mut pool) };
         installed += unsafe { lookup::apply(base, size, &mut pool) };
         installed += unsafe { clear_slots::apply(base, size, &mut pool) };
+        installed += unsafe { clear_map::apply(base, size, simd, &mut pool) };
         installed += unsafe { sync::apply(base, size, tls_verified, &mut pool) };
         installed += unsafe { spatial::apply(base, size, &mut pool) };
         pool.flush_all();

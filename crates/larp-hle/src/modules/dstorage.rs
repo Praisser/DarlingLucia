@@ -606,6 +606,9 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 fn default_worker_count(parallelism: usize) -> usize {
+    if parallelism <= 12 {
+        return 2.min(parallelism.max(1));
+    }
     (parallelism / 2).clamp(2, 6).min(parallelism.max(1))
 }
 
@@ -642,20 +645,39 @@ fn scheduler() -> Option<&'static Scheduler> {
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(8, |n| n.get());
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+        let workers = std::env::var("LARP_DSTORAGE_THREADS")
             .ok()
+            .or_else(|| std::env::var("LARP_DSTORAGE_WORKERS").ok())
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let low_prio = match std::env::var("LARP_DSTORAGE_LOW_IO_PRIO")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0" | "off" | "false" | "no") => false,
+            Some("1" | "on" | "true" | "yes") => true,
+            _ => parallelism <= 12,
+        };
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        if low_prio {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            };
+                            // SAFETY: adjusts only this worker thread's priority.
+                            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, low_prio, "dstorage: decompression workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -1299,6 +1321,8 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static CHECK_SCRATCH: std::cell::RefCell<Vec<u8>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static ALIGNED_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn with_scratch<T>(
@@ -1563,15 +1587,26 @@ fn retry_zlib_uncached(request: &Request, out: &mut [u8]) -> Option<usize> {
         return None;
     }
     let alloc = span.checked_add(ALIGN - 1)?;
-    let mut buf = Vec::<u8>::new();
-    buf.try_reserve_exact(alloc).ok()?;
-    buf.resize(alloc, 0);
-    let pad = buf.as_ptr().align_offset(ALIGN);
-    let aligned = buf.get_mut(pad..pad.checked_add(span)?)?;
-    if reader.seek_read(aligned, start).ok()? < end {
-        return None;
-    }
-    inflate(&aligned[skip..end], out).ok()
+    ALIGNED_SCRATCH.with_borrow_mut(|buf| {
+        if buf.len() < alloc {
+            buf.try_reserve(alloc - buf.len()).ok()?;
+            buf.resize(alloc, 0);
+        }
+        let pad = buf.as_ptr().align_offset(ALIGN);
+        let aligned = buf.get_mut(pad..pad.checked_add(span)?)?;
+        let ok = reader.seek_read(aligned, start).ok().is_some_and(|n| n >= end);
+        let res = if ok {
+            inflate(&aligned[skip..end], out).ok()
+        } else {
+            None
+        };
+        const MAX_RETAINED_ALIGNED: usize = 16 * 1024 * 1024;
+        if buf.capacity() > MAX_RETAINED_ALIGNED {
+            buf.clear();
+            buf.shrink_to(MAX_RETAINED_ALIGNED);
+        }
+        res
+    })
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -2152,8 +2187,8 @@ mod queue_tests {
         assert_eq!(default_worker_count(1), 1);
         assert_eq!(default_worker_count(4), 2);
         assert_eq!(default_worker_count(5), 2);
-        assert_eq!(default_worker_count(6), 3);
-        assert_eq!(default_worker_count(8), 4);
+        assert_eq!(default_worker_count(6), 2);
+        assert_eq!(default_worker_count(8), 2);
         assert_eq!(default_worker_count(16), 6);
         assert_eq!(default_worker_count(32), 6);
     }
@@ -2180,7 +2215,7 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(31), 24), 6);
         assert_eq!(dstorage_workers_for(Some(32), 16), 6);
         assert_eq!(dstorage_workers_for(Some(64), 32), 6);
-        assert_eq!(dstorage_workers_for(None, 12), 6);
+        assert_eq!(dstorage_workers_for(None, 12), 2);
         assert_eq!(dstorage_workers_for(Some(32), 4), 2);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }

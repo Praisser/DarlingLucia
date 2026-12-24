@@ -188,6 +188,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DLSS_INT8",
     "LARP_LIST_STATE_SHADOW",
     "LARP_STAND_PREFETCH",
+    "LARP_NOP_CLWB",
     "LARP_DESCRIPTOR_COARSE_STRIPES",
     "LARP_AUDIO_TAIL_SMT",
     "LARP_AUDIO_PRIORITY",
@@ -200,6 +201,27 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HITCH_MS",
     "LARP_MFG_UNLOCK",
     "LARP_MFG_PATH",
+    // Commit W11 (Cache: NONE)
+    "LARP_BYTEVIEW_CACHE",
+    "LARP_ALLOW_TAA_OFF",
+    "MIMALLOC_ALLOW_LARGE_OS_PAGES",
+    "MIMALLOC_ARENA_EAGER_COMMIT",
+    "LARP_DELTA_BIND",
+    "LARP_THIN_EARLY_HANDOVER",
+    "LARP_TABLEFILL_CACHE",
+    "LARP_FUSED_CARD_FETCH",
+    "LARP_SPLIT_CARD_INFLIGHT",
+    "LARP_RT_BLAS_DEDUP",
+    "LARP_EI_COALESCE",
+    // Commit W16 (Cache: NONE)
+    "LARP_XMEM_JOIN_VIEWS",
+    "LARP_DSTORAGE_LOW_IO_PRIO",
+    "LARP_DSTORAGE_THREADS",
+    // Commit W17 (Cache: NONE)
+    "LARP_PATCH_CLZERO",
+    // Clean perf/v2.5.0-clean (W19 selective + defaults)
+    "LARP_DSTORAGE_STORE_WRITES",
+    "LARP_HEAP_AHEAD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

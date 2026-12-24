@@ -462,6 +462,17 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     } else {
         cmd.env("LARP_NO_MODS", "1");
     }
+    let (ram_gb, _) = crate::hardware::detect_memory_gb();
+    let user_set_eager_commit = std::env::var_os("MIMALLOC_ARENA_EAGER_COMMIT").is_some()
+        || (settings.developer_mode
+            && (settings.env_overrides.contains_key("MIMALLOC_ARENA_EAGER_COMMIT")
+                || settings
+                    .env_removed
+                    .iter()
+                    .any(|k| k.trim() == "MIMALLOC_ARENA_EAGER_COMMIT")));
+    if ram_gb >= 15.5 && !user_set_eager_commit {
+        cmd.env("MIMALLOC_ARENA_EAGER_COMMIT", "1");
+    }
     if settings.developer_mode {
         for key in &settings.env_removed {
             let k = key.trim();

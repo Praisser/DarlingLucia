@@ -178,7 +178,7 @@ pub(crate) fn record(
     let (Some(p), Some(ambient)) = (PASS.get_or_init(make), super::pass()) else {
         return false;
     };
-    let l = &list.list;
+    let l = &list.raw();
     let words = [
         size[0],
         size[1],

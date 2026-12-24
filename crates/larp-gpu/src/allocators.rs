@@ -21,8 +21,8 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed}};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -36,33 +36,28 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
     D3D12_COMMAND_LIST_TYPE_COMPUTE,
 ];
 
+const RECORDING_BIT: u32 = 1 << 0;
+const TAKEN_BIT: u32 = 1 << 1;
+const LEASE_SHIFT: u32 = 2;
+const LEASE_ONE: u32 = 1 << LEASE_SHIFT;
+const LEASE_MASK: u32 = !0u32 << LEASE_SHIFT;
+
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
-    state: Mutex<State>,
+    /// Bit 0: `recording`, Bit 1: `taken`, Bits 2..32: `leases` count.
+    state: AtomicU32,
+    /// The last frame a list was opened on it, for the counts.
+    frame: AtomicU64,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
-// one (a list opened on it, its reset) is claimed under `state` first, so
-// two threads never use it at once.
+// one (a list opened on it, its reset) is claimed atomically via `state` first,
+// so two threads never use it at once.
 unsafe impl Send for Pooled {}
 // SAFETY: as above.
 unsafe impl Sync for Pooled {}
-
-#[derive(Default)]
-struct State {
-    /// Leases out: lists recorded from it since its reset whose recording
-    /// is not done with.
-    leases: u32,
-    /// One of those lists is recording.
-    recording: bool,
-    /// In a thread's allocators for the frame ([`Taken`]): lists may still
-    /// be opened on it.
-    taken: bool,
-    /// The last frame a list was opened on it, for the counts.
-    frame: u64,
-}
 
 impl Drop for Pooled {
     fn drop(&mut self) {
@@ -82,27 +77,29 @@ impl Lease {
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            lock(&self.pooled).recording = false;
+            self.pooled.state.fetch_and(!RECORDING_BIT, AcqRel);
         }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = lock(&self.pooled);
-        if *self.recording.get_mut() {
-            state.recording = false;
-        }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            drop(state);
-            free(self.pooled.clone());
+        let clear = if *self.recording.get_mut() { RECORDING_BIT } else { 0 };
+        let mut cur = self.pooled.state.load(Acquire);
+        loop {
+            debug_assert!(cur & LEASE_MASK >= LEASE_ONE, "lease underflow");
+            let next = (cur & !clear).wrapping_sub(LEASE_ONE);
+            match self.pooled.state.compare_exchange_weak(cur, next, AcqRel, Acquire) {
+                Ok(_) => {
+                    if next == 0 {
+                        free(self.pooled.clone());
+                    }
+                    break;
+                }
+                Err(actual) => cur = actual,
+            }
         }
     }
-}
-
-fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
-    pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
@@ -126,12 +123,37 @@ fn trim_pool_to<T>(pool: &mut Vec<T>, max: usize) -> Vec<T> {
     drained
 }
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse up
-/// to [`MAX_FREE_ALLOCATORS`] per kind, releasing excess allocators back to D3D12.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
-fn free(pooled: Arc<Pooled>) {
+/// Background `allocator.Reset()` queue so recording threads never block on
+/// D3D12 command-allocator resets. Only allocators with `state == 0`
+/// (all GPU leases dropped & no thread holding them) are enqueued here.
+static PENDING_RESET: OnceLock<(Mutex<Vec<Arc<Pooled>>>, Condvar)> = OnceLock::new();
+
+fn reset_queue() -> &'static (Mutex<Vec<Arc<Pooled>>>, Condvar) {
+    PENDING_RESET.get_or_init(|| {
+        let pair = (Mutex::new(Vec::new()), Condvar::new());
+        let _ = std::thread::Builder::new().name("larp-alloc-reset".into()).spawn(|| {
+            let (lock, cv) = reset_queue();
+            loop {
+                let batch = {
+                    let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while q.is_empty() {
+                        q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                    std::mem::take(&mut *q)
+                };
+                for pooled in batch {
+                    reset_and_store(pooled);
+                }
+            }
+        });
+        pair
+    })
+}
+
+fn reset_and_store(pooled: Arc<Pooled>) {
+    debug_assert_eq!(pooled.state.load(Acquire), 0);
     // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
+    // back (`state == 0`): none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
@@ -145,6 +167,17 @@ fn free(pooled: Arc<Pooled>) {
     drop(excess);
 }
 
+/// Enqueues an allocator with `state == 0` (no lease and no thread holds it)
+/// for background `Reset()` and reuse up to [`MAX_FREE_ALLOCATORS`] per kind.
+fn free(pooled: Arc<Pooled>) {
+    let (lock, cv) = reset_queue();
+    {
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(pooled);
+    }
+    cv.notify_one();
+}
+
 /// Trims pooled reset command allocators down to `keep` per kind under RAM pressure.
 pub(crate) fn trim_free(keep: usize) {
     let keep = keep.min(MAX_FREE_ALLOCATORS);
@@ -152,6 +185,7 @@ pub(crate) fn trim_free(keep: usize) {
         let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = trim_pool_to(&mut free[DIRECT], keep);
         out.extend(trim_pool_to(&mut free[COPY], keep));
+        out.extend(trim_pool_to(&mut free[COMPUTE], keep));
         out
     };
     drop(excess);
@@ -168,10 +202,8 @@ impl Taken {
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
         for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
-            let mut state = lock(&pooled);
-            state.taken = false;
-            if state.leases == 0 {
-                drop(state);
+            let prev = pooled.state.fetch_and(!TAKEN_BIT, AcqRel);
+            if (prev & !TAKEN_BIT) == 0 {
                 free(pooled);
             }
         }
@@ -230,17 +262,22 @@ fn open_with<T>(
 
 /// Claims `pooled` for a list to record on, if none is recording on it.
 fn claim(pooled: &Pooled, frame: u64) -> bool {
-    let mut state = lock(pooled);
-    if state.recording {
-        return false;
+    let mut cur = pooled.state.load(Acquire);
+    loop {
+        if cur & RECORDING_BIT != 0 {
+            return false;
+        }
+        let next = (cur | RECORDING_BIT).checked_add(LEASE_ONE).expect("allocator lease overflow");
+        match pooled.state.compare_exchange_weak(cur, next, AcqRel, Acquire) {
+            Ok(_) => {
+                if pooled.frame.swap(frame, Relaxed) != frame {
+                    COUNTS[USED].fetch_add(1, Relaxed);
+                }
+                return true;
+            }
+            Err(actual) => cur = actual,
+        }
     }
-    state.recording = true;
-    state.leases += 1;
-    if state.frame != frame {
-        state.frame = frame;
-        COUNTS[USED].fetch_add(1, Relaxed);
-    }
-    true
 }
 
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
@@ -257,10 +294,12 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Arc::new(Pooled { allocator, kind, state: AtomicU32::new(0), frame: AtomicU64::new(0) })
         }
     };
-    lock(&pooled).taken = taken;
+    if taken {
+        pooled.state.fetch_or(TAKEN_BIT, AcqRel);
+    }
     Ok(pooled)
 }
 
@@ -355,5 +394,22 @@ mod tests {
         assert_eq!(pool.len(), MAX_FREE_ALLOCATORS);
         assert_eq!(excess.len(), 80 - MAX_FREE_ALLOCATORS);
         assert!(pool.capacity() <= MAX_FREE_ALLOCATORS * 4);
+    }
+
+    #[test]
+    fn pooled_state_pack_unpack_and_overflow_guard() {
+        let mut state = super::TAKEN_BIT;
+        state = (state | super::RECORDING_BIT).checked_add(super::LEASE_ONE).unwrap();
+        assert_ne!(state & super::RECORDING_BIT, 0);
+        assert_ne!(state & super::TAKEN_BIT, 0);
+        assert_eq!(state >> super::LEASE_SHIFT, 1);
+        state &= !super::RECORDING_BIT;
+        assert_eq!(state & super::RECORDING_BIT, 0);
+        assert_eq!(state >> super::LEASE_SHIFT, 1);
+        state = state.wrapping_sub(super::LEASE_ONE);
+        assert_eq!(state, super::TAKEN_BIT);
+        state &= !super::TAKEN_BIT;
+        assert_eq!(state, 0);
+        assert!(super::LEASE_MASK.checked_add(super::LEASE_ONE).is_none());
     }
 }

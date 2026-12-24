@@ -630,11 +630,20 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    let mut h = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(shape.0);
+    for slice in [&shape.1[..], &shape.2[..]] {
+        let mut chunks = slice.chunks_exact(2);
+        for c in &mut chunks {
+            let pair = u64::from(c[0]) | (u64::from(c[1]) << 32);
+            h = (h ^ pair).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h ^= h >> 29;
+        }
+        if let Some(&rem) = chunks.remainder().first() {
+            h = (h ^ u64::from(rem)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h ^= h >> 29;
+        }
     }
     h
 }
@@ -653,8 +662,8 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// Places of a thread's [`SHAPE_NUMBERS`] (128 entries ~= 16 KiB, fits in 48 KiB L1D).
+const SHAPE_NUMBERS_KEPT: usize = 128;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -672,23 +681,30 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
+#[derive(Clone, Copy)]
+struct ShapeCacheEntry {
+    hash: u64,
+    n_plus_1: u32,
+    shape: Shape,
+}
+
 thread_local! {
     /// The numbers of the shapes the thread named last, each at the place
     /// its words hash to: a shape's number never changes, so the title's
     /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<ShapeCacheEntry>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
-fn shape_number(shape: Shape) -> Option<u32> {
+fn shape_number(shape: &Shape) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
+    let h = shape_hash(shape);
+    let at = (h as usize) & (SHAPE_NUMBERS_KEPT - 1);
     let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
+        Some(e) if e.n_plus_1 != 0 && e.hash == h && e.shape == *shape => Some(e.n_plus_1 - 1),
         _ => None,
     });
     if known.is_some() {
@@ -696,7 +712,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         had(0);
         return known;
     }
-    let n = match shape_indexed(&shape, h) {
+    let n = match shape_indexed(shape, h) {
         Ok(n) => {
             #[cfg(feature = "diagnostics")]
             had(1);
@@ -705,14 +721,14 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(*shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+            kept.resize(SHAPE_NUMBERS_KEPT, ShapeCacheEntry { hash: 0, n_plus_1: 0, shape: (false, [0; 14], [0; 14]) });
         }
-        kept[at] = Some((shape, n));
+        kept[at] = ShapeCacheEntry { hash: h, n_plus_1: n + 1, shape: *shape };
     });
     Some(n)
 }
@@ -894,8 +910,8 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
-    match &view {
+fn words_for(view: &View) -> [u32; 2] {
+    match view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
@@ -906,12 +922,12 @@ fn words_for(view: View) -> [u32; 2] {
         View::Placed(unordered, resource, desc) => {
             let (shape, address) = shape_of(*unordered, resource, desc);
             if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number(&shape)
             {
                 return mip_words(shape, address);
             }
             if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number(&shape)
             {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -920,7 +936,7 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1145,7 +1161,7 @@ fn write_record(handle: u64, view: View) -> bool {
     // A sampler's slot is 16 bytes; a view's 32, whose words past the
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
-    let [i, generation] = words_for(view);
+    let [i, generation] = words_for(&view);
     write_words(handle, i, generation, carried);
     true
 }
@@ -1665,9 +1681,8 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // A persistent table's lock, if this is one's slot in a rewrite, before
@@ -1728,9 +1743,8 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for(&view);
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -1807,8 +1821,25 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
                 unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
             }
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        let hoisted = if count > 1
+            && let Some((heap, base_index)) = shader_slot(dst)
+            && let Some(end_handle) = dst.checked_add(u64::from(count - 1) * step)
+            && let Some((end_heap, end_index)) = shader_slot(end_handle)
+            && std::ptr::eq(heap, end_heap)
+            && end_index == base_index + (count - 1)
+            && let Some(Some(host)) = heap.host.get()
+        {
+            for i in 0..count {
+                let _ = host.mirror_by(base_index + i, dst + u64::from(i) * step, host::By::Write);
+            }
+            true
+        } else {
+            false
+        };
+        if !hoisted {
+            for i in 0..u64::from(count) {
+                mirror(dst + i * step, host::By::Write);
+            }
         }
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
@@ -2027,7 +2058,7 @@ mod tests {
 
         let view_a = View::Placed(false, resource, normalize_placed_desc(false, &desc_a));
         let view_b = View::Placed(false, resource, normalize_placed_desc(false, &desc_b));
-        assert_eq!(words_for(view_a.clone()), words_for(view_b.clone()));
+        assert_eq!(words_for(&view_a), words_for(&view_b));
 
         placed_record(slot, view_a);
         let first = read_record::<3>(slot);
@@ -2087,5 +2118,16 @@ mod tests {
         let bad_tag = [u64::from(VIEW_TAG ^ 1), 0, 0, 0];
         assert!(staged_record_from_words(words_from_u64x4(bad_tag)).is_none());
         assert!(view_from_words(words_from_u64x4(bad_tag)).is_none());
+    }
+
+    #[test]
+    fn shape_hash_distinguishes_trailing_odd_word_and_copy_simple_cross_boundary() {
+        let mut s1 = (false, [0u32; 14], [0u32; 14]);
+        let mut s2 = (false, [0u32; 14], [0u32; 14]);
+        s2.2[13] = 1;
+        assert_ne!(super::shape_hash(&s1), super::shape_hash(&s2));
+        s1.0 = true;
+        assert_ne!(super::shape_hash(&s1), super::shape_hash(&s2));
+        super::copy_simple(std::ptr::null(), 0, 0, 0, super::VIEWS_KIND);
     }
 }

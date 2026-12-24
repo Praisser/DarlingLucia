@@ -3019,7 +3019,7 @@ const HELD_LATELY: usize = 8;
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
-    pub(crate) list: ID3D12GraphicsCommandList,
+    list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
@@ -3041,15 +3041,9 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
-    /// The layouts the list's title barriers leave their textures in, in
-    /// recorded order: host copy, subresource range, host layout. Applied
-    /// to the textures when the list is submitted
-    /// ([`HostList::layouts_submitted`]).
-    entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
-    /// The textures of the layer's own that the list has out of their
-    /// resting state now, each with the state it is in
-    /// ([`HostList::own_use`]): back there before the list closes.
-    away: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, u32)>>,
+    /// Consolidated single-list recording buffers (`entries`, `away`,
+    /// `used_pipeline_ptrs`, `pipelines`) to cut per-list mutex overhead.
+    record: Mutex<record_buf::RecordBuf>,
     /// True when `away` may be non-empty, so `own_back` skips locking `away`
     /// on lists that never moved an owned texture.
     has_away: std::sync::atomic::AtomicBool,
@@ -3073,6 +3067,8 @@ pub(crate) struct HostList {
     /// `rt::copied`), for cross-queue ordering in [`Touch`] (larp #5507).
     rt_read: std::sync::atomic::AtomicBool,
     rt_write: std::sync::atomic::AtomicBool,
+    /// Last `rt::HEAP_SLOTS_EPOCH` synced onto this open list.
+    rt_heap_epoch: std::sync::atomic::AtomicU64,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -3113,10 +3109,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
-    /// 1-word fast path + pre-reserved PSO pointer set for `used_pipeline_id`.
     last_used_pipeline: std::sync::atomic::AtomicUsize,
-    used_pipeline_ptrs: Mutex<Vec<usize>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -4022,13 +4015,22 @@ fn trim_spare_from<T>(
     evicted
 }
 
-/// Trims pooled scratch buffers in [`SPARE`] when physical RAM gets tight.
+/// Trims pooled scratch buffers in [`SPARE`] when physical RAM or WDDM VRAM budget gets tight.
 fn trim_spare() {
-    let max_bytes = match available_physical_ram() {
+    static VRAM_CHECK_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut max_bytes = match available_physical_ram() {
         Some(avail) if avail < (2 << 30) => 0,
         Some(avail) if avail < (4 << 30) => 32 << 20,
         _ => SPARE_MOST,
     };
+    if max_bytes > (24 << 20)
+        && VRAM_CHECK_TICK.fetch_add(1, Ordering::Relaxed).is_multiple_of(32)
+        && let Some([budget, usage, _, _]) = host().and_then(|h| h.video_memory())
+        && budget > 0
+        && usage > (budget * 85 / 100)
+    {
+        max_bytes = max_bytes.min(24 << 20);
+    }
     let evicted = trim_spare_from(&SPARE, max_bytes, &ALIVE);
     drop(evicted);
 }
@@ -4123,6 +4125,7 @@ struct CardWork {
 struct CardInflight {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    fused: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// PC memory, mapped (buffer, mapping, bytes): dword 0 the counter of
     /// tickets, then one dword per dword of `CardWork::differs`, the entry
     /// of that piece.
@@ -5540,7 +5543,13 @@ struct Shared {
 /// [`Host::graphics_send`] and the compute queue's wait for the sends), so
 /// what both do there is the title's commands, ordered by its fences as on
 /// the console. They are counted.
-fn meet(a: &Touch, b: &Touch) -> Shared {
+#[inline]
+fn split_card_inflight_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SPLIT_CARD_INFLIGHT").as_deref() == Ok("1"))
+}
+
+fn meet_with_split(a: &Touch, b: &Touch, split_inflight: bool) -> Shared {
     let mut s = Shared::default();
     for (k, u) in &a.textures {
         let Some(v) = b.textures.get(k) else { continue };
@@ -5565,7 +5574,7 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
             s.order = true;
         }
     }
-    if !a.card.is_empty() && !b.card.is_empty() {
+    if !split_inflight && !a.card.is_empty() && !b.card.is_empty() {
         s.order = true;
     }
     // Ray-tracing structure / positions writes are ordered against the other queue's
@@ -5575,6 +5584,10 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
     }
     s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
     s
+}
+
+fn meet(a: &Touch, b: &Touch) -> Shared {
+    meet_with_split(a, b, split_card_inflight_on())
 }
 
 /// The textures of submission `t` that the layer takes to a copy layout
@@ -6464,7 +6477,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<String> = list.pipelines_snapshot().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -7709,8 +7722,7 @@ impl Host {
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
-                entries: Mutex::default(),
-                away: Mutex::default(),
+                record: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_open_uses: std::sync::atomic::AtomicBool::new(false),
                 has_ends_at_write: std::sync::atomic::AtomicBool::new(false),
@@ -7720,6 +7732,7 @@ impl Host {
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 rt_read: std::sync::atomic::AtomicBool::new(false),
                 rt_write: std::sync::atomic::AtomicBool::new(false),
+                rt_heap_epoch: std::sync::atomic::AtomicU64::new(0),
                 title: false,
                 compute,
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -7731,9 +7744,7 @@ impl Host {
                 prelude,
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
-                pipelines: Mutex::default(),
                 last_used_pipeline: std::sync::atomic::AtomicUsize::new(0),
-                used_pipeline_ptrs: Mutex::new(Vec::with_capacity(64)),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -9044,9 +9055,13 @@ impl Host {
                     },
                     ..Default::default()
                 })?;
+                let fused = card_fetch::fused_card_fetch_on()
+                    .then(|| card_fetch::compile_fused(&self.device))
+                    .flatten();
                 Ok(CardInflight {
                     root,
                     pso,
+                    fused,
                     table: (table, table_data as usize, 4 + results),
                     fetched: (fetched, fetched_data as usize, slots),
                     landed: 0,
@@ -9401,48 +9416,90 @@ impl Host {
                         std::iter::once(&work.differs.0)
                             .chain(compares.iter().map(|run| &plan.ranges[run.owner].shadow.buffer)),
                     );
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for run in &compares {
-                        let r = &plan.ranges[run.owner];
-                        let Some((_, Some(before), size)) = r.shadow.card_sides() else {
-                            continue;
-                        };
-                        let store = flown;
-                        let constants = [run.first, run.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(run.pieces, 1, 1);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    // The fetch inside the flight (`inflight_fetch`): behind
-                    // every compare of the list, the pieces they flagged go
-                    // to slots in the PC's memory.
-                    if flown && let Some(inflight) = &work.inflight {
-                        record_targeted_uav_barriers(list, std::iter::once(&work.differs.0));
-                        list.SetComputeRootSignature(&inflight.root);
-                        list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
-                        let mut every = true;
+                    let use_fused = flown
+                        && card_fetch::fused_card_fetch_on()
+                        && work.inflight.as_ref().is_some_and(|inf| inf.fused.is_some())
+                        && compares.iter().all(|run| {
+                            plan.ranges[run.owner]
+                                .shadow
+                                .card_sides()
+                                .is_some_and(|(_, before, size)| before.is_some() && card_fetch::all_16_aligned(size as u64))
+                        });
+                    if use_fused && let Some(inflight) = &work.inflight && let Some((f_root, f_pso)) = &inflight.fused {
+                        list.SetComputeRootSignature(f_root);
+                        list.SetPipelineState(f_pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(4, inflight.table.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(5, inflight.fetched.0.GetGPUVirtualAddress());
                         for run in &compares {
                             let r = &plan.ranges[run.owner];
-                            let Some((_, Some(_), size)) = r.shadow.card_sides() else {
-                                every = false;
+                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                                 continue;
                             };
                             let groups = run.pieces.clamp(1, 65535);
-                            let constants =
-                                [run.first, run.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
-                            list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                            let constants = [
+                                run.first,
+                                run.skew,
+                                size as u32,
+                                run.pieces,
+                                run.at * 4,
+                                inflight.landed,
+                                inflight.fetched.2,
+                                groups,
+                                2u32,
+                            ];
+                            list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
-                        plan.inflight = every;
+                        plan.inflight = true;
                         plan.inflight_landed = inflight.landed;
+                    } else {
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for run in &compares {
+                            let r = &plan.ranges[run.owner];
+                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
+                                continue;
+                            };
+                            let store = flown;
+                            let constants = [run.first, run.skew, size as u32, run.pieces, run.at * 4, if store { 2 } else { 1 }];
+                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            list.Dispatch(run.pieces, 1, 1);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        // The fetch inside the flight (`inflight_fetch`): behind
+                        // every compare of the list, the pieces they flagged go
+                        // to slots in the PC's memory.
+                        if flown && let Some(inflight) = &work.inflight {
+                            record_targeted_uav_barriers(list, std::iter::once(&work.differs.0));
+                            list.SetComputeRootSignature(&inflight.root);
+                            list.SetPipelineState(&inflight.pso);
+                            list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                            let mut every = true;
+                            for run in &compares {
+                                let r = &plan.ranges[run.owner];
+                                let Some((_, Some(_), size)) = r.shadow.card_sides() else {
+                                    every = false;
+                                    continue;
+                                };
+                                let groups = run.pieces.clamp(1, 65535);
+                                let constants =
+                                    [run.first, run.skew, size as u32, run.pieces, run.at * 4, inflight.landed, inflight.fetched.2, groups];
+                                list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                                list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                                list.Dispatch(groups, 1, 1);
+                            }
+                            plan.inflight = every;
+                            plan.inflight_landed = inflight.landed;
+                        }
                     }
                     crate::cardzones::layer_close(list);
                     list.Close()?;
@@ -11430,7 +11487,7 @@ impl Host {
                             let held = if timing() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let pipelines = run.pipelines_snapshot();
                                 let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
                                 tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                 // (all of them: the one the card stopped in may be the
@@ -11501,7 +11558,7 @@ impl Host {
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipelines_snapshot())
                 .collect();
             let text = format!("{} lists, pipelines {pipelines:?}", runs.len());
             text.chars().take(1200).collect()
@@ -11510,7 +11567,7 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .flat_map(|l| l.pipelines_snapshot())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
@@ -11519,7 +11576,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let pipelines = run.pipelines_snapshot();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
             fail(format_args!(
@@ -11718,7 +11775,7 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        let pipelines = r.pipelines_snapshot();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -11860,7 +11917,9 @@ impl Host {
     }
 }
 
+mod card_fetch;
 mod host_list;
+mod record_buf;
 
 fn skippable_after_steps_parts(
     has_barrier: &std::sync::atomic::AtomicBool,
@@ -12303,7 +12362,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = list.pipelines_snapshot();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
@@ -14006,6 +14065,19 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
+/// Companion global epoch bumped whenever `stage::seq`, `stage::moved`, or `bufobj::opened` advances.
+pub(crate) static GLOBAL_BIND_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline(always)]
+pub(crate) fn bind_epoch() -> u64 {
+    GLOBAL_BIND_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline(always)]
+pub(crate) fn bump_bind_epoch() {
+    GLOBAL_BIND_EPOCH.fetch_add(1, Ordering::Release);
+}
+
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
@@ -14013,6 +14085,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     vblanks::set_last_present_accepted(result.0 == 0);
     if result.0 == 0 {
         crate::overlay::perf::presented();
+        crate::byteviews::reset_frame();
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -14294,5 +14367,21 @@ mod host_submit_fast_tests {
         let runs = copy_runs_core(copies.len(), |i| copies[i]);
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0], vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn split_card_inflight_disjoint_vs_overlapping() {
+        let mut a = Touch::default();
+        let mut b = Touch::default();
+        a.card.insert(0x1000);
+        b.card.insert(0x2000);
+        // Default (split_inflight = false): unconditional serialization.
+        assert!(meet_with_split(&a, &b, false).order);
+        // Opt-in (split_inflight = true): disjoint card flights do not serialize.
+        assert!(!meet_with_split(&a, &b, true).order);
+        // Overlapping write/read ranges still serialize even when split_inflight = true.
+        a.writes.entry(0x3000).or_default().push((0, 64));
+        b.reads.entry(0x3000).or_default().push((32, 96));
+        assert!(meet_with_split(&a, &b, true).order);
     }
 }
