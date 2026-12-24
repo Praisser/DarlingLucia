@@ -1437,17 +1437,17 @@ mod tests {
         };
 
         let writing = AtomicBool::new(true);
-        let turns_before = TURNS.load(Relaxed);
         write_one_with(&store, &mut files, &mk_entry(0, &d0), WriteMode::GrowOnly).unwrap();
         write_one_with(&store, &mut files, &mk_entry(4096, &d1), WriteMode::GrowOnly).unwrap();
         assert_eq!(store.index.read().unwrap().len(), 2);
 
         // Third record would wrap past cap: GrowOnly must stop writing without evicting d0 or d1.
+        let head = files.head;
         assert!(enqueue_entry(&store, &writing, mk_entry(8192, &d2)));
         let popped = store.queue.lock().unwrap().pop_front().unwrap();
         write_one_with(&store, &mut files, &popped, WriteMode::GrowOnly).unwrap();
         assert_eq!(store.index.read().unwrap().len(), 2);
-        assert_eq!(TURNS.load(Relaxed), turns_before);
+        assert_eq!(files.head, head, "a full store must not wrap");
         assert_eq!(get_entry(&store, &f, 0, n as u32).as_deref(), Some(d0.as_slice()));
         assert_eq!(get_entry(&store, &f, 4096, n as u32).as_deref(), Some(d1.as_slice()));
         assert_eq!(get_entry(&store, &f, 8192, n as u32), None);
