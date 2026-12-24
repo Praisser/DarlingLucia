@@ -931,7 +931,7 @@ struct Registry {
 
 /// 32,768-bucket atomic filter tracking slots present in `Registry::by_handle`
 /// or `Registry::lingering` so untracked descriptor teardowns skip the registry
-/// lock (VODKA #4088).
+/// lock.
 mod shown_filter {
     use std::sync::atomic::{AtomicU16, Ordering};
 

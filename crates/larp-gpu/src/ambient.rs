@@ -42,8 +42,7 @@
 //! (`CS_SpatialFilterAlpha`): without rays it holds sky radiance everywhere,
 //! turning indoor dust, smoke, and glass into white specks and pale haze.
 //! `LARP_AMBIENT_ALPHA` bounds that volume as the air's (`1.0` when unset; ported
-//! from `lobomfz/VIctory-xmem` PR #186 and `ReTerryDavis/ReVIctory` commit
-//! `40b5f9c`, GPL-3.0).
+//! GPL-3.0 code, see NOTICE).
 //!
 //! Reflections are traced too, at half the picture's size: rays the
 //! title's screen-space march resolves (`CS_ResolveScreenSpace`) take the
@@ -77,7 +76,7 @@ pub(crate) enum Role {
     Air,
     /// Filters the light transparent surfaces and particles get from their
     /// 32x16x64 volume (`CS_SpatialFilterAlpha`, `LARP_AMBIENT_ALPHA`).
-    /// Ported from `lobomfz/VIctory-xmem` PR #186 (GPL-3.0).
+    /// Ported GPL-3.0 code; see NOTICE.
     Alpha,
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
@@ -290,7 +289,7 @@ fn air() -> f32 {
 /// 32x16x64 volume (`LARP_AMBIENT_ALPHA=<multiple>`; unset or `on`: `1.0`,
 /// `0` or `off`: disabled; [`Role::Alpha`]).
 ///
-/// Ported from `lobomfz/VIctory-xmem` PR #186 (GPL-3.0).
+/// Ported GPL-3.0 code; see NOTICE.
 fn alpha() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -384,7 +383,7 @@ fn filter() -> f32 {
 /// seconds>]]`; unset: 250,3; 0: 0.04 of the way a frame, as before, which is
 /// 25 frames: 0.8 s at 30 fps, 2-4 s at 7-13 fps). Set, it settles by wall
 /// time regardless of frame rate, and a brightness jump past `jump` snaps at
-/// once. Adapted from VIctory-7900XTX (`b4ba4bb` / `9576c45`, GPL-3.0).
+/// once. Adapted GPL-3.0 code; see NOTICE.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Settle {
     ms: f32,
@@ -482,7 +481,7 @@ fn parse_clean(raw: Option<&str>) -> bool {
 
 /// Caps specular reflection stand-in luminance (`min(found, 1.5)`) via
 /// `#define CLEAN` (default on; `LARP_AMBIENT_CLEAN=0` disables).
-/// Ported from `HUAXIANs/VIctory-RTX` (`e49340b`, GPL-3.0).
+/// Ported GPL-3.0 code; see NOTICE.
 fn clean_define() -> &'static str {
     static ON: OnceLock<bool> = OnceLock::new();
     if *ON.get_or_init(|| parse_clean(std::env::var("LARP_AMBIENT_CLEAN").ok().as_deref())) {
@@ -499,7 +498,7 @@ fn parse_chroma_scrub(raw: Option<&str>) -> bool {
 /// Chromatic probe-garbage scrub for reflections and diffuse resolves
 /// (default on; `LARP_AMBIENT_CHROMA_SCRUB=0` disables): drops acid-green
 /// and electric-cyan probe spikes alongside magenta/blue-violet garbage.
-/// Ported from `HUAXIANs/VIctory-RTX` (`e49340b`, GPL-3.0).
+/// Ported GPL-3.0 code; see NOTICE.
 fn chroma_scrub() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_chroma_scrub(std::env::var("LARP_AMBIENT_CHROMA_SCRUB").ok().as_deref()))
@@ -539,7 +538,7 @@ const SOURCE: &str = r#"
 // image UAV handle in that table slot instead.
 #define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 // Stencil-aware place/gather root signature (`t1`: scene stencil SRV).
-// Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+// Adapted GPL-3.0 code; see NOTICE.
 #define RS_STENCIL "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
@@ -846,7 +845,7 @@ void place(uint3 at : SV_DispatchThreadID) {
 // the sign of `cells[CELLS + 1 + i].w` (`-(z^2)` for interior, `+(z^2)` for
 // exterior/sky) so `mean`, `gather_stencil`, `bound_alpha`, and `clear_air`
 // separate interior rooms from bright exterior/sky regions.
-// Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+// Adapted GPL-3.0 code; see NOTICE.
 Texture2D<uint2> stencil_tex : register(t1);
 [RootSignature(RS_STENCIL)]
 [numthreads(8, 4, 1)]
@@ -933,7 +932,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
 // Stencil-aware 160x90 directional SH gather: keeps interior probes anchored
 // to interior surfaces and bounded warm window portals so exterior surfaces
 // seen through openings do not cause indoor brightness swings.
-// Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+// Adapted GPL-3.0 code; see NOTICE.
 Texture2D<uint2> stencil_tex : register(t1);
 groupshared float4 gs_pos[64];
 groupshared float3 gs_lit[64];
@@ -1035,7 +1034,7 @@ RWTexture3D<float3> scattered : register(u0);
 // seconds showed it, and of the surface seen in this direction (towards a
 // window the air outside may be as bright as the sky is). When interior
 // stencil is active, leave exterior/underwater froxels untouched and blend
-// smoothly across doorway edges (`ReTerryDavis/ReVIctory` `cac3d3c`, GPL-3.0).
+// smoothly across doorway edges (GPL-3.0, see NOTICE).
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -1111,8 +1110,7 @@ groupshared float gs_alpha_sky;
 // dust/smoke/glass with bright blue sky radiance (`LARP_AMBIENT_ALPHA`).
 // When interior stencil is active, leave exterior/underwater/sky froxels
 // untouched to prevent 32x16 blocky artifacts and blend smoothly across
-// doorway edges. Ported from `lobomfz/VIctory-xmem` PR #186 +
-// `ReTerryDavis/ReVIctory` `40b5f9c` & `cac3d3c` (GPL-3.0).
+// doorway edges. Ported GPL-3.0 code; see NOTICE.
 [RootSignature(RS)]
 [numthreads(8, 4, 2)]
 void bound_alpha(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -3731,7 +3729,7 @@ mod tests {
     }
 
     /// Mirrors `bound_alpha`'s tree-silhouette relaxation and luminance-preserving
-    /// room-hue tinting (`ReTerryDavis/ReVIctory` `40b5f9c`).
+    /// room-hue tinting.
     #[test]
     fn bound_alpha_outdoor_trees_and_luminance_preservation() {
         let luma = [0.2126f32, 0.7152, 0.0722];

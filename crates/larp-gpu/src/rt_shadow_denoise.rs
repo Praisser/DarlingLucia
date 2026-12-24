@@ -1,7 +1,6 @@
 //! RT local shadow denoiser `/9` divisor fix (`LARP_RT_SHADOW_FIX`, default `1`).
 //!
-//! Ported from PengVIn's `pengvin-gpu/src/d3d12x/rt_shadow_denoise.rs` with direct
-//! author authorization.
+//! Ported with its author's permission; see NOTICE.
 //!
 //! `CS_DenoiseShadowMaskPoissonDisc` (`0x75e7_806f`) and its `Packed` twin
 //! (`0xc2ba_2d31`) sum a stride-2 3x3 neighbourhood of linear shadow values in
@@ -183,7 +182,7 @@ mod tests {
     }
 
     #[test]
-    fn denoiser_ids_do_not_collide_with_vodka_or_wave32_replacements() {
+    fn denoiser_ids_do_not_collide_with_other_or_wave32_replacements() {
         let replaced = [
             0x02737aba304c298au64,
             0x306e8053bb5c7b83,

@@ -2615,7 +2615,7 @@ fn shader_cap_names(barycentrics: bool, mesh_shaders: bool) -> &'static str {
 }
 
 /// Where supported GPUs are documented.
-const SUPPORTED_GPUS: &str = "https://github.com/larpcity/larp/blob/main/docs/troubleshooting-and-crashes.md";
+const SUPPORTED_GPUS: &str = "https://github.com/Praisser/DarlingLucia/blob/main/docs/troubleshooting-and-crashes.md";
 
 /// The process' exit code for an unsupported GPU (not 3: that is `abort()`'s
 /// on Windows and under Wine).

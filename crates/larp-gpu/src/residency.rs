@@ -1,4 +1,4 @@
-//! Tiered WDDM video-memory residency priorities (`SetResidencyPriority`, ported from VODKA PR #3342 / larpcity#1450).
+//! Tiered WDDM video-memory residency priorities (`SetResidencyPriority`; ported, see NOTICE).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;

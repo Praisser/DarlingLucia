@@ -2929,8 +2929,8 @@ fn is_windows_amd_rdna4() -> bool {
 
 /// The most pipeline workers a PC's physical memory lets compile at once
 /// (~400-600 MB of driver working set each): 4 at 16 GiB, 6 at 24, 8 at 32
-/// (so background apps do not run physical RAM out and thrash the pagefile,
-/// skuza-oss/vodka #239), 16 above; 8 when the size is unknown. A machine's
+/// (so background apps do not run physical RAM out and thrash the pagefile),
+/// 16 above; 8 when the size is unknown. A machine's
 /// reported total sits a little under its nominal size, so each tier takes
 /// up to half a GiB over its nominal bound.
 fn memory_cap(total_phys_bytes: Option<u64>) -> usize {
@@ -2959,7 +2959,7 @@ fn memory_below(commit: Option<u64>, phys: Option<u64>, floor: u64) -> bool {
     commit.is_some_and(|c| c < floor) || phys.is_some_and(|p| p < floor)
 }
 
-/// Issue #129 / #239 / PR #209 as in skuza-oss/vodka v0.5.3-v0.5.4: during
+/// During
 /// bulk compilation (before the world), extra workers (`worker >= 2`) wait
 /// while Windows commit headroom OR free physical RAM is under 2 GiB, until
 /// both are back above 3 GiB, the world starts, or the layer shuts down.

@@ -213,10 +213,6 @@ pub fn default_bundled_runtime() -> String {
             }
         }
     }
-    let fallback = PathBuf::from(r"G:\DarlingLucia-v2-play\bin\DarlingLucia.exe");
-    if fallback.is_file() {
-        return fallback.to_string_lossy().to_string();
-    }
     String::new()
 }
 
@@ -228,17 +224,6 @@ fn discover_game_dir() -> String {
                 let trimmed = s.trim();
                 if !trimmed.is_empty() && Path::new(trimmed).exists() {
                     return trimmed.to_string();
-                }
-            }
-        }
-    }
-    // Check previous WPF launcher settings.json for seamless migration
-    let legacy = PathBuf::from(r"G:\DarlingLucia-v2-play\settings.json");
-    if let Ok(raw) = fs::read_to_string(legacy) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(g) = val.get("Game").and_then(|v| v.as_str()) {
-                if !g.is_empty() && Path::new(g).exists() {
-                    return g.to_string();
                 }
             }
         }

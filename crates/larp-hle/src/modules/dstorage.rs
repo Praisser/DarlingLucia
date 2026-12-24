@@ -1544,7 +1544,7 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
     }
 }
 
-/// VODKA `8824de0` (`#8`): reopen the source file with `FILE_FLAG_NO_BUFFERING`
+/// Reopen the source file with `FILE_FLAG_NO_BUFFERING`
 /// and perform a 4 KiB-aligned read only after a failed zlib decode.
 #[cold]
 fn retry_zlib_uncached(request: &Request, out: &mut [u8]) -> Option<usize> {

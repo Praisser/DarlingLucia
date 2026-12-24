@@ -2703,8 +2703,8 @@ mod heap_pass_pool_tests {
     }
 }
 
-/// Monotonic per-frame claim for [`State::heap_buffers`] (larpcity/larp
-/// #5664): `0` means no pass has been claimed and `frame + 1` stamps `frame`.
+/// Monotonic per-frame claim for [`State::heap_buffers`] : `0`
+/// means no pass has been claimed and `frame + 1` stamps `frame`.
 /// The first recorder of a frame claims it atomically, so same-frame sibling
 /// recording threads return at once, and out-of-order arrivals (`11, 10, 11`)
 /// cannot regress the gate and re-admit a frame. `saturating_add(1)` gives
@@ -6902,7 +6902,7 @@ impl State {
         // Locate a matching scene stencil plane (`Texture2D<uint2>`) for
         // stencil-aware `place_stencil`/`gather_stencil` passes (`Role::Resolve`),
         // preferring the view whose underlying resource matches `depth_res`.
-        // Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
+        // Adapted GPL-3.0 code; see NOTICE.
         let stencil_cand = if role == Role::Resolve
             && let Some((of, ..)) = &image_cand
             && let Some((seen, ..)) = &depth_cand

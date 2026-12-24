@@ -132,8 +132,8 @@ impl Figures {
     }
 }
 
-/// The least margin between the budget and the target (`160 MiB`, matching
-/// `larpcity/larp#5690` so 6 GB cards keep more usable target room).
+/// The least margin between the budget and the target (`160 MiB`,
+/// so 6 GB cards keep more usable target room).
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
@@ -578,7 +578,7 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
     }
 }
 
-/// Per-frame streaming pressure controller (`larpcity/larp#5690`): thins far
+/// Per-frame streaming pressure controller: thins far
 /// textures first while the stream pool refuses allocations or the card is
 /// past its target, so near geometry/roads/faces keep detail on 6 GB cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

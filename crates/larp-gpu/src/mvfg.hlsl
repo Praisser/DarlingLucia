@@ -1,5 +1,5 @@
 // mvfg.hlsl - larp's own frame generation from the title's motion vectors and depth (crate::mvfg). Ported from the
-// PS5 frame generator of the same title (ps5-mvfg fork, native/m3b3/mvfg.comp); the rules and their numbers were tuned
+// PS5 frame generator of the same title (see NOTICE); the rules and their numbers were tuned
 // there against real frames. One source, compiled once per pass with PASS defined.
 //
 // Convention: motion vectors in render pixels after the title's scale, pointing from frame B (the newer, t = 1) to
@@ -418,7 +418,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float3 dd = abs(a0rgb - b0rgb);
     const float du = max(dd.r, max(dd.g, dd.b));
 
-    // Fix 2 & Fix 3: Praisser MVFG clean resolve passes (A-only outlier, pillar 8-dir, rear-window, palm-frond 4-tap).
+    // Fix 2 & Fix 3: MVFG clean resolve passes (A-only outlier, pillar 8-dir, rear-window, palm-frond 4-tap).
     if (clean_resolve)
     {
         const int2 rbq = clamp(int2(qB / sc), int2(0, 0), int2(rsz) - 1);

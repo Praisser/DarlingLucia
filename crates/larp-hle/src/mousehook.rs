@@ -166,7 +166,7 @@ static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
 
 /// Two `i32` mouse counters in one `AtomicU64`, so `(dx, dy)` are added and
-/// drained as one pair, without diagonal tearing (skuza-oss/vodka v0.5.3).
+/// drained as one pair, without diagonal tearing.
 struct AtomicPair(AtomicU64);
 
 impl AtomicPair {

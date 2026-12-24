@@ -1,5 +1,4 @@
-//! Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later).
-//! Exact output rate for VSync. A rounded desktop rate loses the 1000/1001 distinction.
+//! Exact output rate for VSync. Adapted GPL-3.0-or-later code; see NOTICE. A rounded desktop rate loses the 1000/1001 distinction.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 

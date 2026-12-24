@@ -637,13 +637,6 @@ namespace DarlingLuciaTest
                 detail = ex.Message;
             }
             Settings initial = new Settings();
-            string pathFile = @"G:\DarlingLucia-v2-play\game-dir.txt";
-            if (File.Exists(pathFile))
-            {
-                string originalPath = File.ReadAllText(pathFile).Trim();
-                if (Directory.Exists(originalPath) || File.Exists(originalPath))
-                    initial.Game = originalPath;
-            }
             return initial;
         }
 

@@ -10,7 +10,7 @@
 //! HUD-less picture: the interface is kept out of the generated frames. Works with any upscaler of the layer's (FSR,
 //! XeSS, DLSS), not with the title's own (no dispatch of ours gives the inputs).
 //!
-//! Ported from MrEikka/jaxe (GPL-3.0, as larp), `crates/jaxe-gpu/src/xefg.rs`. While its swap chain presents,
+//! Ported GPL-3.0 code; see NOTICE. While its swap chain presents,
 //! FSR/DLSS frame generation ([`crate::dlssfg`]) and AMD's swap chain ([`crate::fsrfg`]) stay off: one generator.
 
 use std::ffi::{CStr, c_char, c_void};
@@ -221,7 +221,7 @@ fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
             return Ok(candidate);
         }
     }
-    Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found beside exe, in xess\\, or in D:\\VIctory Data\\intel-xess\\)".to_owned())
+    Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found beside exe or in xess\\)".to_owned())
 }
 
 fn load() -> Result<Api, String> {

@@ -479,7 +479,6 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
     xess_candidates.extend([
         bin_dir.join("xess"),
         bin_dir.clone(),
-        PathBuf::from(r"D:\VIctory Data\intel-xess"),
     ]);
     let xess_path = xess_candidates
         .iter()

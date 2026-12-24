@@ -1,4 +1,4 @@
-//! Adapted from larp-more-better v0.8.0 (b72e757d06, GPL-3.0-or-later) & VODKA v0.9.0-rc.3.
+//! Vertical-blank timing. Adapted GPL-3.0-or-later code; see NOTICE.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;

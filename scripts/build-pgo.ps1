@@ -145,7 +145,7 @@ try {
         Write-Host ""
         Write-Host "Instrumented build ready: $exePath" -ForegroundColor Green
         Write-Host "Next steps:" -ForegroundColor Yellow
-        Write-Host "  1. Copy '$exePath' into your launcher bin folder (e.g. D:\DarlingLucia\bin\DarlingLucia.exe)."
+        Write-Host "  1. Copy '$exePath' into your launcher bin folder."
         Write-Host "  2. Run a 3-5 minute dense driving session and close the game cleanly so .profraw files flush into:"
         Write-Host "     $absProfileDir"
         Write-Host "  3. Merge and build the PGO-optimized binary:"

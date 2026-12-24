@@ -1,5 +1,5 @@
-//! `LARP_HEAP_DIRECT` (automatic; LarpCity #5707, after Nipeno's
-//! `RicerBoy/DropItLikeItsHot#289` design): the fed heap's card buffer in
+//! `LARP_HEAP_DIRECT` (automatic; design ported,
+//! see NOTICE): the fed heap's card buffer in
 //! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
 //! announcement written into it in place where that is as safe as the
 //! queued copy it replaces.

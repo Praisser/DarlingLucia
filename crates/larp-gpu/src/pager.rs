@@ -960,7 +960,7 @@ struct Small {
     gpu: bool,
     used: u16,
     /// Storage can still write these released slots on a shared page.
-    /// Only `used` is live (VODKA c21b51c / #4232).
+    /// Only `used` is live.
     resting: u16,
 }
 
@@ -1068,7 +1068,7 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
-    /// Shared small pages with at least one resting slot (VODKA c21b51c).
+    /// Shared small pages with at least one resting slot.
     resting_small: Vec<u32>,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
@@ -1133,7 +1133,7 @@ impl State {
     }
 
     /// Releases any resting slots on shared small pages whose storage reads
-    /// have finished (VODKA c21b51c).
+    /// have finished.
     fn settle_small_slots(&mut self) {
         if self.resting_small.is_empty() {
             return;

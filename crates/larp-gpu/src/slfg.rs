@@ -795,7 +795,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
 /// Whether a DLSS-G call succeeded: `slDLSSGSetOptions` and `slDLSSGGetState`
 /// still succeed and fill their state when they return `eWarnOutOfVRAM` (39)
 /// on tight-VRAM cards (8 GB past ~7 GB used); treating 39 as a failure
-/// dropped working frame generation (skuza-oss/vodka v0.5.4).
+/// dropped working frame generation.
 const fn dlssg_result_ok(code: i32) -> bool {
     code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
 }

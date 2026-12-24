@@ -129,7 +129,7 @@ Section "DarlingLucia Launcher & Runtime" SecMain
   WriteRegStr HKCU "Software\DarlingLucia" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DarlingLucia" "DisplayName" "DarlingLucia Launcher"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DarlingLucia" "DisplayVersion" "${APP_VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DarlingLucia" "Publisher" "Praisser"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DarlingLucia" "Publisher" "DarlingLucia"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DarlingLucia" "DisplayIcon" "$INSTDIR\DarlingLucia Launcher.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DarlingLucia" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DarlingLucia" "UninstallString" '"$INSTDIR\Uninstall.exe"'

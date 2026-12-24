@@ -8,7 +8,7 @@
 //!
 //! The runtime is Intel's `libxess.dll` (XeSS SDK, `xess.h`,
 //! `xess_d3d12.h`), loaded by path from `xess\` beside the exe,
-//! the exe's own folder, `D:\VIctory Data\intel-xess\`, or the folder
+//! the exe's own folder, or the folder
 //! `LARP_XESS_PATH` names. It runs on any D3D12 card with shader model 6.4
 //! (the DP4a path off Intel cards).
 
@@ -149,7 +149,7 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// The library's file name.
 const LIBRARY: &str = "libxess.dll";
 
-/// Shared XeSS SDK folder candidates (`bin/xess/`, `bin/`, `D:\VIctory Data\intel-xess\`).
+/// Shared XeSS SDK folder candidates (`bin/xess/`, `bin/`).
 pub(crate) fn xess_dir_candidates() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = std::env::current_exe()
@@ -160,13 +160,12 @@ pub(crate) fn xess_dir_candidates() -> Vec<PathBuf> {
         dirs.push(parent.join("bin").join("xess"));
         dirs.push(parent.join("bin"));
     }
-    dirs.push(PathBuf::from(r"D:\VIctory Data\intel-xess"));
     dirs
 }
 
 /// The library to load: in the folder `LARP_XESS_PATH` names; without it,
-/// the first of `xess\`, the exe's own folder, `bin\xess\`, `bin\`, or
-/// `D:\VIctory Data\intel-xess\` that holds one.
+/// the first of `xess\`, the exe's own folder, `bin\xess\` or
+/// `bin\` that holds one.
 fn library_path() -> Result<String, String> {
     if let Some(folder) = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
         return Ok(format!(r"{}\{LIBRARY}", folder.trim_end_matches(['\\', '/'])));
@@ -178,7 +177,7 @@ fn library_path() -> Result<String, String> {
         .map(|file| file.display().to_string())
         .ok_or_else(|| {
             format!(
-                "Could not find {LIBRARY} beside exe, in xess\\, or in D:\\VIctory Data\\intel-xess\\. Set LARP_XESS_PATH to the folder containing {LIBRARY}."
+                "Could not find {LIBRARY} beside exe or in xess\\. Set LARP_XESS_PATH to the folder containing {LIBRARY}."
             )
         })
 }

@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
-/// Fast non-cryptographic hasher for internal shadow maps/sets (VODKA #4270).
+/// Fast non-cryptographic hasher for internal shadow maps/sets.
 #[derive(Default)]
 struct FastHasher(u64);
 

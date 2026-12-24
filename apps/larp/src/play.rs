@@ -1,4 +1,4 @@
-//! Compatibility layer for `DarlingLucia.exe play` (launcher and `GTAVI-Bench`).
+//! Compatibility layer for `DarlingLucia.exe play` (launcher and benchmark tools).
 //!
 //! Translates v1 launcher flags (`--series-s`, `--res`, `--dlss`, `--framegen`,
 //! `--framegen-ready`, `--fg-type`, `--fps`, `--preload`, `--stream-budget`,

@@ -239,7 +239,7 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
 }
 
 /// `LARP_LIGHTING_SPLIT`: strictly OFF by default (`0`) to prevent
-/// beach/sand flicker race on LMB v0.7.0-hotfix1.
+/// a beach/sand flicker race.
 #[allow(dead_code)]
 fn lighting_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

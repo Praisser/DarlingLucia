@@ -2,7 +2,7 @@
 name = "darlinglucia-launcher"
 version = "2.5.0"
 description = "DarlingLucia Desktop Launcher"
-authors = ["Praisser"]
+authors = ["DarlingLucia contributors"]
 edition = "2021"
 
 [lib]
