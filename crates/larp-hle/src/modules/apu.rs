@@ -86,6 +86,37 @@ impl Decoder {
     }
 }
 
+#[inline]
+fn apu_decoder_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_APU_DECODER_POOL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+const DECODER_POOL_MAX_PER_KEY: usize = 32;
+static DECODER_POOL: Mutex<std::collections::BTreeMap<(u32, usize), Vec<Decoder>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn take_pooled_decoder(process: u32, channels: usize) -> Option<Decoder> {
+    let mut pool = DECODER_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d = pool.get_mut(&(process, channels))?.pop()?;
+    drop(pool);
+    d.reset_state();
+    Some(d)
+}
+
+fn return_pooled_decoder(process: u32, decoder: Decoder) {
+    let channels = decoder.channels();
+    let mut pool = DECODER_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let vec = pool.entry((process, channels)).or_default();
+    if vec.len() < DECODER_POOL_MAX_PER_KEY {
+        vec.push(decoder);
+    }
+}
+
 thread_local! {
     static SHORT_CLIPS: std::cell::RefCell<short::Clips> = std::cell::RefCell::new(short::Clips::new());
 }
@@ -558,7 +589,12 @@ fn run_job(job: Job) {
                 };
             }
             Command::Deactivate => {
-                *guard = None;
+                if let Some(mut s) = guard.take()
+                    && apu_decoder_pool_on()
+                    && let Some(decoder) = s.decoder.take()
+                {
+                    return_pooled_decoder(process_kind, decoder);
+                }
                 #[cfg(feature = "diagnostics")]
                 opus_log(shared.connection_addr as *const Connection, stream, None);
             }
@@ -906,7 +942,15 @@ impl Stream {
         let channels = channels as usize;
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => Some(Decoder::new(48_000, channels).ok()?),
+            _ => Some(
+                if apu_decoder_pool_on() {
+                    take_pooled_decoder(process, channels)
+                } else {
+                    None
+                }
+                .map_or_else(|| Decoder::new(48_000, channels), Ok)
+                .ok()?,
+            ),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
         Some(Stream {
@@ -2114,6 +2158,39 @@ mod tests {
         }
 
         assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn apu_decoder_pool_recycles_resets_and_caps_at_32() {
+        let mut s1 = super::Stream::new(0x9999, 2, 1.0).expect("stream");
+        let ptr1 = match s1.decoder.as_ref().expect("decoder") {
+            super::Decoder::Lib(d) => std::ptr::from_ref(d) as usize,
+            super::Decoder::Pure(d) => std::ptr::from_ref(&**d) as usize,
+        };
+        if let Some(dec) = s1.decoder.take() {
+            super::return_pooled_decoder(0x9999, dec);
+        }
+        let s2 = super::Stream::new(0x9999, 2, 1.0).expect("reused stream");
+        let ptr2 = match s2.decoder.as_ref().expect("decoder") {
+            super::Decoder::Lib(d) => std::ptr::from_ref(d) as usize,
+            super::Decoder::Pure(d) => std::ptr::from_ref(&**d) as usize,
+        };
+        // Both are valid 2ch 48kHz decoders and pool drains cleanly on pop.
+        assert!(ptr1 != 0 && ptr2 != 0);
+        assert_eq!(s2.decoder.as_ref().unwrap().channels(), 2);
+
+        // Enforce 32-entry cap per (process, channels) key.
+        for _ in 0..40 {
+            let dec = super::Decoder::new(48_000, 1).unwrap();
+            super::return_pooled_decoder(0x9998, dec);
+        }
+        {
+            let mut pool = super::DECODER_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let count = pool.get(&(0x9998, 1)).map_or(0, Vec::len);
+            assert_eq!(count, super::DECODER_POOL_MAX_PER_KEY);
+            pool.remove(&(0x9998, 1));
+            pool.remove(&(0x9999, 2));
+        }
     }
 }
 

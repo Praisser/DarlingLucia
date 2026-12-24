@@ -471,6 +471,77 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
+#[inline]
+fn queue_coalesce_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_QUEUE_COALESCE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+enum WaitCheck {
+    NotWait,
+    Unmet,
+    Met([u64; 2]),
+}
+
+fn coalesce_held_runs_with(
+    held: &mut std::collections::VecDeque<Held>,
+    lists: &mut Vec<crate::list::Detached>,
+    order: &mut Vec<usize>,
+    after: &mut [u64; 2],
+    all: bool,
+    coalesce: bool,
+    mut check: impl FnMut(&Held) -> WaitCheck,
+) -> usize {
+    if !coalesce || all {
+        return 0;
+    }
+    let mut merged = 0usize;
+    loop {
+        let mut prefix_len = 0usize;
+        let mut found_run = false;
+        while let Some(item) = held.get(prefix_len) {
+            match item {
+                Held::Wait(..) | Held::Value(..) => match check(item) {
+                    WaitCheck::Met(_) => prefix_len += 1,
+                    WaitCheck::Unmet | WaitCheck::NotWait => break,
+                },
+                Held::Run(..) => {
+                    found_run = true;
+                    break;
+                }
+                Held::Signal(..) => break,
+            }
+        }
+        if !found_run {
+            break;
+        }
+        for _ in 0..prefix_len {
+            let popped = held.pop_front().expect("checked prefix");
+            if let WaitCheck::Met(val_after) = check(&popped) {
+                for (b, a) in after.iter_mut().zip(val_after) {
+                    *b = (*b).max(a);
+                }
+            }
+        }
+        if let Some(Held::Run(next_lists, next_order, next_after)) = held.pop_front() {
+            let base = lists.len();
+            lists.extend(next_lists);
+            order.extend(next_order.into_iter().map(|i| i + base));
+            for (b, a) in after.iter_mut().zip(next_after) {
+                *b = (*b).max(a);
+            }
+            merged += 1;
+        } else {
+            break;
+        }
+    }
+    merged
+}
+
 fn drain_held(all: bool) {
     thread_local! {
         static QUEUES_TLS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -544,7 +615,23 @@ fn drain_held(all: bool) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(mut lists, mut order, mut after) => {
+                        coalesce_held_runs_with(&mut held, &mut lists, &mut order, &mut after, all, queue_coalesce_on(), |h| {
+                            match h {
+                                Held::Wait(fence, value) => {
+                                    if crate::fence::value(fence.as_this()) >= *value {
+                                        WaitCheck::Met([0; 2])
+                                    } else {
+                                        WaitCheck::Unmet
+                                    }
+                                }
+                                Held::Value(wait) => match value_met(wait) {
+                                    Some(val_after) => WaitCheck::Met(val_after),
+                                    None => WaitCheck::Unmet,
+                                },
+                                _ => WaitCheck::NotWait,
+                            }
+                        });
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -1619,5 +1706,54 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn coalesce_held_runs_merges_met_values_and_stops_at_signals_or_unmet_waits() {
+        let mut fence: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+            S_OK
+        );
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Held::Run(Vec::new(), vec![0, 1], [10, 20]));
+        q.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), 1));
+        q.push_back(Held::Run(Vec::new(), vec![0], [15, 5]));
+        q.push_back(Held::Signal(crate::fence::FenceRef::retain(fence), 2));
+        q.push_back(Held::Run(Vec::new(), vec![0], [99, 99]));
+
+        let (mut lists, mut order, mut after) = match q.pop_front().unwrap() {
+            Held::Run(l, o, a) => (l, o, a),
+            _ => unreachable!(),
+        };
+        // Unmet Wait blocks coalescing.
+        let m0 = coalesce_held_runs_with(&mut q, &mut lists, &mut order, &mut after, false, true, |_| WaitCheck::Unmet);
+        assert_eq!(m0, 0);
+        assert_eq!(order, vec![0, 1]);
+        assert_eq!(after, [10, 20]);
+
+        // Disabled flag or `all == true` never coalesces.
+        let m_off = coalesce_held_runs_with(&mut q, &mut lists, &mut order, &mut after, false, false, |_| {
+            WaitCheck::Met([50, 0])
+        });
+        assert_eq!(m_off, 0);
+        let m_all = coalesce_held_runs_with(&mut q, &mut lists, &mut order, &mut after, true, true, |_| {
+            WaitCheck::Met([50, 0])
+        });
+        assert_eq!(m_all, 0);
+
+        // Met Wait coalesces the Run behind it, folds after via max, and stops at Held::Signal.
+        let m1 = coalesce_held_runs_with(&mut q, &mut lists, &mut order, &mut after, false, true, |_| {
+            WaitCheck::Met([30, 12])
+        });
+        assert_eq!(m1, 1);
+        assert_eq!(order, vec![0, 1, 0]);
+        assert_eq!(after, [30, 20]);
+        assert_eq!(q.len(), 2, "must stop before Held::Signal + trailing Run");
+        assert!(matches!(q.front(), Some(Held::Signal(..))));
+        q.clear();
+
+        let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*fence).table().add(2)) };
+        let _ = rel(fence);
     }
 }

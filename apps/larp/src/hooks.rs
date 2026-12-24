@@ -1434,6 +1434,17 @@ fn is_block_written(index: usize) -> bool {
     set
 }
 
+#[inline]
+fn global_table_spin() -> u32 {
+    static SPIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SPIN.get_or_init(|| {
+        std::env::var("LARP_GLOBAL_TABLE_SPIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(32, |n| n.min(512))
+    })
+}
+
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
@@ -1446,7 +1457,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            for _ in 0..512 {
+            for _ in 0..global_table_spin() {
                 if is_block_written(index) {
                     return original(context, block);
                 }

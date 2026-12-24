@@ -24,7 +24,27 @@ const SHIFT_STRUCTURE: u32 = 0x80;
 const _: () = assert!(SHIFT_STRUCTURE == larp_shader::emit::SHIFT_STRUCTURE);
 
 const MADE_STRIPES: usize = 64;
+const MADE_BLOCK_SHIFT: usize = if MADE_STRIPES >= 128 { 5 } else { 4 };
 const KEPT_STRIPES: usize = 64;
+
+fn for_each_made_block(
+    base_index: u32,
+    count: u32,
+    base_handle: u64,
+    step: u64,
+    mut f: impl FnMut(u32, u32, u64),
+) {
+    let block_size = 1u32 << MADE_BLOCK_SHIFT;
+    let end = base_index.saturating_add(count);
+    let mut cur = base_index;
+    while cur < end {
+        let block_end = ((cur >> MADE_BLOCK_SHIFT) + 1) << MADE_BLOCK_SHIFT;
+        let sub_end = end.min(block_end).min(cur.saturating_add(block_size));
+        let off = u64::from(cur - base_index) * step;
+        f(cur, sub_end - cur, base_handle + off);
+        cur = sub_end;
+    }
+}
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -1494,12 +1514,14 @@ impl HostHeap {
     /// again under it whether the linger is still over
     /// (`crate::texevents::linger_over`), and the slot is made null only
     /// then: the decision and the null are one step to every making.
+    #[inline(always)]
+    fn made_lock(&self, index: u32) -> &Mutex<()> {
+        &self.made_locks[((index as usize) >> MADE_BLOCK_SHIFT) & (MADE_STRIPES - 1)].0
+    }
+
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _stripe = self.made_lock(index).lock().unwrap_or_else(|e| e.into_inner());
         let shows = self.kept_stripe(index).is_some_and(|stripe| {
             let map = stripe.0.lock().unwrap_or_else(|e| e.into_inner());
             map.get(&index).is_some_and(|kept| kept.as_raw() == texture.as_raw())
@@ -1556,7 +1578,7 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`super::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
-        let lock = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let lock = self.made_lock(index);
         let _made = match lock.try_lock() {
             Ok(made) => made,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -2103,6 +2125,27 @@ impl HostHeap {
         self.make_from(index, handle, by, false)
     }
 
+    /// Mirrors contiguous title slots `[base_index, base_index + count)` with
+    /// handles `base_handle + i * step`, locking once per stripe-aligned block
+    /// (`1 << MADE_BLOCK_SHIFT` slots) so bulk `CopyDescriptorsSimple` writes do not
+    /// re-acquire the same stripe lock on every slot.
+    pub(crate) fn mirror_range_by(&self, base_index: u32, count: u32, base_handle: u64, step: u64, by: By) {
+        if count == 0 {
+            return;
+        }
+        let _zone = larp_tracy::zone_fine!("views: mirror range of title slots");
+        let in_bounds = self.count.saturating_sub(base_index).min(count);
+        for_each_made_block(base_index, in_bounds, base_handle, step, |start, len, handle| {
+            let _made_guard = self.made_lock(start).lock().unwrap_or_else(|e| e.into_inner());
+            for j in 0..len {
+                let _ = self.make_from_locked(start + j, handle + u64::from(j) * step, by, false);
+            }
+        });
+        for tail in in_bounds..count {
+            let _ = self.make_from(base_index + tail, base_handle + u64::from(tail) * step, by, false);
+        }
+    }
+
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
     /// whether it is or not ([`HostHeap::remake`]).
     ///
@@ -2145,7 +2188,7 @@ impl HostHeap {
             }
             return None;
         }
-        let stripe = &self.made_locks[(index as usize) & (MADE_STRIPES - 1)].0;
+        let stripe = self.made_lock(index);
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
         // For a draw, the wait is timed only when another thread holds
@@ -2163,6 +2206,11 @@ impl HostHeap {
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
+        self.make_from_locked(index, handle, by, again)
+    }
+
+    fn make_from_locked(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+        let for_draw = by == By::Draw;
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
@@ -2453,10 +2501,7 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
-        let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _stripe = self.made_lock(index).lock().unwrap_or_else(|e| e.into_inner());
         let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return Some("null".into());
@@ -2494,10 +2539,7 @@ impl HostHeap {
             return (0, 0, 0, 4);
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _stripe = self.made_lock(index).lock().unwrap_or_else(|e| e.into_inner());
             self.made
                 .get(index as usize)
                 .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
@@ -2543,10 +2585,7 @@ impl HostHeap {
             );
         }
         let made = {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let _stripe = self.made_lock(index).lock().unwrap_or_else(|e| e.into_inner());
             self.made
                 .get(index as usize)
                 .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
@@ -5060,5 +5099,28 @@ mod tests {
             }
         }
         check_summary(&slots);
+    }
+
+    #[test]
+    fn mirror_range_by_crosses_stripe_boundaries_in_order() {
+        let mut chunks = Vec::new();
+        let mut visited = Vec::new();
+        for_each_made_block(14, 40, 0x1000, 32, |start, len, base_h| {
+            chunks.push((start, len, base_h));
+            for j in 0..len {
+                visited.push((start + j, base_h + u64::from(j) * 32));
+            }
+        });
+        assert_eq!(
+            chunks,
+            vec![
+                (14, 2, 0x1000),
+                (16, 16, 0x1000 + 2 * 32),
+                (32, 16, 0x1000 + 18 * 32),
+                (48, 6, 0x1000 + 34 * 32),
+            ]
+        );
+        let expected: Vec<(u32, u64)> = (0..40).map(|i| (14 + i, 0x1000 + u64::from(i) * 32)).collect();
+        assert_eq!(visited, expected);
     }
 }
