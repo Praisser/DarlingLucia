@@ -146,6 +146,10 @@ fn victory_homes() -> Vec<PathBuf> {
             homes.push(PathBuf::from(trimmed));
         }
     }
+    // A portable copy neither counts nor removes what an installed one downloaded.
+    if crate::config::portable_home().is_some() {
+        return homes;
+    }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         homes.push(PathBuf::from(local).join("victory"));
     }

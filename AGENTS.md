@@ -46,7 +46,7 @@ cargo build --release --locked -p darlinglucia-launcher
 > **Temp folder tip:** if tests fail creating temp files on a nearly full system drive, point `$env:TMP` and `$env:TEMP` at a folder on a drive with free space.
 
 ### Version Bump (one release = these five stamps, nothing else)
-`apps/larp/src/version.rs` (`DL_VERSION`), `launcher-tauri/package.json`, `launcher-tauri/src-tauri/tauri.conf.json`, `launcher-tauri/src-tauri/Cargo.toml` and the `darlinglucia-launcher` entry in `launcher-tauri/src-tauri/Cargo.lock`. CI checks that they agree. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds the installer and publishes the release with notes generated from merged PRs.
+`apps/larp/src/version.rs` (`DL_VERSION`), `launcher-tauri/package.json`, `launcher-tauri/src-tauri/tauri.conf.json`, `launcher-tauri/src-tauri/Cargo.toml` and the `darlinglucia-launcher` entry in `launcher-tauri/src-tauri/Cargo.lock`. CI checks that they agree. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds the installer and the portable ZIP and publishes the release. Its notes start with `docs/releases/vX.Y.Z.md`; without that file GitHub lists the merged PRs.
 
 > **Disk space tip:** Debug incremental caches under `target\debug\incremental` can grow past 15 GB. Clear `target\debug\incremental` if the linker fails on low-space drives.
 

@@ -1,0 +1,21 @@
+DarlingLucia, portable copy
+
+This file makes the launcher keep everything beside it, in the folder "Data":
+settings, saves, shader cache, logs, screenshots and the SDK downloads.
+Nothing is installed, and no shortcuts or uninstall entries are made.
+
+Start:   DarlingLucia Launcher.exe
+Update:  close the launcher and extract the new ZIP over this folder.
+         "Data" is not in the ZIP, so your settings and saves stay.
+Copy:    the whole folder can be copied or moved. Each copy uses its own Data.
+Remove:  delete the folder. Move your saves out of Data\data first.
+
+Two things are kept by Windows and the graphics driver, not in this folder:
+the driver's own shader cache, and the NVIDIA shader heap setting.
+
+NVIDIA: the shader heap prompt runs as administrator, so the launcher refuses
+it in a folder that other accounts can write to. Accept it once from a copy in
+a folder only you can change, for example under your user folder. The setting
+then counts for every copy on this PC.
+
+If you delete this file, the launcher uses %LOCALAPPDATA%\DarlingLucia instead.

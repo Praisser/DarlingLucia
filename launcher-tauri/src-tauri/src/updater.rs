@@ -229,6 +229,9 @@ pub async fn download_release(
     kind: String,
     current_runtime: Option<String>,
 ) -> Result<DownloadResult, String> {
+    if kind == "installer" {
+        refuse_setup_when_portable(&tag)?;
+    }
     let job = Download::begin(&DOWNLOAD)?;
     tauri::async_runtime::spawn_blocking(move || {
         download_release_sync(&job, &app, tag, url, kind, current_runtime)
@@ -497,12 +500,24 @@ fn parse_expected_sha(text: &str, asset_name: &str) -> Option<String> {
     })
 }
 
+/// Setup would install a portable copy: shortcuts, uninstall entry and all.
+fn refuse_setup_when_portable(tag: &str) -> Result<(), String> {
+    if crate::config::portable_home().is_none() {
+        return Ok(());
+    }
+    if is_clean_tag(tag) {
+        let _ = crate::preflight::open_external_url(format!("https://github.com/Praisser/DarlingLucia/releases/tag/{tag}"));
+    }
+    Err("Portable copy: download the new ZIP and extract it over this folder. Your Data folder is kept.".into())
+}
+
 #[tauri::command]
 pub async fn self_update_launcher(
     app: AppHandle,
     tag: String,
     url: String,
 ) -> Result<String, String> {
+    refuse_setup_when_portable(&tag)?;
     let job = Download::begin(&DOWNLOAD)?;
     tauri::async_runtime::spawn_blocking(move || self_update_launcher_sync(&job, &app, &tag, &url))
         .await

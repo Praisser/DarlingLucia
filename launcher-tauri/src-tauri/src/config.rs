@@ -190,7 +190,98 @@ pub fn import_backdrop(path: String) -> Result<String, String> {
     Ok(dst.to_string_lossy().into_owned())
 }
 
+/// The portable ZIP carries this file beside the launcher. With it there,
+/// everything the launcher and the game write goes to `Data` in that folder,
+/// not to `%LOCALAPPDATA%`.
+const PORTABLE_MARKER: &str = "portable.txt";
+
+/// The launcher's own folder when this is a portable copy.
+pub(crate) fn portable_home() -> Option<&'static Path> {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        dir.join(PORTABLE_MARKER).is_file().then(|| dir.to_path_buf())
+    })
+    .as_deref()
+}
+
+/// Points the game and its download tools at the portable folder, through the
+/// environment they inherit, and returns the folder for the window's own files.
+/// Call before any of them starts.
+pub(crate) fn enter_portable() -> Option<PathBuf> {
+    portable_home()?;
+    let data = data_root();
+    std::env::set_var("VICTORY_HOME", data.join("SDK"));
+    std::env::set_var("LARP_SCREENSHOT_DIR", data.join("Screenshots"));
+    Some(data.join("WebView"))
+}
+
+fn stored_paths(cfg: &mut LauncherSettings) -> [&mut String; 7] {
+    [
+        &mut cfg.runtime_exe,
+        &mut cfg.game_dir,
+        &mut cfg.data_dir,
+        &mut cfg.saves_dir,
+        &mut cfg.cache_dir,
+        &mut cfg.logs_dir,
+        &mut cfg.appearance.custom_media_path,
+    ]
+}
+
+/// Writes paths inside the portable folder as `.\...`, so that a copied or
+/// moved folder uses its own files and not those of the place it came from.
+fn shorten_paths(home: &Path, cfg: &mut LauncherSettings) {
+    for path in stored_paths(cfg) {
+        if let Ok(rest) = Path::new(path.as_str()).strip_prefix(home) {
+            *path = format!(".\\{}", rest.display());
+        }
+    }
+}
+
+fn expand_paths(home: &Path, cfg: &mut LauncherSettings) {
+    for path in stored_paths(cfg) {
+        if let Some(rest) = path.strip_prefix(".\\") {
+            *path = home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+}
+
+/// The settings as they are kept on disk.
+pub(crate) fn stored(cfg: &LauncherSettings) -> LauncherSettings {
+    let mut cfg = cfg.clone();
+    if let Some(home) = portable_home() {
+        shorten_paths(home, &mut cfg);
+    }
+    cfg
+}
+
+#[test]
+fn a_moved_portable_folder_uses_its_own_files() {
+    let (old, new) = (Path::new(r"D:\staging\a"), Path::new(r"E:\staging\b"));
+    let mut cfg = LauncherSettings {
+        runtime_exe: r"D:\staging\a\bin\DarlingLucia.exe".into(),
+        game_dir: r"G:\title".into(),
+        data_dir: r"D:\staging\a\Data".into(),
+        cache_dir: r"D:\staging\ab\Cache".into(),
+        ..Default::default()
+    };
+    shorten_paths(old, &mut cfg);
+    assert_eq!(cfg.data_dir, r".\Data");
+    expand_paths(new, &mut cfg);
+    assert_eq!(cfg.runtime_exe, r"E:\staging\b\bin\DarlingLucia.exe");
+    assert_eq!(cfg.data_dir, r"E:\staging\b\Data");
+    assert_eq!(cfg.game_dir, r"G:\title", "a path outside the folder is kept");
+    assert_eq!(cfg.cache_dir, r"D:\staging\ab\Cache", "so is a folder whose name only starts the same");
+    assert_eq!(cfg.saves_dir, "", "an unset path stays unset");
+}
+
 pub fn data_root() -> PathBuf {
+    if let Some(home) = portable_home() {
+        let dir = home.join("Data");
+        let _ = fs::create_dir_all(&dir);
+        return dir;
+    }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let dir = PathBuf::from(local).join("DarlingLucia");
         let _ = fs::create_dir_all(&dir);
@@ -357,6 +448,9 @@ fn migration_is_idempotent_and_preserves_user_paths_and_overrides() {
 }
 
 pub(crate) fn normalize(parsed: &mut LauncherSettings) {
+    if let Some(home) = portable_home() {
+        expand_paths(home, parsed);
+    }
     let own = default_bundled_runtime();
     if parsed.runtime_exe.is_empty()
         || !Path::new(&parsed.runtime_exe).is_file()

@@ -11,6 +11,8 @@ It contains no game files, assets or keys. You point the launcher at your own ti
 3. On NVIDIA, accept the one-time shader heap prompt. It prevents a common crash after the loading screen.
 4. Press **Play**.
 
+No installer: extract `DarlingLucia-vX.Y.Z-Portable.zip` to any folder and run the launcher there. Everything it writes stays in that folder.
+
 The first launch compiles shaders and runs slowly. Judge performance from the second launch on.
 
 ## Requirements

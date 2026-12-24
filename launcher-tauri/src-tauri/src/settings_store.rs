@@ -114,7 +114,7 @@ impl Store {
         let revision = cfg.revision.checked_add(1).ok_or("Settings revision overflow")?;
         edit(&mut cfg)?;
         cfg.revision = revision;
-        apply_delta(&mut raw, &before, &json(&cfg)?);
+        apply_delta(&mut raw, &before, &json(&config::stored(&cfg))?);
         let title = match projection {
             Projection::Current => f10sync::title_at(&config::effective_saves_dir(&cfg)),
             Projection::Session(dir) => dir,

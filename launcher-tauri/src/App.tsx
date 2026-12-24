@@ -703,6 +703,8 @@ export default function App() {
       const msg = String(err)
       if (/cancel/i.test(msg)) {
         pushToast('warn', 'Update Cancelled')
+      } else if (msg.startsWith('Portable copy:')) {
+        pushToast('info', 'Get the new ZIP', msg)
       } else {
         pushToast('error', 'Update Failed', msg)
       }
@@ -732,6 +734,8 @@ export default function App() {
         const msg = String(err)
         if (/cancel/i.test(msg)) {
           pushToast('warn', 'Download Cancelled')
+        } else if (msg.startsWith('Portable copy:')) {
+          pushToast('info', 'Get the new ZIP', msg)
         } else {
           pushToast('error', 'Download Failed', msg)
         }

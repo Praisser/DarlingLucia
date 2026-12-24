@@ -27,6 +27,10 @@ fn quit_launcher(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut context = tauri::generate_context!();
+    if let Some(dir) = config::enter_portable() {
+        context.config_mut().app.app_directories_override = Some(tauri::utils::config::AppDirectoriesOverride::Root(dir));
+    }
     if std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
         std::env::set_var(
             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
@@ -97,6 +101,6 @@ pub fn run() {
             portwatch::stop_presentmon_capture,
             portwatch::validate_frametime_log,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running DarlingLucia Launcher");
 }

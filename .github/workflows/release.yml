@@ -310,17 +310,22 @@ jobs:
           if ($launcher.Length -eq 0) { throw "Empty launcher" }
           & $makensis "/DAPP_VERSION=$ver" "/DOUT_FILE=$installer" 'launcher-tauri\installer\installer.nsi'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & 'launcher-tauri\scripts\make-portable.ps1' -Launcher $launcher.FullName -BinDir $stage -OutFile "DarlingLucia-$tag-Portable.zip"
 
-      - name: Stage Installer-Only Release and SHA256SUMS.txt
+      - name: Stage installer, portable ZIP and SHA256SUMS.txt
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
           $installer = "DarlingLucia-$tag-Setup.exe"
           if (-not (Test-Path $installer)) { throw "NSIS Setup.exe not found: $installer" }
+          $portable = "DarlingLucia-$tag-Portable.zip"
+          if (-not (Test-Path $portable)) { throw "Portable ZIP not found: $portable" }
           $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
-          Set-Content -Path 'SHA256SUMS.txt' -Value "$hash  $installer" -Encoding ascii
+          $zipHash = (Get-FileHash -Algorithm SHA256 $portable).Hash.ToLowerInvariant()
+          Set-Content -Path 'SHA256SUMS.txt' -Value "$hash  $installer", "$zipHash  $portable" -Encoding ascii
           Get-Content 'SHA256SUMS.txt'
           "RELEASE_INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_PORTABLE=$portable" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $exeHash = (Get-FileHash -Algorithm SHA256 'target\release\DarlingLucia.exe').Hash.ToLowerInvariant()
           $mode = if ('${{ steps.pgo.outputs.pgo_active }}' -eq 'true') { 'LLVM PGO + Fat LTO' } else { 'Standard Fat LTO' }
           $bt = [char]96
@@ -331,7 +336,8 @@ jobs:
             "- **Codegen Mode:** $mode",
             "- **PGO Profile SHA-256:** $bt$pgoSha$bt",
             "- **DarlingLucia.exe SHA-256:** $bt$exeHash$bt",
-            "- **$installer SHA-256:** $bt$hash$bt"
+            "- **$installer SHA-256:** $bt$hash$bt",
+            "- **$portable SHA-256:** $bt$zipHash$bt"
           )
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
@@ -354,7 +360,7 @@ jobs:
           $existing = $releases | Where-Object { $_.tag_name -eq $tag } | Select-Object -First 1
           if ($existing) {
             Write-Host "Found existing release $($existing.id) for $tag (draft=$($existing.draft), prerelease=$isPrerelease); uploading assets with --clobber."
-            gh release upload $tag $env:RELEASE_INSTALLER SHA256SUMS.txt --clobber
+            gh release upload $tag $env:RELEASE_INSTALLER $env:RELEASE_PORTABLE SHA256SUMS.txt --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $editArgs = @('release', 'edit', $tag)
             if ($existing.draft -eq $true) {
@@ -379,24 +385,31 @@ jobs:
           ### DarlingLucia __TAG__
 
           #### Quick start (Installer)
-          1. Download and run **`DarlingLucia-__TAG__-Setup.exe`** (per-user Windows installer — **no Administrator prompt required**, installs to `%LOCALAPPDATA%\DarlingLucia Launcher` with Desktop & Start Menu shortcuts and clean uninstallation).
+          1. Download and run **`DarlingLucia-__TAG__-Setup.exe`** (per-user Windows installer — **no Administrator prompt required**, with Desktop & Start Menu shortcuts and clean uninstallation).
           2. Open **DarlingLucia Launcher**. On the **Play** page, the readiness checks show what's missing: pick your local title folder and click **Install** for the **D3D12 Agility SDK** (plus **DLSS** on NVIDIA or **FSR** on AMD / Intel). The **Auto** profile sets the rest from your VRAM and RAM.
           3. **NVIDIA users:** Approve the one-time **NVIDIA Shader Heap** prompt (raises the 512 MiB driver default to 1024/2048 MiB to prevent `0x887A0005` Device Removed crashes).
           4. Click **Play** (1st run compiles shaders cold — measure FPS on your 2nd+ run).
 
+          #### Portable ZIP
+          Prefer no installer? Extract **`DarlingLucia-__TAG__-Portable.zip`** anywhere and run **DarlingLucia Launcher.exe**. Settings, saves, cache, logs and SDK downloads stay in its own `Data` folder. To update, extract the new ZIP over the old folder.
+
           Licensed under **GPL-3.0-or-later**. Contains no game executables or assets. See `SHA256SUMS.txt` for checksum verification.
           '@.Replace('__TAG__', $tag)
+          $changesFile = "docs/releases/$tag.md"
+          $changes = if (Test-Path $changesFile) { Get-Content -Raw -Encoding utf8 $changesFile } else { '' }
+          if ($changes) { $notes = $changes.TrimEnd() + "`n`n" + $notes }
           if ($isPrerelease) {
             $notes = $warningBanner + $notes
           }
           Set-Content -Path $notesFile -Value $notes -Encoding utf8 -NoNewline
           $createArgs = @(
             'release', 'create', $tag,
-            $env:RELEASE_INSTALLER, 'SHA256SUMS.txt',
+            $env:RELEASE_INSTALLER, $env:RELEASE_PORTABLE, 'SHA256SUMS.txt',
             '--title', "DarlingLucia $tag",
-            '--notes-file', $notesFile,
-            '--generate-notes'
+            '--notes-file', $notesFile
           )
+          # A hand-written list of changes takes the place of the generated one.
+          if (-not $changes) { $createArgs += '--generate-notes' }
           if ($isPrerelease) {
             $createArgs += '--prerelease'
           }
