@@ -38,6 +38,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **DarlingLucia Performance Overlay** | **`F3`** | — |
 | **Full-Res Backbuffer Screenshot** | **`F12`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
+| **MFG Unlocker Menu** (when it is installed) | **`End`** *(changed in that menu, or `ToggleKey` in `bin\MFG-Unlocker\RTX40MFG-UI.ini`)* | — |
 
 - **Screenshots (`F12`):** Press `F12` at any time (with either KB+M or a controller active, with or without the `F1`/`F3`/`F10` overlays visible) to capture the full-resolution D3D12 swapchain backbuffer losslessly to `%LOCALAPPDATA%\victory\screenshots\darlinglucia-YYYYMMDD-HHMMSS.png` (override via `LARP_SCREENSHOT_DIR`).
 
@@ -67,7 +68,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 In **F1 / F10 → Controls**, mouse sensitivity, invert Y, wheel direction, and vehicle auto-center remain editable even when their environment variables are set. On startup, each row uses the value in `controls.ini` if present, otherwise falling back to `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`, `LARP_WHEEL_SCROLL_INVERT`, or `LARP_VEHICLE_AUTO_CENTER`. Changes save to `controls.ini` and take effect immediately.
 
 ### Optional Vehicle Controls (off by default)
-- **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`.
+- **Keyboard driving** (on with the Enhanced PC preset; otherwise `keyboard_driving = 1` in `controls.ini`, or `LARP_KEYBOARD_DRIVING=1`; `keyboard_driving = 0` turns it off with any preset): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 - **Horn / radio / headlights** (`horn = G`, `radio_wheel = Q`, `headlights = H` in `controls.ini`; unbound by default): while driving with `keyboard_driving` on, hold to sound the horn (`LS`), send D-pad Left (radio on foot, indicator / vehicle menu at the wheel), or toggle headlights (`B`). The key's on-foot action is replaced at the wheel.
 - **Pilot-seat flight keys** (Classic PC, configurable with the flight bindings in `controls.ini`). Hold `W` to accelerate or climb in a helicopter and `S` to brake or descend. `A` / `D` work the rudder. To take off in a plane, build speed with `W` and keep it held while pulling the nose up with `Num5` or `K`. `Num8` / `I` lower the nose. `Num4` / `J` and `Num6` / `L` roll left and right. `Num+` / `Num-` are alternate throttle keys and `Num7` / `Num9` are alternate rudder keys. `Space` / `Num0` fire and `G` toggles the landing gear. Turn NumLock on to use the numpad. Mouse buttons keep their trigger inputs unless a flight binding claims them. Set `flight_mouse = 1` (or `LARP_FLIGHT_MOUSE=1`) to control pitch and roll with the mouse in the pilot seat.

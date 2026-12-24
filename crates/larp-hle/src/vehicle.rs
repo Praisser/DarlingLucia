@@ -1,10 +1,10 @@
 //! Two opt-in vehicle controls for mouse and keyboard, supported build only
 //! (RVAs from the preferred base `0x140000000`; the image's BLAKE3 hash is
-//! checked, and the bytes of the one call hooked). Both are off by default:
-//! the title then behaves as before.
+//! checked, and the bytes of the one call hooked). Both are off with the
+//! default preset: the title then behaves as before.
 //!
-//! - Keyboard driving (`controls.ini` `keyboard_driving = 1`, or
-//!   `LARP_KEYBOARD_DRIVING=1`): in the driver's seat of a car, boat or bike
+//! - Keyboard driving (the Enhanced PC preset, `controls.ini`
+//!   `keyboard_driving = 1`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat of a car, boat or bike
 //!   (not an aircraft), the move up / down keys (W / S) are the right / left
 //!   triggers (gas / brake), Shift / Ctrl lean (left stick up / down), and
 //!   the mouse's left / right buttons are the right / left shoulders.

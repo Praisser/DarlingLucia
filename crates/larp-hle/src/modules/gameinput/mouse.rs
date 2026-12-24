@@ -2272,8 +2272,6 @@ fn store() -> &'static Mutex<LiveStore> {
             .and_then(|v| AutoCenterMode::parse(&v))
             .unwrap_or(AutoCenterMode::Auto);
         let mut mouse_camera_direct = mouse_camera_env().unwrap_or(true);
-        let mut keyboard_driving =
-            std::env::var("LARP_KEYBOARD_DRIVING").is_ok_and(|v| v.trim() == "1");
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
         let mut custom: HashMap<String, String> = HashMap::new();
@@ -2367,9 +2365,6 @@ fn store() -> &'static Mutex<LiveStore> {
         }
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let off_flag = |v: &str| v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off");
-        if let Some(v) = custom.get("keyboard_driving") {
-            keyboard_driving = on_off(v);
-        }
         let menu_controls = custom
             .get("menu_controls")
             .map(|v| !off_flag(v))
@@ -2399,6 +2394,7 @@ fn store() -> &'static Mutex<LiveStore> {
         if upgrade_format(&mut raw_text, &mut custom) {
             tracing::info!("controls.ini from an earlier version: every key it used is now in it by name");
         }
+        let keyboard_driving = keyboard_driving_in(&custom, preset_behind(profile, &custom));
         let bindings = Arc::new(build_bindings(&custom));
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
@@ -2434,6 +2430,7 @@ fn store() -> &'static Mutex<LiveStore> {
             keyboard_layout = keyboard_layout.as_str(),
             binds = bindings.buttons.len(),
             profile = profile.as_str(),
+            keyboard_driving,
             "mouse & keyboard config ready"
         );
 
@@ -2693,6 +2690,7 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     let (path, text, loaded) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
+        guard.keyboard_driving = keyboard_driving_in(&guard.entries, base_preset(&guard));
         guard.bindings = Arc::new(build_bindings(&guard.entries));
         sync_atomics(&guard);
         (guard.path.clone(), guard.raw_text.clone(), guard.loaded_from_disk)
@@ -2846,12 +2844,24 @@ pub(crate) fn set_mouse_camera_direct(direct: bool) -> Result<PathBuf, String> {
 
 pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     mutate_option_and_save(|s| {
-        s.keyboard_driving = on;
         let val = if on { "1" } else { "0" };
         s.entries
             .insert("keyboard_driving".to_owned(), val.to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
     })
+}
+
+/// Whether the Driving keys drive: as `controls.ini` says, else as
+/// `LARP_KEYBOARD_DRIVING` says, else on with the Enhanced PC preset (`base`),
+/// whose W and S are the pedals.
+fn keyboard_driving_in(entries: &HashMap<String, String>, base: Profile) -> bool {
+    let env = std::env::var("LARP_KEYBOARD_DRIVING").ok();
+    keyboard_driving_from(entries.get("keyboard_driving").map(String::as_str), env.as_deref(), base)
+}
+
+fn keyboard_driving_from(file: Option<&str>, env: Option<&str>, base: Profile) -> bool {
+    file.or(env.map(str::trim).filter(|v| !v.is_empty()))
+        .map_or(base == Profile::Enhanced, |v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
 }
 
 /// `menu_controls` when `controls.ini` does not name it: on unless
@@ -3732,8 +3742,12 @@ fn mark_custom(s: &mut LiveStore) {
 
 /// The preset in use, or the one the Custom setup began as.
 fn base_preset(s: &LiveStore) -> Profile {
-    match s.profile {
-        Profile::Custom => custom_base(&s.entries),
+    preset_behind(s.profile, &s.entries)
+}
+
+fn preset_behind(profile: Profile, entries: &HashMap<String, String>) -> Profile {
+    match profile {
+        Profile::Custom => custom_base(entries),
         p => p,
     }
 }
@@ -3865,7 +3879,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         snapshot_undo_full(s);
         let mut text = with_kept_custom(&default_controls_ini_text(), s);
-        if s.keyboard_driving {
+        if keyboard_driving_in(&s.entries, Profile::Modern) {
             text = upsert_ini_key(&text, "keyboard_driving", &[], "1");
         }
         if !s.mouse_camera_direct {
@@ -3898,7 +3912,7 @@ pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         snapshot_undo_full(s);
         let mut text = default_controls_ini_text();
-        if s.keyboard_driving {
+        if keyboard_driving_in(&s.entries, Profile::Modern) {
             text = upsert_ini_key(&text, "keyboard_driving", &[], "1");
         }
         if !s.mouse_camera_direct {
@@ -5066,7 +5080,8 @@ pub fn vehicle_auto_center() -> bool {
 }
 
 /// Whether keyboard driving is asked for (`keyboard_driving`,
-/// `LARP_KEYBOARD_DRIVING`; off by default). `crate::vehicle::keyboard_driving`
+/// `LARP_KEYBOARD_DRIVING`; else on with the Enhanced PC preset only).
+/// `crate::vehicle::keyboard_driving`
 /// says whether it is on.
 pub fn keyboard_driving_wanted() -> bool {
     let _ = load_config();
@@ -9832,6 +9847,31 @@ mod tests {
     }
 
     #[test]
+    fn enhanced_preset_drives_with_the_keyboard_unless_told_otherwise() {
+        use Profile::{Classic, Custom, Enhanced, Modern};
+        for (file, env, base, on) in [
+            (None, None, Enhanced, true),
+            (None, None, Modern, false),
+            (None, None, Classic, false),
+            (Some("0"), None, Enhanced, false),
+            (Some("1"), None, Modern, true),
+            (Some("0"), Some("1"), Enhanced, false),
+            (None, Some("0"), Enhanced, false),
+            (None, Some(" 1 "), Modern, true),
+            (None, Some(""), Enhanced, true),
+        ] {
+            assert_eq!(keyboard_driving_from(file, env, base), on, "{file:?} {env:?} {base:?}");
+        }
+        // Choosing the preset is enough, and a rebound key does not end it.
+        let (mut text, mut entries) = (String::new(), HashMap::new());
+        apply_profile_to(&mut text, &mut entries, Modern, Enhanced);
+        assert!(!entries.contains_key("keyboard_driving"));
+        assert_eq!((entries["drive_gas"].as_str(), entries["drive_brake"].as_str()), ("W", "S"));
+        entries.insert("custom_base".to_owned(), "enhanced".to_owned());
+        assert!(keyboard_driving_from(None, None, preset_behind(Custom, &entries)));
+    }
+
+    #[test]
     fn switching_to_modern_removes_flight_and_drag_keys() {
         let mut text = "sensitivity = 2.0\nflight_pitch_down = NUM8\nleft_stick_drag = MOUSE4\nprofile = classic\n".to_owned();
         let mut entries = parse_ini_text(&text);
@@ -12657,6 +12697,21 @@ mod tests {
         assert_eq!((Situation::PLAY.press_of(&cfg, b'B').buttons, car.press_of(&cfg, b'B').buttons), (DOWN, DOWN));
         assert_eq!((Situation::PLAY.press_of(&cfg, b'N').buttons, car.press_of(&cfg, b'N').buttons), (RIGHT, RIGHT));
         assert_eq!(IN_MENU.press_of(&cfg, b'B').buttons, 0);
+    }
+
+    /// Y, T and B as the Enhanced PC preset itself has them; the default
+    /// preset leaves all three actions without a key.
+    #[test]
+    fn enhanced_preset_opens_quick_options_partner_menu_and_cinematic_camera() {
+        let cfg = enhanced("");
+        let car = Situation { in_vehicle: true, driving: true, slots_equip: false, slot_holsters: false, ..Situation::PLAY };
+        for at in [Situation::PLAY, car] {
+            assert_eq!(at.toggles(&cfg, b'Y'), DOWN);
+            assert_eq!(at.toggles(&cfg, b'T'), RIGHT);
+        }
+        assert_eq!(car.press_of(&cfg, b'B').buttons, B);
+        let modern = default_bindings();
+        assert!(modern.wheel.quick_toggle.is_empty() && modern.wheel.partner_toggle.is_empty() && modern.drive.cinematic.is_empty());
     }
 
     #[test]
