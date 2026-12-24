@@ -560,6 +560,8 @@
     "look.start.wheel_invert.label": "Inverser la molette",
     "look.start.wheel_scroll_reverse.about": "Désactivé fait tourner la roue des armes dans le sens horaire vers le bas et antihoraire vers le haut. Activé inverse le sens.",
     "look.start.wheel_scroll_reverse.label": "Inverser la molette (roue d'armes)",
+    "look.start.wheel_slot_cycle.about": "Appuyez sur la touche d'emplacement de l'arme en main pour sortir l'objet suivant de cet emplacement. Après le dernier, l'arme est rangée, mais jamais pendant que vous visez ou tirez.",
+    "look.start.wheel_slot_cycle.label": "Touches d'emplacement cycliques",
     "look.start.wheel_slot_keys.about": "Affiche la première touche attribuée sur chaque emplacement de la roue des armes qui en possède une.",
     "look.start.wheel_slot_keys.label": "Touches sur la roue des armes",
     "look.tab.controls": "Commandes",

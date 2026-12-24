@@ -556,6 +556,8 @@
     "look.start.wheel_invert.label": "Odwróć kółko myszy",
     "look.start.wheel_scroll_reverse.about": "Wył. obraca koło broni zgodnie z zegarem przy przewijaniu w dół i przeciwnie w górę. Wł. odwraca kierunek.",
     "look.start.wheel_scroll_reverse.label": "Odwróć przewijanie koła broni",
+    "look.start.wheel_slot_cycle.about": "Naciśnij klawisz miejsca trzymanej broni, aby wyjąć następny przedmiot z tego miejsca. Po ostatnim broń zostaje schowana, ale nigdy podczas celowania lub strzelania.",
+    "look.start.wheel_slot_cycle.label": "Klawisze miejsc przełączają",
     "look.start.wheel_slot_keys.about": "Wyświetla pierwszy przypisany klawisz przy każdym miejscu w kole broni, które go ma.",
     "look.start.wheel_slot_keys.label": "Pokaż klawisze w kole broni",
     "look.tab.controls": "Sterowanie",

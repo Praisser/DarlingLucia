@@ -382,6 +382,43 @@ pub(crate) fn verify_target(base: usize, size: usize, target: &FunctionTarget) -
 }
 
 #[cfg(windows)]
+unsafe fn detour_leads_to(at: usize, replacement: usize) -> bool {
+    if !is_readable_range(at, 5) {
+        return false;
+    }
+    let jump = unsafe { (at as *const [u8; 5]).read_unaligned() };
+    let [0xe9, a, b, c, d] = jump else {
+        return false;
+    };
+    let stub = (at + 5).wrapping_add_signed(i32::from_le_bytes([a, b, c, d]) as isize);
+    let expected = tail_jump_stub(replacement);
+    is_readable_range(stub, expected.len())
+        && unsafe { std::slice::from_raw_parts(stub as *const u8, expected.len()) } == expected
+}
+
+/// Whether `CriticalSectionLock` is the title's own code or this crate's detour of it.
+///
+/// # Safety
+/// `base` must be the mapped title image, with nothing patching it concurrently.
+#[cfg(windows)]
+pub unsafe fn critical_section_lock_callable(base: usize) -> bool {
+    unsafe {
+        lock_callable_at(
+            base + sync::CRIT_SECTION_LOCK_RVA,
+            sync::recomp_critical_section_lock as *const () as usize,
+        )
+    }
+}
+
+#[cfg(windows)]
+unsafe fn lock_callable_at(at: usize, replacement: usize) -> bool {
+    let prologue = sync::CRIT_SECTION_LOCK_PROLOGUE;
+    is_readable_range(at, prologue.len())
+        && (same_code(unsafe { std::slice::from_raw_parts(at as *const u8, prologue.len()) }, prologue)
+            || unsafe { detour_leads_to(at, replacement) })
+}
+
+#[cfg(windows)]
 pub(crate) unsafe fn install_detour(
     base: usize,
     size: usize,
@@ -490,6 +527,33 @@ mod tests {
             assert_eq!(verify_target(buf.as_mut_ptr() as usize, buf.len(), &target), RecompStatus::Differs);
         }
         assert!(matches!(detect_simd_tier(), SimdTier::Avx512 | SimdTier::Avx2Fma | SimdTier::Scalar));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lock_stays_callable_through_own_detour_only() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let size = 0x1000;
+        let own = sync::recomp_critical_section_lock as *const () as usize;
+        let foreign = sync::recomp_critical_section_lock_fast as *const () as usize;
+        let prologue = sync::CRIT_SECTION_LOCK_PROLOGUE;
+        let target = |replacement| FunctionTarget { name: "Lock", offset: 0, prologue, replacement };
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(base, 0);
+            assert!(!lock_callable_at(base, own));
+            let mut pool = DetourPool::new(base, size).unwrap();
+            for (replacement, callable) in [(own, true), (foreign, false)] {
+                std::ptr::copy_nonoverlapping(prologue.as_ptr(), base as *mut u8, prologue.len());
+                assert!(lock_callable_at(base, own));
+                assert_eq!(install_detour(base, size, &mut pool, &target(replacement)), RecompStatus::Done);
+                assert_eq!(lock_callable_at(base, own), callable);
+            }
+            VirtualFree(pool.base as *mut _, 0, MEM_RELEASE);
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     #[test]

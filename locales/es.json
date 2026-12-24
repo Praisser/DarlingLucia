@@ -558,6 +558,8 @@
     "look.start.wheel_invert.label": "Invertir la rueda del ratón",
     "look.start.wheel_scroll_reverse.about": "Desactivado gira la rueda de armas en sentido horario al bajar y antihorario al subir. Activado invierte el sentido.",
     "look.start.wheel_scroll_reverse.label": "Invertir giro de rueda de armas",
+    "look.start.wheel_slot_cycle.about": "Pulsa la tecla de ranura del arma que llevas en la mano para sacar el siguiente objeto de esa ranura. Tras el último, guarda el arma, pero nunca mientras apuntas o disparas.",
+    "look.start.wheel_slot_cycle.label": "Teclas de ranura cíclicas",
     "look.start.wheel_slot_keys.about": "Muestra la primera tecla asignada en cada ranura de la rueda de armas que tenga una.",
     "look.start.wheel_slot_keys.label": "Mostrar teclas en la rueda de armas",
     "look.tab.controls": "Controles",

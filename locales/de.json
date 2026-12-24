@@ -560,6 +560,8 @@
     "look.start.wheel_invert.label": "Mausrad umkehren",
     "look.start.wheel_scroll_reverse.about": "Aus dreht das Waffenrad beim Herunterscrollen im Uhrzeigersinn und beim Hochscrollen dagegen. Ein kehrt die Richtung um.",
     "look.start.wheel_scroll_reverse.label": "Waffenrad-Scrollen umkehren",
+    "look.start.wheel_slot_cycle.about": "Drücke die Platztaste der gezogenen Waffe, um den nächsten Gegenstand dieses Platzes zu ziehen. Nach dem letzten wird die Waffe weggesteckt, aber nie beim Zielen oder Schießen.",
+    "look.start.wheel_slot_cycle.label": "Platztasten wechseln durch",
     "look.start.wheel_slot_keys.about": "Zeigt auf jedem belegten Platz im Waffenrad die erste zugeordnete Taste an.",
     "look.start.wheel_slot_keys.label": "Tasten im Waffenrad anzeigen",
     "look.tab.controls": "Steuerung",

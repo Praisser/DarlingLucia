@@ -42,6 +42,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_WEAPON_WHEEL_MOUSE` | `0`/`off`, `1` | `1` | Allows mouse movement to select slots on the weapon wheel (`weapon_wheel_mouse` in `controls.ini`). |
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
 | `LARP_WHEEL_SLOT_KEYS` | `0`/`off`, `1` | `1` | Shows direct slot hotkey badges on weapon wheel cards (`wheel_slot_keys` in `controls.ini`). |
+| `LARP_WHEEL_SLOT_CYCLE` | `0`/`off`, `1` | `1` | Pressing the slot key of the weapon in hand draws the next item in that slot, then fists (`wheel_slot_cycle` in `controls.ini`). |
 | `LARP_VEHICLE_AUTO_CENTER` | `auto`, `0`, `1` | `auto` | Vehicle camera auto-center mode (`auto` re-centers after idle mouse/stick, `0` keeps the camera where you left it, `1` always centers; cycles live with `F8` and in `F10 -> Controls`, `controls.ini`). |
 | `LARP_VEHICLE_AUTO_CENTER_DELAY` | float seconds (`0.2`..`10.0`) | `1.5` | Idle delay in seconds before vehicle camera auto-center resumes when `vehicle_auto_center = auto` (`vehicle_auto_center_delay` in `controls.ini`). |
 | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, Space is handbrake, and LMB fires (`F5` temporarily switches back to on-foot keys in vehicles; remap any key in `controls.ini`). |

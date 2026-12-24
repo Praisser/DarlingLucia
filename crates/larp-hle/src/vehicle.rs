@@ -105,8 +105,7 @@ const FRONTEND_CONTROL: usize = 0x0ab7_b190;
 const CONTROL_LOCK_OFF: usize = 0x268;
 const CONTROL_SCHEME_FIELD_OFF: usize = 0x28c;
 const CONTROL_INIT_SELF_OFF: usize = 0x3890;
-const CONTROL_LOCK_TAKE: usize = 0x0000_4b40;
-const CONTROL_LOCK_TAKE_PROLOGUE: [u8; 4] = [0x41, 0x57, 0x41, 0x56];
+const CONTROL_LOCK_TAKE: usize = larp_recomp::sync::CRIT_SECTION_LOCK_RVA;
 const CONTROL_LOCK_RELEASE: usize = 0x04d9_dab0;
 const CONTROL_LOCK_RELEASE_PROLOGUE: [u8; 4] = [0x48, 0x8b, 0x01, 0xff];
 const CONTROL_REBUILD_LOCKED: usize = 0x0223_1cb0;
@@ -333,10 +332,6 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         unsafe { crate::weapon_equip::install(base) };
         unsafe { crate::minigames::install(base) };
         let control_ready = unsafe {
-            let take = std::slice::from_raw_parts(
-                (base + CONTROL_LOCK_TAKE) as *const u8,
-                CONTROL_LOCK_TAKE_PROLOGUE.len(),
-            );
             let release = std::slice::from_raw_parts(
                 (base + CONTROL_LOCK_RELEASE) as *const u8,
                 CONTROL_LOCK_RELEASE_PROLOGUE.len(),
@@ -345,7 +340,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
                 (base + CONTROL_REBUILD_LOCKED) as *const u8,
                 CONTROL_REBUILD_LOCKED_PROLOGUE.len(),
             );
-            take == CONTROL_LOCK_TAKE_PROLOGUE
+            larp_recomp::critical_section_lock_callable(base)
                 && release == CONTROL_LOCK_RELEASE_PROLOGUE
                 && rebuild == CONTROL_REBUILD_LOCKED_PROLOGUE
         };
@@ -356,10 +351,6 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             tracing::warn!("controls: CControl rebuild prologue mismatch; falling back to MnK-side scheme translation");
         }
         let prompt_ready = unsafe {
-            let take = std::slice::from_raw_parts(
-                (base + CONTROL_LOCK_TAKE) as *const u8,
-                CONTROL_LOCK_TAKE_PROLOGUE.len(),
-            );
             let release = std::slice::from_raw_parts(
                 (base + CONTROL_LOCK_RELEASE) as *const u8,
                 CONTROL_LOCK_RELEASE_PROLOGUE.len(),
@@ -376,7 +367,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
                 (base + INTERACTION_IS_DISPLAYED) as *const u8,
                 INTERACTION_IS_DISPLAYED_PROLOGUE.len(),
             );
-            take == CONTROL_LOCK_TAKE_PROLOGUE
+            larp_recomp::critical_section_lock_callable(base)
                 && release == CONTROL_LOCK_RELEASE_PROLOGUE
                 && hud_get == HUD_PROMPT_DISPLAY_GET_PROLOGUE
                 && pmgr_upd == UI_PROMPT_MGR_UPDATE_PROLOGUE

@@ -387,6 +387,9 @@ static FOCUS_RELEASED: AtomicBool = AtomicBool::new(false);
 /// `wheel_slot_keys` / `LARP_WHEEL_SLOT_KEYS` (on by default): the weapon
 /// wheel shows the key of each slot that has one.
 static WHEEL_SLOT_KEYS: AtomicBool = AtomicBool::new(true);
+/// `wheel_slot_cycle` / `LARP_WHEEL_SLOT_CYCLE` (on by default): pressing the
+/// slot key of the weapon in hand draws the slot's next item, then the fists.
+static WHEEL_SLOT_CYCLE: AtomicBool = AtomicBool::new(true);
 /// The player let the mouse go with `release_mouse`: it stays free until they
 /// take it back.
 static KEY_RELEASED: AtomicBool = AtomicBool::new(false);
@@ -2496,7 +2499,7 @@ struct NumberOption {
     store: fn(f32),
 }
 
-static OPTIONS: [NumberOption; 15] = [
+static OPTIONS: [NumberOption; 16] = [
     NumberOption {
         key: "lmb_melee",
         env: "LARP_LMB_MELEE",
@@ -2552,6 +2555,14 @@ static OPTIONS: [NumberOption; 15] = [
         range: (0.0, 1.0),
         load: || f32::from(WHEEL_SLOT_KEYS.load(Ordering::Relaxed)),
         store: |v| WHEEL_SLOT_KEYS.store(v != 0.0, Ordering::Relaxed),
+    },
+    NumberOption {
+        key: "wheel_slot_cycle",
+        env: "LARP_WHEEL_SLOT_CYCLE",
+        default: 1.0,
+        range: (0.0, 1.0),
+        load: || f32::from(WHEEL_SLOT_CYCLE.load(Ordering::Relaxed)),
+        store: |v| WHEEL_SLOT_CYCLE.store(v != 0.0, Ordering::Relaxed),
     },
     NumberOption {
         key: "stick_drag_range",
@@ -6332,20 +6343,19 @@ static WHEEL_PULSER: Mutex<WheelPulser> = Mutex::new(WheelPulser::new());
 /// this long (shorter than the hold that opens the wheel).
 const HOLSTER_TAP_MS: u64 = 80;
 
-#[derive(Clone, Copy, Debug)]
-struct SlotVisit {
-    slot: u8,
-    since: Instant,
-    opened: Option<Instant>,
-    switched: Option<Instant>,
-    pointed: Option<Instant>,
-}
-
-const VISIT_MOST_MS: u64 = 2_000;
-const VISIT_TAB_MS: u64 = 400;
-const VISIT_SWITCH_MS: u64 = 80;
-const VISIT_POINT_MS: u64 = 150;
 const EQUIP_ANSWER_MS: u64 = 600;
+const HAND_SETTLE_MS: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug)]
+struct SlotCycle {
+    sector: u8,
+    first: Option<u32>,
+    target: Option<u32>,
+    before: Option<(u8, u32)>,
+    advanced: bool,
+    refused: bool,
+    at: Instant,
+}
 const LIST_PUSH_MS: u64 = 80;
 const LIST_REST_MS: u64 = 60;
 const LIST_QUEUED: i8 = 3;
@@ -7222,6 +7232,8 @@ struct WheelInput<'a> {
     allow_vehicle_holster: bool,
     direct: bool,
     direct_unarmed: bool,
+    cycle_slots: bool,
+    keep_armed: bool,
     live: Option<LiveWheelTable>,
     mouse_enabled: bool,
     reverse: bool,
@@ -7250,9 +7262,9 @@ struct WeaponWheelState {
     holster_until: Option<Instant>,
     equip_request: Option<WheelItem>,
     unarmed_request: bool,
+    prefer_request: Option<WheelItem>,
+    cycle: Option<SlotCycle>,
     asked: Option<(u8, u32, Instant)>,
-    visit: Option<SlotVisit>,
-    switch_tab: bool,
 }
 
 impl WeaponWheelState {
@@ -7272,9 +7284,9 @@ impl WeaponWheelState {
             holster_until: None,
             equip_request: None,
             unarmed_request: false,
+            prefer_request: None,
+            cycle: None,
             asked: None,
-            visit: None,
-            switch_tab: false,
         }
     }
 
@@ -7290,9 +7302,9 @@ impl WeaponWheelState {
         self.slot_held = [false; 8];
         self.holster_until = None;
         self.equip_request = None;
+        self.prefer_request = None;
+        self.cycle = None;
         self.asked = None;
-        self.visit = None;
-        self.switch_tab = false;
     }
 
     /// Reverts the weapon wheel back to the sector that was equipped when it
@@ -7335,6 +7347,83 @@ impl WeaponWheelState {
             .or_else(|| (weapon == Some(WEAPON_UNARMED)).then_some(UNARMED_SECTOR))
     }
 
+    fn held_in_slot(&self, sector: u8, live: &LiveWheelTable, now: Instant) -> Option<u32> {
+        let hand = live.in_hand();
+        let held = match self.cycle {
+            Some(c) if !past(c.at, HAND_SETTLE_MS, now) || (c.refused && hand == c.before) => c.target.map(|w| (c.sector, w)),
+            _ => hand,
+        };
+        held.filter(|&(at, _)| at == sector).map(|(_, weapon)| weapon)
+    }
+
+    fn put_away(&mut self, input: &WheelInput<'_>) -> bool {
+        self.asked = None;
+        match input.weapon {
+            Some(WEAPON_UNARMED) if self.cycle.is_some_and(|c| c.advanced) && input.direct_unarmed => {
+                self.unarmed_request = true;
+                false
+            }
+            None | Some(WEAPON_UNARMED) => false,
+            Some(_) => {
+                self.holster_until = Some(input.now + std::time::Duration::from_millis(HOLSTER_TAP_MS));
+                true
+            }
+        }
+    }
+
+    fn cycle_slot(&mut self, sector: u8, shown: LiveWheelSlot, live: &LiveWheelTable, input: &WheelInput<'_>) -> bool {
+        let now = input.now;
+        let items = live.items(sector);
+        let place = |weapon: Option<u32>| items.iter().position(|i| Some(i.weapon_hash) == weapon);
+        let ours = self.cycle.filter(|c| c.sector == sector);
+        let held = place(self.held_in_slot(sector, live, now));
+        let (first, next) = match held {
+            None => {
+                let restart = ours.filter(|c| c.target.is_none()).and_then(|c| place(c.first)).map_or(shown, |i| items[i]);
+                (restart, Some(restart))
+            }
+            Some(at) => {
+                let first = ours.filter(|c| place(c.target) == held).and_then(|c| place(c.first)).unwrap_or(at);
+                let next = (at + 1) % items.len();
+                if next != first {
+                    (items[first], Some(items[next]))
+                } else if !input.keep_armed {
+                    (items[first], None)
+                } else if items.len() > 1 {
+                    (items[first], Some(items[first]))
+                } else {
+                    return false;
+                }
+            }
+        };
+        self.cycle = Some(SlotCycle {
+            sector,
+            first: Some(first.weapon_hash),
+            target: next.map(|i| i.weapon_hash),
+            before: live.in_hand(),
+            advanced: held.is_some(),
+            refused: false,
+            at: now,
+        });
+        if crate::mousehook::log_hud() {
+            tracing::info!(
+                sector,
+                items = ?items.iter().map(|i| format!("{:x}", i.weapon_hash)).collect::<Vec<_>>(),
+                held = ?held,
+                next = ?next.map(|i| format!("{:x}", i.weapon_hash)),
+                "weapon wheel: slot key pressed"
+            );
+        }
+        let Some(item) = next else {
+            self.equip_request = None;
+            self.prefer_request = Some(first.item);
+            return self.put_away(input);
+        };
+        self.equip_request = Some(item.item);
+        self.asked = Some((sector, item.weapon_hash, now));
+        false
+    }
+
     fn note_mouse_stick(&mut self, x: f32, y: f32) {
         if self.was_open && !self.list && !self.slot_active && x.hypot(y) >= WHEEL_MOUSE_POINT {
             self.slot = Self::sector_of(x, y);
@@ -7374,6 +7463,7 @@ impl WeaponWheelState {
 
         if open && !self.was_open {
             self.was_open = true;
+            self.cycle = None;
             self.slot_active = false;
             self.mouse_pointed = false;
             self.was_items_tab = input.items_tab;
@@ -7424,7 +7514,6 @@ impl WeaponWheelState {
             }
         }
 
-        self.switch_tab = false;
         if let Some((slot, expected_hash, at)) = self.asked {
             let here = expected_hash != 0 && input.selected == Some(expected_hash);
             if here || open || !input.allow_hotkeys || input.selected.is_none() {
@@ -7435,15 +7524,12 @@ impl WeaponWheelState {
                         slot,
                         expected_hash = format_args!("{expected_hash:x}"),
                         selected = ?input.selected.map(|h| format!("{h:x}")),
-                        "weapon wheel: direct equip timed out, falling back to wheel visit"
+                        "weapon wheel: the game did not draw the item"
                     );
                 }
                 self.asked = None;
-                self.visit = Some(SlotVisit::new(slot, now));
+                self.cycle = self.cycle.filter(|c| c.advanced).map(|c| SlotCycle { refused: true, ..c });
             }
-        }
-        if let Some(visit) = self.visit {
-            return self.visit_slot(visit, triggered_slot, &input);
         }
 
         if open && self.list {
@@ -7475,94 +7561,38 @@ impl WeaponWheelState {
             && let Some(s) = triggered_slot
         {
             if s == UNARMED_SECTOR {
-                if input.weapon.is_some_and(|w| w != WEAPON_UNARMED) {
-                    self.holster_until = Some(now + std::time::Duration::from_millis(HOLSTER_TAP_MS));
+                self.cycle = Some(SlotCycle {
+                    sector: UNARMED_SECTOR,
+                    first: None,
+                    target: None,
+                    before: input.live.and_then(|t| t.in_hand()),
+                    advanced: false,
+                    refused: false,
+                    at: now,
+                });
+                if self.put_away(&input) {
                     return (true, None);
                 }
             } else if input.direct {
-                if let Some(slot) = input.live.and_then(|t| t.slot(s)) {
-                    self.equip_request = Some(slot.item);
-                    self.asked = Some((s, slot.weapon_hash, now));
-                } else if input.live.is_none_or(|t| t.has_unclassified) {
-                    if crate::mousehook::log_hud() {
-                        tracing::info!(
-                            slot = s,
-                            live_present = input.live.is_some(),
-                            unclassified = input.live.is_some_and(|t| t.has_unclassified),
-                            "weapon wheel: slot not in live table, falling back to wheel visit"
-                        );
+                if let Some((live, slot)) = input.live.filter(|_| input.cycle_slots).and_then(|t| Some((t, t.slot(s)?))) {
+                    if self.cycle_slot(s, slot, &live, &input) {
+                        return (true, None);
                     }
-                    self.visit = Some(SlotVisit::new(s, now));
-                    return (true, None);
+                } else if let Some(slot) = input.live.and_then(|t| t.slot(s)) {
+                    self.equip_request = Some(slot.item);
                 }
             }
         } else if input.allow_vehicle_holster
             && triggered_slot == Some(UNARMED_SECTOR)
             && input.weapon.is_some_and(|w| w != WEAPON_UNARMED)
         {
-            if input.direct_unarmed {
-                self.unarmed_request = true;
-                return (false, None);
-            }
-            self.visit = Some(SlotVisit::new(UNARMED_SECTOR, now));
-            return (true, None);
+            self.unarmed_request = input.direct_unarmed;
         }
         (false, None)
     }
-
-    fn visit_slot(&mut self, mut visit: SlotVisit, other: Option<u8>, input: &WheelInput<'_>) -> (bool, Option<(f32, f32)>) {
-        const RESTS: Option<(f32, f32)> = Some((0.0, 0.0));
-        let now = input.now;
-        if let Some(slot) = other {
-            (visit.slot, visit.pointed) = (slot, None);
-        }
-        let allowed = input.allow_hotkeys || (visit.slot == UNARMED_SECTOR && input.allow_vehicle_holster);
-        let over = past(visit.since, VISIT_MOST_MS, now)
-            || (visit.opened.is_some() && !input.open)
-            || (visit.opened.is_none() && !allowed)
-            || visit.pointed.is_some_and(|at| past(at, VISIT_POINT_MS, now));
-        if over {
-            self.visit = None;
-            return (false, if input.open { self.slot_active.then(|| Self::sector_stick(self.slot)).or(RESTS) } else { None });
-        }
-        self.visit = Some(visit);
-        if !input.open {
-            return (true, None);
-        }
-        let opened = *visit.opened.get_or_insert(now);
-        let on_items = if !input.on_foot {
-            Some(false)
-        } else {
-            match input.items_tab {
-                None if !past(opened, VISIT_TAB_MS, now) => None,
-                told => Some(told == Some(true)),
-            }
-        };
-        let answer = match on_items {
-            None => RESTS,
-            Some(true) => {
-                let since = *visit.switched.get_or_insert(now);
-                self.switch_tab = !past(since, VISIT_SWITCH_MS, now);
-                RESTS
-            }
-            Some(false) => {
-                visit.pointed.get_or_insert(now);
-                (self.slot, self.slot_active) = (visit.slot, true);
-                Some(Self::sector_stick(visit.slot))
-            }
-        };
-        self.visit = Some(visit);
-        (true, answer)
-    }
 }
 
-impl SlotVisit {
-    const fn new(slot: u8, now: Instant) -> Self {
-        Self { slot, since: now, opened: None, switched: None, pointed: None }
-    }
-}
-
-use crate::weapon_equip::{LiveWheelTable, WheelItem};
+use crate::weapon_equip::{LiveWheelSlot, LiveWheelTable, WheelItem};
 
 static WEAPON_WHEEL_STATE: Mutex<WeaponWheelState> = Mutex::new(WeaponWheelState::new());
 
@@ -8556,7 +8586,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let in_vehicle = !on_foot;
     let interact_key = !cfg.prompt.presses[PromptKey::Interact as usize].is_empty();
-    let slot_key_opens = WEAPON_WHEEL_STATE.lock().unwrap_or_else(|e| e.into_inner()).visit.is_some();
     let quick_open = quick_buttons(&shown).is_some();
     let prompt_items_tab = items_tab(&shown);
     let weapons_definite = definite_weapons_tab(&shown);
@@ -8617,7 +8646,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             wheel_open && was != OpenWheel::Weapons,
             now,
         );
-        let lb = weapons || slot_key_opens || cfg.buttons.iter().any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(&keys_l, mb_l, vk));
+        let lb = weapons || cfg.buttons.iter().any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(&keys_l, mb_l, vk));
         wheels.open = match was {
             _ if !wheel_open => OpenWheel::None,
             OpenWheel::None if lb => OpenWheel::Weapons,
@@ -8783,7 +8812,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         aim_zoom: display_aim_zoom,
         aim_scoped: display_aim_scoped,
         slots_equip: hotkeys_allowed && direct_equip_ready,
-        slot_holsters: (hotkeys_allowed || allow_vehicle_holster) && unarmed_hotkey_ready,
+        slot_holsters: (hotkeys_allowed && unarmed_hotkey_ready) || (allow_vehicle_holster && crate::weapon_equip::unarmed_available()),
         prompted,
         base: base_wanted(&cfg, &shown, driving),
     };
@@ -8957,7 +8986,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         let wants_weapon = wheel_open
             || wheel.was_open
             || wheel.asked.is_some()
-            || wheel.visit.is_some()
             || (on_foot && cfg.wheel.slots.iter().any(|vks| any_bound_vk_held(&keys_l, mb_l, vks)))
             || (allow_vehicle_holster
                 && any_bound_vk_held(&keys_l, mb_l, &cfg.wheel.slots[usize::from(UNARMED_SECTOR)]));
@@ -8981,11 +9009,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
                 allow_vehicle_holster,
                 direct: direct_equip_ready,
                 direct_unarmed: crate::weapon_equip::unarmed_available(),
+                cycle_slots: WHEEL_SLOT_CYCLE.load(Ordering::Relaxed),
+                keep_armed: aiming || left_trigger > 0.5 || right_trigger > 0.5,
                 live,
                 mouse_enabled: wheel_mouse_enabled,
                 reverse: WHEEL_SCROLL_REVERSE.load(Ordering::Relaxed),
                 on_foot,
-                items_tab: if open_wheel == OpenWheel::Weapons && !slot_key_opens {
+                items_tab: if open_wheel == OpenWheel::Weapons {
                     Some(on_items)
                 } else {
                     prompt_items_tab
@@ -8995,11 +9025,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
                 now,
             },
         );
-        if wheel.switch_tab {
-            buttons |= RIGHT_SHOULDER;
-        }
         if let Some(item) = wheel.equip_request.take() {
             crate::weapon_equip::request(item);
+        }
+        if let Some(item) = wheel.prefer_request.take() {
+            crate::weapon_equip::prefer(item);
         }
         if std::mem::take(&mut wheel.unarmed_request) {
             crate::weapon_equip::request_unarmed();
@@ -11245,6 +11275,8 @@ mod tests {
             allow_vehicle_holster: false,
             direct: true,
             direct_unarmed: false,
+            cycle_slots: true,
+            keep_armed: false,
             live: None,
             mouse_enabled: true,
             reverse: false,
@@ -11257,7 +11289,7 @@ mod tests {
     }
 
     fn live_with(entries: &[(u8, WheelItem, u32)], in_hand_sector: Option<u8>) -> LiveWheelTable {
-        let mut table = LiveWheelTable { slots: [None; 8], in_hand_sector, has_unclassified: false };
+        let mut table = LiveWheelTable { in_hand_sector, ..Default::default() };
         for &(sec, item, weapon_hash) in entries {
             table.slots[usize::from(sec)] = Some(crate::weapon_equip::LiveWheelSlot { item, weapon_hash });
         }
@@ -11388,7 +11420,6 @@ mod tests {
         // Empty sector with no unclassified weapons does nothing and does not flash the wheel.
         assert_eq!(st.update(&cfg.wheel, with_live(&[ks(b'8')], live, t0 + ms(40))), (false, None));
         assert_eq!(st.equip_request, None);
-        assert!(st.visit.is_none());
         // Without direct equip or in a menu, slot hotkeys do nothing.
         let four = [ks(b'4')];
         assert_eq!(st.update(&cfg.wheel, WheelInput { direct: false, ..with_live(&four, live, t0 + ms(100)) }), (false, None));
@@ -11397,43 +11428,165 @@ mod tests {
         assert_eq!(st.equip_request, None);
     }
 
+    struct SlotKeyPlayer {
+        cfg: Arc<Bindings>,
+        state: WeaponWheelState,
+        live: LiveWheelTable,
+        weapon: u32,
+        now: Instant,
+        cycle_slots: bool,
+        keep_armed: bool,
+    }
+
+    const RIFLE: WheelItem = WheelItem { id: [0x8000_0000, 0, 7, 1], mode: 1 };
+    const GRENADE: WheelItem = WheelItem { id: [0x8000_0000, 0, 7, 2], mode: 1 };
+    const MOLOTOV: WheelItem = WheelItem { id: [0x8000_0000, 0, 7, 3], mode: 1 };
+    const MINE: WheelItem = WheelItem { id: [0x8000_0000, 0, 7, 4], mode: 1 };
+    const EXPLOSIVES: [(WheelItem, u32); 3] = [(GRENADE, 12), (MOLOTOV, 13), (MINE, 14)];
+
+    impl SlotKeyPlayer {
+        fn new() -> Self {
+            let mut live = live_with(&[(4, RIFLE, 11), (6, RIFLE, 11), (7, GRENADE, 12)], Some(UNARMED_SECTOR));
+            for (choice, (item, weapon_hash)) in live.choices[7].iter_mut().zip(EXPLOSIVES) {
+                *choice = Some(LiveWheelSlot { item, weapon_hash });
+            }
+            Self {
+                cfg: Arc::new(bindings_of(&parse_ini_text("wheel_slot_3 = 3\nwheel_slot_5 = 5\nwheel_slot_7 = 7\nwheel_slot_8 = 8\n"))),
+                state: WeaponWheelState::new(),
+                live,
+                weapon: WEAPON_UNARMED,
+                now: Instant::now(),
+                cycle_slots: true,
+                keep_armed: false,
+            }
+        }
+
+        fn step(&mut self, keys: &[KeyState], ms: u64) -> bool {
+            self.now += std::time::Duration::from_millis(ms);
+            let input = WheelInput {
+                live: Some(self.live),
+                cycle_slots: self.cycle_slots,
+                keep_armed: self.keep_armed,
+                direct_unarmed: true,
+                ..wheel_input(keys, 0, false, Some(self.weapon), self.now)
+            };
+            self.state.update(&self.cfg.wheel, input).0
+        }
+
+        fn tap(&mut self, key: u8) -> Option<WheelItem> {
+            let lb = self.step(&[ks(key)], 20);
+            let drawn = self.state.equip_request.take();
+            let fists = lb || std::mem::take(&mut self.state.unarmed_request);
+            assert!(!(fists && drawn.is_some()));
+            let _ = self.step(&[], 20);
+            drawn
+        }
+
+        fn settle(&mut self, sector: u8, item: Option<(WheelItem, u32)>) {
+            self.weapon = item.map_or(WEAPON_UNARMED, |(_, w)| w);
+            self.live.in_hand_sector = Some(if item.is_some() { sector } else { UNARMED_SECTOR });
+            if let Some((item, weapon_hash)) = item {
+                self.live.slots[usize::from(sector)] = Some(LiveWheelSlot { item, weapon_hash });
+            }
+            let _ = self.step(&[], 2_000);
+        }
+    }
+
     #[test]
-    fn slot_visit_fallback_handles_unavailable_or_unclassified_live_table() {
+    fn slot_key_of_the_gun_in_hand_puts_it_away_and_draws_it_first_again() {
+        let mut p = SlotKeyPlayer::new();
+        for _ in 0..3 {
+            assert_eq!(p.tap(b'5'), Some(RIFLE));
+            p.settle(4, Some((RIFLE, 11)));
+            assert!(p.step(&[ks(b'5')], 20), "the fists key's tap of LB");
+            assert_eq!(p.state.equip_request, None);
+            p.settle(4, None);
+        }
+        assert_eq!(p.tap(b'5'), Some(RIFLE));
+        p.settle(4, Some((RIFLE, 11)));
+        assert_eq!(p.tap(b'7'), Some(RIFLE), "a twin gun in the other slot is another weapon");
+    }
+
+    #[test]
+    fn slot_key_goes_round_the_items_of_its_slot_then_fists() {
+        let mut p = SlotKeyPlayer::new();
+        p.live.slots[7] = Some(LiveWheelSlot { item: MOLOTOV, weapon_hash: 13 });
+        for _ in 0..2 {
+            for (item, weapon) in [(MOLOTOV, 13), (MINE, 14), (GRENADE, 12)] {
+                assert_eq!(p.tap(b'8'), Some(item));
+                p.settle(7, Some((item, weapon)));
+            }
+            assert_eq!(p.tap(b'8'), None);
+            assert_eq!(p.state.prefer_request.take(), Some(MOLOTOV));
+            p.settle(7, None);
+            p.live.slots[7] = Some(LiveWheelSlot { item: MOLOTOV, weapon_hash: 13 });
+        }
+    }
+
+    #[test]
+    fn slot_key_follows_what_was_asked_for_while_the_hands_lag() {
+        let mut p = SlotKeyPlayer::new();
+        assert_eq!(p.tap(b'8'), Some(GRENADE));
+        assert_eq!(p.tap(b'8'), Some(MOLOTOV));
+        assert_eq!(p.tap(b'8'), Some(MINE));
+        assert_eq!(p.tap(b'8'), None);
+        assert_eq!(p.tap(b'8'), Some(GRENADE));
+        p.settle(7, Some((GRENADE, 12)));
+        assert_eq!(p.tap(b'3'), None);
+        assert_eq!(p.tap(b'8'), Some(GRENADE), "still in the hands, but on its way out");
+    }
+
+    #[test]
+    fn slot_key_passes_over_an_item_the_game_refuses() {
+        let mut p = SlotKeyPlayer::new();
+        assert_eq!(p.tap(b'8'), Some(GRENADE));
+        p.settle(7, Some((GRENADE, 12)));
+        assert_eq!(p.tap(b'8'), Some(MOLOTOV));
+        assert!(!p.step(&[], EQUIP_ANSWER_MS));
+        let _ = p.step(&[], 5_000);
+        assert_eq!(p.tap(b'8'), Some(MINE));
+    }
+
+    #[test]
+    fn slot_key_never_leaves_an_aiming_player_with_fists() {
+        let mut p = SlotKeyPlayer::new();
+        p.keep_armed = true;
+        assert_eq!(p.tap(b'5'), Some(RIFLE));
+        p.settle(4, Some((RIFLE, 11)));
+        assert!(!p.step(&[ks(b'5')], 20));
+        assert_eq!((p.state.equip_request, p.state.unarmed_request), (None, false));
+        let _ = p.step(&[], 20);
+        for item in [GRENADE, MOLOTOV, MINE, GRENADE] {
+            assert_eq!(p.tap(b'8'), Some(item));
+        }
+    }
+
+    #[test]
+    fn slot_key_equips_the_same_item_again_when_cycling_is_off() {
+        let mut p = SlotKeyPlayer::new();
+        p.cycle_slots = false;
+        for _ in 0..3 {
+            assert_eq!(p.tap(b'8'), Some(GRENADE));
+            p.settle(7, Some((GRENADE, 12)));
+        }
+    }
+
+    #[test]
+    fn slot_key_never_opens_the_wheel_when_the_game_refuses_to_draw() {
+        for cycle_slots in [true, false] {
+            let mut p = SlotKeyPlayer::new();
+            p.cycle_slots = cycle_slots;
+            for _ in 0..2 {
+                assert_eq!(p.tap(b'5'), Some(RIFLE));
+                for _ in 0..30 {
+                    assert!(!p.step(&[], 50));
+                }
+            }
+        }
         let cfg = enhanced("");
-        let t0 = Instant::now();
-        let at = |n: u64| t0 + std::time::Duration::from_millis(n);
-        let key = [ks(0x71)];
-        let input = |open: bool, tab: Option<bool>, n: u64| WheelInput { items_tab: tab, ..wheel_input(&[], 0, open, Some(1), at(n)) };
         let mut st = WeaponWheelState::new();
-        assert_eq!(st.update(&cfg.wheel, wheel_input(&key, 0, false, Some(1), t0)), (true, None), "LB opens it");
-        assert_eq!(st.update(&cfg.wheel, input(false, None, 50)), (true, None));
-        let rests = Some((0.0, 0.0));
-        assert_eq!(st.update(&cfg.wheel, input(true, None, 300)), (true, rests), "weapons or items?");
-        assert_eq!(st.update(&cfg.wheel, input(true, Some(true), 350)), (true, rests));
-        assert!(st.switch_tab);
-        assert_eq!(st.update(&cfg.wheel, input(true, Some(true), 450)), (true, rests));
-        assert!(!st.switch_tab, "a tap");
-        let there = Some(WeaponWheelState::sector_stick(6));
-        assert_eq!(st.update(&cfg.wheel, input(true, Some(false), 500)), (true, there));
-        assert_eq!(st.update(&cfg.wheel, input(true, Some(false), 600)), (true, there));
-        assert_eq!(st.update(&cfg.wheel, input(true, Some(false), 660)), (false, there), "let go on the sector");
-        // A wheel that never comes up is given up on.
-        let mut st = WeaponWheelState::new();
-        let _ = st.update(&cfg.wheel, wheel_input(&key, 0, false, Some(1), t0));
-        assert_eq!(st.update(&cfg.wheel, input(false, None, VISIT_MOST_MS)), (false, None));
-        // If direct equip was not selected after EQUIP_ANSWER_MS, fall back to SlotVisit.
-        let live = Some(live_with(&[(6, KNIFE, 9)], None));
-        let mut st = WeaponWheelState::new();
-        assert_eq!(st.update(&cfg.wheel, WheelInput { live, ..wheel_input(&key, 0, false, Some(1), t0) }), (false, None));
-        assert_eq!(st.equip_request, Some(KNIFE));
-        let _ = st.update(&cfg.wheel, WheelInput { live, ..input(false, None, 100) });
-        assert!(st.visit.is_none());
-        assert_eq!(st.update(&cfg.wheel, WheelInput { live, ..input(false, None, EQUIP_ANSWER_MS) }), (true, None));
-        // If selected matches expected weapon hash, no fallback is needed.
-        let mut st = WeaponWheelState::new();
-        let _ = st.update(&cfg.wheel, WheelInput { live, ..wheel_input(&key, 0, false, Some(1), t0) });
-        let _ = st.update(&cfg.wheel, WheelInput { live, selected: Some(9), ..input(false, None, 100) });
-        assert_eq!(st.update(&cfg.wheel, WheelInput { live, ..input(false, None, EQUIP_ANSWER_MS) }), (false, None));
+        assert_eq!(st.update(&cfg.wheel, wheel_input(&[ks(0x71)], 0, false, Some(1), Instant::now())), (false, None));
+        assert_eq!(st.equip_request, None);
     }
 
     #[test]
@@ -12984,44 +13137,25 @@ mod tests {
     }
 
     #[test]
-    fn vehicle_fists_hotkey_visits_unarmed_sector_when_armed() {
+    fn vehicle_fists_hotkey_puts_the_weapon_away_without_the_wheel() {
         let cfg = enhanced("");
         let t0 = Instant::now();
-        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
-        let pistol = Some(0x1b06_d571);
-        let mut st = WeaponWheelState::new();
-        let veh = |keys: &'static [KeyState], open, weapon, now| WheelInput {
-            on_foot: false,
-            allow_hotkeys: false,
-            allow_vehicle_holster: true,
-            ..wheel_input(keys, 0, open, weapon, now)
-        };
         let grave = [ks(0xC0)];
-        let veh_k = |keys, open, weapon, now| WheelInput {
-            on_foot: false,
-            allow_hotkeys: false,
-            allow_vehicle_holster: true,
-            ..wheel_input(keys, 0, open, weapon, now)
+        let press = |weapon, direct_unarmed| {
+            let mut st = WeaponWheelState::new();
+            let input = WheelInput {
+                on_foot: false,
+                allow_hotkeys: false,
+                allow_vehicle_holster: true,
+                direct_unarmed,
+                ..wheel_input(&grave, 0, false, Some(weapon), t0)
+            };
+            assert_eq!(st.update(&cfg.wheel, input), (false, None));
+            st.unarmed_request
         };
-        // Pressing Grave (wheel_slot_3 = Unarmed) in a car with a pistol drawn starts a wheel visit holding LB.
-        assert_eq!(st.update(&cfg.wheel, veh_k(&grave, false, pistol, t0)), (true, None));
-        assert!(st.visit.is_some());
-        // Once the vehicle weapon wheel opens, points immediately at UNARMED_SECTOR without waiting for items_tab.
-        let (lb, stick) = st.update(&cfg.wheel, veh(&[], true, pistol, ms(30)));
-        assert!(lb);
-        assert_eq!(stick, Some(WeaponWheelState::sector_stick(UNARMED_SECTOR)));
-        // After VISIT_POINT_MS, releases LB and finishes the visit.
-        let (lb_done, _) = st.update(&cfg.wheel, veh(&[], true, pistol, ms(30 + VISIT_POINT_MS)));
-        assert!(!lb_done);
-        assert!(st.visit.is_none());
-        // Already unarmed in a car: pressing Grave does not open the wheel.
-        assert_eq!(st.update(&cfg.wheel, veh_k(&grave, false, Some(WEAPON_UNARMED), ms(400))), (false, None));
-        assert_eq!(st.update(&cfg.wheel, veh(&[], false, pistol, ms(450))), (false, None));
-
-        let direct_veh = WheelInput { direct_unarmed: true, ..veh_k(&grave, false, pistol, ms(500)) };
-        assert_eq!(st.update(&cfg.wheel, direct_veh), (false, None));
-        assert!(st.unarmed_request);
-        assert!(st.visit.is_none());
+        assert!(press(0x1b06_d571, true));
+        assert!(!press(0x1b06_d571, false));
+        assert!(!press(WEAPON_UNARMED, true));
     }
 
     #[test]

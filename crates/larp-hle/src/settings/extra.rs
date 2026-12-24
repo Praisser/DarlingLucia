@@ -92,6 +92,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "weapon_wheel_mouse", store: Store::WeaponWheelMouse, values: ON_OFF, first: None },
     Start { key: "wheel_scroll_reverse", store: Store::WheelScrollReverse, values: OFF_ON, first: None },
     Start { key: "wheel_slot_keys", store: Store::Number, values: ON_OFF, first: None },
+    Start { key: "wheel_slot_cycle", store: Store::Number, values: ON_OFF, first: None },
     Start { key: "lmb_melee", store: Store::Number, values: OFF_ON, first: None },
     Start { key: "aim_toggle", store: Store::Number, values: OFF_ON, first: None },
     Start { key: "sprint_toggle", store: Store::Number, values: OFF_ON, first: None },
@@ -246,7 +247,7 @@ pub(super) fn of_group(group: mouse::Group) -> &'static [&'static str] {
     match group {
         Group::OnFoot => &["sprint_toggle", "lmb_melee", "walk_scale"],
         Group::Aiming => &["aim_toggle", "scroll_scope_zoom"],
-        Group::Wheel => &["wheel_slot_keys", "weapon_wheel_mouse", "wheel_scroll_reverse"],
+        Group::Wheel => &["wheel_slot_cycle", "wheel_slot_keys", "weapon_wheel_mouse", "wheel_scroll_reverse"],
         Group::Driving => &["keyboard_driving", "vehicle_auto_center", "vehicle_auto_center_delay"],
         Group::Aircraft => &["flight_mouse", "invert_y_flight"],
         Group::Menus => &["menu_controls"],

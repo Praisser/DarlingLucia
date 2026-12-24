@@ -556,6 +556,8 @@
     "look.start.wheel_invert.label": "Inverter roda do mouse",
     "look.start.wheel_scroll_reverse.about": "Desligado gira a roda de armas no sentido horário ao rolar para baixo e anti-horário para cima. Ligado inverte.",
     "look.start.wheel_scroll_reverse.label": "Inverter rolagem da roda de armas",
+    "look.start.wheel_slot_cycle.about": "Pressione a tecla do espaço da arma em mãos para sacar o próximo item desse espaço. Depois do último, a arma é guardada, mas nunca enquanto você mira ou atira.",
+    "look.start.wheel_slot_cycle.label": "Teclas de espaço alternam itens",
     "look.start.wheel_slot_keys.about": "Mostra a primeira tecla atribuída em cada espaço da roda de armas que tiver uma.",
     "look.start.wheel_slot_keys.label": "Mostrar teclas na roda de armas",
     "look.tab.controls": "Controles",

@@ -559,6 +559,8 @@
     "look.start.wheel_invert.label": "反轉滑鼠滾輪",
     "look.start.wheel_scroll_reverse.about": "關閉時向下捲動順時針切換武器輪盤、向上逆時針。開啟則反轉方向。",
     "look.start.wheel_scroll_reverse.label": "反轉武器輪盤捲動方向",
+    "look.start.wheel_slot_cycle.about": "按下手中武器的槽位按鍵，可取出該槽位的下一件物品。最後一件之後會收起武器，但瞄準或射擊時絕不會收起。",
+    "look.start.wheel_slot_cycle.label": "槽位按鍵循環切換",
     "look.start.wheel_slot_keys.about": "在武器輪盤上為已綁定按鍵的槽位顯示第一個按鍵。",
     "look.start.wheel_slot_keys.label": "武器輪盤顯示槽位按鍵",
     "look.tab.controls": "控制",

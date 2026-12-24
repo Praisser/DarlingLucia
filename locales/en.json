@@ -557,6 +557,8 @@
     "look.start.wheel_invert.label": "Invert mouse wheel",
     "look.start.wheel_scroll_reverse.about": "Off scrolls clockwise when scrolling down and counter-clockwise when scrolling up. On swaps the direction.",
     "look.start.wheel_scroll_reverse.label": "Reverse weapon wheel scroll",
+    "look.start.wheel_slot_cycle.about": "Press the slot key of the weapon you are holding to draw the next item in that slot. After the last item, it puts your weapon away. It never puts your weapon away while you aim or shoot.",
+    "look.start.wheel_slot_cycle.label": "Slot keys cycle items and fists",
     "look.start.wheel_slot_keys.about": "Displays the first bound key on each weapon wheel slot that has one.",
     "look.start.wheel_slot_keys.label": "Show slot keys on weapon wheel",
     "look.tab.controls": "Controls",

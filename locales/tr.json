@@ -557,6 +557,8 @@
     "look.start.wheel_invert.label": "Fare tekerleğini ters çevir",
     "look.start.wheel_scroll_reverse.about": "Kapalıyken aşağı kaydırmak silah çarkını saat yönünde, yukarı kaydırmak ters yönde döndürür. Açık yönleri değiştirir.",
     "look.start.wheel_scroll_reverse.label": "Silah çarkı kaydırmasını ters çevir",
+    "look.start.wheel_slot_cycle.about": "Elindeki silahın yuva tuşuna basınca o yuvadaki sonraki eşya çekilir. Sonuncudan sonra silah kaldırılır, ancak nişan alırken veya ateş ederken asla kaldırılmaz.",
+    "look.start.wheel_slot_cycle.label": "Yuva tuşları sırayla geçer",
     "look.start.wheel_slot_keys.about": "Tuş atanmış her silah çarkı yuvasında ilk atanmış tuşu gösterir.",
     "look.start.wheel_slot_keys.label": "Silah çarkında yuva tuşlarını göster",
     "look.tab.controls": "Kontroller",

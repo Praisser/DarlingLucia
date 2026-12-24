@@ -18,8 +18,7 @@ const EQUIP_ITEM_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54];
 const EQUIP_WEAPON_BY_HASH: usize = 0x04aa_2e50;
 const EQUIP_WEAPON_BY_HASH_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57];
 const EQUIP_LOCK: usize = 0x0aad_44e0;
-const LOCK_TAKE: usize = 0x0000_4b40;
-const LOCK_TAKE_PROLOGUE: [u8; 4] = [0x41, 0x57, 0x41, 0x56];
+const LOCK_TAKE: usize = larp_recomp::sync::CRIT_SECTION_LOCK_RVA;
 const LOCK_RELEASE: usize = 0x04d9_dab0;
 const LOCK_RELEASE_PROLOGUE: [u8; 4] = [0x48, 0x8b, 0x01, 0xff];
 
@@ -53,7 +52,10 @@ const SECTOR_MELEE: u8 = 5;
 const SECTOR_LONGARM_2: u8 = 6;
 const SECTOR_EXPLOSIVE: u8 = 7;
 
+const ITEM_FLAG_CARRIED: u32 = 1 << 1;
+
 const MEMORY_LIMIT: usize = 32;
+const CHOICE_LIMIT: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WheelItem {
@@ -70,13 +72,23 @@ pub struct LiveWheelSlot {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LiveWheelTable {
     pub slots: [Option<LiveWheelSlot>; 8],
+    pub choices: [[Option<LiveWheelSlot>; CHOICE_LIMIT]; 8],
     pub in_hand_sector: Option<u8>,
-    pub has_unclassified: bool,
 }
 
 impl LiveWheelTable {
     pub fn slot(&self, sector: u8) -> Option<LiveWheelSlot> {
         self.slots.get(usize::from(sector)).copied().flatten()
+    }
+
+    pub fn items(&self, sector: u8) -> Vec<LiveWheelSlot> {
+        let choices: Vec<_> = self.choices.get(usize::from(sector)).into_iter().flatten().copied().flatten().collect();
+        if choices.is_empty() { self.slot(sector).into_iter().collect() } else { choices }
+    }
+
+    pub fn in_hand(&self) -> Option<(u8, u32)> {
+        let sector = self.in_hand_sector?;
+        self.slot(sector).map(|slot| (sector, slot.weapon_hash))
     }
 
     pub fn sector_for_weapon(&self, weapon: u32) -> Option<u8> {
@@ -116,7 +128,7 @@ struct InvWeapon {
 
 impl InvWeapon {
     fn is_active(&self) -> bool {
-        (self.flags58 & 1) != 0 && self.weapon_hash != WEAPON_UNARMED_HASH
+        (self.flags58 & ITEM_FLAG_CARRIED) != 0 && self.weapon_hash != WEAPON_UNARMED_HASH
     }
 
     fn is_sidearm(&self) -> bool {
@@ -176,12 +188,16 @@ impl LiveSlotMemory {
         self.home_sectors.iter().find(|&&(g, _)| g == guid).map(|&(_, s)| s)
     }
 
-    fn record_equip(&mut self, internal_guid: [u32; 4], mode: u32) {
+    fn prefer(&mut self, internal_guid: [u32; 4]) {
         self.recent_equips.retain(|&g| g != internal_guid);
         self.recent_equips.push(internal_guid);
         if self.recent_equips.len() > MEMORY_LIMIT {
             self.recent_equips.remove(0);
         }
+    }
+
+    fn record_equip(&mut self, internal_guid: [u32; 4], mode: u32) {
+        self.prefer(internal_guid);
         if let Some(entry) = self.modes.iter_mut().find(|(g, _)| *g == internal_guid) {
             entry.1 = mode;
         } else {
@@ -240,7 +256,9 @@ pub unsafe fn install(base: usize) {
         // SAFETY: the caller's promise: the image is mapped.
         unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) }.to_vec()
     };
-    if bytes(LOCK_TAKE, 4) != LOCK_TAKE_PROLOGUE || bytes(LOCK_RELEASE, 4) != LOCK_RELEASE_PROLOGUE {
+    // SAFETY: the caller's promise: the image is mapped.
+    let lock_callable = unsafe { larp_recomp::critical_section_lock_callable(base) };
+    if !lock_callable || bytes(LOCK_RELEASE, 4) != LOCK_RELEASE_PROLOGUE {
         tracing::warn!("weapon wheel: the equip lock differs; slot hotkeys do nothing");
         return;
     }
@@ -265,7 +283,12 @@ pub fn unarmed_available() -> bool {
     available() && EQUIP_BY_HASH_OK.load(Ordering::Acquire)
 }
 
+pub fn prefer(item: WheelItem) {
+    MEMORY.lock().unwrap_or_else(|e| e.into_inner()).prefer(swap_guid_words(item.id));
+}
+
 pub fn request(item: WheelItem) {
+    prefer(item);
     PENDING_UNARMED.store(false, Ordering::Release);
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(item);
 }
@@ -424,6 +447,10 @@ fn resolve_live_table(snap: &LiveSnapshot, mem: &mut LiveSlotMemory) -> LiveWhee
     }
 
     let hand_guid = snap.ap_guids[AP_HAND];
+    let longarm_in_hand = hand_guid.and_then(find_item).is_some_and(|item| item.is_longarm());
+    if !longarm_in_hand && table.slots[usize::from(SECTOR_LONGARM_1)].is_none() {
+        table.slots.swap(usize::from(SECTOR_LONGARM_1), usize::from(SECTOR_LONGARM_2));
+    }
     if let Some(guid) = hand_guid
         && let Some(item) = find_item(guid)
     {
@@ -447,18 +474,12 @@ fn resolve_live_table(snap: &LiveSnapshot, mem: &mut LiveSlotMemory) -> LiveWhee
             table.slots[usize::from(sec)] = Some(make_slot(guid, item.weapon_hash, mem));
             table.in_hand_sector = Some(sec);
         } else if item.is_longarm() {
-            let sec = if table.slots[usize::from(SECTOR_LONGARM_1)].is_none()
-                && table.slots[usize::from(SECTOR_LONGARM_2)].is_some()
-            {
+            let sec = if table.slots[usize::from(SECTOR_LONGARM_1)].is_none() {
                 SECTOR_LONGARM_1
-            } else if table.slots[usize::from(SECTOR_LONGARM_2)].is_none()
-                && table.slots[usize::from(SECTOR_LONGARM_1)].is_some()
-            {
+            } else if table.slots[usize::from(SECTOR_LONGARM_2)].is_none() {
                 SECTOR_LONGARM_2
-            } else if let Some(h) = mem.home_of(guid).filter(|&s| s == SECTOR_LONGARM_1 || s == SECTOR_LONGARM_2) {
-                h
             } else {
-                SECTOR_LONGARM_2
+                mem.home_of(guid).filter(|&s| s == SECTOR_LONGARM_1 || s == SECTOR_LONGARM_2).unwrap_or(SECTOR_LONGARM_2)
             };
             mem.set_home(guid, sec);
             table.slots[usize::from(sec)] = Some(make_slot(guid, item.weapon_hash, mem));
@@ -473,8 +494,6 @@ fn resolve_live_table(snap: &LiveSnapshot, mem: &mut LiveSlotMemory) -> LiveWhee
         }
         if let Some(sec) = item.non_holster_sector() {
             buckets[usize::from(sec)].push(item);
-        } else {
-            table.has_unclassified = true;
         }
     }
 
@@ -494,6 +513,15 @@ fn resolve_live_table(snap: &LiveSnapshot, mem: &mut LiveSlotMemory) -> LiveWhee
             })
             .unwrap_or(&candidates[0]);
         table.slots[usize::from(sec)] = Some(make_slot(chosen.guid, chosen.weapon_hash, mem));
+        let mut kinds: Vec<InvWeapon> = Vec::new();
+        for &item in candidates {
+            if !kinds.iter().any(|kind| kind.weapon_hash == item.weapon_hash) {
+                kinds.push(if item.weapon_hash == chosen.weapon_hash { *chosen } else { item });
+            }
+        }
+        for (choice, kind) in table.choices[usize::from(sec)].iter_mut().zip(&kinds) {
+            *choice = Some(make_slot(kind.guid, kind.weapon_hash, mem));
+        }
         if hand_guid == Some(chosen.guid) {
             table.in_hand_sector = Some(sec);
         }
@@ -504,8 +532,15 @@ fn resolve_live_table(snap: &LiveSnapshot, mem: &mut LiveSlotMemory) -> LiveWhee
         && let Some(item) = find_item(guid)
         && let Some(sec) = item.non_holster_sector()
     {
-        table.slots[usize::from(sec)] = Some(make_slot(guid, item.weapon_hash, mem));
+        let drawn = make_slot(guid, item.weapon_hash, mem);
+        table.slots[usize::from(sec)] = Some(drawn);
         table.in_hand_sector = Some(sec);
+        let choices = &mut table.choices[usize::from(sec)];
+        if !choices.iter().flatten().any(|choice| choice.weapon_hash == drawn.weapon_hash)
+            && let Some(free) = choices.iter_mut().find(|choice| choice.is_none())
+        {
+            *free = Some(drawn);
+        }
     }
 
     table
@@ -635,7 +670,6 @@ mod tests {
         let table = resolve_live_table(&snap, &mut mem);
 
         assert_eq!(table.in_hand_sector, Some(UNARMED_SECTOR));
-        assert!(!table.has_unclassified);
         assert_eq!(table.slot(0).unwrap().weapon_hash, 0xd5dc_4865);
         assert_eq!(table.slot(0).unwrap().item.id, [0x8000_0000, 0, 0x4164_9b64, 0x95ee_e451]);
         assert_eq!(table.slot(1).unwrap().weapon_hash, 0x8092_94a5);
@@ -681,16 +715,73 @@ mod tests {
     }
 
     #[test]
-    fn lone_drawn_longarm_uses_remembered_home_or_defaults_to_sector_6() {
-        let g_long = [0, 0x8000_0000, 0xd0a6_e9ba, 0x7e2c_9ae4];
-        let mut snap = LiveSnapshot::default();
-        snap.ap_guids[AP_HAND] = Some(g_long);
-        snap.items.push(inv(g_long, 0x1ef1_556b, 0x7a78_c04d, 0xc000_0003, 2, GROUP_LONGARM, 3));
-
+    fn lone_drawn_longarm_resolves_to_longarm_1() {
         let mut mem = LiveSlotMemory::new();
-        assert_eq!(resolve_live_table(&snap, &mut mem).in_hand_sector, Some(SECTOR_LONGARM_2));
-
-        mem.set_home(g_long, SECTOR_LONGARM_1);
+        let mut snap = live_lone_longarm_snapshot();
+        snap.ap_guids[AP_HAND] = snap.ap_guids[AP_LONGARM_2].take();
         assert_eq!(resolve_live_table(&snap, &mut mem).in_hand_sector, Some(SECTOR_LONGARM_1));
+
+        mem.set_home(snap.ap_guids[AP_HAND].unwrap(), SECTOR_LONGARM_2);
+        assert_eq!(resolve_live_table(&snap, &mut mem).in_hand_sector, Some(SECTOR_LONGARM_1));
+    }
+
+    fn live_lone_longarm_snapshot() -> LiveSnapshot {
+        let mut snap = LiveSnapshot::default();
+        let g_unarmed = [0, 0x8000_0000, 0x95d5_4264, 0x4164_9b64];
+        let g_side = [0, 0x8000_0000, 0x95ee_e45d, 0x4164_9b64];
+        let g_long = [0, 0x8000_0000, 0xbdec_3588, 0xae06_94f7];
+        snap.ap_guids[AP_HAND] = Some(g_unarmed);
+        snap.ap_guids[AP_SIDEARM_1] = Some(g_side);
+        snap.ap_guids[AP_LONGARM_2] = Some(g_long);
+        snap.items = vec![
+            inv([0, 0x8000_0000, 0x95d5_45ab, 0x4164_9b64], 0x39e0_c0cd, 0, 0xc000_0002, 0, GROUP_EQUIPMENT, 0),
+            inv(g_unarmed, WEAPON_UNARMED_HASH, 0, 0, 1, 0xa00f_c1e4, 0),
+            inv(g_side, 0xd5dc_4865, 0, 0xc000_0002, 2, GROUP_SIDEARM, 2),
+            inv([0, 0x8000_0000, 0x2c26_d23b, 0x1ca9_3eeb], 0xabaa_b924, 0, 0, 2, GROUP_LONGARM, 3),
+            inv([0, 0x8000_0000, 0x4372_95be, 0x65fa_6042], 0xdb21_ac8c, 0, 0xc000_0002, 1, GROUP_MELEE, 1),
+            inv(g_long, 0x2dc2_78d6, 0, 0xc000_0002, 2, GROUP_LONGARM, 3),
+            inv([0, 0x8000_0000, 0xbe24_6402, 0xae06_94f7], 0xcf92_94b8, 0, 0xc000_0002, 3, GROUP_EXPLOSIVE, 0),
+        ];
+        snap
+    }
+
+    #[test]
+    fn slot_lists_each_carried_kind_once_and_leads_with_the_preferred_one() {
+        let mut snap = live_lone_longarm_snapshot();
+        let light = [0, 0x8000_0000, 0x95d5_45ac, 0x4164_9b64];
+        let twin = [0, 0x8000_0000, 0x95d5_45ad, 0x4164_9b64];
+        let stored = [0, 0x8000_0000, 0x95d5_45ae, 0x4164_9b64];
+        snap.items.push(inv(light, 0xe708_5172, 0, 0xc000_0002, 0, GROUP_EQUIPMENT, 0));
+        snap.items.push(inv(twin, 0xe708_5172, 0, 0xc000_0002, 0, GROUP_EQUIPMENT, 0));
+        snap.items.push(inv(stored, 0xf71e_af88, 0, 0, 0, GROUP_EQUIPMENT, 0));
+        let mut mem = LiveSlotMemory::new();
+        let kinds = |table: LiveWheelTable| table.items(SECTOR_EQUIPMENT).iter().map(|s| s.weapon_hash).collect::<Vec<_>>();
+
+        let table = resolve_live_table(&snap, &mut mem);
+        assert_eq!(kinds(table), [0x39e0_c0cd, 0xe708_5172]);
+        assert_eq!(table.slot(SECTOR_EQUIPMENT).unwrap().weapon_hash, 0x39e0_c0cd);
+
+        mem.prefer(twin);
+        let table = resolve_live_table(&snap, &mut mem);
+        assert_eq!(kinds(table), [0x39e0_c0cd, 0xe708_5172]);
+        assert_eq!(table.slot(SECTOR_EQUIPMENT).unwrap().item.id, swap_guid_words(twin));
+        assert_eq!(table.items(SECTOR_EQUIPMENT)[1].item.id, swap_guid_words(twin));
+        assert_eq!(table.items(SECTOR_LONGARM_1).len(), 1);
+        assert!(table.items(SECTOR_LONGARM_2).is_empty());
+    }
+
+    #[test]
+    fn lone_slung_longarm_resolves_to_longarm_1() {
+        let table = resolve_live_table(&live_lone_longarm_snapshot(), &mut LiveSlotMemory::new());
+        assert_eq!(table.slot(SECTOR_LONGARM_1).map(|s| s.weapon_hash), Some(0x2dc2_78d6));
+        assert_eq!(table.slot(SECTOR_LONGARM_2), None);
+    }
+
+    #[test]
+    fn carried_items_resolve_when_flag_bit_0_is_clear() {
+        let table = resolve_live_table(&live_lone_longarm_snapshot(), &mut LiveSlotMemory::new());
+        assert_eq!(table.slot(SECTOR_EQUIPMENT).map(|s| s.weapon_hash), Some(0x39e0_c0cd));
+        assert_eq!(table.slot(SECTOR_MELEE).map(|s| s.weapon_hash), Some(0xdb21_ac8c));
+        assert_eq!(table.slot(SECTOR_EXPLOSIVE).map(|s| s.weapon_hash), Some(0xcf92_94b8));
     }
 }
