@@ -1005,7 +1005,7 @@ mod tests {
             0x0f, 0xae, 0xf8, // sfence
             0xc3, // ret
         ];
-        let count = nop_clwb_in_slice(&mut code, 0x1_4e4b_670);
+        let count = nop_clwb_in_slice(&mut code, 0x14e4_b670);
         assert_eq!(count, 1);
         assert_eq!(&code[16..20], &[0x0f, 0x1f, 0x40, 0x00]); // 4-byte nop
         assert_eq!(&code[29..32], &[0x0f, 0xae, 0xf8]); // sfence preserved

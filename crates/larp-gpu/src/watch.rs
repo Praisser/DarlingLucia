@@ -162,7 +162,7 @@ fn journal_shard(page: usize) -> usize {
 
 fn journal_shard_read(shard: usize) -> std::sync::RwLockReadGuard<'static, crate::cold_skip::Written> {
     let lock = &JOURNALS[shard];
-    let g = match lock.try_read() {
+    match lock.try_read() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -177,13 +177,12 @@ fn journal_shard_read(shard: usize) -> std::sync::RwLockReadGuard<'static, crate
             crate::stall::took(1);
             g
         }
-    };
-    g
+    }
 }
 
 fn journal_shard_write(shard: usize) -> std::sync::RwLockWriteGuard<'static, crate::cold_skip::Written> {
     let lock = &JOURNALS[shard];
-    let g = match lock.try_write() {
+    match lock.try_write() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -198,8 +197,7 @@ fn journal_shard_write(shard: usize) -> std::sync::RwLockWriteGuard<'static, cra
             crate::stall::took(1);
             g
         }
-    };
-    g
+    }
 }
 
 #[cfg(test)]
@@ -1709,7 +1707,7 @@ fn known_view(at: usize) -> bool {
 }
 
 fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
-    let g = match GUARDS.try_read() {
+    match GUARDS.try_read() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1724,8 +1722,7 @@ fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
             crate::stall::took(0);
             g
         }
-    };
-    g
+    }
 }
 
 fn guards_mut() -> std::sync::RwLockWriteGuard<'static, Guards> {

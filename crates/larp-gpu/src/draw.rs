@@ -1608,18 +1608,6 @@ impl StagedMemo {
         (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - STAGED_MEMO_LEN.ilog2())) as usize
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn prefetch_ahead(&self, key: u64, r: &crate::descriptor::Record) {
-        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        if self.enabled && key != 0 {
-            let entry = &self.entries[Self::index(key)];
-            // SAFETY: `entry` is inside `self.entries` owned by `self`.
-            unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
-        }
-        crate::descriptor::stage::prefetch_entry(r);
-    }
-
     /// 2-way set-associative insert (`idx` and `idx ^ 1`).
     #[inline]
     fn insert(&mut self, key: u64, slot: u32, texture: bool) {

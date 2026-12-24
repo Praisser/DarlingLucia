@@ -6353,8 +6353,10 @@ mod recorded_destination_tests {
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32B32_FLOAT,
         };
-        let mut g1 = D3D12_RAYTRACING_GEOMETRY_DESC::default();
-        g1.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+        let mut g1 = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            ..Default::default()
+        };
         g1.Anonymous.Triangles.VertexCount = 100;
         g1.Anonymous.Triangles.IndexCount = 300;
         g1.Anonymous.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;

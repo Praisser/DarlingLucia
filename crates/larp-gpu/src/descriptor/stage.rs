@@ -940,28 +940,6 @@ fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
 
-/// Hints L1 with the staging entry addressed by `r` without allocating pages
-/// or dereferencing revocable view pointers.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn prefetch_entry(r: &super::Record) {
-    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-    let entry = match r.generation >> KIND_SHIFT {
-        0 => entry_made(r.i),
-        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
-        _ => None,
-    };
-    if let Some(entry) = entry {
-        // SAFETY: `made()` bounds-checks the index and acquires a permanently owned page.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
-        let view_ptr = entry.view.load(Relaxed);
-        if !view_ptr.is_null() {
-            // SAFETY: `_mm_prefetch` is a non-faulting hint; `Entry::view` stores raw `*mut Kept`.
-            unsafe { _mm_prefetch::<_MM_HINT_T0>(view_ptr.cast()) };
-        }
-    }
-}
-
 /// Whether the entry key `key` answers for records of `generation`.
 #[inline(always)]
 fn answers(key: u64, generation: u32) -> bool {

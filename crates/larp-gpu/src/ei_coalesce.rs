@@ -70,6 +70,7 @@ pub(crate) struct PendingEiBatch {
     pub(crate) draws: Vec<PendingEiDraw>,
 }
 
+#[allow(dead_code)]
 impl PendingEiBatch {
     pub(crate) fn push_or_flush(
         &mut self,

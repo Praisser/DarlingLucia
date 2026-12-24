@@ -1,5 +1,5 @@
 //! Detour for `0x55ae100` (`ClearHashTableBuckets`, #1 game CPU hotspot).
-//! Verified against `game_scarlett_master.exe` (`0x55ae100..0x55ae182`):
+//! Verified against the title's own code (`0x55ae100..0x55ae182`):
 //! - `cap == 0` (`+0x0e: jz +0x6f`) and `rem == 0` (`+0x17: jz +0x6f`) both jump
 //!   to `*(map + 0x10) = 0; *(ctx + 0xf001c) = 0x3000; return map`.
 //! - Non-empty bucket chains are drained in full per bucket (`+0x4c..+0x63`) before
