@@ -595,8 +595,6 @@ pub(crate) struct State {
     resolved_pipeline: Option<CachedPipeline>,
     /// Fast-skip snapshot for consecutive identical `State::bind` calls (`[graphics, compute]`).
     last_bind: [Option<LastBind>; 2],
-    /// Per-`State` cache for `State::table_lists`, including persistent tables:
-    /// deleted in v2.6 in favor of cross-HostList `COMPILED_PERSISTENT`.
     /// Per-root-table-slot epoch (`[graphics, compute][0..64]`).
     root_table_epoch: RootTableEpochs,
     /// Frame stamp (`frame::current() + 1`) cached once per `stage_lists` call.
@@ -649,26 +647,6 @@ fn bind_fast_skip_on() -> bool {
 }
 
 #[inline]
-fn compiled_persistent_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_COMPILED_PERSISTENT")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
-}
-
-#[inline]
-fn persistent_stats_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_PERSISTENT_STATS")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
-}
-
-#[inline]
 fn picks_incremental_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -676,159 +654,6 @@ fn picks_incremental_on() -> bool {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
-}
-
-const COMPILED_PERSISTENT_SLOTS: usize = 128;
-
-#[derive(Clone)]
-struct CompiledReadable {
-    word: u32,
-    kind: ResourceType,
-    staged: Option<crate::descriptor::Record>,
-    view: Option<View>,
-}
-
-struct CompiledPersistent {
-    writes: u64,
-    heap_key: usize,
-    moved: u64,
-    count: u32,
-    words: Box<[u32]>,
-    bytes: Box<[TableSlot]>,
-    entries: Box<[u32]>,
-    at: Box<[u16]>,
-    readables: Box<[CompiledReadable]>,
-    slot_to_readable: Box<[u16]>,
-    owed_bits: Box<[u64]>,
-}
-
-static COMPILED_PERSISTENT: [std::sync::RwLock<Option<std::sync::Arc<CompiledPersistent>>>; COMPILED_PERSISTENT_SLOTS] =
-    [const { std::sync::RwLock::new(None) }; COMPILED_PERSISTENT_SLOTS];
-
-struct PersistentStats {
-    stands: AtomicU64,
-    cross_hit: AtomicU64,
-    miss_build: AtomicU64,
-    uncacheable: AtomicU64,
-    hit_with_bytes: AtomicU64,
-    transient_builds: AtomicU64,
-    last_log_ms: AtomicU64,
-}
-
-static PERSISTENT_STATS: PersistentStats = PersistentStats {
-    stands: AtomicU64::new(0),
-    cross_hit: AtomicU64::new(0),
-    miss_build: AtomicU64::new(0),
-    uncacheable: AtomicU64::new(0),
-    hit_with_bytes: AtomicU64::new(0),
-    transient_builds: AtomicU64::new(0),
-    last_log_ms: AtomicU64::new(0),
-};
-
-static PERSISTENT_STATS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-
-#[inline]
-fn record_persistent_stat(counter: &AtomicU64) {
-    if !persistent_stats_on() {
-        return;
-    }
-    counter.fetch_add(1, Ordering::Relaxed);
-    let now_ms = PERSISTENT_STATS_START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64;
-    let prev = PERSISTENT_STATS.last_log_ms.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) >= 5000
-        && PERSISTENT_STATS
-            .last_log_ms
-            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
-        tracing::info!(
-            stands = PERSISTENT_STATS.stands.swap(0, Ordering::Relaxed),
-            cross_hit = PERSISTENT_STATS.cross_hit.swap(0, Ordering::Relaxed),
-            miss_build = PERSISTENT_STATS.miss_build.swap(0, Ordering::Relaxed),
-            uncacheable = PERSISTENT_STATS.uncacheable.swap(0, Ordering::Relaxed),
-            hit_with_bytes = PERSISTENT_STATS.hit_with_bytes.swap(0, Ordering::Relaxed),
-            transient_builds = PERSISTENT_STATS.transient_builds.swap(0, Ordering::Relaxed),
-            "compiled persistent tables (5s)"
-        );
-    }
-}
-
-fn try_compile_persistent(
-    built: &Built,
-    writes: u64,
-    heap_key: usize,
-    moved: u64,
-    staged_here: bool,
-    title_null: u32,
-) -> Option<std::sync::Arc<CompiledPersistent>> {
-    if !staged_here || !built.made || built.writes != writes {
-        return None;
-    }
-    let word_count = built.words.len();
-    let mut owed_bits = vec![0u64; word_count.div_ceil(64)];
-    let mut slot_to_readable = vec![0u16; word_count];
-    let mut readables = Vec::new();
-    let mut norm_entries = Vec::with_capacity(built.entries.len());
-
-    for (entry_idx, &e) in built.entries.iter().enumerate() {
-        let k = (e & crate::tablefill::INDEX) as usize;
-        let is_bytes = (e & BYTES) != 0;
-        let own = Own::of(e);
-        match own {
-            Own::View | Own::Refused => return None,
-            Own::Place if !is_bytes => {
-                // `CONSTANTS_IN_HEAP` uses the global fed-heap offset (shareable);
-                // any other `Own::Place` is a per-`HostList` `single` constants slot.
-                if built.words.get(k).is_none_or(|&w| w & larp_shader::emit::CONSTANTS_IN_HEAP == 0) {
-                    return None;
-                }
-                norm_entries.push(e & !OWED);
-            }
-            Own::Place => {
-                norm_entries.push(e & !OWED);
-            }
-            Own::None => {
-                let word = built.words.get(k).copied().unwrap_or(title_null);
-                if word == title_null {
-                    norm_entries.push(e & !OWED);
-                } else {
-                    let raw = built.records.get(entry_idx).copied().flatten()?;
-                    let w = crate::descriptor::words_from_u64x4(raw);
-                    let staged = crate::descriptor::staged_record_from_words(w);
-                    let view = crate::descriptor::view_from_words(w);
-                    if readables.len() >= usize::from(u16::MAX - 1) {
-                        return None;
-                    }
-                    owed_bits[k / 64] |= 1u64 << (k % 64);
-                    slot_to_readable[k] = readables.len() as u16 + 1;
-                    readables.push(CompiledReadable {
-                        word,
-                        kind: entry_kind(e),
-                        staged,
-                        view,
-                    });
-                    norm_entries.push((e & !(3 << LASTS_SHIFT)) | OWED);
-                }
-            }
-        }
-    }
-
-    Some(std::sync::Arc::new(CompiledPersistent {
-        writes,
-        heap_key,
-        moved,
-        count: built.count,
-        words: built.words.as_slice().into(),
-        bytes: built.bytes.as_slice().into(),
-        entries: norm_entries.into_boxed_slice(),
-        at: built.at.as_slice().into(),
-        readables: readables.into_boxed_slice(),
-        slot_to_readable: slot_to_readable.into_boxed_slice(),
-        owed_bits: owed_bits.into_boxed_slice(),
-    }))
 }
 
 /// Cached GPU-expanded indirect argument buffer for zero-GS `TOPO(19)` draws.
@@ -1384,16 +1209,6 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
-    /// Shared compiled persistent table snapshot (borrows `words`, `bytes`,
-    /// `entries`, `at` with zero cloning), cleared on `Built::reuse()`.
-    compiled: Option<std::sync::Arc<CompiledPersistent>>,
-    /// Per-HostList bitset of slots in `compiled.owed_bits` already made
-    /// readable for the current `counts`.
-    compiled_done: Vec<u64>,
-    /// Subsets of `compiled_done` invalidated when `buffers/textures` or
-    /// `objects` change (`Lasts::Counts` / `Lasts::Opening`).
-    compiled_counts_mask: Vec<u64>,
-    compiled_opening_mask: Vec<u64>,
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -1465,82 +1280,6 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
 }
 
 impl Built {
-    #[inline]
-    fn words_slice(&self) -> &[u32] {
-        self.compiled.as_deref().map_or(self.words.as_slice(), |c| &c.words)
-    }
-
-    #[inline]
-    fn bytes_slice(&self) -> &[TableSlot] {
-        self.compiled.as_deref().map_or(self.bytes.as_slice(), |c| &c.bytes)
-    }
-
-    #[inline]
-    fn entries_slice(&self) -> &[u32] {
-        self.compiled.as_deref().map_or(self.entries.as_slice(), |c| &c.entries)
-    }
-
-    #[inline]
-    fn at_slice(&self) -> &[u16] {
-        self.compiled.as_deref().map_or(self.at.as_slice(), |c| &c.at)
-    }
-
-    fn invalidate_compiled_counts(&mut self, now: Counts) {
-        if self.counts == now {
-            return;
-        }
-        let emptied = (self.counts.buffers, self.counts.textures) != (now.buffers, now.textures);
-        let opened = self.counts.objects != now.objects;
-        if emptied {
-            for (done, mask) in self.compiled_done.iter_mut().zip(&mut self.compiled_counts_mask) {
-                *done &= !*mask;
-                *mask = 0;
-            }
-        }
-        if opened {
-            for (done, mask) in self.compiled_done.iter_mut().zip(&mut self.compiled_opening_mask) {
-                *done &= !*mask;
-                *mask = 0;
-            }
-        }
-        self.counts = now;
-    }
-
-    fn compiled_all_done(&self, reads: Reads<'_>, now: Counts) -> bool {
-        let Some(c) = &self.compiled else {
-            return false;
-        };
-        let emptied = (self.counts.buffers, self.counts.textures) != (now.buffers, now.textures);
-        let opened = self.counts.objects != now.objects;
-        let done_mask = |word_idx: usize| -> u64 {
-            let mut done = self.compiled_done.get(word_idx).copied().unwrap_or(0);
-            if emptied {
-                done &= !self.compiled_counts_mask.get(word_idx).copied().unwrap_or(0);
-            }
-            if opened {
-                done &= !self.compiled_opening_mask.get(word_idx).copied().unwrap_or(0);
-            }
-            done
-        };
-        for at in 0..c.owed_bits.len().min(reads.bits.len()) {
-            let pending = c.owed_bits[at] & reads.bits[at] & !done_mask(at);
-            if pending != 0 {
-                return false;
-            }
-        }
-        for &k in reads.picks {
-            if !reads.names(k) {
-                let w = k as usize / 64;
-                let bit = 1u64 << (k % 64);
-                let owed = c.owed_bits.get(w).copied().unwrap_or(0) & bit != 0;
-                if owed && (done_mask(w) & bit == 0) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
@@ -1548,10 +1287,6 @@ impl Built {
         self.prior = false;
         self.owed = 0;
         self.lasts_mask = 0;
-        self.compiled = None;
-        reuse_built_vec(&mut self.compiled_done);
-        reuse_built_vec(&mut self.compiled_counts_mask);
-        reuse_built_vec(&mut self.compiled_opening_mask);
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -8531,26 +8266,19 @@ impl State {
                 table_plan.slot_bits.iter().any(|&w| w != 0)
             };
             let standing_info = self.built_ref_opt(compute, at).and_then(|built| {
-                let words_len = built.words_slice().len();
-                let bytes_slice = built.bytes_slice();
-                let all_done = if built.compiled.is_some() {
-                    built.compiled_all_done(reads, now)
-                } else {
-                    built.owed == 0
-                        || (built.found.is_empty()
-                            && (0..built.owing.len().min(table_plan.named_bits.len()))
-                                .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
-                            && picks.iter().all(|&k| !built.owes(k)))
-                };
+                let words_len = built.words.len();
+                let all_done = built.owed == 0
+                    || (built.found.is_empty()
+                        && (0..built.owing.len().min(table_plan.named_bits.len()))
+                            .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
+                        && picks.iter().all(|&k| !built.owes(k)));
                 let stands = built.made
                     && built.part == part
                     && built.list == list_id
                     && built.live == live_serial
                     && built.heap == heap_key
                     && built.writes == writes
-                    && (built.compiled.is_some()
-                        || built.counts == now
-                        || built.lasts_mask & built.counts.dirty_mask(now) == 0)
+                    && (built.counts == now || built.lasts_mask & built.counts.dirty_mask(now) == 0)
                     && table_plan.half_dwords.is_empty()
                     && reach as usize <= words_len
                     && all_done;
@@ -8566,8 +8294,8 @@ impl State {
                     return None;
                 }
                 let needs_byte_views = takes_slots
-                    && !bytes_slice.is_empty()
-                    && bytes_slice.iter().any(|&k| {
+                    && !built.bytes.is_empty()
+                    && built.bytes.iter().any(|&k| {
                         let slot_bit = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                         (table_plan.every_slot || slot_bit) && reads.has(u32::from(k))
                     });
@@ -8578,10 +8306,9 @@ impl State {
                     built.owed,
                     needs_byte_views,
                     built.counts == now && built.found.is_empty(),
-                    built.compiled.is_some(),
                 ))
             });
-            let fast_hit = if let Some((b_chunk, b_offset, b_len, b_owed, needs_byte_views, clean, is_compiled)) = standing_info {
+            let fast_hit = if let Some((b_chunk, b_offset, b_len, b_owed, needs_byte_views, clean)) = standing_info {
                 let cached_own = if needs_byte_views && (single_table_stage || multi_own) {
                     let key = (b_chunk, b_offset, table_plan_ptr);
                     self.own_table_cache.get(&key).copied()
@@ -8591,11 +8318,8 @@ impl State {
                 if !needs_byte_views && clean && w9::options().reuse {
                     w9::note(0);
                     crate::tablefill::add(crate::tablefill::N::Found, 1);
-                    if b_owed == 0 || is_compiled {
+                    if b_owed == 0 {
                         crate::tablefill::add(crate::tablefill::N::Skipped, 1);
-                    }
-                    if matches!(described, Described::Persistent(_)) {
-                        record_persistent_stat(&PERSISTENT_STATS.stands);
                     }
                     starts.push(Placed { slot, source: Source::Table(at), len: b_len, chunk: b_chunk, offset: b_offset });
                     true
@@ -8608,19 +8332,12 @@ impl State {
                         if built.counts.objects != now.objects {
                             crate::tablefill::add(crate::tablefill::N::Opened, 1);
                         }
-                        if built.compiled.is_some() {
-                            built.invalidate_compiled_counts(now);
-                        } else {
-                            built.counts = now;
-                        }
+                        built.counts = now;
                     }
                     built.found.clear();
                     crate::tablefill::add(crate::tablefill::N::Found, 1);
-                    if b_owed == 0 || is_compiled {
+                    if b_owed == 0 {
                         crate::tablefill::add(crate::tablefill::N::Skipped, 1);
-                    }
-                    if matches!(described, Described::Persistent(_)) {
-                        record_persistent_stat(&PERSISTENT_STATS.stands);
                     }
                     starts.push(Placed { slot, source: Source::Table(at), len: b_len, chunk: b_chunk, offset: b_offset });
                     true
@@ -8633,19 +8350,12 @@ impl State {
                         if built.counts.objects != now.objects {
                             crate::tablefill::add(crate::tablefill::N::Opened, 1);
                         }
-                        if built.compiled.is_some() {
-                            built.invalidate_compiled_counts(now);
-                        } else {
-                            built.counts = now;
-                        }
+                        built.counts = now;
                     }
                     built.found.clear();
                     crate::tablefill::add(crate::tablefill::N::Found, 1);
-                    if b_owed == 0 || is_compiled {
+                    if b_owed == 0 {
                         crate::tablefill::add(crate::tablefill::N::Skipped, 1);
-                    }
-                    if matches!(described, Described::Persistent(_)) {
-                        record_persistent_stat(&PERSISTENT_STATS.stands);
                     }
                     starts.push(Placed { slot, source: Source::Table(at), len: own_len, chunk: own_chunk, offset: own_offset });
                     true
@@ -8661,110 +8371,15 @@ impl State {
             if standing_info.is_none() { w6::event(2); }
             let _build = (!fast_hit).then(|| w6::span(3));
             if !fast_hit {
-            let same_compiled = self.built_ref_opt(compute, at).is_some_and(|b| {
-                b.made
-                    && b.compiled.as_ref().is_some_and(|c| c.moved == now.moved)
-                    && b.part == part
-                    && b.list == list_id
-                    && b.live == live_serial
-                    && b.heap == heap_key
-                    && b.writes == writes
-            });
-            if same_compiled {
-                let lent = self.lent.take().unwrap_or_default();
-                let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-                built.invalidate_compiled_counts(now);
-                self.stand_compiled_readables(list, &mut built, reads);
-                self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
-                record_persistent_stat(&PERSISTENT_STATS.stands);
-            } else {
-                let _table = match described {
-                    Described::Persistent(i) => crate::list::table_reading(i),
-                    _ => None,
-                };
-                let compiled_hit = if let Described::Persistent(i) = described
-                    && (i as usize) < COMPILED_PERSISTENT_SLOTS
-                    && compiled_persistent_on()
-                    && staged_here
-                {
-                    debug_assert_ne!(self.live.serial(), 0);
-                    let guard = COMPILED_PERSISTENT[i as usize].read().unwrap_or_else(|e| e.into_inner());
-                    guard
-                        .as_ref()
-                        .filter(|c| c.writes == writes && c.heap_key == heap_key && c.moved == now.moved)
-                        .cloned()
-                } else {
-                    None
-                };
-                let lent = self.lent.take().unwrap_or_default();
-                let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-                let stood = if let Some(compiled) = compiled_hit {
-                    record_persistent_stat(&PERSISTENT_STATS.cross_hit);
-                    if !compiled.bytes.is_empty() {
-                        record_persistent_stat(&PERSISTENT_STATS.hit_with_bytes);
-                    }
-                    let word_words = compiled.owed_bits.len();
-                    built.compiled = Some(compiled.clone());
-                    built.compiled_done.clear();
-                    built.compiled_done.resize(word_words, 0);
-                    built.compiled_counts_mask.clear();
-                    built.compiled_counts_mask.resize(word_words, 0);
-                    built.compiled_opening_mask.clear();
-                    built.compiled_opening_mask.resize(word_words, 0);
-                    built.found.clear();
-                    built.owed = 0;
-                    built.lasts_mask = 0;
-                    built.count = compiled.count;
-                    built.part = part;
-                    built.list = list_id;
-                    built.live = live_serial;
-                    built.heap = heap_key;
-                    built.writes = writes;
-                    built.counts = now;
-                    built.layout = 0;
-                    built.prior = false;
-                    built.made = true;
-                    if let Some((chunk, offset)) = self.put(list, heap_key, host, &compiled.words) {
-                        built.chunk = chunk;
-                        built.offset = offset;
-                        self.stand_compiled_readables(list, &mut built, reads);
-                        Some(())
-                    } else {
-                        built.made = false;
-                        built.compiled = None;
-                        None
-                    }
-                } else {
-                    built.compiled = None;
-                    let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
-                    if stood.is_some() {
-                        match described {
-                            Described::Persistent(i) => {
-                                record_persistent_stat(&PERSISTENT_STATS.miss_build);
-                                if (i as usize) < COMPILED_PERSISTENT_SLOTS && compiled_persistent_on() {
-                                    if let Some(compiled) =
-                                        try_compile_persistent(&built, writes, heap_key, now.moved, staged_here, host.title_null())
-                                    {
-                                        *COMPILED_PERSISTENT[i as usize]
-                                            .write()
-                                            .unwrap_or_else(|e| e.into_inner()) = Some(compiled);
-                                    } else {
-                                        record_persistent_stat(&PERSISTENT_STATS.uncacheable);
-                                    }
-                                } else {
-                                    record_persistent_stat(&PERSISTENT_STATS.uncacheable);
-                                }
-                            }
-                            Described::Transient(_) | Described::None => {
-                                record_persistent_stat(&PERSISTENT_STATS.transient_builds);
-                            }
-                        }
-                    }
-                    stood
-                };
-                self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
-                stood?;
-            }
+            let _table = match described {
+                Described::Persistent(i) => crate::list::table_reading(i),
+                _ => None,
+            };
+            let lent = self.lent.take().unwrap_or_default();
+            let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+            stood?;
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             twins.clear();
@@ -8772,18 +8387,14 @@ impl State {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords, twins);
             }
             let built = self.built_ref(compute, at);
-            let still_owed = if built.compiled.is_some() {
-                !built.compiled_all_done(reads, now)
-            } else {
-                built.owed != 0
-                    && ((0..built.owing.len().min(table_plan.named_bits.len()))
-                        .any(|i| built.owing[i] & table_plan.named_bits[i] != 0)
-                        || picks.iter().any(|&k| built.owes(k)))
-            };
+            let still_owed = built.owed != 0
+                && ((0..built.owing.len().min(table_plan.named_bits.len()))
+                    .any(|i| built.owing[i] & table_plan.named_bits[i] != 0)
+                    || picks.iter().any(|&k| built.owes(k)));
             if !twins.is_empty() || still_owed {
                 *cache_safe = false;
             }
-            let len = built.words_slice().len();
+            let len = built.words.len();
             let (built_chunk, built_offset) = (built.chunk, built.offset);
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
@@ -8792,17 +8403,15 @@ impl State {
             // each: most stages.)
             viewed.clear();
             if takes_slots {
-                let bytes_slice = built.bytes_slice();
-                let entries_slice = built.entries_slice();
-                let at_slice = built.at_slice();
                 viewed.extend(
-                    bytes_slice
+                    built
+                        .bytes
                         .iter()
                         .filter(|&&k| {
                             let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                             (table_plan.every_slot || slot) && reads.has(u32::from(k))
                         })
-                        .filter_map(|&k| Some((u32::from(k), entry_kind(*entries_slice.get(usize::from(*at_slice.get(k as usize)?).checked_sub(1)?)?)))),
+                        .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))),
                 );
             }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
@@ -8818,21 +8427,20 @@ impl State {
                     );
                 }
                 let start = words.len();
-                words.extend_from_slice(built.words_slice());
+                words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
                 // Each twin made readable as the kind the layout names its
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
                 // slot as in the table's list.
                 if !twins.is_empty() {
-                    let entries_slice = built.entries_slice();
-                    let at_slice = built.at_slice();
                     kinds.clear();
                     kinds.extend(twins.iter().map(|(k, ..)| {
-                        at_slice
+                        built
+                            .at
                             .get(*k as usize)
                             .and_then(|&pos| pos.checked_sub(1))
-                            .and_then(|i| entries_slice.get(usize::from(i)))
+                            .and_then(|i| built.entries.get(usize::from(i)))
                             .map(|&e| entry_kind(e))
                     }));
                     crate::halves::add(crate::halves::N::Fresh, 1);
@@ -8868,7 +8476,7 @@ impl State {
                 for &(dword, end, computed) in &table_plan.constant_reads {
                     let k = (dword / 8) as usize;
                     let word = match placed.source {
-                        Source::Table(at) => self.built_ref(compute, at).words_slice().get(k).copied(),
+                        Source::Table(at) => self.built_ref(compute, at).words.get(k).copied(),
                         Source::Own(start) => words[start..start + placed.len].get(k).copied(),
                     };
                     if word.is_some_and(|w| w & larp_shader::emit::CONSTANTS_IN_HEAP != 0)
@@ -8929,7 +8537,7 @@ impl State {
             if batch {
                 for p in starts.iter().filter(|p| p.chunk != target) {
                     if let Source::Table(table) = p.source {
-                        words.extend_from_slice(&self.built_ref(compute, table).words_slice()[..p.len]);
+                        words.extend_from_slice(&self.built_ref(compute, table).words[..p.len]);
                     }
                 }
                 // SAFETY: exactly away words in the newly allocated destination.
@@ -8940,7 +8548,7 @@ impl State {
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
                 if !batch {
                     let from: &[u32] = match p.source {
-                        Source::Table(table) => self.built_ref(compute, table).words_slice(),
+                        Source::Table(table) => self.built_ref(compute, table).words.as_slice(),
                         Source::Own(start) => &words[start..start + p.len],
                     };
                     // SAFETY: room for `away` words at `to`, of the list's
@@ -8964,7 +8572,7 @@ impl State {
         if crate::shows::stale_any() {
             for p in starts.iter() {
                 let list_words: &[u32] = match p.source {
-                    Source::Table(table) => self.built_ref(compute, table).words_slice(),
+                    Source::Table(table) => self.built_ref(compute, table).words.as_slice(),
                     Source::Own(start) => &words[start..start + p.len],
                 };
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
@@ -9322,94 +8930,6 @@ impl State {
             tablefill::add(N::WorkedEntries, worked);
         }
         Some(())
-    }
-
-    fn stand_compiled_readables(&mut self, list: &HostList, built: &mut Built, reads: Reads<'_>) {
-        let Some(compiled) = built.compiled.clone() else {
-            return;
-        };
-        let handle_slot = |state: &mut Self, built: &mut Built, k: u32| {
-            let Some(&pos) = compiled.slot_to_readable.get(k as usize).filter(|&&p| p > 0) else {
-                return;
-            };
-            let cr = &compiled.readables[usize::from(pos - 1)];
-            let lasts = if let Some(r) = &cr.staged {
-                let key = StagedMemo::key(r);
-                if let Some((e, Some(lasts))) = state.staged_memo.repeat(key, &mut state.seen, true, |seen, n, tex| {
-                    seen.ready(list, n, cr.kind, tex)
-                }) && e.slot == cr.word
-                {
-                    count_view(Sight::Repeat);
-                    Some(lasts)
-                } else if let Some(q) = crate::descriptor::stage::quick(r)
-                    && q.index == cr.word
-                    && let Some(n) = crate::descriptor::stage::numbered(cr.word)
-                {
-                    if state.seen.named.test(n)
-                        && let Some(lasts) = state.seen.ready(list, n, cr.kind, q.texture)
-                    {
-                        state.staged_memo.insert(key, q.index, q.texture);
-                        count_view(Sight::Repeat);
-                        Some(lasts)
-                    } else if let Some(taken) = crate::descriptor::stage::find(r, &state.live)
-                        && taken.index() == cr.word
-                    {
-                        let steady = state.read_dedup.get(list, key, cr.kind).or_else(|| {
-                            let s = readable(list, cr.kind, taken.view(), Some(&taken))?;
-                            state.read_dedup.insert(key, cr.kind, s);
-                            Some(s)
-                        });
-                        match steady {
-                            Some(steady) if state.seen.named.test(n) => {
-                                state.seen.made_ready(list, n, steady);
-                                Some(steady.lasts())
-                            }
-                            _ => None,
-                        }
-                    } else if let Some(v) = &cr.view {
-                        readable(list, cr.kind, v, None).map(Steady::lasts)
-                    } else {
-                        None
-                    }
-                } else if let Some(v) = &cr.view {
-                    readable(list, cr.kind, v, None).map(Steady::lasts)
-                } else {
-                    None
-                }
-            } else if let Some(v) = &cr.view {
-                readable(list, cr.kind, v, None).map(Steady::lasts)
-            } else {
-                None
-            };
-            if let Some(lasts) = lasts {
-                let w = k as usize / 64;
-                let bit = 1u64 << (k % 64);
-                built.compiled_done[w] |= bit;
-                match lasts {
-                    Lasts::Counts => built.compiled_counts_mask[w] |= bit,
-                    Lasts::Opening => built.compiled_opening_mask[w] |= bit,
-                    Lasts::List => {}
-                }
-            }
-        };
-        for at in 0..compiled.owed_bits.len().min(reads.bits.len()) {
-            let mut todo = compiled.owed_bits[at] & reads.bits[at] & !built.compiled_done[at];
-            while todo != 0 {
-                handle_slot(self, built, at as u32 * 64 + todo.trailing_zeros());
-                todo &= todo - 1;
-            }
-        }
-        for &k in reads.picks {
-            if !reads.names(k) {
-                let w = k as usize / 64;
-                let bit = 1u64 << (k % 64);
-                if (compiled.owed_bits.get(w).copied().unwrap_or(0) & bit != 0)
-                    && (built.compiled_done.get(w).copied().unwrap_or(0) & bit == 0)
-                {
-                    handle_slot(self, built, k);
-                }
-            }
-        }
     }
 
     /// Diagnostics builds: the word a build finds
@@ -11988,14 +11508,14 @@ fn ambient_built_word(
         return None;
     }
     let k = (offset / 8) as usize;
-    let &word = built.words_slice().get(k)?;
+    let &word = built.words.get(k)?;
     if word == check.title_null {
         return None;
     }
-    let &at_i = built.at_slice().get(k).filter(|&&i| i > 0)?;
+    let &at_i = built.at.get(k).filter(|&&i| i > 0)?;
     let entry_idx = usize::from(at_i - 1);
-    let &meta = built.entries_slice().get(entry_idx)?;
-    if built.compiled.is_none() && !built.records.get(entry_idx).is_some_and(Option::is_some) {
+    let &meta = built.entries.get(entry_idx)?;
+    if !built.records.get(entry_idx).is_some_and(Option::is_some) {
         return None;
     }
     ((meta & BYTES) == 0 && matches!(Own::of(meta), Own::None | Own::View)).then_some(word)
@@ -12421,96 +11941,6 @@ mod view_cut_and_root_zero_tests {
         assert_eq!(bit(64), 0);
         assert_eq!(bit(slot_rtas), 0);
         assert_eq!(bit(slot_rtas + 64), 0);
-    }
-
-    #[test]
-    fn compiled_persistent_cross_list_cache_and_invalidation_and_counts_work() {
-        const TITLE_NULL: u32 = 0x7FFF_FFFF;
-        // Build a synthetic Built with 2 Own::None staged entries + 1 CONSTANTS_IN_HEAP entry.
-        let mut b = Built::default();
-        b.made = true;
-        b.writes = 5;
-        b.count = 3;
-        b.words = vec![10, 20, larp_shader::emit::CONSTANTS_IN_HEAP | 4];
-        b.at = vec![1, 2, 3];
-        b.entries = vec![
-            0u32,
-            1u32,
-            2u32 | ((Own::Place as u32) << OWN_SHIFT),
-        ];
-        // Synthetic non-zero descriptor records for the two Own::None slots.
-        b.records = vec![Some([1, 2, 3, 4]), Some([5, 6, 7, 8]), Some([9, 10, 11, 12])];
-
-        let clone_meta = |src: &Built| Built {
-            made: src.made,
-            writes: src.writes,
-            count: src.count,
-            words: src.words.clone(),
-            at: src.at.clone(),
-            entries: src.entries.clone(),
-            records: src.records.clone(),
-            ..Default::default()
-        };
-
-        // Rejects Own::View or Own::Refused or per-list Own::Place (without CONSTANTS_IN_HEAP).
-        let mut bad_view = clone_meta(&b);
-        bad_view.entries[0] = (Own::View as u32) << OWN_SHIFT;
-        assert!(try_compile_persistent(&bad_view, 5, 0x100, 1, true, TITLE_NULL).is_none());
-
-        let mut bad_refused = clone_meta(&b);
-        bad_refused.entries[0] = (Own::Refused as u32) << OWN_SHIFT;
-        assert!(try_compile_persistent(&bad_refused, 5, 0x100, 1, true, TITLE_NULL).is_none());
-
-        let mut bad_scratch_const = clone_meta(&b);
-        bad_scratch_const.words[2] = 4; // missing CONSTANTS_IN_HEAP bit -> per-HostList single
-        assert!(try_compile_persistent(&bad_scratch_const, 5, 0x100, 1, true, TITLE_NULL).is_none());
-
-        // Succeeds for valid persistent table across HostLists 1 and 2.
-        let compiled = try_compile_persistent(&b, 5, 0x100, 1, true, TITLE_NULL).expect("compiled");
-        assert_eq!(compiled.readables.len(), 2);
-        assert_eq!(compiled.owed_bits[0], 0b11);
-
-        let mut list2_built = Built {
-            made: true,
-            part: 0,
-            list: 222,
-            live: 1,
-            heap: 0x100,
-            writes: 5,
-            counts: Counts { moved: 1, buffers: 10, textures: 20, objects: 30 },
-            compiled: Some(compiled.clone()),
-            compiled_done: vec![0b11],
-            compiled_counts_mask: vec![0b01],
-            compiled_opening_mask: vec![0b10],
-            ..Default::default()
-        };
-        assert_eq!(list2_built.words_slice(), &[10, 20, larp_shader::emit::CONSTANTS_IN_HEAP | 4]);
-
-        let named = [Some(ResourceType::Srv), Some(ResourceType::Srv), Some(ResourceType::Cbv)];
-        let bits = [0b111u64];
-        let reads = Reads { named: &named, bits: &bits, picks: &[] };
-        assert!(list2_built.compiled_all_done(reads, list2_built.counts));
-
-        // Mid-list buffers/textures change clears ONLY Lasts::Counts bit (slot 0).
-        let now_buf = Counts { moved: 1, buffers: 11, textures: 20, objects: 30 };
-        assert!(!list2_built.compiled_all_done(reads, now_buf));
-        list2_built.invalidate_compiled_counts(now_buf);
-        assert_eq!(list2_built.compiled_done[0], 0b10, "slot 1 (Opening) must stay done");
-
-        // Mid-list objects change clears Lasts::Opening bit (slot 1).
-        let now_obj = Counts { moved: 1, buffers: 11, textures: 20, objects: 31 };
-        assert!(!list2_built.compiled_all_done(reads, now_obj));
-        list2_built.invalidate_compiled_counts(now_obj);
-        assert_eq!(list2_built.compiled_done[0], 0b00);
-
-        // Reuse clears Arc<CompiledPersistent>.
-        list2_built.reuse();
-        assert!(list2_built.compiled.is_none());
-
-        // Invalidation key checks (writes, heap_key, moved).
-        assert!(!(compiled.writes == 6 && compiled.heap_key == 0x100 && compiled.moved == 1));
-        assert!(!(compiled.writes == 5 && compiled.heap_key == 0x200 && compiled.moved == 1));
-        assert!(!(compiled.writes == 5 && compiled.heap_key == 0x100 && compiled.moved == 2));
     }
 
     #[test]

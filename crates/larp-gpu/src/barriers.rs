@@ -745,6 +745,19 @@ impl Global {
         self.sync.iter().all(|&s| s & !SYNC_IMAGE == 0) && self.access.iter().all(|&a| access(a))
     }
 
+    /// Sanitizes `(sync[side], access[side])` on both Before (0) and After (1)
+    /// against D3D12 Enhanced Barrier Sync/Access compatibility rules so no
+    /// incompatible pair (e.g. `SYNC_DEPTH_STENCIL` with `ACCESS_SHADER_RESOURCE`,
+    /// which triggers debug-layer error `id=1331` / `0x80070057` on `Close()`) can
+    /// reach `ID3D12GraphicsCommandList7::Barrier`.
+    fn sanitize_sync_access(&mut self) {
+        for side in 0..2 {
+            let (s, a) = sanitize_side_sync_access(self.sync[side], self.access[side]);
+            self.sync[side] = s;
+            self.access[side] = a;
+        }
+    }
+
     #[cfg(feature = "diagnostics")]
     pub(crate) fn text(&self) -> String {
         format!(
@@ -1015,6 +1028,131 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
 }
 
+/// Sanitizes a single barrier side `(sync, access)` according to the D3D12
+/// Enhanced Barrier Sync/Access compatibility matrix.
+fn sanitize_side_sync_access(sync: u32, access: u32) -> (u32, u32) {
+    const SYNC_INDEX_INPUT: u32 = 0x4;
+    const SYNC_VERTEX_SHADING: u32 = 0x8;
+    const SYNC_PIXEL_SHADING: u32 = 0x10;
+    const SYNC_RENDER_TARGET: u32 = 0x40;
+    const SYNC_RAYTRACING: u32 = 0x100;
+    const SYNC_RESOLVE: u32 = 0x400;
+    const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+    const SYNC_CLEAR_UAV: u32 = 0x8000;
+    const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+    const SYNC_COPY_RTAS: u32 = 0x100_0000;
+    const SYNC_EMIT_RTAS_POSTBUILD_INFO: u32 = 0x4000;
+    const SYNC_DRAW: u32 = 0x2;
+
+    const ACCESS_VERTEX_BUFFER: u32 = 0x1;
+    const ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+    const ACCESS_INDEX_BUFFER: u32 = 0x4;
+    const ACCESS_RENDER_TARGET: u32 = 0x8;
+    const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+    const ACCESS_STREAM_OUTPUT: u32 = 0x100;
+    const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+    const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+    const ACCESS_RTAS_READ: u32 = 0x4000;
+    const ACCESS_RTAS_WRITE: u32 = 0x8000;
+    const ACCESS_SHADING_RATE_SOURCE: u32 = 0x1_0000;
+
+    if sync == SYNC_NONE {
+        return (SYNC_NONE, ACCESS_NO_ACCESS);
+    }
+    let clean_access = if access == ACCESS_NO_ACCESS { ACCESS_COMMON } else { access };
+    if sync & SYNC_ALL != 0 {
+        return (SYNC_ALL, clean_access);
+    }
+    if clean_access == ACCESS_COMMON {
+        return (sync, ACCESS_COMMON);
+    }
+
+    const SHADING_SYNCS: u32 = SYNC_DRAW
+        | SYNC_VERTEX_SHADING
+        | SYNC_PIXEL_SHADING
+        | SYNC_COMPUTE_SHADING
+        | SYNC_RAYTRACING
+        | SYNC_ALL_SHADING
+        | SYNC_NON_PIXEL_SHADING;
+
+    let rules: [(u32, u32, u32); 16] = [
+        (ACCESS_VERTEX_BUFFER, SYNC_DRAW | SYNC_VERTEX_SHADING | SYNC_ALL_SHADING, SYNC_VERTEX_SHADING),
+        (ACCESS_CONSTANT_BUFFER, SHADING_SYNCS, SYNC_ALL_SHADING),
+        (ACCESS_INDEX_BUFFER, SYNC_DRAW | SYNC_INDEX_INPUT, SYNC_INDEX_INPUT),
+        (ACCESS_RENDER_TARGET, SYNC_DRAW | SYNC_RENDER_TARGET, SYNC_RENDER_TARGET),
+        (ACCESS_UNORDERED_ACCESS, SHADING_SYNCS | SYNC_CLEAR_UAV, SYNC_ALL_SHADING),
+        (ACCESS_DEPTH_STENCIL_WRITE, SYNC_DRAW | SYNC_DEPTH_STENCIL, SYNC_DEPTH_STENCIL),
+        (ACCESS_DEPTH_STENCIL_READ, SYNC_DRAW | SYNC_DEPTH_STENCIL, SYNC_DEPTH_STENCIL),
+        (ACCESS_SHADER_RESOURCE, SHADING_SYNCS, SYNC_ALL_SHADING),
+        (
+            ACCESS_STREAM_OUTPUT,
+            SYNC_DRAW | SYNC_VERTEX_SHADING | SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING,
+            SYNC_VERTEX_SHADING,
+        ),
+        (ACCESS_INDIRECT_ARGUMENT, SYNC_DRAW | SYNC_EXECUTE_INDIRECT, SYNC_EXECUTE_INDIRECT),
+        (ACCESS_COPY_DEST, SYNC_COPY, SYNC_COPY),
+        (ACCESS_COPY_SOURCE, SYNC_COPY, SYNC_COPY),
+        (ACCESS_RESOLVE_DEST, SYNC_RESOLVE, SYNC_RESOLVE),
+        (ACCESS_RESOLVE_SOURCE, SYNC_RESOLVE, SYNC_RESOLVE),
+        (
+            ACCESS_RTAS_READ,
+            SYNC_RAYTRACING
+                | SYNC_COMPUTE_SHADING
+                | SYNC_ALL_SHADING
+                | SYNC_NON_PIXEL_SHADING
+                | SYNC_BUILD_RTAS
+                | SYNC_COPY_RTAS
+                | SYNC_EMIT_RTAS_POSTBUILD_INFO,
+            SYNC_ALL_SHADING,
+        ),
+        (
+            ACCESS_RTAS_WRITE,
+            SYNC_RAYTRACING
+                | SYNC_COMPUTE_SHADING
+                | SYNC_ALL_SHADING
+                | SYNC_NON_PIXEL_SHADING
+                | SYNC_BUILD_RTAS
+                | SYNC_COPY_RTAS,
+            SYNC_BUILD_RTAS,
+        ),
+    ];
+
+    let mut allowed_sync = 0u32;
+    let mut covered_bits = 0u32;
+    for &(abit, compat_sync, _) in &rules {
+        if clean_access & abit != 0 {
+            allowed_sync |= compat_sync;
+            covered_bits |= abit;
+        }
+    }
+    if clean_access & ACCESS_SHADING_RATE_SOURCE != 0 {
+        allowed_sync |= SYNC_DRAW | SYNC_PIXEL_SHADING | SYNC_ALL_SHADING;
+        covered_bits |= ACCESS_SHADING_RATE_SOURCE;
+    }
+    // Any unknown access bits require SYNC_ALL.
+    if (clean_access & !covered_bits) != 0 {
+        return (SYNC_ALL, clean_access);
+    }
+
+    // Strip any sync stage incompatible with all bits in `clean_access`
+    // (e.g., `SYNC_DEPTH_STENCIL` when `clean_access` is `ACCESS_SHADER_RESOURCE`).
+    let mut out_sync = sync & allowed_sync;
+    for &(abit, compat_sync, fallback_sync) in &rules {
+        if (clean_access & abit != 0) && (out_sync & compat_sync == 0) {
+            out_sync |= fallback_sync;
+        }
+    }
+    if (clean_access & ACCESS_SHADING_RATE_SOURCE != 0)
+        && (out_sync & (SYNC_DRAW | SYNC_PIXEL_SHADING | SYNC_ALL_SHADING) == 0)
+    {
+        out_sync |= SYNC_PIXEL_SHADING;
+    }
+    if out_sync == SYNC_NONE {
+        out_sync = SYNC_ALL;
+    }
+    (out_sync, clean_access)
+}
+
 impl Read {
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
@@ -1045,6 +1183,7 @@ impl Read {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
                 self.any_access += 1;
             }
+            g.sanitize_sync_access();
         }
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
@@ -4322,5 +4461,66 @@ mod window_visibility_tests {
         assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
         assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
         assert!(Wait::after_compute("577248728544d74b").is_none());
+    }
+}
+
+#[cfg(test)]
+mod sync_access_tests {
+    use super::*;
+
+    #[test]
+    fn global_barrier_sanitizes_depth_stencil_sync_with_shader_resource_access_id1331() {
+        // Exact id=1331 patterns: SYNC_DEPTH_STENCIL paired with ACCESS_SHADER_RESOURCE
+        // on After, Before, and both sides.
+        let mut after_bad = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        };
+        after_bad.sanitize_sync_access();
+        assert_eq!(after_bad.sync[0], SYNC_ALL_SHADING);
+        assert_eq!(after_bad.sync[1] & SYNC_DEPTH_STENCIL, 0);
+        assert_eq!(after_bad.sync[1] & SYNC_ALL_SHADING, SYNC_ALL_SHADING);
+        assert_eq!(after_bad.access, [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]);
+
+        let mut before_bad = Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        };
+        before_bad.sanitize_sync_access();
+        assert_eq!(before_bad.sync[0] & SYNC_DEPTH_STENCIL, 0);
+        assert_eq!(before_bad.sync[0] & SYNC_ALL_SHADING, SYNC_ALL_SHADING);
+        assert_eq!(before_bad.sync[1], SYNC_COMPUTE_SHADING);
+
+        let mut both_bad = Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        };
+        both_bad.sanitize_sync_access();
+        assert_eq!(both_bad.sync, [SYNC_ALL_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(both_bad.access, [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]);
+
+        // Preserves compatible shading sync when mixed with SYNC_DEPTH_STENCIL.
+        let mut mixed = Global {
+            sync: [SYNC_DEPTH_STENCIL | 0x10 /* PIXEL_SHADING */, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+        };
+        mixed.sanitize_sync_access();
+        assert_eq!(mixed.sync, [0x10, SYNC_ALL_SHADING]);
+
+        // End-to-end Read::host_access() sanitizes kept global barriers too.
+        let mut r = Read::default();
+        r.take(Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        });
+        r.widen();
+        r.host_access();
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].sync, [SYNC_ALL_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(r.kept[0].access, [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]);
+
+        // SYNC_ALL + ACCESS_NO_ACCESS normalizes to (SYNC_ALL, ACCESS_COMMON).
+        let (s, a) = sanitize_side_sync_access(SYNC_ALL, ACCESS_NO_ACCESS);
+        assert_eq!((s, a), (SYNC_ALL, ACCESS_COMMON));
     }
 }
