@@ -799,18 +799,22 @@ impl Locked {
     /// budget was lowered, or where it would not fit under the pause's
     /// ceiling ([`loan_ceiling`], set at its first loan and said).
     fn lend(&self, asked: u64) -> bool {
+        self.lend_in(asked, crate::cardmem::room())
+    }
+
+    /// [`Self::lend`] with the card's `room` given.
+    fn lend_in(&self, asked: u64, room: u64) -> bool {
         let lowered = LOWERED.load(Relaxed);
         if lowered == 0 {
             return false;
         }
         if !self.streaming_pause() {
-            return crate::perf_flags::opt_pool_burst() && self.burst(asked, crate::cardmem::room(), burst_now());
+            return crate::perf_flags::opt_pool_burst() && self.burst(asked, room, burst_now());
         }
         let budget = self.budget();
         let mut ceiling = CEILING.load(Relaxed);
         if ceiling == 0 {
             let own = OWN.load(Relaxed);
-            let room = crate::cardmem::room();
             ceiling = loan_ceiling(budget, own, room);
             CEILING.store(ceiling, Relaxed);
             let mb = |b: u64| b >> 20;
@@ -2383,15 +2387,17 @@ mod tests {
         LOWERED.store(2000 * MIB, Relaxed);
         let t = Locked::take();
 
-        // While the game runs, the lowered budget refuses as before.
-        assert!(!t.lend(4 * MIB));
+        // While the game runs, the lowered budget refuses as before where the
+        // system gives no figures. The room is given here: other tests'
+        // devices set the real one.
+        assert!(!t.lend_in(4 * MIB, u64::MAX));
         assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
         // Another kind of pause alone lends nothing.
         PAUSE.store(1, Relaxed);
-        assert!(!t.lend(4 * MIB));
+        assert!(!t.lend_in(4 * MIB, u64::MAX));
         // The streaming pause (alone or with the other) lends.
         PAUSE.store(STREAMING_PAUSE | 1, Relaxed);
-        assert!(t.lend(4 * MIB));
+        assert!(t.lend_in(4 * MIB, u64::MAX));
         assert_eq!(BUDGET.load(Relaxed), 2068 * MIB);
         assert_eq!(CEILING.load(Relaxed), 3977 * MIB);
         USED.store(2004 * MIB, Relaxed);
@@ -2432,7 +2438,7 @@ mod tests {
         LOWERED.store(0, Relaxed);
         PAUSE.store(STREAMING_PAUSE, Relaxed);
         USED.store(2000 * MIB, Relaxed);
-        assert!(!t.lend(4 * MIB));
+        assert!(!t.lend_in(4 * MIB, u64::MAX));
         assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
     }
 }
