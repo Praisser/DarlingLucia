@@ -349,7 +349,7 @@
     "look.intensity.strong": "Güçlü",
     "look.intensity.weak": "Hafif",
     "look.keyboard_layout.auto": "Oto (fiziksel)",
-    "look.keys_preset.about": "Aşağıdaki tüm tuş atamalarını tek seferde ayarlar. Modern PC varsayılan düzendir. Enhanced PC paylaşılan arayüz düğmeleri, temel yedekler, menüler, telefon, harita, istemler, hava araçları, çarklar ve 1-4, Grave ve F1-F3 silah yuvaları için tuşlar ekler. Classic PC klasik PC aksiyon düzenini kullanır.",
+    "look.keys_preset.about": "Aşağıdaki tüm tuş atamalarını tek seferde ayarlar. Modern PC varsayılan düzendir. Enhanced PC paylaşılan arayüz düğmeleri, temel yedekler, menüler, telefon, harita, istemler, hava araçları, çarklar ve 1-5, Grave, F1 ve F2 silah yuvaları için tuşlar ekler. Classic PC klasik PC aksiyon düzenini kullanır.",
     "look.keys_preset.custom": "Herhangi bir tuşu değiştirmek ön ayarı Custom yapar. Başka bir ön ayar seçtiğinizde Custom düzeniniz saklanır ve Custom'ı tekrar seçince geri gelir. DarlingLucia kısayolları değişmez.",
     "look.keys_preset.label": "Kontrol ön ayarı",
     "look.keys_preset.modern": "Modern PC (varsayılan)",

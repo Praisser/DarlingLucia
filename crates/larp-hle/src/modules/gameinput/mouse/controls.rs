@@ -1084,7 +1084,7 @@ const ENHANCED_PRESET: &[(&str, &str)] = &[
     ("wheel_slot_1", "1"),
     ("wheel_slot_2", "F1"),
     ("wheel_slot_3", "Grave"),
-    ("wheel_slot_4", "F3"),
+    ("wheel_slot_4", "5"),
     ("wheel_slot_5", "2"),
     ("wheel_slot_6", "3"),
     ("wheel_slot_7", "F2"),
@@ -1128,7 +1128,7 @@ const ENHANCED_PRESET: &[(&str, &str)] = &[
     ("catch_photo", "Space"),
     ("arcade_pause", "Esc"),
     ("settings_menu", "F10"),
-    ("perf_overlay", "F11"),
+    ("perf_overlay", "F3, F11"),
 ];
 
 /// Exact upstream (`2fea609`) format-2 Enhanced preset snapshot so unedited

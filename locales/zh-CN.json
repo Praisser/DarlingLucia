@@ -352,7 +352,7 @@
     "look.intensity.strong": "强",
     "look.intensity.weak": "弱",
     "look.keyboard_layout.auto": "自动（物理键位）",
-    "look.keys_preset.about": "一次设置下方所有按键绑定。Modern PC 为默认布局。Enhanced PC 添加了共享界面按键、基础回退、菜单、手机、地图、提示、飞行器、轮盘以及 1 至 4、Grave 和 F1 至 F3 武器槽的按键。Classic PC 使用经典 PC 动作游戏布局。",
+    "look.keys_preset.about": "一次设置下方所有按键绑定。Modern PC 为默认布局。Enhanced PC 添加了共享界面按键、基础回退、菜单、手机、地图、提示、飞行器、轮盘以及 1 至 5、Grave、F1 和 F2 武器槽的按键。Classic PC 使用经典 PC 动作游戏布局。",
     "look.keys_preset.custom": "修改任意按键会切换为 Custom。切换其他预设时你的 Custom 布局会被保留，再次选择 Custom 即可恢复。DarlingLucia 热键保持不变。",
     "look.keys_preset.label": "按键预设",
     "look.keys_preset.modern": "Modern PC（默认）",

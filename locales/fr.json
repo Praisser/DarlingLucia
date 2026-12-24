@@ -352,7 +352,7 @@
     "look.intensity.strong": "Forte",
     "look.intensity.weak": "Faible",
     "look.keyboard_layout.auto": "Auto (physique)",
-    "look.keys_preset.about": "Règle toutes les touches ci-dessous d'un coup. Modern PC est la disposition par défaut. Enhanced PC ajoute des boutons d'IU partagés, des replis de base, des touches pour les menus, le téléphone, la carte, les invites, les aéronefs, les roues et les emplacements d'armes sur 1 à 4, Grave et F1 à F3. Classic PC reprend une disposition PC classique.",
+    "look.keys_preset.about": "Règle toutes les touches ci-dessous d'un coup. Modern PC est la disposition par défaut. Enhanced PC ajoute des boutons d'IU partagés, des replis de base, des touches pour les menus, le téléphone, la carte, les invites, les aéronefs, les roues et les emplacements d'armes sur 1 à 5, Grave, F1 et F2. Classic PC reprend une disposition PC classique.",
     "look.keys_preset.custom": "Modifier une touche passe en Custom. Votre disposition Custom reste enregistrée si vous changez de préréglage et revient en choisissant Custom. Les raccourcis DarlingLucia ne changent pas.",
     "look.keys_preset.label": "Préréglage des commandes",
     "look.keys_preset.modern": "Modern PC (défaut)",

@@ -12662,9 +12662,9 @@ mod tests {
         let mut entries = HashMap::new();
         let hotkeys = |entries: &HashMap<String, String>| ["settings_menu", "perf_overlay"].map(|key| controls::keys_text(&controls::keys_of(entries, key)));
         apply_profile_to(&mut raw, &mut entries, Profile::Modern, Profile::Enhanced);
-        assert_eq!(hotkeys(&entries), ["F10", "F11"]);
+        assert_eq!(hotkeys(&entries), ["F10", "F3, F11"]);
         apply_profile_to(&mut raw, &mut entries, Profile::Enhanced, Profile::Custom);
-        assert_eq!(hotkeys(&entries), ["F10", "F11"]);
+        assert_eq!(hotkeys(&entries), ["F10", "F3, F11"]);
         entries.insert("perf_overlay".to_owned(), "F9".to_owned());
         apply_profile_to(&mut raw, &mut entries, Profile::Custom, Profile::Modern);
         assert_eq!(hotkeys(&entries), ["F1, F10", "F9"]);

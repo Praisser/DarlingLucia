@@ -352,7 +352,7 @@
     "look.intensity.strong": "Stark",
     "look.intensity.weak": "Schwach",
     "look.keyboard_layout.auto": "Auto (physisch)",
-    "look.keys_preset.about": "Legt alle Tastenbelegungen darunter auf einmal fest. Modern PC ist die Standardbelegung. Enhanced PC ergänzt gemeinsame UI-Tasten, Basis-Fallbacks, Tasten für Menüs, Handy, Karte, Hinweise, Flugzeuge, Räder sowie Waffenplätze auf 1 bis 4, Grave und F1 bis F3. Classic PC nutzt eine klassische PC-Action-Belegung.",
+    "look.keys_preset.about": "Legt alle Tastenbelegungen darunter auf einmal fest. Modern PC ist die Standardbelegung. Enhanced PC ergänzt gemeinsame UI-Tasten, Basis-Fallbacks, Tasten für Menüs, Handy, Karte, Hinweise, Flugzeuge, Räder sowie Waffenplätze auf 1 bis 5, Grave, F1 und F2. Classic PC nutzt eine klassische PC-Action-Belegung.",
     "look.keys_preset.custom": "Wenn du eine Taste änderst, wechselt die Voreinstellung auf Custom. Deine eigene Belegung bleibt bei einem Wechsel erhalten und kehrt mit Custom zurück. DarlingLucia-Hotkeys bleiben unverändert.",
     "look.keys_preset.label": "Steuerungsvoreinstellung",
     "look.keys_preset.modern": "Modern PC (Standard)",

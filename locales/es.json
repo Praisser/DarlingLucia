@@ -350,7 +350,7 @@
     "look.intensity.strong": "Fuerte",
     "look.intensity.weak": "Suave",
     "look.keyboard_layout.auto": "Auto (físico)",
-    "look.keys_preset.about": "Ajusta todas las asignaciones de teclas a la vez. Modern PC es el esquema por defecto. Enhanced PC añade botones de IU compartidos, respaldos base, teclas para menús, teléfono, mapa, indicaciones, aeronaves, ruedas y ranuras de armas en 1 a 4, Grave y F1 a F3. Classic PC usa un esquema clásico de acción en PC.",
+    "look.keys_preset.about": "Ajusta todas las asignaciones de teclas a la vez. Modern PC es el esquema por defecto. Enhanced PC añade botones de IU compartidos, respaldos base, teclas para menús, teléfono, mapa, indicaciones, aeronaves, ruedas y ranuras de armas en 1 a 5, Grave, F1 y F2. Classic PC usa un esquema clásico de acción en PC.",
     "look.keys_preset.custom": "Cambiar cualquier tecla pasa a Custom. Tu esquema Custom se guarda al elegir otro preajuste y vuelve al seleccionar Custom de nuevo. Los atajos de DarlingLucia no cambian.",
     "look.keys_preset.label": "Preajuste de controles",
     "look.keys_preset.modern": "Modern PC (predet.)",

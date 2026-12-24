@@ -351,7 +351,7 @@
     "look.intensity.strong": "強",
     "look.intensity.weak": "弱",
     "look.keyboard_layout.auto": "自動（實體鍵位）",
-    "look.keys_preset.about": "一次設定下方所有按鍵綁定。Modern PC 為預設配置。Enhanced PC 新增了共用介面按鍵、基礎備用、選單、手機、地圖、提示、飛行器、輪盤以及 1 至 4、Grave 和 F1 至 F3 武器槽的按鍵。Classic PC 使用經典 PC 動作遊戲配置。",
+    "look.keys_preset.about": "一次設定下方所有按鍵綁定。Modern PC 為預設配置。Enhanced PC 新增了共用介面按鍵、基礎備用、選單、手機、地圖、提示、飛行器、輪盤以及 1 至 5、Grave、F1 和 F2 武器槽的按鍵。Classic PC 使用經典 PC 動作遊戲配置。",
     "look.keys_preset.custom": "修改任意按鍵會切換為 Custom。切換其他預設時你的 Custom 配置會被保留，再次選擇 Custom 即可還原。DarlingLucia 熱鍵維持不變。",
     "look.keys_preset.label": "按鍵預設",
     "look.keys_preset.modern": "Modern PC（預設）",

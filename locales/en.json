@@ -349,7 +349,7 @@
     "look.intensity.strong": "Strong",
     "look.intensity.weak": "Weak",
     "look.keyboard_layout.auto": "Auto (physical)",
-    "look.keys_preset.about": "Sets all key bindings below at once. Modern PC is the default layout. Enhanced PC adds shared UI buttons, base fallbacks, keys for menus, phone, map, prompts, aircraft, wheels, and weapon slots on 1 to 4, Grave, and F1 to F3. Classic PC uses a classic PC action layout.",
+    "look.keys_preset.about": "Sets all key bindings below at once. Modern PC is the default layout. Enhanced PC adds shared UI buttons, base fallbacks, keys for menus, phone, map, prompts, aircraft, wheels, and weapon slots on 1 to 5, Grave, F1, and F2. Classic PC uses a classic PC action layout.",
     "look.keys_preset.custom": "Changing any key switches to Custom. Your Custom layout is saved when you pick another preset and returns when you choose Custom again. DarlingLucia hotkeys stay unchanged.",
     "look.keys_preset.label": "Controls preset",
     "look.keys_preset.modern": "Modern PC (default)",

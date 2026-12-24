@@ -348,7 +348,7 @@
     "look.intensity.strong": "Silna",
     "look.intensity.weak": "Słaba",
     "look.keyboard_layout.auto": "Auto (fizyczne)",
-    "look.keys_preset.about": "Ustawia naraz wszystkie przypisania klawiszy poniżej. Modern PC to układ domyślny. Enhanced PC dodaje wspólne przyciski interfejsu, bazowe rezerwowe, klawisze do menu, telefonu, mapy, podpowiedzi, lotnictwa, kół oraz miejsc na broń na 1 do 4, Grave i F1 do F3. Classic PC to klasyczny układ gier akcji na PC.",
+    "look.keys_preset.about": "Ustawia naraz wszystkie przypisania klawiszy poniżej. Modern PC to układ domyślny. Enhanced PC dodaje wspólne przyciski interfejsu, bazowe rezerwowe, klawisze do menu, telefonu, mapy, podpowiedzi, lotnictwa, kół oraz miejsc na broń na 1 do 5, Grave, F1 i F2. Classic PC to klasyczny układ gier akcji na PC.",
     "look.keys_preset.custom": "Zmiana dowolnego klawisza przełącza zestaw na Custom. Twój układ Custom zostaje zapisany przy zmianie zestawu i wraca po ponownym wybraniu Custom. Skróty DarlingLucia pozostają bez zmian.",
     "look.keys_preset.label": "Zestaw sterowania",
     "look.keys_preset.modern": "Modern PC (domyślny)",
