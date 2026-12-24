@@ -152,7 +152,8 @@ export default function LauncherSettingsModal({
   const handleUseRuntimeFolder = () => {
     const exePath = settings.paths.runtimeExe
     const idx = Math.max(exePath.lastIndexOf('\\'), exePath.lastIndexOf('/'))
-    const root = idx > 0 ? exePath.slice(0, idx) : 'G:\\DarlingLucia-v2\\Runtime'
+    if (idx <= 0) return
+    const root = exePath.slice(0, idx)
     onUpdateSettings({
       paths: {
         ...settings.paths,

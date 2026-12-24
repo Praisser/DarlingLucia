@@ -39,6 +39,7 @@ import {
   fetchGithubReleases,
   getBufferedLogs,
   getPortWatchStatus,
+  isFirstRun,
   getStorageStats,
   importBackdrop,
   importBackdropFromPath,
@@ -158,6 +159,7 @@ export default function App() {
   const [storage, setStorage] = useState<StorageStats | null>(null)
   const [installedBuilds, setInstalledBuilds] = useState<InstalledBuild[]>([])
   const [releases, setReleases] = useState<GithubReleaseItem[]>([])
+  const [firstRun, setFirstRun] = useState(false)
   const [portWatch, setPortWatch] = useState<PortWatchStatus | null>(null)
   const [validationReport, setValidationReport] =
     useState<PortWatchValidationReport | null>(null)
@@ -262,7 +264,9 @@ export default function App() {
           if (!mounted) return
           setHardware(hw)
           const pf = await runPreflight(loadedCfg, loadedF10)
-          if (mounted) setPreflight(pf)
+          if (!mounted) return
+          setPreflight(pf)
+          setFirstRun(isFirstRun())
         })
         .catch(() => {})
         .finally(() => {
@@ -478,38 +482,26 @@ export default function App() {
         mfgReady,
       }
       const effective = preset === 'auto' ? resolveAutoTier(hwCtx) : preset
-      const isNvidia = hardware.gpuVendor === 'nvidia'
       const nextF10 = buildPresetF10Values(preset, hwCtx)
       const nextSettings: LauncherSettings = {
         ...settings,
-        specPreset: preset,
-        resolution: effective === 'high-1440p' ? '1440p' : '1080p',
-        fpsCap:
-          effective === 'high-1440p'
-            ? 60
-            : effective === 'balanced' && hardware.cpuThreads >= 12
-              ? 40
-              : 30,
-        upscaler:
-          effective === 'low-spec'
-            ? preset === 'auto'
-              ? isNvidia
-                ? 'dlss-balanced'
-                : 'fsr3-balanced'
-              : isNvidia
-                ? 'dlss-perf'
-                : 'fsr3-perf'
-            : effective === 'high-1440p'
-              ? isNvidia
-                ? 'dlss-quality'
-                : 'fsr3-quality'
-              : isNvidia
-                ? 'dlss-balanced'
-                : 'fsr3-balanced',
-        consoleProfile: effective === 'high-1440p' ? 'series-x' : 'series-s',
         rayTracing: true,
-        dlssRayReconstruction: hardware.vramTotalGb <= 8 ? false : settings.dlssRayReconstruction,
-        fgBackend: mfgReady ? 'dlss' : settings.fgBackend,
+        dlssRayReconstruction: nextF10.dlss_rr !== 'off' && settings.dlssRayReconstruction,
+        fgBackend: nextF10.frame_generator === 'dlss' ? 'dlss' : 'auto',
+      }
+      for (const key of ['resolution', 'frame_rate', 'upscaler', 'console']) {
+        Object.assign(nextSettings, deriveQuickDockPatchFromF10(key, nextF10[key], nextF10))
+      }
+      nextSettings.specPreset = preset
+      nextF10.dlss_rr = nextSettings.dlssRayReconstruction ? 'on' : 'off'
+      // Presets set quality. The window, language, camera and tone stay as chosen.
+      nextF10.display_mode = settings.displayMode
+      nextF10.nvapi_cvv = settings.nvapiCpuVisibleVram ? 'on' : 'off'
+      nextF10.language = f10Values.language ?? 'default'
+      if (preset !== 'testing') {
+        for (const key of Object.keys(nextF10)) {
+          if (/^(fov_|first_person$|gamma$|exposure$)/.test(key)) nextF10[key] = f10Values[key] ?? nextF10[key]
+        }
       }
       setSettings(nextSettings)
       setF10Values(nextF10)
@@ -520,9 +512,23 @@ export default function App() {
           ? `AUTO (${effective.toUpperCase()} · ${hardware.vramTotalGb} GB VRAM)`
           : preset.toUpperCase()
       pushToast('info', `Profile switched to ${tierNote}`)
+      if (preset === 'testing' && hardware.vramTotalGb < 12) {
+        pushToast(
+          'warn',
+          '4K output wants 12 GB of video memory',
+          `This card has ${hardware.vramTotalGb} GB: expect low frame rates.`,
+        )
+      }
     },
-    [hardware.cpuThreads, hardware.gpuVendor, hardware.systemRamGb, hardware.vramTotalGb, preflight.sdks, persist, pushToast, refreshAllDiagnostics, settings],
+    [f10Values, hardware.cpuThreads, hardware.gpuVendor, hardware.systemRamGb, hardware.vramTotalGb, preflight.sdks, persist, pushToast, refreshAllDiagnostics, settings],
   )
+
+  // A new install starts on Auto, so give it Auto's settings for this PC.
+  useEffect(() => {
+    if (!firstRun) return
+    setFirstRun(false)
+    void handleSelectSpecPreset('auto')
+  }, [firstRun, handleSelectSpecPreset])
 
   const handleChangeF10Value = useCallback(
     async (key: string, value: string) => {
@@ -795,7 +801,7 @@ export default function App() {
       },
       {
         id: 'nav-f10',
-        label: 'Advanced Engine Parameters (113 F10 Levers)',
+        label: 'Advanced Engine Parameters',
         category: 'Navigation',
         icon: PALETTE_ICONS.SlidersHorizontal,
         onSelect: () => {
@@ -1147,6 +1153,7 @@ export default function App() {
                     clearBufferedLogs()
                     setLogs([])
                   }}
+                  onUseTestingPreset={() => void handleSelectSpecPreset('testing')}
                   onRecheckPortWatch={() => {
                     void getPortWatchStatus(settings, f10Values).then(setPortWatch)
                   }}

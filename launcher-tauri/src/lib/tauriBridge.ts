@@ -7,6 +7,7 @@ import {
   F10_SCHEMA,
   applyQuickDockToF10,
   buildDefaultF10Values,
+  resolveAutoTier,
 } from '@/data/f10Schema'
 import type {
   AppPaths,
@@ -348,7 +349,7 @@ export const DEFAULT_CONTROLS: ControlsConfig = {
   adaptiveTriggers: 'Auto',
   triggerStrength: 'Medium',
   lightbarMode: 'Dynamic',
-  hapticsGainDb: 4,
+  hapticsGainDb: 8,
   performanceOverlayF3: true,
   startupAdvisor: true,
   stretchToFill: false,
@@ -522,6 +523,8 @@ function backendToUiSpecPreset(p: string): SpecPresetId {
     case 'high':
     case 'high-1440p':
       return 'high-1440p'
+    case 'testing':
+      return 'testing'
     default:
       return 'custom'
   }
@@ -554,14 +557,16 @@ function mapBackendHardware(hw: BackendHostHardware): HardwareInfo {
   const rawHeap = hw.nvHeapMb ?? 512
   const nvShaderHeapMib: 512 | 1024 | 2048 =
     rawHeap >= 2048 ? 2048 : rawHeap >= 1024 ? 1024 : 512
-  const recommendedTier: 'Low Spec' | 'Balanced' | 'High 1440p' =
-    hw.vramGb >= 12 && hw.ramGb >= 24
-      ? 'High 1440p'
-      : hw.vramGb >= 8 && hw.ramGb >= 16 && (hw.logicalCores || 8) >= 12
-        ? 'Balanced'
-        : hw.vramGb <= 8 || hw.ramGb <= 16
-          ? 'Low Spec'
-          : 'Balanced'
+  const recommendedTier = (
+    { 'low-spec': 'Low Spec', balanced: 'Balanced', 'high-1440p': 'High 1440p' } as const
+  )[
+    resolveAutoTier({
+      vramTotalGb: hw.vramGb,
+      systemRamGb: hw.ramGb,
+      gpuVendor,
+      cpuThreads: hw.logicalCores || 8,
+    })
+  ]
   return {
     gpuName: hw.gpu || 'Unknown GPU',
     gpuVendor,
@@ -755,6 +760,17 @@ export async function scanHardware(): Promise<HardwareInfo> {
       dlssdDllPresent: true,
       recommendedTier: 'Balanced',
     }
+  )
+}
+
+// Nothing saved yet: the settings are the backend's start values, not a preset's.
+export function isFirstRun(): boolean {
+  const s = cachedBackendSettings
+  return (
+    !!s &&
+    s.revision === 0 &&
+    s.specProfile.toLowerCase() === 'auto' &&
+    Object.keys(s.f10Overrides ?? {}).length === 0
   )
 }
 
@@ -1018,7 +1034,7 @@ export async function loadF10Menu(): Promise<ControlsConfig> {
         )
           ? m.dsLightbar
           : 'Dynamic') as ControlsConfig['lightbarMode'],
-        hapticsGainDb: Number(m.hapticsGain) || 4,
+        hapticsGainDb: m.hapticsGain === '' || Number.isNaN(Number(m.hapticsGain)) ? 8 : Number(m.hapticsGain),
         performanceOverlayF3: !!m.perfOverlay,
         startupAdvisor: !!m.advisor,
         stretchToFill: !!m.stretch,
@@ -1056,7 +1072,7 @@ export async function saveF10Menu(controls: ControlsConfig): Promise<void> {
       dsTriggerStrength: 'Medium',
       dsLightbar: 'Dynamic',
       dsHaptics: 'auto',
-      hapticsGain: '4',
+      hapticsGain: '8',
       sensitivity: '1.0',
       invertY: false,
       wheelInvert: false,
@@ -1963,9 +1979,7 @@ export async function getPortWatchStatus(
   if (!cachedOriginalRes) cachedOriginalRes = curRes
   const gameAt4k = settings.resolution === '4k' || f10.resolution === '3840x2160'
   const qualityUpscaler =
-    settings.upscaler === 'dlss-quality' ||
-    settings.upscaler === 'fsr3-quality' ||
-    settings.upscaler === 'dlaa'
+    settings.upscaler === 'dlss-quality' || settings.upscaler === 'fsr3-quality'
   const frameGenOff =
     !f10.frame_generation ||
     f10.frame_generation === 'off' ||
@@ -2006,11 +2020,17 @@ export async function getPortWatchStatus(
       },
       {
         id: 'pw-upscaler',
-        label: 'Quality upscaler (or DLAA)',
+        label: 'Upscaler on Quality (renders at 1440p)',
         detail: qualityUpscaler
           ? `Using ${settings.upscaler.toUpperCase()}`
           : `Switch from ${settings.upscaler} to Quality`,
         passed: qualityUpscaler,
+      },
+      {
+        id: 'pw-rt',
+        label: 'Ray tracing on',
+        detail: settings.rayTracing ? 'Ray tracing is on' : 'Tests with ray tracing off do not count',
+        passed: settings.rayTracing,
       },
       {
         id: 'pw-fg',

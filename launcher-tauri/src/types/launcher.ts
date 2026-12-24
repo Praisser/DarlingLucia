@@ -14,7 +14,7 @@ export type SettingsSubTabId =
 export type ThemePresetId = 'pitch-black' | 'twilight-plum' | 'coastal-teal'
 export type BackdropPresetId = 'studio-matte' | 'vice-twilight' | 'coastal-night' | 'custom'
 
-export type SpecPresetId = 'auto' | 'low-spec' | 'balanced' | 'high-1440p' | 'custom'
+export type SpecPresetId = 'auto' | 'low-spec' | 'balanced' | 'high-1440p' | 'testing' | 'custom'
 export type ResolutionQuickId = '720p' | '936p' | '1080p' | '1440p' | '3440x1440' | '4k'
 export type UpscalerQuickId =
   | 'dlss-perf'
@@ -158,7 +158,7 @@ export interface PreflightReport {
   sha256Short: string
 }
 
-// --- F10 Graphics Schema (113 items) ---
+// --- F10 Graphics Schema (the game's settings table) ---
 export type F10Group =
   | 'Display & Picture'
   | 'Upscaling & Frame Gen'
@@ -185,7 +185,6 @@ export interface F10ItemSchema {
   group: F10Group
   kind: F10ControlKind
   defaultValue: string
-  recommendedValue: string
   recommended?: boolean
   options?: F10Option[]
   min?: number

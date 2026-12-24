@@ -47,6 +47,7 @@ interface PerformanceViewProps {
   onOpenFolder: (path: string) => void
   onClearLogs: () => void
   onRecheckPortWatch: () => void
+  onUseTestingPreset: () => void
   onSwitchWindowsRes: (res: string) => void
   onInstallPresentMon: () => void
   onStartPresentMon: (dur: 60 | 120 | 180) => void
@@ -74,6 +75,7 @@ export default function PerformanceView({
   onOpenFolder,
   onClearLogs,
   onRecheckPortWatch,
+  onUseTestingPreset,
   onSwitchWindowsRes,
   onInstallPresentMon,
   onStartPresentMon,
@@ -350,7 +352,7 @@ export default function PerformanceView({
               </div>
             </section>
 
-            {/* Progressive Disclosure: 6 Standardized PortWatch Checks */}
+            {/* PortWatch's testing rule */}
             <section className="rounded-2xl bg-[#141414] border border-[#222222] overflow-hidden">
               <button
                 type="button"
@@ -363,7 +365,7 @@ export default function PerformanceView({
                     {portWatch.checks.length} Ready)
                   </div>
                   <div className="text-[12px] text-[#888888]">
-                    Verifies 4K output, Quality upscaling, Frame Generation off, and PresentMon readiness.
+                    4K output, upscaler on Quality, ray tracing on, no frame generation, and PresentMon ready.
                   </div>
                 </div>
                 <ChevronDown
@@ -381,7 +383,14 @@ export default function PerformanceView({
                     exit={{ opacity: 0 }}
                     className="border-t border-[#1f1f1f] p-4 space-y-3"
                   >
-                    <div className="flex justify-end">
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={onUseTestingPreset}
+                        className="h-7.5 px-3 rounded-lg bg-[#ededed] hover:bg-white text-[#0a0a0a] text-[11.5px] font-semibold cursor-pointer"
+                      >
+                        Use Testing Preset
+                      </button>
                       <button
                         type="button"
                         onClick={onRecheckPortWatch}

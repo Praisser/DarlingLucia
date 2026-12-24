@@ -204,7 +204,7 @@ export default function GlobalModals({
                 <div className="flex items-center gap-2">
                   <Terminal className="w-4 h-4 text-[#bdbdbd]" />
                   <h3 className="text-[13.5px] font-semibold text-[#fafafa]">
-                    settings.ini Preview (113 F10 Keys)
+                    settings.ini Preview
                   </h3>
                 </div>
                 <button

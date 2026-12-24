@@ -381,7 +381,7 @@ pub struct F10MenuConfig {
     pub fov_third_vehicle: String,
     pub fov_first_on_foot: String,
     pub fov_first_vehicle: String,
-    /// World CPU sliders (skuza-oss/vodka v0.5.0): the runtime's choice text
+    /// World CPU sliders: the runtime's choice text
     /// (`"20%"`..`"150%"`) or `"default"`.
     pub draw_scale: String,
     pub crowd_density: String,
@@ -663,7 +663,7 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     item("transfer_queues_enabled", "untested", "lighting", "Transfer Queues", "Lets the title use dedicated transfer queues.", SW, "now", None),
 
     // Textures & Streaming (23)
-    lever("texture_detail", "picture", "textures", "Texture Detail", "Streamed textures one or two levels coarser than requested.", &["full","1 level down","2 levels down"], "now", None, Some("LARP_TEXTURE_DETAIL"), Some("1 level down"), Some("Cuts ~75% nearest-mip VRAM & eases 16 GB RAM commit pressure.")),
+    lever("texture_detail", "picture", "textures", "Texture Detail", "Streamed textures one or two levels coarser than requested.", &["full","1 level down","2 levels down"], "now", None, Some("LARP_TEXTURE_DETAIL"), Some("full"), Some("One level down cuts ~75% nearest-mip VRAM & eases 16 GB RAM commit pressure.")),
     item("texture_quality", "untested", "textures", "Texture Quality", "Base texture quality tier.", Q, "now", None),
     item("texture_streaming_quality", "untested", "textures", "Texture Streaming Quality", "Quality of texture streaming.", Q, "now", None),
     item("max_tex_upgrades_per_frame", "untested", "textures", "Texture Upgrades / Frame", "Maximum texture upgrades per frame.", &["1","2","5","10","20","40"], "now", None),

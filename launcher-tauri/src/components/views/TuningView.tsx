@@ -15,7 +15,7 @@ import {
   Sliders,
   Sparkles,
 } from 'lucide-react'
-import { F10_GROUPS, F10_SCHEMA } from '@/data/f10Schema'
+import { buildPresetF10Values, F10_GROUPS, F10_SCHEMA } from '@/data/f10Schema'
 import { DEFAULT_CONTROLS } from '@/lib/tauriBridge'
 import type {
   ConsoleProfileId,
@@ -60,7 +60,8 @@ const PRESET_CARDS: Array<{
   { id: 'auto', title: 'Auto', subtitle: 'Matched to GPU' },
   { id: 'low-spec', title: 'Performance', subtitle: 'Max FPS & headroom' },
   { id: 'balanced', title: 'Balanced', subtitle: 'Sharp 1080p sweet spot' },
-  { id: 'high-1440p', title: 'Ultra 1440p', subtitle: 'High LOD & Ray Tracing' },
+  { id: 'high-1440p', title: 'Ultra 1440p', subtitle: 'Full Series X picture' },
+  { id: 'testing', title: 'Testing Preset', subtitle: 'PortWatch rule: 1440p to 4K' },
   { id: 'custom', title: 'Custom', subtitle: 'User-defined' },
 ]
 
@@ -111,7 +112,7 @@ export default function TuningView({
     else if (res.includes('1280')) gb -= 0.6
     if (f10Values.rt_directional_shadows && !['off', 'false', 'default', 'low'].includes(f10Values.rt_directional_shadows)) gb += 1.4
     if (f10Values.rt_local_shadows && !['off', 'false', 'default', 'low'].includes(f10Values.rt_local_shadows)) gb += 0.8
-    if (f10Values.texture_detail === 'full') gb += 1.1
+    if (['default', 'full'].includes(f10Values.texture_detail ?? 'default')) gb += 1.1
     else if (f10Values.texture_detail === '2 levels down') gb -= 0.7
     const clamped = Math.max(
       3.4,
@@ -122,11 +123,11 @@ export default function TuningView({
   }, [f10Values, hardware.vramTotalGb])
 
   const dlssActive = (f10Values.upscaler ?? 'dlss') === 'dlss'
-  const rtActive = Boolean(
-    f10Values.rt_directional_shadows &&
-    !['off', 'false', 'default'].includes(f10Values.rt_directional_shadows),
-  )
+  const rtActive = settings.rayTracing
   const dlssRrUnlocked = hardware.dlssdDllPresent && dlssActive && rtActive
+
+  // "Rec" marks what Auto picks for this PC.
+  const autoValues = useMemo(() => buildPresetF10Values('auto', hardware), [hardware])
 
   const filteredF10 = useMemo(() => {
     const q = f10Search.trim().toLowerCase()
@@ -153,7 +154,7 @@ export default function TuningView({
   }, [f10Category, f10Search, f10Values, modifiedOnly])
 
   // =========================================================================
-  // DEDICATED SUB-VIEW: ADVANCED ENGINE TUNING (113 F10 LEVERS)
+  // DEDICATED SUB-VIEW: ADVANCED ENGINE TUNING (F10 LEVERS)
   // =========================================================================
   if (subTab === 'advanced-f10') {
     return (
@@ -173,7 +174,7 @@ export default function TuningView({
                 Advanced Engine Parameters
               </h1>
               <p className="text-[12px] text-[#888888]">
-                All 113 engine &amp; environment levers synced with{' '}
+                Engine &amp; environment levers synced with{' '}
                 <code className="font-mono text-[#b5b5b5]">settings.ini</code>
               </p>
             </div>
@@ -190,7 +191,7 @@ export default function TuningView({
             </button>
             <button
               type="button"
-              onClick={() => onSelectSpecPreset('low-spec')}
+              onClick={() => onSelectSpecPreset('auto')}
               style={{
                 backgroundColor: 'var(--dl-cta-bg)',
                 color: 'var(--dl-cta-text)',
@@ -281,6 +282,7 @@ export default function TuningView({
                   key={item.key}
                   item={item}
                   value={f10Values[item.key] ?? item.defaultValue}
+                  recommended={autoValues[item.key] ?? item.defaultValue}
                   lockedByDlssRr={Boolean(item.requiresDlssd && !dlssRrUnlocked)}
                   onChange={(v) => onChangeF10Value(item.key, v)}
                   onOpenHelp={onOpenHelp}
@@ -378,7 +380,7 @@ export default function TuningView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 {PRESET_CARDS.map((card) => {
                   const active = settings.specPreset === card.id
                   return (
@@ -551,7 +553,7 @@ export default function TuningView({
               </ConsumerRow>
             </section>
 
-            {/* Progressive Disclosure Entry to All 113 Engine Levers */}
+            {/* Progressive Disclosure Entry to All Engine Levers */}
             <button
               type="button"
               onClick={() => onSelectSubTab('advanced-f10')}
@@ -573,7 +575,7 @@ export default function TuningView({
                     )}
                   </div>
                   <p className="text-[12px] text-[#888888] mt-0.5">
-                    Configure all 113 granular LOD, shadow, volumetric, texture pool, and worker settings.
+                    Configure granular LOD, shadow, volumetric, texture pool, and worker settings.
                   </p>
                 </div>
               </div>
@@ -1037,12 +1039,14 @@ function CleanSwitch({
 function AdvancedF10Row({
   item,
   value,
+  recommended,
   lockedByDlssRr,
   onChange,
   onOpenHelp,
 }: {
   item: F10ItemSchema
   value: string
+  recommended: string
   lockedByDlssRr: boolean
   onChange: (next: string) => void
   onOpenHelp: (data: HelpPopoverData) => void
@@ -1055,7 +1059,7 @@ function AdvancedF10Row({
           <span className="text-[13px] font-medium text-white">
             {item.label}
           </span>
-          {value === item.recommendedValue && (
+          {value === recommended && (
             <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
               Rec
             </span>
@@ -1067,7 +1071,7 @@ function AdvancedF10Row({
               onOpenHelp({
                 title: item.label,
                 description: item.description,
-                recommended: item.recommendedValue,
+                recommended,
                 perfImpact: item.perfImpact,
                 iniKey: `[${item.iniSection}] ${item.iniKey}`,
                 envVar: item.envVar,

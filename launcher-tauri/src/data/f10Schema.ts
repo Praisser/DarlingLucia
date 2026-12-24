@@ -7,22 +7,40 @@ import type {
   SpecPresetId,
 } from '@/types/launcher'
 
-const QUALITY_OPTS: F10Option[] = [
-  { value: 'default', label: 'Default' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'ultra', label: 'Ultra' },
-]
+const DENS = ['0%', '10%', '25%', '40%', '50%', '65%', '75%', '85%', '100%', '125%', '150%']
+const DRAW = ['20%', '30%', '40%', '50%', '60%', '70%', '80%', '90%', '100%', '125%', '150%']
+const FOV_C = ['80', '85', '90', '95', '100', '105', '110', '115', '120']
+const GAMMA_C = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20', '21', '22', '23', '24', '25', '26', '27', '28', '29', '30']
+const LOD_C = ['0.25', '0.5', '0.75', '1', '1.5', '2', '4']
+const N03 = ['0', '1', '2', '3']
+const N04 = ['0', '1', '2', '3', '4']
+const Q = ['low', 'medium', 'high', 'ultra']
+const SW = ['off', 'on']
 
-const QUALITY_OFF_OPTS: F10Option[] = [
-  { value: 'default', label: 'Default' },
-  { value: 'off', label: 'Off' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'ultra', label: 'Ultra' },
-]
+// A row of the game's own settings table (the launcher's backend holds the same
+// keys and choices). `default` leaves the game's value alone.
+function gameRow(
+  key: string,
+  label: string,
+  group: F10Group,
+  applyTiming: F10ItemSchema['applyTiming'],
+  perfImpact: F10ItemSchema['perfImpact'],
+  choices: string[],
+  description: string,
+  recommended = false,
+): F10ItemSchema {
+  return {
+    key, label, group, applyTiming, perfImpact, description, recommended,
+    kind: 'select',
+    defaultValue: 'default',
+    options: ['default', ...choices].map((value) => ({
+      value,
+      label: value === 'default' ? 'Game default' : value[0].toUpperCase() + value.slice(1),
+    })),
+    iniSection: 'picture',
+    iniKey: key,
+  }
+}
 
 const RESOLUTION_15_OPTS: F10Option[] = [
   { value: 'default', label: 'Default (Desktop)' },
@@ -43,22 +61,6 @@ const RESOLUTION_15_OPTS: F10Option[] = [
   { value: '5120x2160', label: '5120×2160 (5K2K)' },
 ]
 
-const TEX_LOD_TARGETS: Array<{ suffix: string; label: string }> = [
-  { suffix: 'character', label: 'Tex LOD Scale · Characters' },
-  { suffix: 'vehicle', label: 'Tex LOD Scale · Vehicles' },
-  { suffix: 'world', label: 'Tex LOD Scale · World Architecture' },
-  { suffix: 'vegetation', label: 'Tex LOD Scale · Vegetation' },
-  { suffix: 'terrain', label: 'Tex LOD Scale · Terrain Megatexture' },
-  { suffix: 'roads', label: 'Tex LOD Scale · Roads & Asphalt' },
-  { suffix: 'interiors', label: 'Tex LOD Scale · Interiors' },
-  { suffix: 'decals', label: 'Tex LOD Scale · World Decals' },
-  { suffix: 'weapons', label: 'Tex LOD Scale · Weapons & Viewmodel' },
-  { suffix: 'props', label: 'Tex LOD Scale · Street Props' },
-  { suffix: 'sky', label: 'Tex LOD Scale · Sky & Clouds' },
-  { suffix: 'water_foam', label: 'Tex LOD Scale · Water & Caustics' },
-  { suffix: 'ui_atlas', label: 'Tex LOD Scale · HUD & Map Atlas' },
-]
-
 export const F10_GROUPS: F10Group[] = [
   'Display & Picture',
   'Upscaling & Frame Gen',
@@ -71,12 +73,12 @@ export const F10_GROUPS: F10Group[] = [
 ]
 
 /**
- * Complete 113-item F10 Graphics Schema (matching f10sync.rs + 4 launcher_env levers).
- * Exactly 14 items carry `recommended: true` for the "Recommended Levers" quick view.
+ * The game options the launcher offers, one row per option of the runtime (f10sync.rs),
+ * plus the launcher's own levers. `recommended` rows are in the "Recommended Levers" view.
  */
 export const F10_SCHEMA: F10ItemSchema[] = [
   // =========================================================================
-  // 1. Display & Picture (10 items incl. console env lever)
+  // 1. Display & Picture
   // =========================================================================
   {
     key: 'console',
@@ -84,7 +86,6 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Display & Picture',
     kind: 'select',
     defaultValue: 'series-s',
-    recommendedValue: 'series-s',
     recommended: true,
     options: [
       { value: 'default', label: 'Default' },
@@ -98,35 +99,13 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     envVar: 'DL_CONSOLE_PROFILE',
     description: 'Selects base streaming pool budgets and geometry LOD tables.',
   },
-  {
-    key: 'language',
-    label: 'Subtitle & UI Language',
-    group: 'Display & Picture',
-    kind: 'select',
-    defaultValue: 'en-US',
-    recommendedValue: 'en-US',
-    options: [
-      { value: 'default', label: 'Default' },
-      { value: 'en-US', label: 'English (US)' },
-      { value: 'fr-FR', label: 'Français' },
-      { value: 'de-DE', label: 'Deutsch' },
-      { value: 'es-ES', label: 'Español' },
-      { value: 'ja-JP', label: '日本語' },
-      { value: 'pt-BR', label: 'Português (BR)' },
-    ],
-    applyTiming: 'start',
-    perfImpact: 'Low',
-    iniSection: 'Display',
-    iniKey: 'language',
-    description: 'Overrides runtime localization string table.',
-  },
+  gameRow('language', 'Menu Language', 'Display & Picture', 'now', 'Low', ['en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR'], 'Display language for the menu, performance overlay and advisor.'),
   {
     key: 'resolution',
     label: 'Output Resolution',
     group: 'Display & Picture',
     kind: 'select',
     defaultValue: '1920x1080',
-    recommendedValue: '1920x1080',
     recommended: true,
     options: RESOLUTION_15_OPTS,
     applyTiming: 'reset',
@@ -141,7 +120,6 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Display & Picture',
     kind: 'select',
     defaultValue: 'borderless',
-    recommendedValue: 'borderless',
     options: [
       { value: 'default', label: 'Default' },
       { value: 'borderless', label: 'Borderless Windowed' },
@@ -154,48 +132,14 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     iniKey: 'window_mode',
     description: 'DXGI flip-model presentation mode. Borderless supports instant Alt+Tab.',
   },
-  {
-    key: 'gamma',
-    label: 'Display Gamma (sRGB)',
-    group: 'Display & Picture',
-    kind: 'slider',
-    defaultValue: '2.2',
-    recommendedValue: '2.2',
-    min: 1.6,
-    max: 2.8,
-    step: 0.05,
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Display',
-    iniKey: 'gamma',
-    description: 'Midtone transfer curve for SDR monitors.',
-  },
-  {
-    key: 'sync_interval',
-    label: 'V-Sync Interval',
-    group: 'Display & Picture',
-    kind: 'select',
-    defaultValue: '0',
-    recommendedValue: '0',
-    options: [
-      { value: 'default', label: 'Default' },
-      { value: '0', label: 'Off (Tear / VRR)' },
-      { value: '1', label: 'Full Refresh (1x)' },
-      { value: '2', label: 'Half Refresh (1/2x)' },
-    ],
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Display',
-    iniKey: 'sync_interval',
-    description: 'Present sync interval. Keep Off (0) on G-SYNC / FreeSync displays.',
-  },
+  gameRow('gamma', 'Gamma', 'Display & Picture', 'now', 'Low', GAMMA_C, 'Output gamma curve step (15 = 2.4 gamma).'),
+  gameRow('sync_interval', 'Sync Interval', 'Display & Picture', 'reset', 'Low', ['0', '1', '2', '3', '4'], 'Display refreshes per frame when frame-rate cap is 0.'),
   {
     key: 'frame_rate',
     label: 'Frame Rate Cap',
     group: 'Display & Picture',
     kind: 'select',
     defaultValue: '60',
-    recommendedValue: '60',
     recommended: true,
     options: [
       { value: 'default', label: 'Default (0)' },
@@ -213,61 +157,12 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     iniKey: 'frame_rate',
     description: 'High-precision QPC frame pacer ceiling.',
   },
-  {
-    key: 'graphics_quality_preset',
-    label: 'Master Quality Preset',
-    group: 'Display & Picture',
-    kind: 'select',
-    defaultValue: 'low',
-    recommendedValue: 'low',
-    options: [
-      { value: 'default', label: 'Default' },
-      { value: 'low', label: 'Low Spec' },
-      { value: 'balanced', label: 'Balanced' },
-      { value: 'high', label: 'High 1440p' },
-      { value: 'custom', label: 'Custom' },
-    ],
-    applyTiming: 'reset',
-    perfImpact: 'Extreme',
-    iniSection: 'Display',
-    iniKey: 'graphics_quality_preset',
-    description: 'Base CVar bundle before per-key F10 overrides are applied.',
-  },
-  {
-    key: 'vrs_enabled',
-    label: 'Variable Rate Shading (Tier 2)',
-    group: 'Display & Picture',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Display',
-    iniKey: 'vrs_enabled',
-    description: '2×2 shading rate in low-contrast motion periphery.',
-  },
-  {
-    key: 'map_msaa',
-    label: 'Minimap & Vector MSAA',
-    group: 'Display & Picture',
-    kind: 'select',
-    defaultValue: '2x',
-    recommendedValue: 'off',
-    options: [
-      { value: 'default', label: 'Default' },
-      { value: 'off', label: 'Off' },
-      { value: '2x', label: '2× MSAA' },
-      { value: '4x', label: '4× MSAA' },
-    ],
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Display',
-    iniKey: 'map_msaa',
-    description: 'Multisampling for world map vector overlays.',
-  },
+  gameRow('graphics_quality_preset', 'Graphics Quality Preset', 'Display & Picture', 'now', 'Low', N03, 'Title\'s internal graphics preset index.'),
+  gameRow('vrs_enabled', 'Variable-Rate Shading', 'Display & Picture', 'now', 'Medium', SW, 'Hardware variable-rate shading.'),
+  gameRow('map_msaa', 'Map Multisampling', 'Display & Picture', 'now', 'Low', SW, 'Multisample anti-aliasing on the world map.'),
 
   // =========================================================================
-  // 2. Upscaling & Frame Gen (9 items)
+  // 2. Upscaling & Frame Gen
   // =========================================================================
   {
     key: 'upscaler',
@@ -275,7 +170,6 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Upscaling & Frame Gen',
     kind: 'select',
     defaultValue: 'dlss',
-    recommendedValue: 'dlss',
     recommended: true,
     options: [
       { value: 'default', label: 'Default' },
@@ -297,7 +191,6 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Upscaling & Frame Gen',
     kind: 'select',
     defaultValue: 'balanced',
-    recommendedValue: 'performance',
     recommended: true,
     options: [
       { value: 'default', label: 'Default' },
@@ -320,7 +213,6 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Upscaling & Frame Gen',
     kind: 'toggle',
     defaultValue: 'false',
-    recommendedValue: 'false',
     requiresDlssd: true,
     applyTiming: 'reset',
     perfImpact: 'Medium',
@@ -328,29 +220,13 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     iniKey: 'dlss_rr',
     description: 'Replaces spatial/temporal RT denoisers. Requires nvngx_dlssd.dll, RT On, and DLSS.',
   },
-  {
-    key: 'upscaler_sharpening',
-    label: 'Upscaler RCAS Sharpening',
-    group: 'Upscaling & Frame Gen',
-    kind: 'slider',
-    defaultValue: 'off',
-    recommendedValue: 'off',
-    min: 0,
-    max: 1,
-    step: 0.05,
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Upscaling',
-    iniKey: 'upscaler_sharpening',
-    description: 'Post-reconstruction contrast-adaptive sharpening pass.',
-  },
+  gameRow('upscaler_sharpening', 'Upscaler Sharpening', 'Upscaling & Frame Gen', 'now', 'Low', ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1'], 'Sharpening of the upscaled picture (FSR or NVIDIA Image Scaling).'),
   {
     key: 'frame_generation',
     label: 'Frame Generation Multiplier',
     group: 'Upscaling & Frame Gen',
     kind: 'select',
     defaultValue: 'off',
-    recommendedValue: 'off',
     recommended: true,
     options: [
       { value: 'default', label: 'Default' },
@@ -371,7 +247,6 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Upscaling & Frame Gen',
     kind: 'select',
     defaultValue: 'dlss',
-    recommendedValue: 'dlss',
     options: [
       { value: 'default', label: 'Default (Auto)' },
       { value: 'dlss', label: 'DLSS-G (Streamline)' },
@@ -386,33 +261,13 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     iniKey: 'frame_generator',
     description: 'Selects swapchain interpolation provider.',
   },
-  {
-    key: 'reflex',
-    label: 'NVIDIA Reflex Low Latency',
-    group: 'Upscaling & Frame Gen',
-    kind: 'select',
-    defaultValue: 'on',
-    recommendedValue: 'on',
-    recommended: true,
-    options: [
-      { value: 'default', label: 'Default' },
-      { value: 'off', label: 'Off' },
-      { value: 'on', label: 'On' },
-      { value: 'boost', label: 'On + Boost' },
-    ],
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Upscaling',
-    iniKey: 'reflex',
-    description: 'Eliminates render queue backpressure just-in-time before GPU submission.',
-  },
+  gameRow('reflex', 'NVIDIA Reflex', 'Upscaling & Frame Gen', 'now', 'Low', ['off', 'on', 'boost'], 'Low-latency pacing mode for NVIDIA GPUs.', true),
   {
     key: 'reflex_with_xefg',
     label: 'Force Reflex With XeSS FG',
     group: 'Upscaling & Frame Gen',
     kind: 'toggle',
     defaultValue: '0',
-    recommendedValue: '0',
     applyTiming: 'start',
     perfImpact: 'Low',
     iniSection: 'Upscaling',
@@ -425,7 +280,6 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Upscaling & Frame Gen',
     kind: 'toggle',
     defaultValue: 'off',
-    recommendedValue: 'off',
     applyTiming: 'now',
     perfImpact: 'Low',
     iniSection: 'Upscaling',
@@ -438,7 +292,6 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Upscaling & Frame Gen',
     kind: 'select',
     defaultValue: '1.9',
-    recommendedValue: '1.9',
     options: [
       { value: 'default', label: 'Default (1.9°)' },
       { value: '1.0', label: '1.0°' },
@@ -454,188 +307,30 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     iniKey: 'frame_warp_reach',
     description: 'Maximum degrees Reflex 2 Frame Warp may turn a frame.',
   },
-  {
-    key: 'scaling_mode',
-    label: 'Aspect Scaling Mode',
-    group: 'Upscaling & Frame Gen',
-    kind: 'select',
-    defaultValue: 'aspect',
-    recommendedValue: 'aspect',
-    options: [
-      { value: 'default', label: 'Default' },
-      { value: 'aspect', label: 'Preserve Aspect Ratio' },
-      { value: 'stretch', label: 'Stretch to Window' },
-      { value: 'integer', label: 'Integer Pixel Scale' },
-    ],
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Upscaling',
-    iniKey: 'scaling_mode',
-    description: 'Controls letterbox vs full-panel stretch when output aspect differs.',
-  },
-  {
-    key: 'taa',
-    label: 'Fallback Temporal AA',
-    group: 'Upscaling & Frame Gen',
-    kind: 'select',
-    defaultValue: 'high',
-    recommendedValue: 'medium',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Upscaling',
-    iniKey: 'taa',
-    description: 'Used only when Upscaler is set to Off.',
-  },
+  gameRow('scaling_mode', 'Render Scale (Title)', 'Upscaling & Frame Gen', 'reset', 'Low', ['1/1', '1/2', '2/3', '3/4', '4/5', '5/6', '7/8', '9/10', '11/12', '14/15', '29/30'], 'The title\'s own render size ratio when DLSS/FSR is off.'),
+  gameRow('taa', 'Temporal Anti-Aliasing', 'Upscaling & Frame Gen', 'reset', 'Medium', ['0', '1', '2'], 'The title\'s TAA2 pass (0 off, above 0 on).'),
 
   // =========================================================================
-  // 3. Camera & FOV (5 items)
+  // 3. Camera & FOV
   // =========================================================================
-  {
-    key: 'first_person',
-    label: 'Default First-Person Mode',
-    group: 'Camera & FOV',
-    kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Camera',
-    iniKey: 'first_person',
-    description: 'Starts on-foot camera in first-person perspective.',
-  },
-  {
-    key: 'fov_tp_foot',
-    label: '3rd-Person On-Foot FOV',
-    group: 'Camera & FOV',
-    kind: 'slider',
-    defaultValue: '75',
-    recommendedValue: '75',
-    min: 55,
-    max: 110,
-    step: 1,
-    unit: '°',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Camera',
-    iniKey: 'fov_tp_foot',
-    description: 'Horizontal FOV while on foot in 3rd-person. Wider values increase frustum draw count.',
-  },
-  {
-    key: 'fov_tp_vehicle',
-    label: '3rd-Person Vehicle FOV',
-    group: 'Camera & FOV',
-    kind: 'slider',
-    defaultValue: '80',
-    recommendedValue: '78',
-    min: 55,
-    max: 115,
-    step: 1,
-    unit: '°',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Camera',
-    iniKey: 'fov_tp_vehicle',
-    description: 'Horizontal chase-camera FOV while driving.',
-  },
-  {
-    key: 'fov_fp_foot',
-    label: '1st-Person On-Foot FOV',
-    group: 'Camera & FOV',
-    kind: 'slider',
-    defaultValue: '85',
-    recommendedValue: '85',
-    min: 60,
-    max: 115,
-    step: 1,
-    unit: '°',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Camera',
-    iniKey: 'fov_fp_foot',
-    description: 'First-person weapon and world horizontal field of view.',
-  },
-  {
-    key: 'fov_fp_vehicle',
-    label: '1st-Person Cockpit FOV',
-    group: 'Camera & FOV',
-    kind: 'slider',
-    defaultValue: '82',
-    recommendedValue: '80',
-    min: 60,
-    max: 115,
-    step: 1,
-    unit: '°',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Camera',
-    iniKey: 'fov_fp_vehicle',
-    description: 'Interior dashboard camera field of view.',
-  },
+  gameRow('first_person', 'First-Person View', 'Camera & FOV', 'now', 'Low', SW, 'Camera from the character\'s eyes on foot and driving (also F7).'),
+  gameRow('fov_third_on_foot', 'FOV: Third Person (On Foot)', 'Camera & FOV', 'now', 'Medium', FOV_C, 'Horizontal FOV at 16:9 behind the character on foot.'),
+  gameRow('fov_third_vehicle', 'FOV: Third Person (Vehicle)', 'Camera & FOV', 'now', 'Medium', FOV_C, 'Horizontal FOV at 16:9 behind a vehicle.'),
+  gameRow('fov_first_on_foot', 'FOV: First Person (On Foot)', 'Camera & FOV', 'now', 'Medium', FOV_C, 'Horizontal FOV at 16:9 in first-person on foot.'),
+  gameRow('fov_first_vehicle', 'FOV: First Person (Vehicle)', 'Camera & FOV', 'now', 'Low', FOV_C, 'Horizontal FOV at 16:9 in first-person in a vehicle.'),
 
   // =========================================================================
-  // 4. World & LOD (11 items incl. LARP_SUBRENDER_WORKERS)
+  // 4. World & LOD
   // =========================================================================
-  {
-    key: 'draw_scale',
-    label: 'World Draw Distance Scale',
-    group: 'World & LOD',
-    kind: 'slider',
-    defaultValue: '0.85',
-    recommendedValue: '0.75',
-    recommended: true,
-    min: 0.4,
-    max: 1.5,
-    step: 0.05,
-    unit: '×',
-    applyTiming: 'now',
-    perfImpact: 'High',
-    iniSection: 'World',
-    iniKey: 'draw_scale',
-    description: 'Global multiplier for static mesh LOD transition rings.',
-  },
-  {
-    key: 'crowd_density',
-    label: 'Pedestrian Crowd Density',
-    group: 'World & LOD',
-    kind: 'slider',
-    defaultValue: '0.65',
-    recommendedValue: '0.50',
-    recommended: true,
-    min: 0.1,
-    max: 1.25,
-    step: 0.05,
-    unit: '×',
-    applyTiming: 'now',
-    perfImpact: 'High',
-    iniSection: 'World',
-    iniKey: 'crowd_density',
-    description: 'Controls AI skeletal animation and cloth worker CPU load.',
-  },
-  {
-    key: 'traffic_density',
-    label: 'Vehicle Traffic Density',
-    group: 'World & LOD',
-    kind: 'slider',
-    defaultValue: '0.65',
-    recommendedValue: '0.50',
-    min: 0.1,
-    max: 1.25,
-    step: 0.05,
-    unit: '×',
-    applyTiming: 'now',
-    perfImpact: 'High',
-    iniSection: 'World',
-    iniKey: 'traffic_density',
-    description: 'Controls active physics wheeled vehicles and headlight shadow casters.',
-  },
+  gameRow('draw_scale', 'Draw Distance', 'World & LOD', 'now', 'High', DRAW, 'Scales object/grass distances and raises small-object cull below 100% live.', true),
+  gameRow('crowd_density', 'Crowd Density', 'World & LOD', 'now', 'High', DENS, 'Scales ambient and scenario pedestrian density live (0% to 150%).', true),
+  gameRow('traffic_density', 'Traffic Density', 'World & LOD', 'now', 'High', DENS, 'Scales road and parked vehicle density live (0% to 150%).'),
   {
     key: 'lod_scale',
     label: 'Object Detail Distance',
     group: 'World & LOD',
     kind: 'select',
     defaultValue: 'default',
-    recommendedValue: '0.5',
     options: [
       { value: 'default', label: 'Default' },
       ...['0.25', '0.5', '0.75', '1', '1.5', '2', '4'].map(value => ({ value, label: value + '×' })),
@@ -646,103 +341,18 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     iniKey: 'lod_scale',
     description: 'Scales triangle density across mid-field city blocks.',
   },
-  {
-    key: 'small_cull_threshold',
-    label: 'Small Prop Screen-Size Cull',
-    group: 'World & LOD',
-    kind: 'slider',
-    defaultValue: '2.0',
-    recommendedValue: '3.0',
-    min: 0.5,
-    max: 6.0,
-    step: 0.25,
-    unit: 'px',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'World',
-    iniKey: 'small_cull_threshold',
-    description: 'Minimum projected pixel radius before clutter meshes are culled.',
-  },
-  {
-    key: 'imposter_quality',
-    label: 'Distant Octahedral Imposters',
-    group: 'World & LOD',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OPTS,
-    applyTiming: 'reset',
-    perfImpact: 'Medium',
-    iniSection: 'World',
-    iniKey: 'imposter_quality',
-    description: 'Atlas resolution for far-horizon building and palm tree imposters.',
-  },
-  {
-    key: 'vehicle_lod_bias',
-    label: 'Vehicle Mesh LOD Bias',
-    group: 'World & LOD',
-    kind: 'slider',
-    defaultValue: '0.0',
-    recommendedValue: '0.25',
-    min: -0.5,
-    max: 1.0,
-    step: 0.05,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'World',
-    iniKey: 'vehicle_lod_bias',
-    description: 'Positive bias shifts traffic cars to simpler wheel/interior meshes earlier.',
-  },
-  {
-    key: 'vehicle_hd_count',
-    label: 'Max High-Detail Vehicles',
-    group: 'World & LOD',
-    kind: 'slider',
-    defaultValue: '12',
-    recommendedValue: '8',
-    min: 2,
-    max: 32,
-    step: 1,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'World',
-    iniKey: 'vehicle_hd_count',
-    description: 'Maximum nearby vehicles rendered with full cockpit & brake caliper geometry.',
-  },
-  {
-    key: 'damage_models_enabled',
-    label: 'Deformable Vehicle Mesh',
-    group: 'World & LOD',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
-    applyTiming: 'reset',
-    perfImpact: 'Low',
-    iniSection: 'World',
-    iniKey: 'damage_models_enabled',
-    description: 'Enables per-vertex collision displacement targets.',
-  },
-  {
-    key: 'grass_lod',
-    label: 'Procedural Grass Density & Range',
-    group: 'World & LOD',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'High',
-    iniSection: 'World',
-    iniKey: 'grass_lod',
-    description: 'Controls instanced blade count in wetlands and highway medians.',
-  },
+  gameRow('small_cull_threshold', 'Small Object Cull Size', 'World & LOD', 'now', 'Medium', ['0', '0.5', '1', '2', '4'], 'Size under which small objects are not drawn.'),
+  gameRow('imposter_quality', 'Imposter Quality', 'World & LOD', 'now', 'Medium', Q, 'Quality of flat stand-ins for distant world objects.'),
+  gameRow('vehicle_lod_bias', 'Vehicle Detail Bias', 'World & LOD', 'now', 'Medium', ['-1', '-0.5', '0', '0.5', '1'], 'Detail bias of vehicles.'),
+  gameRow('vehicle_hd_count', 'High-Detail Vehicles', 'World & LOD', 'now', 'Medium', ['0', '1', '2', '3', '4', '6', '8'], 'Vehicles rendered in high detail at once.'),
+  gameRow('damage_models_enabled', 'Damage Models', 'World & LOD', 'now', 'Low', SW, 'Damage models of vehicles and objects.'),
+  gameRow('grass_lod', 'Grass Detail Distance', 'World & LOD', 'now', 'High', LOD_C, 'Distance scale of grass detail.'),
   {
     key: 'LARP_SUBRENDER_WORKERS',
     label: 'Subrender Command Workers',
     group: 'World & LOD',
     kind: 'select',
     defaultValue: 'default',
-    recommendedValue: '6',
     recommended: true,
     options: [
       { value: 'default', label: 'Default (Auto)' },
@@ -757,7 +367,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
   },
 
   // =========================================================================
-  // 5. Shadows & RT (16 items)
+  // 5. Shadows & RT
   // =========================================================================
   {
     key: 'nvapi_cvv',
@@ -765,410 +375,51 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Shadows & RT',
     kind: 'toggle',
     defaultValue: 'default',
-    recommendedValue: 'default',
     applyTiming: 'start',
     perfImpact: 'Medium',
     iniSection: 'RayTracing',
     iniKey: 'nvapi_cvv',
     description: 'Places dynamic BVH upload buffers in ReBAR CPU-visible VRAM.',
   },
-  {
-    key: 'rt_directional_shadows',
-    label: 'RT Sun & Moon Shadows',
-    group: 'Shadows & RT',
-    kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
-    recommended: true,
-    applyTiming: 'reset',
-    perfImpact: 'Extreme',
-    iniSection: 'RayTracing',
-    iniKey: 'rt_directional_shadows',
-    description: 'Ray-traced variable penumbra sun shadows. High BVH traversal cost.',
-  },
-  {
-    key: 'rt_local_shadows',
-    label: 'RT Local Point/Spot Shadows',
-    group: 'Shadows & RT',
-    kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
-    applyTiming: 'reset',
-    perfImpact: 'Extreme',
-    iniSection: 'RayTracing',
-    iniKey: 'rt_local_shadows',
-    description: 'Ray-traced neon sign, streetlamp, and vehicle headlight shadows.',
-  },
-  {
-    key: 'rt_lod_light_shadows',
-    label: 'RT Distant Light Shadows',
-    group: 'Shadows & RT',
-    kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
-    applyTiming: 'reset',
-    perfImpact: 'High',
-    iniSection: 'RayTracing',
-    iniKey: 'rt_lod_light_shadows',
-    description: 'Extends ray-traced shadow casting to LOD1/LOD2 proxy geometry.',
-  },
-  {
-    key: 'rt_dynamic_shadows',
-    label: 'RT Skinned Character Shadows',
-    group: 'Shadows & RT',
-    kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
-    applyTiming: 'reset',
-    perfImpact: 'High',
-    iniSection: 'RayTracing',
-    iniKey: 'rt_dynamic_shadows',
-    description: 'Includes animated pedestrian BLAS rebuilds every frame.',
-  },
-  {
-    key: 'bvh_quality',
-    label: 'Acceleration Structure (BVH) Tier',
-    group: 'Shadows & RT',
-    kind: 'select',
-    defaultValue: 'default',
-    recommendedValue: 'default',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'start',
-    perfImpact: 'High',
-    iniSection: 'RayTracing',
-    iniKey: 'bvh_quality',
-    description: 'Controls TLAS instance radius and compaction frequency.',
-  },
-  {
-    key: 'directional_shadows',
-    label: 'Cascaded Sun Shadow Resolution',
-    group: 'Shadows & RT',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'medium',
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'High',
-    iniSection: 'Shadows',
-    iniKey: 'directional_shadows',
-    description: 'Shadowmap cascade atlas size (1024px–4096px).',
-  },
-  {
-    key: 'local_shadows',
-    label: 'Local Shadow Atlas Quality',
-    group: 'Shadows & RT',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'High',
-    iniSection: 'Shadows',
-    iniKey: 'local_shadows',
-    description: 'Cached spot/point shadow tile resolution.',
-  },
-  {
-    key: 'screen_space_shadows',
-    label: 'Contact Screen-Space Shadows',
-    group: 'Shadows & RT',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Shadows',
-    iniKey: 'screen_space_shadows',
-    description: 'Short-range depth-buffer raymarch for fine ground contact.',
-  },
-  {
-    key: 'alpha_shadows',
-    label: 'Foliage Alpha-Tested Shadows',
-    group: 'Shadows & RT',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Shadows',
-    iniKey: 'alpha_shadows',
-    description: 'Controls palm frond cutout evaluation in outer shadow cascades.',
-  },
-  {
-    key: 'grass_shadows',
-    label: 'Grass Blade Shadow Casting',
-    group: 'Shadows & RT',
-    kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Shadows',
-    iniKey: 'grass_shadows',
-    description: 'Renders instanced grass into cascade 0.',
-  },
-  {
-    key: 'long_shadows',
-    label: 'Golden-Hour Long Shadows',
-    group: 'Shadows & RT',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Shadows',
-    iniKey: 'long_shadows',
-    description: 'Low-angle sun horizon shadow frustum extension.',
-  },
-  {
-    key: 'particle_shadows',
-    label: 'Translucent Smoke & Dust Shadows',
-    group: 'Shadows & RT',
-    kind: 'select',
-    defaultValue: 'low',
-    recommendedValue: 'off',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Shadows',
-    iniKey: 'particle_shadows',
-    description: 'Fourier opacity shadow maps for tire smoke and explosions.',
-  },
-  {
-    key: 'soft_shadows',
-    label: 'PCSS Shadow Filtering',
-    group: 'Shadows & RT',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Shadows',
-    iniKey: 'soft_shadows',
-    description: 'Poisson disk tap count for cascade penumbra softening.',
-  },
-  {
-    key: 'height_map_shadows',
-    label: 'Terrain Heightfield Far Shadows',
-    group: 'Shadows & RT',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Shadows',
-    iniKey: 'height_map_shadows',
-    description: 'Cheap clipmap height trace beyond cascade 3.',
-  },
-  {
-    key: 'async_compute_enabled',
-    label: 'D3D12 Async Compute Queue',
-    group: 'Shadows & RT',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
-    applyTiming: 'start',
-    perfImpact: 'Medium',
-    iniSection: 'Shadows',
-    iniKey: 'async_compute_enabled',
-    description: 'Overlaps light culling and SSAO with shadow depth rasterization.',
-  },
+  gameRow('rt_directional_shadows', 'Ray-Traced Sun Shadows', 'Shadows & RT', 'now', 'Extreme', Q, 'Ray-traced shadows from the sun.', true),
+  gameRow('rt_local_shadows', 'Ray-Traced Local Shadows', 'Shadows & RT', 'now', 'Extreme', Q, 'Ray-traced shadows from local lights.'),
+  gameRow('rt_lod_light_shadows', 'Ray-Traced Distant Lights', 'Shadows & RT', 'now', 'High', SW, 'Ray-traced shadows of distant lights.'),
+  gameRow('rt_dynamic_shadows', 'Ray-Traced Moving Shadows', 'Shadows & RT', 'now', 'High', SW, 'Ray-traced shadows of moving objects.'),
+  gameRow('bvh_quality', 'Ray-Tracing BVH Quality', 'Shadows & RT', 'now', 'High', Q, 'Quality of ray-tracing acceleration structures.'),
+  gameRow('directional_shadow_quality', 'Sun Shadow Quality', 'Shadows & RT', 'reset', 'High', Q, 'Quality of directional sun shadows.'),
+  gameRow('local_shadow_quality', 'Local Shadow Quality', 'Shadows & RT', 'reset', 'High', Q, 'Quality of rasterized shadows from local lights.'),
+  gameRow('directional_screen_space_shadow_quality', 'Sun Screen-Space Shadows', 'Shadows & RT', 'now', 'Low', N03, 'Quality of sun screen-space shadows.'),
+  gameRow('shadow_alpha_shadow_quality', 'See-Through Shadow Quality', 'Shadows & RT', 'now', 'Medium', Q, 'Quality of shadows of see-through surfaces.'),
+  gameRow('shadow_alpha_tinted_shadows', 'Tinted See-Through Shadows', 'Shadows & RT', 'now', 'Low', SW, 'Tinted shadows of see-through surfaces.'),
+  gameRow('shadow_grass_shadows', 'Grass Shadows', 'Shadows & RT', 'now', 'Medium', Q, 'Quality of grass shadows.'),
+  gameRow('shadow_long_shadows', 'Long Shadows', 'Shadows & RT', 'now', 'Medium', SW, 'Extended shadows at low sun angles.'),
+  gameRow('shadow_particle_shadows', 'Particle Shadows', 'Shadows & RT', 'now', 'Medium', SW, 'Shadows cast by particles.'),
+  gameRow('shadow_soft_shadows', 'Soft Shadows', 'Shadows & RT', 'reset', 'Medium', Q, 'Soft shadow filtering quality.'),
+  gameRow('world_height_shadow_quality', 'Height-Map Shadow Quality', 'Shadows & RT', 'now', 'Low', N03, 'Quality of world height-map shadows.'),
+  gameRow('async_compute_enabled', 'Asynchronous Compute', 'Shadows & RT', 'now', 'Medium', SW, 'Lets the title schedule work on its async compute queue.'),
 
   // =========================================================================
-  // 6. Lighting & Volumetrics (14 items incl. LARP_DSP_CONVOLVE)
+  // 6. Lighting & Volumetrics
   // =========================================================================
-  {
-    key: 'exposure',
-    label: 'Auto-Exposure Bias (EV)',
-    group: 'Lighting & Volumetrics',
-    kind: 'slider',
-    defaultValue: '0.0',
-    recommendedValue: '0.0',
-    min: -2.0,
-    max: 2.0,
-    step: 0.1,
-    unit: ' EV',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Lighting',
-    iniKey: 'exposure',
-    description: 'Histogram eye-adaptation EV compensation.',
-  },
-  {
-    key: 'global_illumination_quality',
-    label: 'Global Illumination (Probe / RTGI)',
-    group: 'Lighting & Volumetrics',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    recommended: true,
-    options: QUALITY_OPTS,
-    applyTiming: 'reset',
-    perfImpact: 'Extreme',
-    iniSection: 'Lighting',
-    iniKey: 'global_illumination_quality',
-    description: 'Controls radiance probe update rate and indoor bounce fidelity.',
-  },
-  {
-    key: 'reflection_quality',
-    label: 'World Reflections (SSR / Hybrid RT)',
-    group: 'Lighting & Volumetrics',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OPTS,
-    applyTiming: 'reset',
-    perfImpact: 'High',
-    iniSection: 'Lighting',
-    iniKey: 'reflection_quality',
-    description: 'Wet road and storefront glossy reflection ray budget.',
-  },
-  {
-    key: 'volumetrics_quality',
-    label: 'Volumetric Fog & Godrays',
-    group: 'Lighting & Volumetrics',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    recommended: true,
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'High',
-    iniSection: 'Lighting',
-    iniKey: 'volumetrics_quality',
-    description: 'Froxel volume grid Z-slice density.',
-  },
-  {
-    key: 'volumetrics_lighting_quality',
-    label: 'Volumetric Local Light Injection',
-    group: 'Lighting & Volumetrics',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Lighting',
-    iniKey: 'volumetrics_lighting_quality',
-    description: 'Scatters neon and streetlight cones into humid night air.',
-  },
-  {
-    key: 'volumetrics_raymarch_resolution_unclamped',
-    label: 'Unclamped Volumetric Raymarch',
-    group: 'Lighting & Volumetrics',
-    kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'High',
-    iniSection: 'Lighting',
-    iniKey: 'volumetrics_raymarch_resolution_unclamped',
-    description: 'Disables half-res clamp at 4K. Leave Off unless benchmarking.',
-  },
-  {
-    key: 'lighting_quality',
-    label: 'Clustered Direct Lighting Tier',
-    group: 'Lighting & Volumetrics',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'medium',
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Lighting',
-    iniKey: 'lighting_quality',
-    description: 'Maximum lights evaluated per clustered shading tile.',
-  },
-  {
-    key: 'mirror_quality',
-    label: 'Vehicle & Interior Planar Mirrors',
-    group: 'Lighting & Volumetrics',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Lighting',
-    iniKey: 'mirror_quality',
-    description: 'Rear-view mirror render target resolution and draw distance.',
-  },
-  {
-    key: 'ssro_sample_count',
-    label: 'Ambient Occlusion (GTAO) Samples',
-    group: 'Lighting & Volumetrics',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Lighting',
-    iniKey: 'ssro_sample_count',
-    description: 'Horizon-based diffuse/specular occlusion slice count.',
-  },
-  {
-    key: 'subsurface_scatter_quality',
-    label: 'Skin & Foliage Subsurface Scattering',
-    group: 'Lighting & Volumetrics',
-    kind: 'select',
-    defaultValue: 'high',
-    recommendedValue: 'medium',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Lighting',
-    iniKey: 'subsurface_scatter_quality',
-    description: 'Separable Burley SSS diffusion profile accuracy.',
-  },
-  {
-    key: 'alpha_transmission',
-    label: 'Stained Glass & Canopy Transmission',
-    group: 'Lighting & Volumetrics',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Lighting',
-    iniKey: 'alpha_transmission',
-    description: 'Tinted light transmission through thin translucent surfaces.',
-  },
-  {
-    key: 'timecycle_quality',
-    label: 'Weather & Timecycle LUT Precision',
-    group: 'Lighting & Volumetrics',
-    kind: 'select',
-    defaultValue: 'high',
-    recommendedValue: 'medium',
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Lighting',
-    iniKey: 'timecycle_quality',
-    description: 'Atmospheric scattering LUT update cadence (pairs with Dynamic Weather Fix).',
-  },
-  {
-    key: 'transfer_queues_enabled',
-    label: 'Async PCIe Copy Queue',
-    group: 'Lighting & Volumetrics',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
-    applyTiming: 'start',
-    perfImpact: 'Low',
-    iniSection: 'Lighting',
-    iniKey: 'transfer_queues_enabled',
-    description: 'Uses dedicated DMA copy engine for probe & mipmap uploads.',
-  },
+  gameRow('exposure', 'Exposure (EV)', 'Lighting & Volumetrics', 'now', 'Low', ['-2.0', '-1.5', '-1.0', '-0.75', '-0.5', '-0.25', '0.0', '+0.25', '+0.5', '+0.75', '+1.0', '+1.5', '+2.0'], 'Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV).'),
+  gameRow('global_illumination_quality', 'Global Illumination', 'Lighting & Volumetrics', 'reset', 'Extreme', Q, 'Quality of indirect global illumination.', true),
+  gameRow('reflection_quality', 'Reflection Quality', 'Lighting & Volumetrics', 'reset', 'High', Q, 'Quality of world reflections.'),
+  gameRow('volumetrics_quality', 'Volumetrics Quality', 'Lighting & Volumetrics', 'now', 'High', Q, 'Quality of volumetric effects (fog, light shafts).', true),
+  gameRow('volumetrics_lighting_quality', 'Volumetric Lighting', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Quality of lighting evaluated inside volumetrics.'),
+  gameRow('volumetrics_raymarch_resolution_unclamped', 'Volumetric Full Resolution', 'Lighting & Volumetrics', 'reset', 'High', SW, 'Ray marching of volumetric effects at unclamped resolution.'),
+  gameRow('lighting_quality', 'Lighting Quality', 'Lighting & Volumetrics', 'now', 'Medium', Q, 'Quality of direct lighting.'),
+  gameRow('mirror_quality', 'Mirror Quality', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Quality of mirror reflections.'),
+  gameRow('ssro_sample_count', 'Screen-Space Samples', 'Lighting & Volumetrics', 'now', 'Medium', ['1', '2', '4', '8'], 'Samples for screen-space reflection and occlusion.'),
+  gameRow('subsurface_scatter_quality', 'Subsurface Scattering', 'Lighting & Volumetrics', 'reset', 'Low', Q, 'Quality of subsurface scattering on skin and foliage.'),
+  gameRow('alpha_transmission', 'Light Through Thin Surfaces', 'Lighting & Volumetrics', 'now', 'Low', Q, 'Quality of light through leaves and cloth.'),
+  gameRow('timecycle_quality', 'Time-of-Day Quality', 'Lighting & Volumetrics', 'now', 'Low', Q, 'Quality of time-of-day atmospheric effects.'),
+  gameRow('transfer_queues_enabled', 'Transfer Queues', 'Lighting & Volumetrics', 'now', 'Low', SW, 'Lets the title use dedicated transfer queues.'),
   {
     key: 'LARP_DSP_CONVOLVE',
     label: 'Audio Convolution Reverb',
     group: 'Lighting & Volumetrics',
     kind: 'select',
     defaultValue: 'default',
-    recommendedValue: 'dry',
     options: [
       { value: 'default', label: 'Default' },
       { value: 'dry', label: 'Dry (keep routed audio)' },
@@ -1184,7 +435,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
   },
 
   // =========================================================================
-  // 7. Textures & Streaming (24 items: 11 core + 13 tex_lod_scale_* sliders)
+  // 7. Textures & Streaming
   // =========================================================================
   {
     key: 'stream_budget',
@@ -1192,7 +443,6 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Textures & Streaming',
     kind: 'select',
     defaultValue: 'auto',
-    recommendedValue: 'auto',
     recommended: true,
     options: [
       { value: 'default', label: 'Default (Auto)' },
@@ -1217,7 +467,6 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     group: 'Textures & Streaming',
     kind: 'select',
     defaultValue: 'default',
-    recommendedValue: '1 level down',
     options: [
       { value: 'default', label: 'Default' },
       { value: 'full', label: 'Full' },
@@ -1230,519 +479,55 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     iniKey: 'texture_detail',
     description: 'Top mip level permitted into the residency heap.',
   },
-  {
-    key: 'texture_quality',
-    label: 'Anisotropic Filtering',
-    group: 'Textures & Streaming',
-    kind: 'select',
-    defaultValue: '8x',
-    recommendedValue: '8x',
-    options: [
-      { value: 'default', label: 'Default' },
-      { value: '2x', label: '2× Aniso' },
-      { value: '4x', label: '4× Aniso' },
-      { value: '8x', label: '8× Aniso' },
-      { value: '16x', label: '16× Aniso' },
-    ],
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Textures',
-    iniKey: 'texture_quality',
-    description: 'Oblique road and sidewalk surface sharpness.',
-  },
-  {
-    key: 'texture_streaming_quality',
-    label: 'Streamer Prefetch Aggressiveness',
-    group: 'Textures & Streaming',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'medium',
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Textures',
-    iniKey: 'texture_streaming_quality',
-    description: 'Velocity-based mip prediction lookahead window.',
-  },
-  {
-    key: 'max_tex_upgrades_per_frame',
-    label: 'Max Mip Upgrades / Frame',
-    group: 'Textures & Streaming',
-    kind: 'slider',
-    defaultValue: '16',
-    recommendedValue: '12',
-    min: 4,
-    max: 64,
-    step: 2,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Textures',
-    iniKey: 'max_tex_upgrades_per_frame',
-    description: 'Caps frame-time spikes when entering dense districts at high speed.',
-  },
-  {
-    key: 'manual_mip_bias',
-    label: 'Global Sampler Mip Bias',
-    group: 'Textures & Streaming',
-    kind: 'slider',
-    defaultValue: '0.0',
-    recommendedValue: '0.0',
-    min: -1.0,
-    max: 1.5,
-    step: 0.1,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Textures',
-    iniKey: 'manual_mip_bias',
-    description: 'Additional sampler LOD offset (0.0 preserves native upscaler mip hook).',
-  },
-  {
-    key: 'decoration_resolution_shift',
-    label: 'Signage & Graffiti Mip Shift',
-    group: 'Textures & Streaming',
-    kind: 'slider',
-    defaultValue: '0',
-    recommendedValue: '1',
-    min: 0,
-    max: 3,
-    step: 1,
-    applyTiming: 'reset',
-    perfImpact: 'Medium',
-    iniSection: 'Textures',
-    iniKey: 'decoration_resolution_shift',
-    description: 'Drops street poster/decal top mips by N powers of two to save VRAM.',
-  },
-  {
-    key: 'entity_tex_limit_ped',
-    label: 'Entity Pool · Pedestrian Textures',
-    group: 'Textures & Streaming',
-    kind: 'slider',
-    defaultValue: '512',
-    recommendedValue: '384',
-    min: 128,
-    max: 1024,
-    step: 64,
-    unit: ' MB',
-    applyTiming: 'reset',
-    perfImpact: 'Medium',
-    iniSection: 'Textures',
-    iniKey: 'entity_tex_limit_ped',
-    description: 'Dedicated sub-budget for unique crowd clothing variations.',
-  },
-  {
-    key: 'entity_tex_limit_vehicle',
-    label: 'Entity Pool · Vehicle Liveries',
-    group: 'Textures & Streaming',
-    kind: 'slider',
-    defaultValue: '512',
-    recommendedValue: '384',
-    min: 128,
-    max: 1024,
-    step: 64,
-    unit: ' MB',
-    applyTiming: 'reset',
-    perfImpact: 'Medium',
-    iniSection: 'Textures',
-    iniKey: 'entity_tex_limit_vehicle',
-    description: 'Dedicated sub-budget for vehicle paint, dirt, and interior trim.',
-  },
-  {
-    key: 'entity_tex_limit_prop',
-    label: 'Entity Pool · Dynamic Props',
-    group: 'Textures & Streaming',
-    kind: 'slider',
-    defaultValue: '256',
-    recommendedValue: '192',
-    min: 64,
-    max: 512,
-    step: 32,
-    unit: ' MB',
-    applyTiming: 'reset',
-    perfImpact: 'Low',
-    iniSection: 'Textures',
-    iniKey: 'entity_tex_limit_prop',
-    description: 'Sub-budget for physics-interactive street props.',
-  },
-  {
-    key: 'entity_tex_limit_world',
-    label: 'Entity Pool · World Architecture',
-    group: 'Textures & Streaming',
-    kind: 'slider',
-    defaultValue: '1536',
-    recommendedValue: '1280',
-    min: 512,
-    max: 4096,
-    step: 128,
-    unit: ' MB',
-    applyTiming: 'reset',
-    perfImpact: 'High',
-    iniSection: 'Textures',
-    iniKey: 'entity_tex_limit_world',
-    description: 'Primary pool for city building facades and interiors.',
-  },
-  ...TEX_LOD_TARGETS.map<F10ItemSchema>((item) => ({
-    key: `tex_lod_scale_${item.suffix}`,
-    label: item.label,
-    group: 'Textures & Streaming',
-    kind: 'slider',
-    defaultValue: '1.0',
-    recommendedValue: '0.85',
-    min: 0.25,
-    max: 2.0,
-    step: 0.05,
-    unit: '×',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Textures',
-    iniKey: `tex_lod_scale_${item.suffix}`,
-    description: `Category mip distance multiplier for ${item.label.toLowerCase()}.`,
-  })),
+  gameRow('texture_quality', 'Texture Quality', 'Textures & Streaming', 'now', 'Low', Q, 'Base texture quality tier.'),
+  gameRow('texture_streaming_quality', 'Texture Streaming Quality', 'Textures & Streaming', 'now', 'Medium', Q, 'Quality of texture streaming.'),
+  gameRow('max_tex_upgrades_per_frame', 'Texture Upgrades / Frame', 'Textures & Streaming', 'now', 'Medium', ['1', '2', '5', '10', '20', '40'], 'Maximum texture upgrades per frame.'),
+  gameRow('manual_mip_bias', 'Texture Level Bias', 'Textures & Streaming', 'now', 'Medium', ['-2', '-1', '-0.5', '0', '0.5', '1'], 'Manual mip bias (below 0 sharper, above 0 blurrier).'),
+  gameRow('decoration_resolution_shift', 'Decoration Texture Shift', 'Textures & Streaming', 'reset', 'Medium', N03, 'Resolution of decoration textures as a power-of-two shift down.'),
+  gameRow('ped_max_texture_quality', 'People Texture Limit', 'Textures & Streaming', 'now', 'Medium', Q, 'Highest texture quality of people.'),
+  gameRow('vehicle_max_texture_quality', 'Vehicle Texture Limit', 'Textures & Streaming', 'now', 'Medium', Q, 'Highest texture quality of vehicles.'),
+  gameRow('ped_prop_max_texture_quality', 'People Props Texture Limit', 'Textures & Streaming', 'now', 'Low', Q, 'Highest texture quality of people\'s props.'),
+  gameRow('weapon_max_texture_quality', 'Weapon Texture Limit', 'Textures & Streaming', 'now', 'High', Q, 'Highest texture quality of weapons.'),
+  gameRow('tex_lod_scale_global', 'Texture Distance: All', 'Textures & Streaming', 'now', 'Low', LOD_C, 'Texture detail distance scale across all textures.'),
+  gameRow('tex_lod_scale_mat_high', 'Texture Distance: High Mat.', 'Textures & Streaming', 'now', 'Low', ['0.0625', '0.125', '0.1875', '0.25', '0.375', '0.5', '1'], 'Texture detail distance scale for high-detail materials.'),
+  gameRow('tex_lod_scale_mat_med', 'Texture Distance: Med Mat.', 'Textures & Streaming', 'now', 'Low', ['0.125', '0.25', '0.375', '0.5', '0.75', '1', '2'], 'Texture detail distance scale for medium-detail materials.'),
+  gameRow('tex_lod_scale_mat_low', 'Texture Distance: Low Mat.', 'Textures & Streaming', 'now', 'Low', LOD_C, 'Texture detail distance scale for low-detail materials.'),
+  gameRow('tex_lod_scale_buildings', 'Texture Distance: Buildings', 'Textures & Streaming', 'now', 'Low', LOD_C, 'Texture detail distance scale for buildings.'),
+  gameRow('tex_lod_scale_objects', 'Texture Distance: Objects', 'Textures & Streaming', 'now', 'Low', LOD_C, 'Texture detail distance scale for objects.'),
+  gameRow('tex_lod_scale_hd', 'Texture Distance: HD Models', 'Textures & Streaming', 'now', 'Low', LOD_C, 'Texture detail distance scale for high-detail models.'),
+  gameRow('tex_lod_scale_orphan_hd', 'Texture Distance: Lone HD', 'Textures & Streaming', 'now', 'Low', LOD_C, 'Texture detail distance scale for unparented HD models.'),
+  gameRow('tex_lod_scale_lod', 'Texture Distance: Distant', 'Textures & Streaming', 'now', 'Low', ['0.5', '1', '1.5', '2', '3', '4', '8'], 'Texture detail distance scale for distant models.'),
+  gameRow('tex_lod_scale_slod1', 'Texture Distance: Far 1', 'Textures & Streaming', 'now', 'Low', ['1', '2', '3', '4', '6', '8', '16'], 'Texture detail distance scale for far models, level 1.'),
+  gameRow('tex_lod_scale_slod2', 'Texture Distance: Far 2', 'Textures & Streaming', 'now', 'Low', ['2', '4', '6', '8', '12', '16', '32'], 'Texture detail distance scale for far models, level 2.'),
+  gameRow('tex_lod_scale_slod3', 'Texture Distance: Far 3', 'Textures & Streaming', 'now', 'Low', ['4', '8', '12', '16', '24', '32', '64'], 'Texture detail distance scale for far models, level 3.'),
+  gameRow('tex_lod_scale_slod4', 'Texture Distance: Far 4', 'Textures & Streaming', 'now', 'Low', ['8', '16', '24', '32', '48', '64', '128'], 'Texture detail distance scale for far models, level 4.'),
 
   // =========================================================================
-  // 8. Water, Foliage & Adv. (24 items)
+  // 8. Water, Foliage & Adv.
   // =========================================================================
-  {
-    key: 'water_quality',
-    label: 'Ocean & Canal Shader Tier',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'High',
-    iniSection: 'Advanced',
-    iniKey: 'water_quality',
-    description: 'Master FFT ocean spectrum and shoreline refraction quality.',
-  },
-  {
-    key: 'water_lighting_quality',
-    label: 'Water Subsurface Scattering',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'water_lighting_quality',
-    description: 'Turquoise wave crest light transmission.',
-  },
-  {
-    key: 'water_reflection_res',
-    label: 'Water Reflection Resolution',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'half',
-    recommendedValue: 'quarter',
-    options: [
-      { value: 'default', label: 'Default' },
-      { value: 'quarter', label: 'Quarter Res (1/4)' },
-      { value: 'half', label: 'Half Res (1/2)' },
-      { value: 'full', label: 'Full Res (1:1)' },
-    ],
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'water_reflection_res',
-    description: 'Internal buffer scale for water surface reflections.',
-  },
-  {
-    key: 'water_ssr',
-    label: 'Water Screen-Space Reflections',
-    group: 'Water, Foliage & Adv.',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'true',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Advanced',
-    iniKey: 'water_ssr',
-    description: 'Hierarchical Z-buffer trace across canals and ocean.',
-  },
-  {
-    key: 'water_simulation',
-    label: 'Interactive Boat Wake Simulation',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'water_simulation',
-    description: ' shallow-water solver grid resolution around watercraft.',
-  },
-  {
-    key: 'water_wave_detail',
-    label: 'FFT Wave Cascade Count',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Advanced',
-    iniKey: 'water_wave_detail',
-    description: 'Number of inverse-FFT capillary wave cascades.',
-  },
-  {
-    key: 'water_tessellation',
-    label: 'Water Mesh Hardware Tessellation',
-    group: 'Water, Foliage & Adv.',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'water_tessellation',
-    description: 'Hull/Domain shader subdivision near camera.',
-  },
-  {
-    key: 'tree_quality',
-    label: 'Canopy & Palm Mesh Quality',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'tree_quality',
-    description: 'Wind-bent branch hierarchy detail.',
-  },
-  {
-    key: 'tree_tessellation',
-    label: 'Tree Bark Displacement',
-    group: 'Water, Foliage & Adv.',
-    kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'tree_tessellation',
-    description: 'Close-range trunk silhouette tessellation.',
-  },
-  {
-    key: 'particles_quality',
-    label: 'GPU Particle Simulation Budget',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'particles_quality',
-    description: 'Sparks, rain splashes, and debris emitter counts.',
-  },
-  {
-    key: 'particle_lighting',
-    label: 'Lit Translucent Particles',
-    group: 'Water, Foliage & Adv.',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'particle_lighting',
-    description: 'Per-particle clustered light evaluation.',
-  },
-  {
-    key: 'decals_quality',
-    label: 'Bullet, Tire & Mud Decals',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'high',
-    recommendedValue: 'medium',
-    options: QUALITY_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Advanced',
-    iniKey: 'decals_quality',
-    description: 'Deferred decal ring-buffer lifetime and max count.',
-  },
-  {
-    key: 'deepsurface_quality',
-    label: 'Mud & Sand Deep Deformation',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'deepsurface_quality',
-    description: 'Persistent tire rut heightfield displacement.',
-  },
-  {
-    key: 'tessellation_quality',
-    label: 'World Surface Tessellation',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'tessellation_quality',
-    description: 'Cobblestone and roof tile subdivision factor.',
-  },
-  {
-    key: 'pom_enabled',
-    label: 'Parallax Occlusion Mapping (POM)',
-    group: 'Water, Foliage & Adv.',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'pom_enabled',
-    description: 'Per-pixel heightmap raymarch on brick walls and rubble.',
-  },
-  {
-    key: 'fur_quality',
-    label: 'Wildlife Shell Fur',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'Advanced',
-    iniKey: 'fur_quality',
-    description: 'Shell count on fauna.',
-  },
-  {
-    key: 'hair_budget',
-    label: 'Strand Hair Primitives Budget',
-    group: 'Water, Foliage & Adv.',
-    kind: 'select',
-    defaultValue: 'medium',
-    recommendedValue: 'low',
-    options: QUALITY_OFF_OPTS,
-    applyTiming: 'now',
-    perfImpact: 'High',
-    iniSection: 'Advanced',
-    iniKey: 'hair_budget',
-    description: 'Visibility-buffer strand count on hero characters.',
-  },
-  {
-    key: 'hair_simulation',
-    label: 'Strand Hair Physics Solver',
-    group: 'Water, Foliage & Adv.',
-    kind: 'toggle',
-    defaultValue: 'true',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Medium',
-    iniSection: 'Advanced',
-    iniKey: 'hair_simulation',
-    description: 'Compute spring-constraint solver for character hair.',
-  },
-  {
-    key: 'motion_blur',
-    label: 'Per-Object & Camera Motion Blur',
-    group: 'Water, Foliage & Adv.',
-    kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'PostProcess',
-    iniKey: 'motion_blur',
-    description: 'Shutter velocity gather pass.',
-  },
-  {
-    key: 'motion_blur_limit',
-    label: 'Motion Blur Max Tile Velocity',
-    group: 'Water, Foliage & Adv.',
-    kind: 'slider',
-    defaultValue: '16',
-    recommendedValue: '8',
-    min: 0,
-    max: 32,
-    step: 2,
-    unit: 'px',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'PostProcess',
-    iniKey: 'motion_blur_limit',
-    description: 'Maximum blur kernel radius in pixels.',
-  },
-  {
-    key: 'motion_blur_scale',
-    label: 'Motion Blur Shutter Scale',
-    group: 'Water, Foliage & Adv.',
-    kind: 'slider',
-    defaultValue: '0.5',
-    recommendedValue: '0.0',
-    min: 0,
-    max: 1,
-    step: 0.05,
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'PostProcess',
-    iniKey: 'motion_blur_scale',
-    description: 'Scales camera angular velocity contribution.',
-  },
-  {
-    key: 'lens_flare_shift',
-    label: 'Anamorphic Lens Flare Intensity',
-    group: 'Water, Foliage & Adv.',
-    kind: 'slider',
-    defaultValue: '0.5',
-    recommendedValue: '0.35',
-    min: 0,
-    max: 1,
-    step: 0.05,
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'PostProcess',
-    iniKey: 'lens_flare_shift',
-    description: 'Headlight and sun optical ghost intensity.',
-  },
-  {
-    key: 'sharpen_intensity',
-    label: 'Final Tonemap Sharpen',
-    group: 'Water, Foliage & Adv.',
-    kind: 'slider',
-    defaultValue: '0.15',
-    recommendedValue: '0.15',
-    min: 0,
-    max: 1,
-    step: 0.05,
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'PostProcess',
-    iniKey: 'sharpen_intensity',
-    description: 'Post-tonemap filmic micro-contrast.',
-  },
-  {
-    key: 'chromatic_aberration',
-    label: 'Lens Chromatic Fringe',
-    group: 'Water, Foliage & Adv.',
-    kind: 'toggle',
-    defaultValue: 'false',
-    recommendedValue: 'false',
-    applyTiming: 'now',
-    perfImpact: 'Low',
-    iniSection: 'PostProcess',
-    iniKey: 'chromatic_aberration',
-    description: 'Edge spectral shift in post-processing.',
-  },
+  gameRow('water_quality', 'Water Quality', 'Water, Foliage & Adv.', 'now', 'High', Q, 'Overall water quality.'),
+  gameRow('water_lighting_quality', 'Water Lighting Quality', 'Water, Foliage & Adv.', 'reset', 'Medium', Q, 'Quality of water lighting.'),
+  gameRow('water_reflection_res_x', 'Water Reflection Width', 'Water, Foliage & Adv.', 'now', 'Medium', ['256', '512', '1024', '2048'], 'Width of water reflections.'),
+  gameRow('water_reflection_res_y', 'Water Reflection Height', 'Water, Foliage & Adv.', 'now', 'Medium', ['128', '256', '512', '1024'], 'Height of water reflections.'),
+  gameRow('water_reflection_ssr', 'Water Screen-Space Reflection', 'Water, Foliage & Adv.', 'now', 'Low', SW, 'Screen-space reflections on water.'),
+  gameRow('water_simulation_quality', 'Water Simulation Quality', 'Water, Foliage & Adv.', 'reset', 'Medium', Q, 'Fluid simulation quality of water.'),
+  gameRow('water_surface_wave_sim_quality', 'Water Wave Simulation', 'Water, Foliage & Adv.', 'now', 'Low', Q, 'Surface wave simulation quality.'),
+  gameRow('water_tessellation_quality', 'Water Tessellation', 'Water, Foliage & Adv.', 'now', 'Medium', Q, 'Tessellation quality of water.'),
+  gameRow('tree_quality', 'Tree Quality', 'Water, Foliage & Adv.', 'now', 'Medium', Q, 'Quality of trees.'),
+  gameRow('tree_tessellation_enabled', 'Tree Tessellation', 'Water, Foliage & Adv.', 'now', 'Medium', SW, 'Tessellation of trees.'),
+  gameRow('particle_quality', 'Particle Quality', 'Water, Foliage & Adv.', 'now', 'Medium', Q, 'Quality of particles.'),
+  gameRow('decal_quality', 'Decal Quality', 'Water, Foliage & Adv.', 'now', 'Low', Q, 'Quality of decals.'),
+  gameRow('deepsurface_quality', 'Deep Surface Quality', 'Water, Foliage & Adv.', 'reset', 'Medium', Q, 'Quality of deformable surfaces (mud, sand, snow).'),
+  gameRow('tessellation', 'Tessellation', 'Water, Foliage & Adv.', 'now', 'Medium', Q, 'Hardware tessellation level.'),
+  gameRow('pom_quality', 'Parallax Occlusion', 'Water, Foliage & Adv.', 'now', 'Medium', Q, 'Quality of parallax occlusion mapping.'),
+  gameRow('fur_display_quality', 'Fur Display Quality', 'Water, Foliage & Adv.', 'now', 'Low', Q, 'Quality of fur rendering.'),
+  gameRow('hair_gpu_memory_budget', 'Hair Memory Budget', 'Water, Foliage & Adv.', 'now', 'High', Q, 'VRAM budget allocated for hair.'),
+  gameRow('hair_simulation_quality', 'Hair Simulation Quality', 'Water, Foliage & Adv.', 'now', 'Medium', Q, 'Physics simulation quality of hair.'),
+  gameRow('motion_blur', 'Motion Blur', 'Water, Foliage & Adv.', 'reset', 'Low', SW, 'The title\'s motion blur.'),
+  gameRow('motion_blur_limit', 'Motion Blur Limit', 'Water, Foliage & Adv.', 'now', 'Low', ['4', '8', '12', '16', '24', '32'], 'Longest motion blur length (default 16).'),
+  gameRow('motion_blur_scale', 'Motion Blur Scale', 'Water, Foliage & Adv.', 'now', 'Low', ['0.25', '0.5', '0.75', '1', '1.5', '2'], 'Strength multiplier on motion blur (default 1).'),
+  gameRow('lens_flares_screen_res_div_exponent', 'Lens Flare Resolution Shift', 'Water, Foliage & Adv.', 'now', 'Low', N04, 'Lens flare buffer resolution power-of-two shift.'),
+  gameRow('sharpen_intensity', 'Sharpening Strength (Adv.)', 'Water, Foliage & Adv.', 'now', 'Low', ['0', '0.25', '0.5', '0.75', '1', '1.25', '1.5', '2'], 'Secondary sharpening strength in advanced block.'),
 ]
 
 export function buildDefaultF10Values(): F10Values {
@@ -1761,118 +546,86 @@ export interface HardwarePresetContext {
   mfgReady?: boolean
 }
 
+// Cards with 12 GB or more. Only the Performance preset lowers the picture there.
+const FULL_PICTURE_VRAM_GB = 12
+
 export function resolveAutoTier(
   hw?: HardwarePresetContext,
 ): 'low-spec' | 'balanced' | 'high-1440p' {
   if (!hw) return 'balanced'
-  if (hw.vramTotalGb >= 12 && hw.systemRamGb >= 24) return 'high-1440p'
+  if (hw.vramTotalGb >= FULL_PICTURE_VRAM_GB) {
+    // The Series X profile and 1440p also need the memory; the picture stays full either way.
+    return hw.systemRamGb >= 24 ? 'high-1440p' : 'balanced'
+  }
   const threads = hw.cpuThreads ?? 8
   if (hw.vramTotalGb >= 8 && hw.systemRamGb >= 16 && threads >= 12) return 'balanced'
   if (hw.vramTotalGb <= 8 || hw.systemRamGb <= 16) return 'low-spec'
   return 'balanced'
 }
 
+// Rows a preset does not name stay at `default`: the game's own value for the
+// console profile. Textures are full in every preset.
 export function buildPresetF10Values(
   preset: SpecPresetId,
   hw?: HardwarePresetContext,
 ): F10Values {
   const base = buildDefaultF10Values()
   const effective = preset === 'auto' ? resolveAutoTier(hw) : preset
-  const upscaler = hw && hw.gpuVendor !== 'nvidia' ? 'fsr3' : 'dlss'
-  const tightVram = !hw || hw.vramTotalGb <= 8
+  const nvidia = hw?.gpuVendor === 'nvidia'
+  const vram = hw?.vramTotalGb ?? 8
   const fastCpu = (hw?.cpuThreads ?? 8) >= 12
-  const enableDlssg = Boolean(hw?.gpuVendor === 'nvidia' && hw?.mfgReady)
+  const enableDlssg = Boolean(nvidia && hw?.mfgReady && effective !== 'testing')
 
-  // Benchmark-verified clean defaults across all tiers (no lighting-flicker overrides).
   base.stream_budget = 'auto'
-  base.bvh_quality = 'low'
-  base.rt_dynamic_shadows = 'default'
-  base.rt_lod_light_shadows = 'default'
-  base.rt_directional_shadows = 'default'
-  base.ssro_sample_count = 'default'
-  base.async_compute_enabled = 'default'
-  base.taa = '0'
+  base.texture_detail = 'full'
   base.sync_interval = '0'
-  base.motion_blur = 'off'
-  base.dlss_rr = tightVram ? 'off' : 'default'
+  base.dlss_rr = vram <= 8 ? 'off' : 'default'
   base.frame_generator = enableDlssg ? 'dlss' : 'default'
   base.frame_generation = enableDlssg ? '2x' : 'off'
-  base.reflex = hw?.gpuVendor === 'nvidia' ? 'on' : 'default'
-  base.upscaler = upscaler
+  base.reflex = nvidia ? 'on' : 'default'
+  base.upscaler = hw && !nvidia ? 'fsr3' : 'dlss'
+  if (effective !== 'testing') base.motion_blur = 'off'
 
   if (effective === 'low-spec') {
     base.console = 'series-s'
     base.resolution = '1920x1080'
     base.frame_rate = '30'
-    base.desired_fps = '30'
     base.upscaler_mode = preset === 'auto' ? 'balanced' : 'performance'
-    base.graphics_quality_preset = '1'
-    base.global_illumination_quality = 'medium'
-    base.lighting_quality = 'low'
-    base.directional_shadow_quality = 'low'
-    base.local_shadow_quality = 'low'
-    base.reflection_quality = 'low'
-    base.mirror_quality = 'low'
-    base.particle_quality = 'low'
-    base.subsurface_scatter_quality = 'low'
-    base.volumetrics_quality = 'low'
-    base.water_quality = 'low'
-    base.water_lighting_quality = 'low'
-    base.water_simulation_quality = 'low'
-    base.water_surface_wave_sim_quality = 'low'
-    base.texture_detail = '1 level down'
-    base.texture_quality = 'high'
-    base.ped_max_texture_quality = 'low'
-    base.ped_prop_max_texture_quality = 'low'
-    base.vehicle_max_texture_quality = 'low'
     base.lod_scale = '0.5'
     base.grass_lod = '0.5'
     base.small_cull_threshold = '2'
-    base.rt_local_shadows = 'low'
-    base.shadow_soft_shadows = 'low'
+    for (const key of [
+      'rt_local_shadows', 'bvh_quality', 'lighting_quality', 'reflection_quality', 'mirror_quality',
+      'subsurface_scatter_quality', 'volumetrics_quality', 'water_quality', 'water_lighting_quality',
+    ]) {
+      base[key] = 'low'
+    }
   } else if (effective === 'balanced') {
     base.console = 'series-s'
     base.resolution = '1920x1080'
     base.frame_rate = fastCpu ? '40' : '30'
-    base.desired_fps = fastCpu ? '40' : '30'
     base.upscaler_mode = 'balanced'
-    base.graphics_quality_preset = tightVram ? '2' : '1'
-    base.global_illumination_quality = 'medium'
-    base.lighting_quality = 'medium'
-    base.directional_shadow_quality = 'medium'
-    base.local_shadow_quality = 'low'
-    base.reflection_quality = 'low'
-    base.shadow_soft_shadows = 'low'
-    base.particle_quality = 'low'
-    base.volumetrics_quality = 'low'
-    base.water_quality = 'low'
-    base.water_simulation_quality = 'low'
-    base.water_surface_wave_sim_quality = 'low'
-    base.texture_detail = tightVram ? '1 level down' : 'full'
-    base.texture_quality = 'high'
-    if (tightVram) {
-      base.ped_max_texture_quality = 'low'
-      base.ped_prop_max_texture_quality = 'low'
-      base.vehicle_max_texture_quality = 'low'
+    if (vram < FULL_PICTURE_VRAM_GB) {
+      base.lod_scale = vram <= 8 ? '0.5' : '0.75'
+      for (const key of ['bvh_quality', 'reflection_quality', 'volumetrics_quality', 'water_quality']) {
+        base[key] = 'low'
+      }
     }
-    base.lod_scale = tightVram ? '0.5' : '0.75'
   } else if (effective === 'high-1440p') {
     base.console = 'series-x'
     base.resolution = '2560x1440'
     base.frame_rate = '60'
-    base.desired_fps = '60'
     base.upscaler_mode = 'quality'
-    base.graphics_quality_preset = '2'
-    base.global_illumination_quality = 'medium'
-    base.directional_shadow_quality = 'medium'
-    base.local_shadow_quality = 'low'
-    base.reflection_quality = 'low'
-    base.volumetrics_quality = 'low'
-    base.water_quality = 'low'
-    base.texture_detail = 'full'
-    base.texture_quality = 'high'
-    base.lod_scale = '1'
+  } else if (effective === 'testing') {
+    // PortWatch Lab's rule: 4K output upscaled from 1440p (DLSS or FSR on Quality),
+    // ray tracing on, no frame generation, compared with the Series X picture.
+    base.console = 'series-x'
+    base.resolution = '3840x2160'
+    base.frame_rate = '1000'
+    base.upscaler_mode = 'quality'
+    base.dlss_rr = 'off'
   }
+  base.desired_fps = ['30', '40', '60'].includes(base.frame_rate) ? base.frame_rate : 'default'
   return base
 }
 
@@ -2034,6 +787,7 @@ export function serializeSettingsIni(
   const bySection = new Map<string, string[]>()
   for (const item of F10_SCHEMA) {
     const val = values[item.key] ?? item.defaultValue
+    if (val === 'default') continue // no line: the game keeps its own value
     const list = bySection.get(item.iniSection) ?? []
     list.push(`${item.iniKey} = ${val}`)
     bySection.set(item.iniSection, list)
