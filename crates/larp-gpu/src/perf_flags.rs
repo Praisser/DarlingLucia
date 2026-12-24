@@ -105,6 +105,16 @@ pub(crate) fn opt_release_held() -> bool {
     )
 }
 
+/// Default ON (`LARP_OPT_SWEEP_IDLE=0|off|false` to disable): the
+/// once-a-second sweep lets go only of pooled objects nothing needed for
+/// seconds (`crate::idlepool`), instead of all that are free at that moment
+/// when physical RAM is low. Default: ON.
+#[inline]
+pub(crate) fn opt_sweep_idle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_OPT_SWEEP_IDLE", "sweep keeps pooled objects in use")
+}
+
 /// Whether to install the title's native fence wait detour on supported builds
 /// (default on; `LARP_OPT_FENCE_WAIT=0|off|false` skips it).
 pub fn opt_fence_wait() -> bool {

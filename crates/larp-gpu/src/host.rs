@@ -1185,45 +1185,6 @@ fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
     !behind || now > last_swept + SWEEP_SETTLE_MS
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory).
-/// Note: staged descriptor sweeps (`crate::descriptor::stage::sweep`) run
-/// incrementally outside `submitted.lock()` via [`sweep_staged_outside_lock`].
-fn sweep() {
-    tick();
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
-        return;
-    }
-    crate::pipeline::save_lists_soon();
-    reclaim_idle_aux_lists();
-    trim_spare();
-    let avail = available_physical_ram();
-    crate::allocators::trim_free(if avail.is_some_and(|a| a < (2 << 30)) {
-        8
-    } else if avail.is_some_and(|a| a < (4 << 30)) {
-        16
-    } else {
-        32
-    });
-    crate::heapfeed::reclaim_idle(if avail.is_some_and(|a| a < (2 << 30)) { 0 } else { 2 });
-    crate::memory::sweep_idle();
-    crate::poolheap::reclaim_stale();
-    crate::rt::prune_live();
-    crate::pieces::sweep_idle();
-    crate::shadow::let_go_idle();
-    trim_card_work(now);
-    let finished = finished();
-    crate::shadow::trim_uploads(finished, now);
-    crate::heapfeed::trim_uploads(finished, now);
-}
-
 /// The number of the last submission finished (waited for, or landed).
 pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
@@ -3958,49 +3919,6 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
     host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
 }
 
-/// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size.
-struct Spare<T> {
-    kept: Vec<(T, u64)>,
-    bytes: u64,
-}
-
-impl<T> Spare<T> {
-    const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
-    }
-
-    /// A kept thing of `size` bytes, the one given last.
-    fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
-        self.bytes -= size;
-        Some(self.kept.remove(at).0)
-    }
-
-    /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
-    /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
-        if self.bytes + size > most {
-            return Some(thing);
-        }
-        self.bytes += size;
-        self.kept.push((thing, size));
-        None
-    }
-
-    /// Evicts oldest kept chunks until total retained bytes fits within `max_bytes`,
-    /// returning each evicted chunk with its byte size.
-    fn trim_to(&mut self, max_bytes: u64) -> Vec<(T, u64)> {
-        let mut evicted = Vec::new();
-        while self.bytes > max_bytes && !self.kept.is_empty() {
-            let (thing, size) = self.kept.remove(0);
-            self.bytes = self.bytes.saturating_sub(size);
-            evicted.push((thing, size));
-        }
-        evicted
-    }
-}
-
 /// Evicts excess spare chunks from `spare` down to `max_bytes` and decrements
 /// live and spare scratch counters (`alive[1..=4]`) while returning the evicted
 /// chunks to drop outside the mutex lock.
@@ -4020,17 +3938,6 @@ fn trim_spare_from<T>(
         alive[4].fetch_sub(bytes, Ordering::Relaxed);
     }
     evicted
-}
-
-/// Trims pooled scratch buffers in [`SPARE`] when physical RAM gets tight.
-fn trim_spare() {
-    let max_bytes = match available_physical_ram() {
-        Some(avail) if avail < (2 << 30) => 0,
-        Some(avail) if avail < (4 << 30) => 32 << 20,
-        _ => SPARE_MOST,
-    };
-    let evicted = trim_spare_from(&SPARE, max_bytes, &ALIVE);
-    drop(evicted);
 }
 
 /// Scratch chunks no list holds.
@@ -13396,6 +13303,8 @@ impl Drop for SweepGuard<'_> {
 mod sweep_guard_tests;
 
 mod intervals;
+mod sweep;
+use sweep::{Spare, sweep};
 pub(crate) mod sendprep;
 
 #[cfg(test)]
