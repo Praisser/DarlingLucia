@@ -1075,7 +1075,7 @@ fn draw_scaled(key: &str, base: f64, scale: f64) -> f64 {
 /// `grass_lod`, and inversely `small_cull_threshold` below 1.0) from the
 /// title's values, or puts the title's back when `scale` is `None`. The
 /// world LOD scale is held at the scaled value ([`lod_scale_once`]) as an
-/// explicit `lod_scale` is (from skuza-oss/vodka v0.5.0).
+/// explicit `lod_scale` is.
 ///
 /// # Safety
 /// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
@@ -1104,6 +1104,11 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // The in-game Vibration & Haptics Strength (0..=10), whether or not a
+    // setting of ours is written.
+    // SAFETY: caller's settings block, BLOCK_SIZE bytes.
+    let strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
+    crate::modules::gameinput::set_feedback_strength(strength);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     // SAFETY: caller's writable settings block.

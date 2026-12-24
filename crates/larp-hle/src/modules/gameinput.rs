@@ -24,8 +24,11 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
-pub mod mouse;
+mod band;
+mod feedback;
+mod feel;
 mod haptics;
+pub mod mouse;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -35,6 +38,9 @@ mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
+
+pub(crate) use feedback::set_feedback_strength;
+use feedback::Feedback;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -1071,8 +1077,9 @@ pub struct Hub {
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
     /// The motor levels `(low, high, left_trigger, right_trigger)` the title asked
-    /// for last on each pad and the rumble thread has not set yet.
-    pending_rumble: Mutex<[Option<(u16, u16, u16, u16)>; PADS]>,
+    /// for last on each pad and the rumble thread has not set yet, with the
+    /// strength slider's state at that time.
+    pending_rumble: Mutex<[Option<(Feedback, (u16, u16, u16, u16))>; PADS]>,
     prompts: Mutex<InputPromptTracker>,
     state: Mutex<State>,
     /// A device callback returned.
@@ -1155,12 +1162,13 @@ impl Hub {
                 .name("gameinput: rumble".into())
                 .spawn(move || {
                     larp_tracy::thread_name("gameinput: rumble");
+                    let mut seen = Feedback::current();
                     loop {
                         std::thread::sleep(POLL);
                         if larp_loader::is_exiting() || larp_gpu::pipeline::exiting() {
                             break;
                         }
-                        hub.rumble();
+                        hub.rumble(&mut seen);
                     }
                 })
             {
@@ -1171,13 +1179,19 @@ impl Hub {
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad, atomically across all four motors.
-    fn rumble(&self) {
+    /// time, the newest per pad, atomically across all four motors. When the
+    /// in-game strength slider is moved to 0 every pad is stopped once.
+    fn rumble(&self, seen: &mut Feedback) {
+        let now = Feedback::current();
+        let changed = std::mem::replace(seen, now) != now;
         let pending = std::mem::take(&mut *lock(&self.pending_rumble));
-        for (slot, speeds) in pending.into_iter().enumerate() {
-            if let Some((low, high, left_trigger, right_trigger)) = speeds {
-                (lock(&self.rumbler))(slot, low, high, left_trigger, right_trigger);
-            }
+        for (slot, asked) in pending.into_iter().enumerate() {
+            let (low, high, left_trigger, right_trigger) = match asked {
+                Some((feedback, speeds)) if feedback.allows() => speeds,
+                None if !changed => continue,
+                _ => (0, 0, 0, 0),
+            };
+            (lock(&self.rumbler))(slot, low, high, left_trigger, right_trigger);
         }
     }
 
@@ -1194,7 +1208,7 @@ impl Hub {
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let kinds: [_; PADS] = std::array::from_fn(|slot| source.pad_kind(slot));
-            // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
+            // `LARP_TRAINER=1`: publish host pad buttons to a mod menu's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
             if held_by_trainer != 0 {
@@ -1806,6 +1820,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS {
         return;
     }
+    let feedback = Feedback::current();
+    if !feedback.enabled() {
+        return;
+    }
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
@@ -1813,7 +1831,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     if playstation::enabled() {
-        playstation::set_levels(left_trigger, right_trigger);
+        playstation::set_levels(feedback, left_trigger, right_trigger);
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
@@ -1822,10 +1840,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     lock(&device.hub().pending_rumble)[device.index] = Some((
-        speed(low),
-        speed(high),
-        speed(left_trigger),
-        speed(right_trigger),
+        feedback,
+        (speed(low), speed(high), speed(left_trigger), speed(right_trigger)),
     ));
     stats::rumble(asked.elapsed());
 }
@@ -2215,12 +2231,12 @@ mod host {
 }
 
 /// `LARP_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
-/// (the Z-ROX trainer). We publish the host pads' buttons there, and while the menu says it is
+/// (a trainer). We publish the host pads' buttons there, and while the menu says it is
 /// open, the buttons that drive it (D-pad, A, B, LB, RB) are held back from the title, so they
 /// move the menu and not the game. The menu writes a heartbeat; one that stops (the menu gone)
 /// ends the hold within a second. Without the switch no page is mapped and nothing changes.
 ///
-/// Ported from Darner / Zettrox's `cgbj-controller-hold.patch` (Z-ROX), GPL-3.0.
+/// Ported GPL-3.0 code; see NOTICE.
 mod menu_share {
     use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
     use std::sync::atomic::{AtomicU32, Ordering};

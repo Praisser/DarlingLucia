@@ -106,23 +106,26 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
    - **Adaptive Triggers** (`LARP_DS_TRIGGERS=1`, default auto): byte-accurate PS5 trigger effects (`Weapon`, `Feedback`, `MultiFeedback`, `Slope`, `Vibration`, `MultiVibration`) on L2 & R2 over USB and Bluetooth. Active triggers are automatically released (`0x05`) and rumble motors stopped on disconnect and exit so triggers do not stay stiff.
    - **R2 Vehicle Throttle Notch** & **PS5 Rumble Curve**: PS5 70% R2 car throttle bump and PS5 dual-motor rumble split.
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (also on DualShock 4 over USB & Bluetooth) unless overridden via `LARP_DS_LIGHTBAR` or F10.
-   - **USB Audio Haptics (`PadHaptics`)** (`LARP_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
+   - **Haptics** (`LARP_DS_HAPTICS`, default auto): plays the title's haptic sounds on the DualSense actuators, over **USB and Bluetooth**.
+   - **Controller speaker** (`LARP_DS_SPEAKER`, default auto, USB only): sounds the title sends to the controller play on its built-in speaker, or on headphones plugged into it. Set `0` to keep it silent. `LARP_DS_POLICE_RADIO=0` keeps the police radio on the TV.
+   - **PS5 feel** (`LARP_DS_PS5_FEEL`, default on): the PS5 build's haptic strength, engine and camera-shake levels. Set `0` for the Xbox levels.
+   - **In-game strength slider:** at `0`, "Vibration & Haptics Strength" now mutes rumble, trigger effects and haptics.
    - **Capacitive Touchpad** (`LARP_DS_TOUCHPAD`, default `auto`/`on`, USB and Bluetooth): on the world map (supported console build), **1-finger drag** pans the map and **2-finger pinch** zooms smoothly around the center reticle; during gameplay, deliberate **4-direction 1-finger swipes** emit D-pad taps (up/down/left/right) with deadzone and duration filtering to ignore accidental thumb brushes. Set `LARP_DS_TOUCHPAD=map` for map pan/pinch only, `split` to also split right-half clicks to `Menu` (left half stays `View`), or `0`/`off` to disable capacitive gestures (physical click stays `View`).
    - **Not with `SDL3.dll`:** if `SDL3.dll` starts (when no Sony pad was present at launch), SDL handles pads and `larp`'s HID reader is not used for triggers/light bar.
 5. **Optional Customization** (live in **`F10 → Controls → Pad`**, or via `Larp\bin\launch.ps1`):
    - **DualSense trigger intensity** (`LARP_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
    - **DualSense light bar** (`LARP_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
-   - **DualSense USB haptics & gain** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): toggle USB actuator haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F10 → Controls`
+   - **DualSense haptics & gain** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): toggle haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F10 → Controls`
    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
 
 ---
 
-## 3. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
+## 3. Native `mods\` Loader
 
-Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
+`larp.exe` loads `.dll` and `.asi` mods at startup, without a proxy DLL:
 
 1. Create a **`mods`** folder inside your `Larp\` folder (`Larp\mods\`).
-2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Larp\mods\`.
-3. **Z-ROX Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `larp.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
+2. Put the mod's `.dll` or `.asi` in it.
+3. `LARP_TRAINER=1` shares the pad's buttons with a mod menu that supports it, and holds D-Pad / A / B / LB / RB back from the title while that menu is open.
 4. Set `$env:LARP_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
