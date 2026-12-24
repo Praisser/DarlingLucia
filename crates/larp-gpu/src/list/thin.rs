@@ -17,8 +17,8 @@
 //! lists at a time. A submission waits until its lists are translated
 //! (`crate::queue` takes the lists of ours in their place).
 //!
-//! The design is ReVictory's thin lists (`victory_gpu::list::thin`), made
-//! for larp's lists without its line of submissions: the title's submitting
+//! The design is ported (see NOTICE) and made for this tree's lists without
+//! the original's line of submissions: the title's submitting
 //! thread waits at its submission, and translates the list itself if no
 //! thread of ours has begun it.
 //!
@@ -109,6 +109,7 @@ pub(crate) fn on() -> bool {
 }
 
 mod adapt;
+mod compare;
 
 /// `LARP_DEFER_LISTS=auto` ([`adapt`]).
 static AUTO: OnceLock<bool> = OnceLock::new();
@@ -124,6 +125,10 @@ fn deferring() -> bool {
 /// A frame the title presented (`crate::host`'s meter): with
 /// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
 pub(crate) fn frame(now: std::time::Instant) {
+    if let Some(counts) = compare::counts() {
+        compare_frame(now, counts);
+        return;
+    }
     if !AUTO.get().copied().unwrap_or(false) {
         return;
     }
@@ -144,6 +149,35 @@ pub(crate) fn frame(now: std::time::Instant) {
             if v.defer { "threads of ours" } else { "the title's threads" },
             adapt::HOLD.as_secs(),
         );
+    }
+}
+
+/// `LARP_THIN_COMPARE`: changes how many threads translate when a turn ends,
+/// and logs the turn.
+fn compare_frame(now: std::time::Instant, counts: [usize; 2]) {
+    static TURNS: Mutex<Option<compare::Turns>> = Mutex::new(None);
+    let mut turns = held(&TURNS);
+    let first = turns.is_none();
+    let turns = turns.get_or_insert_with(|| compare::Turns::new(counts, now));
+    let before = turns.threads();
+    if let Some(t) = turns.frame(now, crate::draw::drawn()) {
+        tracing::info!(
+            threads = t.threads,
+            frames = t.frames,
+            draws_per_frame = t.draws_per_frame,
+            mean_us = t.mean_us,
+            median_us = t.median_us,
+            p95_us = t.p95_us,
+            over_60ms = t.over_60ms,
+            "larp_thin_turn_v1"
+        );
+    }
+    let threads = turns.threads();
+    if first || threads != before {
+        // Under the lock the threads wait with, so none misses the change.
+        let _ready = held(&READY);
+        compare::set_active(threads);
+        PARKED.notify_all();
     }
 }
 
@@ -298,6 +332,16 @@ impl Drop for Front {
     }
 }
 
+#[inline]
+fn early_handover_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_THIN_EARLY_HANDOVER")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 impl Front {
     /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
     /// until this recording finishes translating or drops, preventing UAF on
@@ -326,7 +370,11 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        drain_upload_ops(&self.words);
         self.words.clear();
+        if !self.unrecorded.is_empty() {
+            recycle_uploads(std::mem::take(&mut self.unrecorded));
+        }
         self.retained_set = [0; 64];
         self.shadow.clear();
         if !self.refs.is_empty() {
@@ -343,7 +391,9 @@ impl Front {
         }
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
-        self.unrecorded.clear();
+        if !self.unrecorded.is_empty() {
+            recycle_uploads(std::mem::take(&mut self.unrecorded));
+        }
         self.closed = false;
         self.submitted = false;
         self.shadow.pipeline = Some(pipeline as usize);
@@ -443,6 +493,7 @@ impl Front {
         if merge_submit_lists_on()
             && self.recording.as_ref().is_some_and(|r| r.handed.load(Acquire) == 0)
             && !self.words.is_empty()
+            && (!early_handover_on() || self.words.len() < 256)
         {
             return;
         }
@@ -557,6 +608,8 @@ fn give_back(streams: Vec<Vec<u64>>) {
 /// Recordings with words to translate, waiting for a thread.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+/// Where the threads whose turn it is not wait (`LARP_THIN_COMPARE`).
+static PARKED: Condvar = Condvar::new();
 static ARRIVALS: AtomicU64 = AtomicU64::new(0);
 /// Number of `larp-list-*` workers currently sleeping in `WORK.wait()` (mutated only under `READY`).
 static IDLE_WORKERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -890,14 +943,41 @@ impl Recording {
     }
 }
 
+#[test]
+fn lifecycle_front_reuse_only_abandons_unsubmitted_work() {
+    let mut front = Front::default();
+    for submitted in [false, true, true, false] {
+        front.begin(0, std::ptr::null());
+        let old = front.recording.as_ref().unwrap().clone();
+        front.submitted = submitted;
+        front.begin(1, std::ptr::null());
+        let next = front.recording.as_ref().unwrap();
+        assert!(!Arc::ptr_eq(&old, next));
+        assert_eq!(old.abandoned.load(Acquire), !submitted);
+        assert!(!next.abandoned.load(Acquire));
+        assert!(!front.submitted);
+        assert_eq!(front.words.len(), 2);
+        assert_eq!(front.words[0] & 0xffff, RESET);
+    }
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (words, _) in &inner.chunks {
+            drain_upload_ops(words);
+        }
+        for words in &inner.kept {
+            drain_upload_ops(words);
+        }
         give_back(inner.chunks.drain(..).map(|(words, _)| words).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
                 super::close(inner.back as This);
+            }
+            if let Some(fg) = super::recording_inputs(inner.back as This) {
+                fg.discard();
             }
             const BACKS_MOST: usize = 256;
             let pushed_tls = TLS_BACKS
@@ -957,6 +1037,9 @@ fn default_threads_for_cpus(cpus: usize) -> usize {
 }
 
 fn threads() -> usize {
+    if let Some([a, b]) = compare::counts() {
+        return a.max(b);
+    }
     let requested = std::env::var("LARP_THIN_THREADS");
     if let Ok(raw) = requested
         && let Ok(n) = raw.trim().parse::<usize>()
@@ -970,8 +1053,21 @@ fn threads() -> usize {
 
 fn start() {
     let n = threads();
+    let cpus = std::thread::available_parallelism().map_or(12, |c| c.get());
     for i in 0..n {
+        let ideal_cpu = if cpus <= 12 {
+            const PRIMARY_CORES: [u32; 4] = [0, 2, 4, 6];
+            Some(PRIMARY_CORES[i % PRIMARY_CORES.len()] % (cpus.max(1) as u32))
+        } else {
+            None
+        };
         let worker = move || {
+            if let Some(cpu) = ideal_cpu {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadIdealProcessor};
+                // SAFETY: sets a soft scheduling hint for this worker thread only.
+                unsafe { SetThreadIdealProcessor(GetCurrentThread(), cpu) };
+                tracing::info!(worker = i, cpus, ideal_cpu = cpu, "deferred lists: larp-list-* worker prefers primary physical core (SetThreadIdealProcessor)");
+            }
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
             let cfg = w4::options();
@@ -981,6 +1077,15 @@ fn start() {
                 let (recording, depth) = {
                     let mut ready = held(&READY);
                     loop {
+                        if compare::parked(i) {
+                            // It may have taken a wake meant for a thread
+                            // that translates: passed on before it parks.
+                            if !ready.is_empty() {
+                                WORK.notify_one();
+                            }
+                            ready = PARKED.wait(ready).unwrap_or_else(|e| e.into_inner());
+                            continue;
+                        }
                         if let Some(r) = pick(&mut ready, &mut streak, cfg.priority) {
                             break (r, ready.len() + 1);
                         }
@@ -1050,7 +1155,7 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
     match &front(this).recording {
         Some(recording) => recording.back(),
-        None => this,
+        None => std::ptr::null(),
     }
 }
 
@@ -2010,9 +2115,91 @@ extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _fl
     list_reset(this, allocator, pipeline)
 }
 
-/// A block handed out by [`allocate_upload`]: ours until the list of ours
-/// takes it (its stream's `UPLOAD`).
-struct Upload(Vec<u8>, u64, u64);
+const TLS_UPLOADS_MAX: usize = 8;
+const GLOBAL_UPLOADS_MAX: usize = 64;
+const RECYCLED_UPLOAD_MAX_CAP: usize = 256 << 10;
+
+thread_local! {
+    static TLS_UPLOADS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+static GLOBAL_UPLOADS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn pop_matching_upload(pool: &mut Vec<Vec<u8>>, len: usize, max_cap: usize) -> Option<Vec<u8>> {
+    let idx = pool.iter().position(|b| b.capacity() >= len && b.capacity() <= max_cap)?;
+    Some(pool.swap_remove(idx))
+}
+
+fn take_upload_buf(len: usize) -> Vec<u8> {
+    let max_cap = len.max(4096).saturating_mul(4);
+    if let Ok(Some(mut buf)) = TLS_UPLOADS.try_with(|c| pop_matching_upload(&mut c.borrow_mut(), len, max_cap)) {
+        buf.resize(len, 0);
+        buf.fill(0);
+        return buf;
+    }
+    if let Some(mut buf) = pop_matching_upload(&mut GLOBAL_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()), len, max_cap) {
+        buf.resize(len, 0);
+        buf.fill(0);
+        return buf;
+    }
+    vec![0u8; len]
+}
+
+fn recycle_upload_buf(mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > RECYCLED_UPLOAD_MAX_CAP {
+        return;
+    }
+    buf.clear();
+    let pushed = TLS_UPLOADS
+        .try_with(|c| {
+            let mut local = c.borrow_mut();
+            if local.len() < TLS_UPLOADS_MAX {
+                local.push(buf.clone_into_empty());
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !pushed {
+        let mut g = GLOBAL_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() < GLOBAL_UPLOADS_MAX {
+            g.push(buf);
+        }
+    }
+}
+
+trait VecEmptyMove {
+    fn clone_into_empty(&mut self) -> Vec<u8>;
+}
+impl VecEmptyMove for Vec<u8> {
+    fn clone_into_empty(&mut self) -> Vec<u8> {
+        std::mem::take(self)
+    }
+}
+
+pub(super) fn recycle_uploads(bufs: Vec<Vec<u8>>) {
+    for buf in bufs {
+        recycle_upload_buf(buf);
+    }
+}
+
+/// Reconstructs and recycles raw `Vec<u8>` allocations embedded in untranslated
+/// `UPLOAD` records so abandoned or left `Front`/`Recording` streams never leak.
+fn drain_upload_ops(words: &[u64]) {
+    let mut i = 0usize;
+    while i < words.len() {
+        let head = words[i];
+        let op = head & 0xffff;
+        let argc = (head >> 16) as usize;
+        if op == UPLOAD && argc >= 5 && i + 5 < words.len() {
+            let w = &words[i + 1..i + 6];
+            // SAFETY: raw parts packed by `allocate_upload` and not yet consumed by `translate`.
+            let block = unsafe { Vec::from_raw_parts(w[0] as *mut u8, w[1] as usize, w[2] as usize) };
+            recycle_upload_buf(block);
+        }
+        i += 1 + argc;
+    }
+}
 
 /// As [`super::allocate_upload`]: the block is made now (the title writes
 /// it at once); the list of ours keeps it and its state is told its range
@@ -2026,7 +2213,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         return std::ptr::null_mut();
     }
     let f = front(this);
-    let mut block = vec![0u8; len];
+    let mut block = take_upload_buf(len);
     let start = block.as_mut_ptr();
     // SAFETY: the offset is below `align`, so `size` bytes fit after it.
     let place = unsafe { start.add(start.align_offset(align)) };
@@ -2036,9 +2223,17 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         f.unrecorded.push(block);
         return place;
     }
-    // (Moving the vector keeps its heap block where it is.)
-    let upload = Box::new(Upload(block, place as u64, size));
-    f.put(UPLOAD, &[Box::into_raw(upload) as u64]);
+    let mut raw = std::mem::ManuallyDrop::new(block);
+    f.put(
+        UPLOAD,
+        &[
+            raw.as_mut_ptr() as u64,
+            raw.len() as u64,
+            raw.capacity() as u64,
+            place as u64,
+            size,
+        ],
+    );
     place
 }
 
@@ -2516,8 +2711,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             skip = abandoned.load(Acquire);
         }
         if op == UPLOAD {
-            // SAFETY: made by `allocate_upload`, named once.
-            let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };
+            // SAFETY: raw parts packed by `allocate_upload`, named once.
+            let block = unsafe { Vec::from_raw_parts(w[0] as *mut u8, w[1] as usize, w[2] as usize) };
+            let (place, size) = (w[3], w[4]);
             back.uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
             if !skip && let Some((_, s)) = state_and_host!() {
                 s.upload_block(place, size);
@@ -2608,6 +2804,81 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                         } else {
                             s.clear_vertex_buffers(start, cnt);
                         }
+                    }
+                    true
+                }
+                n if n == Plain::SET_PIPELINE as u64 => {
+                    let pipeline = w[0] as This;
+                    crate::pipeline::bound(pipeline);
+                    if let Some((_, s)) = state_and_host!() {
+                        s.set_pipeline(pipeline);
+                    }
+                    true
+                }
+                n if n == Plain::DRAW as u64 => {
+                    super::count_draw();
+                    if let Some((h, s)) = state_and_host!() {
+                        s.draw(h, w[0] as u32, w[1] as u32, w[2] as u32, w[3] as u32);
+                    }
+                    true
+                }
+                n if n == Plain::DRAW_INDEXED as u64 => {
+                    super::count_draw();
+                    if let Some((h, s)) = state_and_host!() {
+                        s.draw_indexed(h, w[0] as u32, w[1] as u32, w[2] as u32, w[3] as u32 as i32, w[4] as u32);
+                    }
+                    true
+                }
+                n if n == Plain::DISPATCH as u64 => {
+                    super::count_dispatch();
+                    if let Some((h, s)) = state_and_host!() {
+                        s.dispatch(h, w[0] as u32, w[1] as u32, w[2] as u32, false);
+                    }
+                    true
+                }
+                n if n == Plain::DISPATCH_X as u64 => {
+                    super::count_dispatch();
+                    if let Some((h, s)) = state_and_host!() {
+                        s.dispatch(h, w[0] as u32, w[1] as u32, w[2] as u32, (w[3] as u32) & super::USE_THREAD_DIMENSIONS != 0);
+                    }
+                    true
+                }
+                n if n == Plain::DISPATCH_MESH as u64 => {
+                    super::count_draw();
+                    let (x, y, z) = (w[0] as u32, w[1] as u32, w[2] as u32);
+                    if y * z != 1 {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
+                    }
+                    if let Some((h, s)) = state_and_host!() {
+                        s.dispatch_mesh(h, x);
+                    }
+                    true
+                }
+                n if n == Plain::DISPATCH_MESH_X as u64 => {
+                    super::count_draw();
+                    let (x, indirect) = (w[0] as u32, w[2]);
+                    if indirect != 0 {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
+                    } else if let Some((h, s)) = state_and_host!() {
+                        s.dispatch_mesh(h, x);
+                    }
+                    true
+                }
+                n if n == Plain::EXECUTE_INDIRECT as u64 => {
+                    super::count_draw();
+                    if let Some((h, s)) = state_and_host!() {
+                        super::execute_indirect_with_state(
+                            h,
+                            s,
+                            w[0] as This,
+                            w[1] as u32,
+                            w[2] as This,
+                            w[3],
+                            w[4] as This,
+                            w[5],
+                        );
                     }
                     true
                 }
@@ -2947,6 +3218,7 @@ mod upload_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             fresh_state: std::sync::atomic::AtomicBool::new(true),
+            fg: Default::default(),
             thin: thin::Front::default(),
         });
         list.thin.closed = true;
@@ -3055,6 +3327,7 @@ mod upload_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             fresh_state: std::sync::atomic::AtomicBool::new(true),
+            fg: Default::default(),
             thin: thin::Front::default(),
         });
         let back_this: This = (&*back as *const List).cast();
@@ -3138,5 +3411,39 @@ mod upload_tests {
         for t in [t1, t2, t3, t4] {
             front(t).leave();
         }
+    }
+
+    #[test]
+    fn allocate_upload_inline_round_trips_recycles_and_frees_on_abandoned_drop() {
+        let mut rec = super::thin::Recording::new(0);
+        let mut block1 = super::thin::take_upload_buf(4096);
+        let cap1 = block1.capacity();
+        let ptr1 = block1.as_mut_ptr();
+        let mut raw1 = std::mem::ManuallyDrop::new(block1);
+        let stream1 = vec![
+            super::thin::UPLOAD | (5u64 << 16),
+            raw1.as_mut_ptr() as u64,
+            raw1.len() as u64,
+            raw1.capacity() as u64,
+            ptr1 as u64,
+            4096,
+        ];
+        // Simulate Recording::drop draining untranslated UPLOAD chunks without leaking.
+        rec.inner.get_mut().unwrap().chunks.push_back((stream1, None));
+        drop(rec);
+
+        // Next take_upload_buf(4096) reuses the recycled buffer capacity without allocating.
+        let reused = super::thin::take_upload_buf(4096);
+        assert_eq!(reused.capacity(), cap1);
+        assert_eq!(reused.as_ptr(), ptr1);
+        super::thin::recycle_uploads(vec![reused]);
+
+        // Also verify Front::leave drains un-handed UPLOAD ops cleanly.
+        let list = closed_list();
+        let f_box: This = (&*list as *const List).cast();
+        super::thin::front(f_box).begin(0, std::ptr::null());
+        let p = super::thin::allocate_upload(f_box, 1024, 64);
+        assert!(!p.is_null());
+        super::thin::front(f_box).leave();
     }
 }

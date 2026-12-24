@@ -19,26 +19,42 @@ use std::sync::Arc;
 use larp_game::settings::{Page, When};
 
 use super::State;
-use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
+use super::menu::{self, BACK, CLEAR_KEYS, CONFIRM, DOWN, KeyEdit, LEFT, NEXT_PAGE, NEXT_SECTION, PREV_PAGE, PREV_SECTION, REMOVE_KEY, RESET, RESET_ALL, RIGHT, RowKind, UP};
+use super::pointer::{self, Area, Hit};
+use crate::modules::gameinput::mouse;
 
-/// Where the cursor is in the new look.
 #[derive(Default)]
 pub(super) struct Place {
     tab: usize,
-    /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
-    /// Asking whether to reset the tab's options to their defaults.
+    scroll: Vec<f32>,
+    keys_cat: usize,
+    keys_cat_focus: bool,
     ask_reset: bool,
-    /// Choosing a value of the row from its list (Enter opened it): the
-    /// value the cursor is on.
     pub(super) choosing: Option<usize>,
-    /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    before: Option<(usize, Vec<usize>, Vec<f32>)>,
+}
+
+impl Place {
+    /// Whether a question is open.
+    pub(super) fn asks(&self) -> bool {
+        self.ask_reset
+    }
+
+
+    /// The row the cursor is on.
+    pub(super) fn row_at(&self) -> usize {
+        self.row.get(self.tab).copied().unwrap_or(0)
+    }
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
+    /// The heading of a section that folds, by its message key.
+    #[allow(dead_code)]
+    Heading(&'static str),
     Opt(usize),
     Style,
     Console,
@@ -49,10 +65,14 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
+    /// The set of keys in use (`mouse::Profile`).
+    Profile,
     /// A live key/mouse-button binding (`mouse::CONTROLS[idx]`).
     Control(usize),
     /// Resets all keyboard & mouse bindings to defaults (two presses).
     ResetControls,
+    /// Fills empty UI buttons from Enhanced PC and removes duplicate overrides.
+    AdoptSharedUi,
     /// Starts the game again (two presses).
     Restart,
 }
@@ -73,6 +93,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
+            ("look.section.menu", &["*text"]),
             (
                 "look.section.output",
                 &["*console", "+display_mode", "+hdr", "resolution", "frame_rate", "sync_interval"],
@@ -82,15 +103,23 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.fixes", &["+weather_fix"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*restart"]),
         ],
     ),
     (
         "look.tab.controls",
         &[
-            ("look.section.mouse", &["+mouse_camera", "+sensitivity", "+invert_y", "+wheel_invert", "+scroll_scope_zoom"]),
+            (
+                "look.section.mouse",
+                &[
+                    "+mouse_camera",
+                    "+sensitivity",
+                    "+invert_y",
+                    "+wheel_invert",
+                ],
+            ),
             ("look.section.keyboard", &["+keyboard_layout"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            ("look.section.camera", &["first_person"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
@@ -141,8 +170,401 @@ fn untested_tab(key: &str) -> usize {
     }
 }
 
-/// The tabs with the options there are, every option in one of them.
 fn tabs(s: &State) -> Vec<Tab> {
+    let mut tabs = all_tabs(s);
+    if let Some(vk) = s.menu.find_vk {
+        let uses = mouse::controls_using_vk(vk);
+        let sections = mouse::Group::ALL
+            .into_iter()
+            .filter_map(|group| {
+                let items: Vec<Item> = (0..mouse::CONTROLS.len())
+                    .filter(|&i| mouse::CONTROLS[i].group == group && uses.iter().any(|(u, _)| u.key == mouse::CONTROLS[i].key))
+                    .map(Item::Control)
+                    .collect();
+                (!items.is_empty()).then_some(Section { title: group.title_key(), items })
+            })
+            .collect();
+        return vec![Tab { name: "look.tab.found", sections }];
+    }
+    if s.menu.search.active() {
+        let mut found = found_in(s, &tabs, false);
+        if found.is_empty() {
+            found = found_in(s, &tabs, true);
+        }
+        return vec![Tab { name: "look.tab.found", sections: found }];
+    }
+    if let Some(keys_tab) = tabs.iter_mut().find(|tab| tab.name == KEYS_TAB)
+        && !keys_tab.sections.is_empty()
+    {
+        let cat = s.menu.look.keys_cat.min(keys_tab.sections.len() - 1);
+        let mut chosen = keys_tab.sections.remove(cat);
+        if s.menu.filter != menu::ControlsFilter::All {
+            let clashing = mouse::clashing();
+            chosen.items.retain(|item| matches!(*item, Item::Control(i) if s.menu.filter.matches_control(i, &clashing)));
+        }
+        keys_tab.sections = vec![chosen];
+    }
+    tabs
+}
+
+const KEYS_TAB: &str = "look.tab.keys";
+
+fn keys_category_count(s: &State) -> usize {
+    all_tabs(s).into_iter().find(|t| t.name == KEYS_TAB).map_or(0, |t| t.sections.len())
+}
+
+pub(super) fn reset_keys_cursor(s: &mut State) {
+    let place = &mut s.menu.look;
+    let tab = place.tab;
+    if place.row.len() <= tab {
+        place.row.resize(tab + 1, 0);
+    }
+    if place.scroll.len() <= tab {
+        place.scroll.resize(tab + 1, 0.0);
+    }
+    place.row[tab] = 0;
+    place.scroll[tab] = 0.0;
+    place.choosing = None;
+    place.keys_cat_focus = false;
+}
+
+pub(super) fn selected_control_idx(s: &State) -> Option<usize> {
+    match row_of(s) {
+        Some(Item::Control(i)) => Some(i),
+        _ => None,
+    }
+}
+
+pub(super) fn active_keys_group(s: &State) -> Option<mouse::Group> {
+    let tabs = tabs(s);
+    let tab = s.menu.look.tab.min(tabs.len().saturating_sub(1));
+    if tabs.get(tab).is_none_or(|t_| t_.name != KEYS_TAB) {
+        return None;
+    }
+    s.menu.look.keys_cat.checked_sub(1).and_then(|i| mouse::Group::ALL.get(i).copied())
+}
+
+pub(super) fn jump_to_key(s: &mut State, target_key: &str) -> bool {
+    let target_item = mouse::CONTROLS
+        .iter()
+        .position(|m| m.key == target_key)
+        .map(Item::Control)
+        .or_else(|| super::extra::start(target_key).map(Item::Start));
+    let Some(item) = target_item else { return false };
+    let all = all_tabs(s);
+    if let Some((tab_idx, keys_tab)) = all.iter().enumerate().find(|(_, t_)| t_.name == KEYS_TAB)
+        && let Some(cat) = keys_tab.sections.iter().position(|sec| sec.items.contains(&item))
+    {
+        s.menu.filter = menu::ControlsFilter::All;
+        s.menu.search = pointer::Search::default();
+        s.menu.find_vk = None;
+        search_changed(s);
+        open_tab(s, tab_idx);
+        select_category(s, cat);
+        let cur_tabs = tabs(s);
+        if let Some(tab) = cur_tabs.get(tab_idx)
+            && let Some(row) = rows(tab).iter().position(|&r| r == item)
+        {
+            go_to(s, row);
+            ensure_visible(s);
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn select_category(s: &mut State, cat: usize) {
+    let count = keys_category_count(s);
+    if count == 0 {
+        return;
+    }
+    let place = &mut s.menu.look;
+    place.keys_cat = cat.min(count - 1);
+    let tab = place.tab;
+    if place.row.len() <= tab {
+        place.row.resize(tab + 1, 0);
+    }
+    if place.scroll.len() <= tab {
+        place.scroll.resize(tab + 1, 0.0);
+    }
+    place.row[tab] = 0;
+    place.scroll[tab] = 0.0;
+    place.choosing = None;
+    place.keys_cat_focus = false;
+    s.menu.note = None;
+}
+
+/// The sections of `tabs` with only what is searched for; `deep`: by what it
+/// does as well as by its name, value and section.
+fn found_in(s: &State, tabs: &[Tab], deep: bool) -> Vec<Section> {
+    tabs.iter()
+        .flat_map(|tab| &tab.sections)
+        .map(|section| Section {
+            title: section.title,
+            items: section.items.iter().copied().filter(|&item| found(s, item, t(section.title), deep)).collect(),
+        })
+        .filter(|section| !section.items.is_empty())
+        .collect()
+}
+
+fn found(s: &State, item: Item, section: &str, deep: bool) -> bool {
+    let message = |id: &str| (t(&format!("look.{id}.label")).to_owned(), t(&format!("look.{id}.about")).to_owned());
+    let mut value = String::new();
+    let mut key = "";
+    let (label, about) = match item {
+        Item::Heading(_) => return false,
+        Item::Opt(o) => {
+            let opt = &s.opts[o];
+            (value, key) = (opt.display_text(opt.wanted), opt.def.key);
+            (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned())
+        }
+        Item::Start(i) => {
+            let o = &super::extra::STARTS[i];
+            (value, key) = (super::extra::name(o.values[super::extra::current(s, i)].1).to_owned(), o.key);
+            (start_text(o.key, "label"), super::extra::about(o.key))
+        }
+        Item::Control(idx) => {
+            let meta = mouse::CONTROLS[idx];
+            (value, key) = (mouse::format_binding(meta.key), meta.key);
+            (mouse::control_label(&meta).to_owned(), meta.about.to_owned())
+        }
+        Item::Profile => {
+            value = mouse::profile().label().to_owned();
+            message("keys_preset")
+        }
+        Item::ResetControls => (t("look.rebind.reset_label").to_owned(), t("look.rebind.reset_about").to_owned()),
+        Item::AdoptSharedUi => (t("look.adopt_ui.label").to_owned(), t("look.adopt_ui.about").to_owned()),
+        Item::Style => message("menu_style"),
+        Item::Console => message("console"),
+        Item::See => message("see"),
+        Item::Text => message("text"),
+        Item::Heap => message("heap"),
+        Item::Restart => message("restart"),
+    };
+    s.menu.search.finds(&[&label, &value, key, section, if deep { &about } else { "" }])
+}
+
+const LIST_TOP: f32 = 171.0;
+const LIST_BOTTOM: f32 = 850.0;
+const LINE_H: f32 = 68.0;
+const SECTION_GAP: f32 = 30.0;
+const SCROLL_LINES: usize = 3;
+
+fn tab_layout(tab: &Tab, at: usize) -> (Vec<(f32, f32)>, usize, bool, f32) {
+    let mut is_heading = Vec::new();
+    let mut picked = 0;
+    let mut n = 0;
+    for section in &tab.sections {
+        if !matches!(section.items.first(), Some(Item::Heading(_))) {
+            is_heading.push(true);
+        }
+        for item in &section.items {
+            if n == at {
+                picked = is_heading.len();
+            }
+            n += 1;
+            is_heading.push(matches!(item, Item::Heading(_)));
+        }
+    }
+    let mut ys = Vec::with_capacity(is_heading.len());
+    let mut y = LIST_TOP;
+    for (i, &heading) in is_heading.iter().enumerate() {
+        if heading && i > 0 {
+            y += if is_heading[i - 1] { 0.0 } else { SECTION_GAP };
+        }
+        ys.push((y, y + LINE_H));
+        y += LINE_H;
+    }
+    let after_heading = picked > 0 && !is_heading[picked] && is_heading[picked - 1];
+    (ys, picked, after_heading, (y - LIST_BOTTOM).max(0.0))
+}
+
+pub(super) fn ensure_visible(s: &mut State) {
+    let tabs = tabs(s);
+    if tabs.is_empty() {
+        return;
+    }
+    let tab = s.menu.look.tab.min(tabs.len() - 1);
+    let list = rows(&tabs[tab]);
+    let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+    let (ys, picked, after_heading, max_scroll) = tab_layout(&tabs[tab], at);
+    if s.menu.look.scroll.len() <= tab {
+        s.menu.look.scroll.resize(tab + 1, 0.0);
+    }
+    let mut scroll = s.menu.look.scroll[tab].clamp(0.0, max_scroll);
+    if let Some(&(_, end)) = ys.get(picked) {
+        let first = if after_heading { picked - 1 } else { picked };
+        if end - scroll > LIST_BOTTOM {
+            scroll = end - LIST_BOTTOM;
+        }
+        if ys[first].0 - scroll < LIST_TOP {
+            scroll = ys[first].0 - LIST_TOP;
+        }
+    }
+    s.menu.look.scroll[tab] = scroll.clamp(0.0, max_scroll);
+}
+
+pub(super) fn scroll_by(s: &mut State, notches: i32) {
+    if notches == 0 || s.menu.look.ask_reset {
+        return;
+    }
+    let tabs = tabs(s);
+    if tabs.is_empty() {
+        return;
+    }
+    let tab = s.menu.look.tab.min(tabs.len() - 1);
+    let list = rows(&tabs[tab]);
+    let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+    let (ys, _, _, max_scroll) = tab_layout(&tabs[tab], at);
+    if s.menu.look.scroll.len() <= tab {
+        s.menu.look.scroll.resize(tab + 1, 0.0);
+    }
+    if max_scroll <= 0.5 {
+        s.menu.look.scroll[tab] = 0.0;
+        return;
+    }
+    let cur = s.menu.look.scroll[tab].clamp(0.0, max_scroll);
+    let top_idx = ys.iter().position(|&(y0, _)| y0 - cur >= LIST_TOP - 0.5).unwrap_or(ys.len().saturating_sub(1));
+    let step = notches.unsigned_abs() as usize * SCROLL_LINES;
+    let next = if notches > 0 {
+        let idx = top_idx.saturating_sub(step);
+        (ys[idx].0 - LIST_TOP).clamp(0.0, max_scroll)
+    } else {
+        let idx = top_idx.saturating_add(step);
+        if idx >= ys.len() { max_scroll } else { (ys[idx].0 - LIST_TOP).min(max_scroll) }
+    };
+    s.menu.look.scroll[tab] = next;
+}
+
+pub(super) fn scroll_to(s: &mut State, frac: f32) {
+    if s.menu.look.ask_reset {
+        return;
+    }
+    let tabs = tabs(s);
+    if tabs.is_empty() {
+        return;
+    }
+    let tab = s.menu.look.tab.min(tabs.len() - 1);
+    let list = rows(&tabs[tab]);
+    let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+    let (ys, _, _, max_scroll) = tab_layout(&tabs[tab], at);
+    if s.menu.look.scroll.len() <= tab {
+        s.menu.look.scroll.resize(tab + 1, 0.0);
+    }
+    if max_scroll <= 0.5 {
+        s.menu.look.scroll[tab] = 0.0;
+        return;
+    }
+    let target = frac.clamp(0.0, 1.0) * max_scroll;
+    let mut best = max_scroll;
+    let mut best_dist = (max_scroll - target).abs();
+    for &(y0, _) in &ys {
+        let stop = (y0 - LIST_TOP).clamp(0.0, max_scroll);
+        let dist = (stop - target).abs();
+        if dist < best_dist {
+            best = stop;
+            best_dist = dist;
+        }
+    }
+    s.menu.look.scroll[tab] = best;
+}
+
+#[cfg(test)]
+pub(super) fn scroll_at(s: &State) -> f32 {
+    s.menu.look.scroll.get(s.menu.look.tab).copied().unwrap_or(0.0)
+}
+
+pub(super) fn search_changed(s: &mut State) {
+    let place = &mut s.menu.look;
+    place.choosing = None;
+    if s.menu.search.active() || s.menu.find_vk.is_some() {
+        if place.before.is_none() {
+            place.before = Some((place.tab, std::mem::take(&mut place.row), std::mem::take(&mut place.scroll)));
+        }
+        (place.tab, place.row, place.scroll) = (0, vec![0], vec![0.0]);
+    } else if let Some((tab, row, scroll)) = place.before.take() {
+        (place.tab, place.row, place.scroll) = (tab, row, scroll);
+    }
+}
+
+pub(super) fn leave_search(s: &mut State) {
+    let item = tabs(s).first().and_then(|found| rows(found).get(s.menu.look.row_at()).copied());
+    s.menu.search = pointer::Search::default();
+    search_changed(s);
+    let Some(item) = item else { return };
+    if let Some(cat) = all_tabs(s)
+        .into_iter()
+        .find(|tab| tab.name == KEYS_TAB)
+        .and_then(|tab| tab.sections.iter().position(|sec| sec.items.contains(&item)))
+    {
+        s.menu.look.keys_cat = cat;
+    }
+    let tabs = tabs(s);
+    if let Some((tab, row)) = tabs.iter().enumerate().find_map(|(i, tab)| Some((i, rows(tab).iter().position(|&other| other == item)?))) {
+        open_tab(s, tab);
+        go_to(s, row);
+        ensure_visible(s);
+    }
+}
+
+/// Folds the sections `titles` or opens them, the cursor staying in its own.
+pub(super) fn fold_all(s: &mut State, titles: &[&str]) {
+    let at = s.menu.look.row_at();
+    let heading = |s: &State| -> Vec<(usize, Item)> {
+        let tabs = tabs(s);
+        let list = tabs.get(s.menu.look.tab).map(rows).unwrap_or_default();
+        list.into_iter().enumerate().filter(|(_, item)| matches!(item, Item::Heading(_))).collect()
+    };
+    let own = heading(s).into_iter().rfind(|&(i, _)| i <= at).map(|(_, item)| item);
+    pointer::fold_all(s, titles);
+    if let Some((row, _)) = heading(s).into_iter().find(|&(_, item)| Some(item) == own) {
+        go_to(s, row);
+        ensure_visible(s);
+    }
+}
+
+/// Goes to the tab `tab`.
+pub(super) fn open_tab(s: &mut State, tab: usize) {
+    let place = &mut s.menu.look;
+    (place.tab, place.choosing, place.ask_reset) = (tab, None, false);
+}
+
+pub(super) fn go_to(s: &mut State, row: usize) {
+    let place = &mut s.menu.look;
+    if place.row.len() <= place.tab {
+        place.row.resize(place.tab + 1, 0);
+    }
+    place.row[place.tab] = row;
+    place.choosing = None;
+    place.keys_cat_focus = false;
+}
+
+/// The row the cursor is on gets its value `to`, as the help lists them.
+pub(super) fn choose(s: &mut State, to: usize) {
+    (s.menu.look.choosing, s.menu.note) = (None, None);
+    if let Some(item) = row_of(s)
+        && values_of(s, &item).is_some_and(|(n, _)| to < n)
+    {
+        set_to(s, item, to);
+    }
+}
+
+fn row_of(s: &State) -> Option<Item> {
+    tabs(s).get(s.menu.look.tab).and_then(|tab| rows(tab).get(s.menu.look.row_at()).copied())
+}
+
+/// What a click does on the row the cursor is on.
+pub(super) fn row_kind(s: &State) -> RowKind {
+    match row_of(s) {
+        Some(Item::Heading(_)) => RowKind::Heading,
+        Some(Item::Control(_)) => RowKind::Keys,
+        Some(item) if values_of(s, &item).is_some_and(|(n, _)| n == 2) => RowKind::Switch,
+        _ => RowKind::Choice,
+    }
+}
+
+/// The tabs with the options there are, every option in one of them.
+fn all_tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
@@ -192,13 +614,23 @@ fn tabs(s: &State) -> Vec<Tab> {
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
-    // Interactive keybind rows in the Controls tab.
-    if let Some(controls_tab) = tabs.iter_mut().find(|t| t.name == "look.tab.controls") {
-        let mut binding_items: Vec<Item> = (0..crate::modules::gameinput::mouse::CONTROLS.len())
-            .map(Item::Control)
-            .collect();
-        binding_items.push(Item::ResetControls);
-        controls_tab.sections.push(Section { title: "look.section.bindings", items: binding_items });
+    // The keys, by the situation they are for, beside the Controls tab.
+    if let Some(at) = tabs.iter().position(|t| t.name == "look.tab.controls") {
+        let mut preset_items = vec![Item::Profile];
+        if let Some(ads) = super::extra::start("ads_sensitivity") {
+            preset_items.push(Item::Start(ads));
+        }
+        if mouse::adopt_shared_ui_preview() != (0, 0) {
+            preset_items.push(Item::AdoptSharedUi);
+        }
+        preset_items.push(Item::ResetControls);
+        let mut sections = vec![Section { title: "look.section.keys_preset", items: preset_items }];
+        sections.extend(mouse::Group::ALL.into_iter().map(|group| {
+            let options = super::extra::of_group(group).iter().filter_map(|key| super::extra::start(key)).map(Item::Start);
+            let keys = (0..mouse::CONTROLS.len()).filter(|&i| mouse::CONTROLS[i].group == group).map(Item::Control);
+            Section { title: group.title_key(), items: options.chain(keys).collect() }
+        }));
+        tabs.insert(at + 1, Tab { name: KEYS_TAB, sections });
     }
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
@@ -220,6 +652,35 @@ fn rows(tab: &Tab) -> Vec<Item> {
     tab.sections.iter().flat_map(|s| s.items.iter().copied()).collect()
 }
 
+/// A Start row's `part` text ("label" or "about"); `{0}` stands for the
+/// performance panel's keys (`perf_overlay`).
+fn start_text(key: &str, part: &str) -> String {
+    let id = format!("look.start.{key}.{part}");
+    if matches!(key, "perf_overlay" | "perf_overlay_corner") {
+        larp_core::i18n::format(&id, &[&crate::modules::gameinput::mouse::perf_overlay_key_names()])
+    } else {
+        t(&id).to_owned()
+    }
+}
+
+/// Whether the cursor is on a row of keys.
+pub(super) fn on_keys(s: &State) -> bool {
+    matches!(row_of(s), Some(Item::Control(_)))
+}
+
+pub(super) fn selected_float_option(s: &State) -> Option<(&'static str, String)> {
+    if s.menu.look.keys_cat_focus {
+        return None;
+    }
+    match row_of(s) {
+        Some(Item::Start(i)) => {
+            let key = super::extra::STARTS[i].key;
+            mouse::float_option_range(key).map(|_| (key, start_text(key, "label")))
+        }
+        _ => None,
+    }
+}
+
 fn t(key: &str) -> &str {
     larp_core::i18n::text(key)
 }
@@ -229,7 +690,7 @@ fn t(key: &str) -> &str {
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if !s.opts[o].is_env_locked() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if !s.opts[o].is_env_locked() => Some((s.opts[o].choice_count() + 1, menu::index(s.opts[o].wanted).min(s.opts[o].choice_count()))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -239,15 +700,35 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Start(i) if !super::extra::fixed(s, i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed(s) => Some((2, usize::from(menu::series_s(s)))),
+        Item::Profile => Some((mouse::Profile::ALL.len(), profile_index())),
         _ => None,
     }
+}
+
+fn profile_index() -> usize {
+    let now = mouse::profile();
+    mouse::Profile::ALL.iter().position(|&p| p == now).unwrap_or(0)
+}
+
+fn choose_profile(s: &mut State, p: mouse::Profile) {
+    if p == mouse::profile() {
+        return;
+    }
+    s.menu.note = Some(match mouse::set_profile(p) {
+        Ok(path) => {
+            println!("controls       menu: preset -> {} (written to {})", p.as_str(), path.display());
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            larp_core::i18n::format("look.controls.preset_saved", &[&p.label(), &file])
+        }
+        Err(e) => larp_core::i18n::format("look.controls.preset_save_failed", &[&p.label(), &e]),
+    });
 }
 
 /// The row given its value `to`, an index as [`values_of`] counts.
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to || s.opts[o].env.is_some() {
+            if menu::index(s.opts[o].wanted).min(s.opts[o].choice_count()) != to || s.opts[o].env.is_some() {
                 menu::change(s, o, menu::pick(to));
             }
         }
@@ -275,7 +756,8 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
-        Item::Control(_) | Item::ResetControls | Item::Restart => {}
+        Item::Profile => choose_profile(s, mouse::Profile::ALL[to]),
+        Item::Heading(_) | Item::Control(_) | Item::ResetControls | Item::AdoptSharedUi | Item::Restart => {}
     }
 }
 
@@ -301,6 +783,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::change(s, o, None);
                 }
             }
+            if tabs[tab].name == KEYS_TAB {
+                s.menu.note = Some(match mouse::restore_preset() {
+                    Ok((p, path)) => {
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        larp_core::i18n::format("look.controls.preset_restored", &[&p.label(), &file])
+                    }
+                    Err(e) => larp_core::i18n::format("look.controls.preset_restore_failed", &[&e]),
+                });
+            }
             s.menu.look.ask_reset = false;
         } else if act & BACK != 0 {
             s.menu.look.ask_reset = false;
@@ -325,24 +816,102 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         }
         return;
     }
-    if act & UP != 0 {
+    let has_keys_sidebar = tabs[tab].name == KEYS_TAB && !s.menu.search.active() && s.menu.find_vk.is_none();
+    if !has_keys_sidebar {
+        s.menu.look.keys_cat_focus = false;
+    }
+    if has_keys_sidebar && s.menu.look.keys_cat_focus && s.menu.look.choosing.is_none() {
+        let count = keys_category_count(s);
+        if act & (UP | PREV_SECTION) != 0 && count > 0 {
+            let cur = s.menu.look.keys_cat.min(count - 1);
+            select_category(s, (cur + count - 1) % count);
+            s.menu.look.keys_cat_focus = true;
+        } else if act & (DOWN | NEXT_SECTION) != 0 && count > 0 {
+            let cur = s.menu.look.keys_cat.min(count - 1);
+            select_category(s, (cur + 1) % count);
+            s.menu.look.keys_cat_focus = true;
+        } else if act & (RIGHT | CONFIRM) != 0 {
+            if !list.is_empty() {
+                s.menu.look.keys_cat_focus = false;
+            }
+        } else if act & PREV_PAGE != 0 {
+            s.menu.look.keys_cat_focus = false;
+            s.menu.look.tab = (tab + n - 1) % n;
+        } else if act & NEXT_PAGE != 0 {
+            s.menu.look.keys_cat_focus = false;
+            s.menu.look.tab = (tab + 1) % n;
+        } else if act & BACK != 0 {
+            menu::close(s);
+        }
+        return;
+    }
+    if has_keys_sidebar && s.menu.look.choosing.is_none() && act & LEFT != 0 {
+        s.menu.look.keys_cat_focus = true;
+        return;
+    }
+    if list.is_empty() {
+        // Nothing is found.
+        if act & PREV_PAGE != 0 {
+            s.menu.look.tab = (tab + n - 1) % n;
+        } else if act & NEXT_PAGE != 0 {
+            s.menu.look.tab = (tab + 1) % n;
+        } else if act & BACK != 0 {
+            menu::close(s);
+        }
+    } else if act & UP != 0 {
         s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
+        ensure_visible(s);
     } else if act & DOWN != 0 {
         s.menu.look.row[tab] = (at + 1) % list.len();
+        ensure_visible(s);
+    } else if act & (PREV_SECTION | NEXT_SECTION) != 0 {
+        if !s.menu.search.active() && tabs[tab].name == KEYS_TAB {
+            let count = keys_category_count(s);
+            if count > 0 {
+                let cur = s.menu.look.keys_cat.min(count - 1);
+                let next = if act & NEXT_SECTION != 0 { (cur + 1) % count } else { (cur + count - 1) % count };
+                select_category(s, next);
+            }
+        } else {
+            let firsts: Vec<usize> = tabs[tab]
+                .sections
+                .iter()
+                .scan(0, |next, s| {
+                    let first = *next;
+                    *next += s.items.len();
+                    Some(first)
+                })
+                .collect();
+            s.menu.look.row[tab] = menu::other_section(&firsts, at, act & NEXT_SECTION != 0);
+            ensure_visible(s);
+        }
     } else if act & PREV_PAGE != 0 {
         s.menu.look.tab = (tab + n - 1) % n;
     } else if act & NEXT_PAGE != 0 {
         s.menu.look.tab = (tab + 1) % n;
     } else if act & RESET_ALL != 0 {
-        s.menu.look.ask_reset = true;
+        // What is found is no tab to reset.
+        s.menu.look.ask_reset = !s.menu.search.active();
     } else if act & CONFIRM != 0
         && let Some((n, now)) = list.get(at).and_then(|i| values_of(s, i))
         && n > 2
     {
         s.menu.look.choosing = Some(now);
+    } else if act & (CLEAR_KEYS | REMOVE_KEY) != 0 {
+        if let (Some(&Item::Control(idx)), Some(what)) = (list.get(at), KeyEdit::of(act)) {
+            menu::edit_keys(s, idx, what);
+        }
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(&Item::Heading(title)) => {
+                if act & CONFIRM != 0 {
+                    pointer::fold(s, title);
+                    ensure_visible(s);
+                } else if act & RESET != 0 {
+                    menu::fold_all_controls(s);
+                }
+            }
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
                     if !armed {
@@ -353,23 +922,22 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(&Item::Control(idx)) => {
-                let meta = crate::modules::gameinput::mouse::CONTROLS[idx];
+                if let Some(what) = KeyEdit::of(act) {
+                    menu::edit_keys(s, idx, what);
+                } else if !has_keys_sidebar {
+                    let sideways = if back { KeyEdit::RemoveLast } else { KeyEdit::Add };
+                    menu::edit_keys(s, idx, sideways);
+                }
+            }
+            Some(Item::Profile) => {
+                let n = mouse::Profile::ALL.len();
+                let now = profile_index();
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                choose_profile(s, mouse::Profile::ALL[to]);
+            }
+            Some(Item::AdoptSharedUi) => {
                 if act & CONFIRM != 0 {
-                    menu::start_rebind(s, idx);
-                    s.menu.note = Some(t("look.rebind.listening").to_owned());
-                } else if act & RESET != 0 {
-                    match crate::modules::gameinput::mouse::clear_control(meta.key) {
-                        Ok(path) => {
-                            s.menu.note = Some(format!(
-                                "Cleared {} (saved to {}).",
-                                meta.label,
-                                path.file_name().unwrap_or_default().to_string_lossy()
-                            ));
-                        }
-                        Err(e) => {
-                            s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
-                        }
-                    }
+                    menu::adopt_shared_ui_with_confirm(s, None);
                 }
             }
             Some(Item::ResetControls) => {
@@ -377,7 +945,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     if !armed_reset_controls {
                         s.menu.note = Some(t("look.rebind.reset_again").to_owned());
                     } else {
-                        match crate::modules::gameinput::mouse::reset_defaults() {
+                        match mouse::reset_defaults() {
                             Ok(path) => {
                                 s.sync.record("sensitivity", "1.00");
                                 s.sync.record("invert_y", "0");
@@ -385,13 +953,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                                 s.sync.record("scroll_scope_zoom", "1");
                                 s.sync.record("keyboard_layout", "auto");
                                 s.sync.record("vehicle_auto_center", "auto");
-                                s.menu.note = Some(format!(
-                                    "Reset all controls to defaults ({}).",
-                                    path.file_name().unwrap_or_default().to_string_lossy()
-                                ));
+                                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                                s.menu.note = Some(larp_core::i18n::format("look.controls.reset_saved", &[&file]));
                             }
                             Err(e) => {
-                                s.menu.note = Some(format!("Reset failed ({e})."));
+                                s.menu.note = Some(larp_core::i18n::format("look.controls.reset_failed", &[&e]));
                             }
                         }
                     }
@@ -402,12 +968,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::switch_style(s);
                 }
             }
-            Some(Item::Text) => {
-                let now = TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0);
-                let n = TEXTS.len();
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
-                menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0));
-            }
+            Some(Item::Text) if act & RESET != 0 => menu::set_value(s, "text", None),
+            Some(Item::Text) => step_text_size(s, back),
             Some(Item::Heap) => {
                 if act & RESET == 0 {
                     let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -453,8 +1015,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
-                    let count = s.opts[o].def.choices.len() + 1;
-                    let now = menu::index(s.opts[o].wanted);
+                    let count = s.opts[o].choice_count() + 1;
+                    let now = menu::index(s.opts[o].wanted).min(s.opts[o].choice_count());
                     let next = if back { (now + count - 1) % count } else { (now + 1) % count };
                     menu::change(s, o, menu::pick(next));
                 }
@@ -478,20 +1040,33 @@ enum Control {
 /// A line of the list as it is laid out.
 #[derive(Clone)]
 enum Line {
-    Heading(String),
-    Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
+    Heading(String, Option<bool>),
+    Row {
+        label: String,
+        value: String,
+        values: Vec<String>,
+        control: Control,
+        dim: bool,
+        pending: bool,
+        conflict: bool,
+        glyph: Option<larp_gpu::overlay::PadGlyph>,
+    },
 }
 
-/// What the picture shows, read from the state under its lock, so that the
-/// painting (at the present) needs nothing of it.
 #[derive(Clone)]
 struct View {
     chinese: bool,
     title: String,
     tabs: Vec<String>,
     tab: usize,
+    categories: Vec<(String, bool)>,
+    category: usize,
+    cat_focus: bool,
+    filter: menu::ControlsFilter,
+    find_vk: Option<u8>,
     lines: Vec<Line>,
     picked: usize,
+    scroll: f32,
     help_title: String,
     help_text: String,
     options: Vec<(String, bool)>,
@@ -505,13 +1080,17 @@ struct View {
     /// The text's own scale (letters and button prompts, not the layout).
     text: f32,
     words: Words,
+    /// The search, and whether keys go into it.
+    search: (String, bool),
+    /// What folds or opens every section, where there are any.
+    fold_all: Option<String>,
 }
 
 /// The look's own words in the language shown.
 #[derive(Clone)]
 struct Words {
     options: String,
-    buttons: [(String, char); 5],
+    buttons: Vec<(String, char)>,
     reset_title: String,
     reset_text: String,
     yes: String,
@@ -526,9 +1105,17 @@ fn upper(text: &str, chinese: bool) -> String {
 const TEXTS: [(&str, &str, f32); 4] =
     [("small", "look.text.small", 1.0), ("medium", "look.text.medium", 1.12), ("large", "look.text.large", 1.25), ("xlarge", "look.text.xlarge", 1.4)];
 
-fn text_size(s: &State) -> (&'static str, &'static str, f32) {
+pub(super) fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     let kept = menu::value(s, "text");
     TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
+}
+
+/// The next size of the text, or the one before.
+pub(super) fn step_text_size(s: &mut State, back: bool) {
+    let now = TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0);
+    let n = TEXTS.len();
+    let to = if back { (now + n - 1) % n } else { (now + 1) % n };
+    menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0));
 }
 
 fn heap_name(mb: Option<u32>) -> String {
@@ -554,14 +1141,47 @@ fn view(s: &State) -> View {
     let mut picked = 0;
     let mut n = 0;
     let mut pending_any = false;
+    let conflicting = if !s.menu.search.active() && tabs[tab].name == KEYS_TAB
+        || list.iter().any(|item| matches!(item, Item::Control(_)))
+    {
+        mouse::clashing()
+    } else {
+        Vec::new()
+    };
+    let (categories, category) = if !s.menu.search.active() && tabs[tab].name == KEYS_TAB {
+        let cats: Vec<(String, bool)> = all_tabs(s)
+            .into_iter()
+            .find(|t_| t_.name == KEYS_TAB)
+            .map(|t_| {
+                t_.sections
+                    .into_iter()
+                    .map(|sec| {
+                        let has_conflict = sec
+                            .items
+                            .iter()
+                            .any(|item| matches!(*item, Item::Control(i) if conflicting.get(i) == Some(&true)));
+                        (t(sec.title).to_owned(), has_conflict)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active = s.menu.look.keys_cat.min(cats.len().saturating_sub(1));
+        (cats, active)
+    } else {
+        (Vec::new(), 0)
+    };
+    let folded = pointer::folded(s);
     for section in &tabs[tab].sections {
-        lines.push(Line::Heading(upper(t(section.title), chinese)));
+        if !matches!(section.items.first(), Some(Item::Heading(_))) {
+            lines.push(Line::Heading(upper(t(section.title), chinese), None));
+        }
         for item in &section.items {
             if n == at {
                 picked = lines.len();
             }
             n += 1;
             lines.push(match *item {
+                Item::Heading(title) => Line::Heading(upper(t(title), chinese), Some(folded.contains(title))),
                 Item::Style => Line::Row {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
@@ -569,6 +1189,8 @@ fn view(s: &State) -> View {
                     control: Control::Choice,
                     dim: false,
                     pending: false,
+                    conflict: false,
+                    glyph: None,
                 },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
@@ -577,24 +1199,56 @@ fn view(s: &State) -> View {
                     control: Control::Choice,
                     dim: false,
                     pending: false,
+                    conflict: false,
+                    glyph: None,
                 },
                 Item::Control(idx) => {
-                    let meta = crate::modules::gameinput::mouse::CONTROLS[idx];
+                    let meta = mouse::CONTROLS[idx];
                     let listening = menu::rebinding_control(s) == Some(idx);
                     let value = if listening {
                         t("look.rebind.press").to_owned()
                     } else {
-                        crate::modules::gameinput::mouse::format_binding(meta.key)
+                        mouse::format_binding(meta.key)
                     };
+                    let inherited_or_off = matches!(
+                        mouse::resolved_binding(meta.key).source,
+                        mouse::Source::Ui(_) | mouse::Source::Base(_) | mouse::Source::Disabled
+                    );
                     Line::Row {
-                        label: meta.label.to_owned(),
+                        label: mouse::control_label(&meta).to_owned(),
                         value: value.clone(),
                         values: vec![value],
                         control: Control::Choice,
-                        dim: false,
+                        dim: mouse::turned_off(&meta).is_some() || inherited_or_off,
                         pending: listening,
+                        conflict: conflicting.get(idx) == Some(&true),
+                        glyph: Some(mouse::control_glyph(meta.key)),
                     }
                 }
+                Item::AdoptSharedUi => {
+                    let (filled, removed) = mouse::adopt_shared_ui_preview();
+                    let val = larp_core::i18n::format("look.adopt_ui.value", &[&filled, &removed]);
+                    Line::Row {
+                        label: t("look.adopt_ui.label").to_owned(),
+                        value: val.clone(),
+                        values: vec![val],
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                        conflict: false,
+                        glyph: Some(larp_gpu::overlay::PadGlyph::App),
+                    }
+                }
+                Item::Profile => Line::Row {
+                    label: t("look.keys_preset.label").to_owned(),
+                    value: mouse::profile().label().to_owned(),
+                    values: mouse::Profile::ALL.iter().map(|p| p.label().to_owned()).collect(),
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                    conflict: false,
+                    glyph: None,
+                },
                 Item::ResetControls => Line::Row {
                     label: t("look.rebind.reset_label").to_owned(),
                     value: t("look.rebind.reset_value").to_owned(),
@@ -602,6 +1256,8 @@ fn view(s: &State) -> View {
                     control: Control::Choice,
                     dim: false,
                     pending: false,
+                    conflict: false,
+                    glyph: None,
                 },
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
@@ -610,6 +1266,8 @@ fn view(s: &State) -> View {
                     control: Control::Choice,
                     dim: false,
                     pending: false,
+                    conflict: false,
+                    glyph: None,
                 },
                 Item::Heap => {
                     let read = super::extra::heap();
@@ -623,6 +1281,8 @@ fn view(s: &State) -> View {
                         control: Control::Choice,
                         dim: read.is_none(),
                         pending,
+                        conflict: false,
+                        glyph: None,
                     }
                 }
                 Item::Start(i) => {
@@ -631,13 +1291,16 @@ fn view(s: &State) -> View {
                     let fixed = super::extra::fixed(s, i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
+                    let typed_val = s.menu.num_edit.as_ref().filter(|ne| ne.key == o.key).map(|ne| format!("[ {}_ ]", ne.text));
                     Line::Row {
-                        label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string()),
+                        label: start_text(o.key, "label"),
+                        value: typed_val.unwrap_or_else(|| at.custom.map_or_else(|| values[at.index].clone(), |sens| sens.to_string())),
                         control: if off_on { Control::Switch(o.values[at.index].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
                         pending: false,
+                        conflict: false,
+                        glyph: None,
                     }
                 }
                 Item::See => Line::Row {
@@ -647,6 +1310,8 @@ fn view(s: &State) -> View {
                     control: Control::Choice,
                     dim: false,
                     pending: false,
+                    conflict: false,
+                    glyph: None,
                 },
                 Item::Console => {
                     let chosen = menu::series_s(s);
@@ -660,6 +1325,8 @@ fn view(s: &State) -> View {
                         control: Control::Choice,
                         dim: menu::console_fixed(s),
                         pending,
+                        conflict: false,
+                        glyph: None,
                     }
                 }
                 Item::Opt(o) => {
@@ -673,10 +1340,12 @@ fn view(s: &State) -> View {
                             control: Control::Choice,
                             dim: true,
                             pending: false,
+                            conflict: false,
+                            glyph: None,
                         },
                         (_, env_unmatched) => {
                             let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
+                                .chain((0..opt.choice_count()).map(|i| opt.display_text(Some(i))))
                                 .collect();
                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
                             let control = match opt.wanted {
@@ -690,7 +1359,7 @@ fn view(s: &State) -> View {
                                 Some((text, _)) => text.clone(),
                                 None => with_size(s, opt, opt.wanted, opt.display_text(opt.wanted)),
                             };
-                            Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                            Line::Row { label, value, values, control, dim: unused(s, opt), pending, conflict: false, glyph: None }
                         }
                     }
                 }
@@ -711,12 +1380,32 @@ fn view(s: &State) -> View {
             Vec::new(),
         ),
         Some(&Item::Control(idx)) => {
-            let meta = crate::modules::gameinput::mouse::CONTROLS[idx];
+            let meta = mouse::CONTROLS[idx];
             let listening = menu::rebinding_control(s) == Some(idx);
-            let mut notes = vec![t(if listening { "look.rebind.listening" } else { "look.rebind.hint" }).to_owned()];
-            notes.push(format!("\t{}", crate::modules::gameinput::mouse::format_binding(meta.key)));
-            (meta.label.to_owned(), meta.about.to_owned(), Vec::new(), notes)
+            let super::extra::KeyNotes { warnings: mut notes, facts } = super::extra::key_notes(&meta);
+            notes.push(t(if listening { "look.rebind.listening" } else { "look.rebind.hint" }).to_owned());
+            for fact in facts {
+                let tag = match fact.tone {
+                    super::extra::FactTone::Accent => 'A',
+                    super::extra::FactTone::Notice => 'N',
+                    super::extra::FactTone::Muted => 'M',
+                };
+                notes.push(format!("\t{tag}\x1f{}\x1f{}", fact.label, fact.value));
+            }
+            (mouse::control_label(&meta).to_owned(), meta.about.to_owned(), Vec::new(), notes)
         }
+        Some(Item::Profile) => (
+            t("look.keys_preset.label").to_owned(),
+            t("look.keys_preset.about").to_owned(),
+            mouse::Profile::ALL.iter().enumerate().map(|(i, p)| (p.label().to_owned(), i == profile_index())).collect(),
+            vec![format!("\t{}", t("look.keys_preset.custom"))],
+        ),
+        Some(Item::AdoptSharedUi) => (
+            t("look.adopt_ui.label").to_owned(),
+            t("look.adopt_ui.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
         Some(Item::ResetControls) => (
             t("look.rebind.reset_label").to_owned(),
             t("look.rebind.reset_about").to_owned(),
@@ -750,6 +1439,9 @@ fn view(s: &State) -> View {
             let at = super::extra::selection(s, i);
             let mut notes = if super::extra::live_now(o) {
                 Vec::new()
+            } else if matches!(o.store, super::extra::Store::KeyboardDriving) {
+                // Off the supported build a restart does not turn it on either.
+                vec![t("look.start.unsupported_build").to_owned()]
             } else {
                 vec![t("look.console.next").to_owned()]
             };
@@ -757,8 +1449,8 @@ fn view(s: &State) -> View {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
             (
-                t(&format!("look.start.{}.label", o.key)).to_owned(),
-                t(&format!("look.start.{}.about", o.key)).to_owned(),
+                start_text(o.key, "label"),
+                super::extra::about(o.key),
                 o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), at.selected(j))).collect(),
                 notes,
             )
@@ -798,7 +1490,7 @@ fn view(s: &State) -> View {
                 _ => whose.to_owned(),
             };
             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+            options.extend((0..opt.choice_count()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
             let mut notes = Vec::new();
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
@@ -831,23 +1523,41 @@ fn view(s: &State) -> View {
             }
             (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned(), options, notes)
         }
-        None => (String::new(), String::new(), Vec::new(), Vec::new()),
+        Some(&Item::Heading(title)) => (t(title).to_owned(), t("look.fold.hint").to_owned(), Vec::new(), Vec::new()),
+        None => (t("look.search.label").to_owned(), t("look.search.none").to_owned(), Vec::new(), Vec::new()),
     };
+    if s.menu.search.typing {
+        notes.extend(t("look.search.hint").split("   ").map(|hint| format!("\t{hint}")));
+    }
     if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
     }
+    let active_group = active_keys_group(s);
     let foot_note = match &s.menu.note {
         Some(note) => Some(note.clone()),
         None if pending_any => Some(t("look.pending_restart").to_owned()),
+        None if matches!(active_group, Some(mouse::Group::Ui | mouse::Group::Base)) => {
+            Some(t("look.controls.cascade_short").to_owned())
+        }
         None => None,
     };
+    let headings: Vec<&str> = list.iter().filter_map(|item| if let Item::Heading(title) = item { Some(*title) } else { None }).collect();
+    let all_folded = headings.iter().all(|&title| folded.contains(title));
     View {
         chinese,
+        search: (pointer::search_text(s), s.menu.search.typing),
+        fold_all: (!headings.is_empty()).then(|| t(if all_folded { "look.fold.open_all" } else { "look.fold.close_all" }).to_owned()),
         title: t("look.title").to_owned(),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
+        categories,
+        category,
+        cat_focus: s.menu.look.keys_cat_focus,
+        filter: s.menu.filter,
+        find_vk: s.menu.find_vk,
         lines,
         picked,
+        scroll: s.menu.look.scroll.get(tab).copied().unwrap_or(0.0),
         help_title: upper(&help_title, chinese),
         help_text,
         options,
@@ -866,7 +1576,10 @@ fn view(s: &State) -> View {
                 (upper(t("look.foot.switch_tab"), chinese), 'T'),
                 (upper(t("look.foot.select"), chinese), 'A'),
                 (upper(t("look.foot.back"), chinese), 'B'),
-            ],
+            ]
+            .into_iter()
+            .filter(|&(_, key)| !s.menu.search.active() || !matches!(key, 'Y' | 'T'))
+            .collect(),
             reset_title: upper(t("look.reset.title"), chinese),
             reset_text: t("look.reset.text").to_owned(),
             yes: upper(t("look.reset.yes"), chinese),
@@ -949,11 +1662,16 @@ pub(super) fn show(s: &State) -> bool {
         return false;
     }
     let v = view(s);
-    // A first painting here, small, tells whether GDI paints at all.
-    if paint(&v, 320, 180).is_none() {
+    if paint(&v, 320, 180, &mut Vec::new()).0.is_none() {
         return false;
     }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
+        let mut places = Vec::new();
+        let (picture, scroll_track) = paint(&v, w, h, &mut places);
+        pointer::show(places);
+        pointer::set_scroll_track(scroll_track);
+        picture
+    }));
     true
 }
 
@@ -970,6 +1688,7 @@ const IVORY: Rgb = (0xFB, 0xF3, 0xED);
 const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
 const INK: Rgb = (0x24, 0x00, 0x38);
 const PINK: Rgb = (0xFD, 0x74, 0xAF);
+const WARN: Rgb = (0xF5, 0xB7, 0x42);
 const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1151,6 +1870,8 @@ impl Canvas {
         if self.width(text, font) <= room {
             return text.to_owned();
         }
+        #[cfg(test)]
+        menu::CUT.with_borrow_mut(|cut| cut.push(text.to_owned()));
         let chars: Vec<char> = text.chars().collect();
         for n in (0..chars.len()).rev() {
             let cut = chars[..n].iter().collect::<String>().trim_end().to_owned() + "…";
@@ -1286,6 +2007,45 @@ impl Canvas {
         self.line((x + w / 2.0, y), (x - w / 2.0, y + h / 2.0), t, rgb);
     }
 
+    fn warn_icon(&mut self, cx: f32, cy: f32, size: f32) {
+        let half_w = size * 0.56;
+        let top = cy - size * 0.48;
+        let bot = cy + size * 0.44;
+        let h = bot - top;
+        let slope_len = half_w.hypot(h);
+        let r = (size * 0.08).max(1.0);
+        self.shape((cx - half_w - r, top - r, cx + half_w + r, bot + r), WARN, 1.0, true, |px, py| {
+            let dx = (px - cx).abs();
+            let d_bot = py - bot;
+            let d_side = (dx * h + (py - top) * half_w - half_w * h) / slope_len;
+            let d_top = top - py;
+            d_bot.max(d_side).max(d_top) - r
+        });
+        let bar_t = (size * 0.13).max(1.4);
+        self.line((cx, cy - size * 0.22), (cx, cy + size * 0.06), bar_t, INK);
+        self.disc(cx, cy + size * 0.25, (bar_t * 0.55).max(1.0), INK);
+    }
+
+    fn pad_glyph(&mut self, x0: f32, y0: f32, w: f32, h: f32, kind: larp_gpu::overlay::PadGlyph) {
+        let (gx0, gy0) = (x0.round() as i32, y0.round() as i32);
+        let (gw, gh) = (w.round().max(4.0) as u32, h.round().max(4.0) as u32);
+        let (cw, ch) = (self.w, self.h);
+        let px = self.px();
+        larp_gpu::overlay::draw_pad_glyph(kind, gw, gh, |dx, dy, rgb, a| {
+            let x = gx0 + dx as i32;
+            let y = gy0 + dy as i32;
+            if x >= 0 && y >= 0 && x < cw && y < ch {
+                let i = ((y * cw + x) * 4) as usize;
+                px[i] = mix(px[i], rgb[2], a);
+                px[i + 1] = mix(px[i + 1], rgb[1], a);
+                px[i + 2] = mix(px[i + 2], rgb[0], a);
+                if a > 0.5 {
+                    px[i + 3] = 255;
+                }
+            }
+        });
+    }
+
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
     fn finish(mut self) -> Vec<[u8; 4]> {
         self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
@@ -1340,7 +2100,50 @@ impl Geo {
     }
 }
 
-/// A row's control at the right of the list, its middle at `mid`.
+fn value_left(
+    c: &mut Canvas,
+    geo: Geo,
+    control: Control,
+    value: &str,
+    values: &[String],
+    font: Font,
+    yes_no: (&str, &str),
+    lx1: f32,
+) -> f32 {
+    let end = match control {
+        Control::Choice if values.len() <= 1 => geo.x(lx1 - 24.0),
+        _ => geo.x(lx1 - 115.0),
+    };
+    match control {
+        Control::Switch(on) => end - c.width(if on { yes_no.0 } else { yes_no.1 }, font),
+        Control::Choice => {
+            let count = values.iter().position(|v| v == value).filter(|_| values.len() > 1);
+            let count = count.map_or(0.0, |i| c.width(&format!("{}  /  {}", i + 1, values.len()), font) + geo.s(26.0));
+            end - count - c.width(value, font)
+        }
+    }
+}
+
+fn row_font(
+    c: &mut Canvas,
+    geo: Geo,
+    (label, value, values, control): (&str, &str, &[String], Control),
+    yes_no: (&str, &str),
+    label_x: f32,
+    lx1: f32,
+) -> (Font, f32) {
+    let mut fit = ((BODY_FACE, 0, 400), 0.0);
+    for size in [24.0, 22.0, 20.0, 18.0, 16.0, 14.0, 12.0] {
+        let font = (BODY_FACE, geo.px(size), 400);
+        let room = value_left(c, geo, control, value, values, font, yes_no, lx1) - geo.x(label_x) - geo.s(32.0);
+        fit = (font, room.max(geo.s(260.0)));
+        if c.width(label, font) <= room {
+            break;
+        }
+    }
+    fit
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_control(
     c: &mut Canvas,
@@ -1349,7 +2152,7 @@ fn draw_control(
     value: &str,
     values: &[String],
     mid: f32,
-    arrow_right: f32,
+    lx1: f32,
     picked: bool,
     dim: bool,
     font: Font,
@@ -1358,29 +2161,28 @@ fn draw_control(
 ) {
     let ink = if picked { INK } else if dim { DIM } else { WHITE };
     let chevron_h = geo.s(17.0);
+    let arrow_right = lx1 - 45.0;
     match control {
         Control::Switch(on) => {
-            // The word, then the switch at the right.
-            let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
+            let (x, wd, ht) = (geo.x(lx1 - 95.0), geo.s(61.0), geo.s(28.0));
             let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
             c.disc(cx, mid, r, IVORY);
-            c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
+            c.text_right(geo.x(lx1 - 115.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
-            // The value, its place in the list ("1 / 4"), then both arrows at the right.
             let left = geo.x(arrow_right - 36.0);
             let right = geo.x(arrow_right);
             let at = values.iter().position(|v| v == value);
-            let mut end = geo.x(855.0);
+            let mut end = if values.len() <= 1 { geo.x(lx1 - 24.0) } else { geo.x(lx1 - 115.0) };
             if let (Some(i), true) = (at, values.len() > 1) {
                 let count = format!("{}  /  {}", i + 1, values.len());
                 c.text_right(end, mid, &count, font, ink);
                 end -= c.width(&count, font) + geo.s(26.0);
             }
-            let room = (end - label_end - geo.s(40.0)).max(geo.s(200.0));
+            let room = (end - label_end - geo.s(24.0)).max(geo.s(180.0));
             let shown = c.fitted(value, font, room);
             c.text_right(end, mid, &shown, font, ink);
             if values.len() > 1 {
@@ -1432,14 +2234,199 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     x
 }
 
-/// The picture of `v` for an output `w` x `h`.
-fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
-    if w < 64 || h < 36 {
-        return None;
+/// What the button `key` at the foot does.
+fn foot_act(key: char) -> u32 {
+    match key {
+        'Y' => RESET_ALL,
+        'X' => RESET,
+        'T' => NEXT_PAGE,
+        'A' => CONFIRM,
+        _ => BACK,
     }
-    let mut c = Canvas::new(w, h, v.chinese)?;
+}
+
+/// The keys of the weapon wheel's slots, each on the top edge of its slot: the
+/// wheel's place and size are the title's at 2560 x 1440, from its middle.
+pub(super) fn paint_slot_keys(keys: &[String; 8], w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    const SLOTS: [(f32, f32); 8] = [
+        (0.0, -362.0),
+        (307.5, -216.0),
+        (388.0, 0.0),
+        (307.5, 216.0),
+        (0.0, 362.0),
+        (-307.5, 216.0),
+        (-388.0, 0.0),
+        (-307.5, -216.0),
+    ];
+    const SLOT_W: f32 = 252.0;
+    const SLOT_H: f32 = 162.0;
+    /// How far the wheel's middle is above the picture's.
+    const RAISED: f32 = 18.0;
+    const KEY_H: f32 = 28.0;
+    const CAP: Rgb = (0xF4, 0xF4, 0xF4);
+    const LETTERS: Rgb = (0x12, 0x12, 0x12);
+    let k = (w as f32 / 2560.0).min(h as f32 / 1440.0);
+    let (mid_x, mid_y) = ((388.0 + SLOT_W / 2.0) * k, (362.0 + SLOT_H / 2.0 + RAISED + KEY_H) * k);
+    let mut c = Canvas::new((2.0 * mid_x).ceil() as u32, (2.0 * mid_y).ceil() as u32, false)?;
+    // An alpha of 0 is GDI's, and solid: 1 is as good as clear.
+    for p in c.px().chunks_exact_mut(4) {
+        p.copy_from_slice(&[0, 0, 0, 1]);
+    }
+    let font = (HEAD_FACE, (24.0 * k).round().max(8.0) as u32, 400);
+    for (key, (x, y)) in keys.iter().zip(SLOTS).filter(|(key, _)| !key.is_empty()) {
+        let wide = c.width(key, font);
+        let (half_w, half_h) = ((wide / 2.0 + 8.0 * k).max(KEY_H * k / 2.0), KEY_H * k / 2.0);
+        let (x, y) = (mid_x + x * k, mid_y + (y - SLOT_H / 2.0 - RAISED) * k);
+        let r = 5.0 * k;
+        c.shape((x - half_w, y - half_h, x + half_w, y + half_h), CAP, 1.0, true, |px, py| {
+            let (dx, dy) = ((px - x).abs() - half_w + r, (py - y).abs() - half_h + r);
+            dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+        });
+        c.text(x - wide / 2.0, y, key, font, LETTERS);
+    }
+    let (w, h) = (c.w as u32, c.h as u32);
+    Some((w, h, c.finish()))
+}
+
+/// Where things are clicked, and what makes a place of its edges.
+type Places<'a> = (&'a mut Vec<(Area, Hit)>, &'a dyn Fn(f32, f32, f32, f32) -> Area);
+
+/// The help on the right with its text `size` times as large: the title level
+/// with the first heading, a pink line under it, then the text 39 a line.
+/// Where it ends; drawn only with somewhere to put its places.
+fn help(c: &mut Canvas, geo: Geo, v: &View, size: f32, mut draw: Option<Places>) -> f32 {
+    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
+    let room = geo.s(hx1 - hx0);
+    let body = |height: f32, weight| (BODY_FACE, geo.px(height * size), weight);
+    let (plain_font, strong, note_font) = (body(25.0, 400), body(25.0, 600), body(23.0, 400));
+    let step = 39.0 * size;
+    let mut hy = 171.0;
+    if draw.is_some() {
+        let font = (HEAD_FACE, geo.px(35.0), 400);
+        let title = c.fitted(&v.help_title, font, room);
+        c.text(geo.x(hx0), geo.y(hy + 35.0), &title, font, WHITE);
+        c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + geo.s(1.5).max(1.0), PINK, 0.9, true);
+    }
+    hy += 109.0;
+    for l in c.wrap(&v.help_text, plain_font, room) {
+        if draw.is_some() {
+            c.text(geo.x(hx0), geo.y(hy), &l, plain_font, WHITE);
+        }
+        hy += step;
+    }
+    if v.options.len() > 1 {
+        hy += 18.0 * size;
+        if draw.is_some() {
+            c.text(geo.x(hx0), geo.y(hy), &v.words.options, strong, WHITE);
+        }
+        hy += 40.0 * size;
+        let half = 19.0 * size;
+        // A long list of short values is in two columns.
+        let columns = if v.options.len() > 10 && v.options.iter().all(|(o, _)| c.width(o, strong) < room / 2.0 - geo.s(40.0)) { 2 } else { 1 };
+        let per_column = v.options.len().div_ceil(columns);
+        let wide = (hx1 - hx0) / columns as f32;
+        for (n, (o, current)) in v.options.iter().enumerate() {
+            if let Some((places, area)) = &mut draw {
+                let hx0 = hx0 + wide * (n / per_column) as f32;
+                let hy = hy + 2.0 * half * (n % per_column) as f32;
+                let (x0, y0, x1, y1) = (geo.x(hx0), geo.y(hy - half), geo.x(hx0 + wide), geo.y(hy + half));
+                if v.choosing == Some(n) {
+                    c.rect(x0, y0, x1, y1, WHITE, 0.25, true);
+                    c.rect(x0, y0, geo.x(hx0 + 6.0), y1, PINK, 0.9, true);
+                }
+                places.push((area(x0, y0, x1, y1), Hit::Choice(n)));
+                let font = if *current { strong } else { plain_font };
+                let o = c.fitted(o, font, geo.s(wide - 26.0));
+                c.text(geo.x(hx0 + 26.0), geo.y(hy), &o, font, if *current { IVORY } else { WHITE });
+            }
+        }
+        hy += 2.0 * half * per_column as f32;
+    }
+    if !v.notes.is_empty() {
+        hy += 18.0 * size;
+        for note in &v.notes {
+            // A line after a tab: structured colored fact (`\t<tag>\x1f<label>\x1f<value>`) or plain white help.
+            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
+            if !warn.is_empty() {
+                for l in c.wrap(warn, note_font, room) {
+                    if draw.is_some() {
+                        c.text(geo.x(hx0), geo.y(hy), &l, note_font, PINK);
+                    }
+                    hy += step;
+                }
+            }
+            if !plain.is_empty() {
+                let mut parts = plain.splitn(3, '\x1f');
+                if let (Some(tag), Some(lbl), Some(val)) = (parts.next(), parts.next(), parts.next()) {
+                    let lbl_col = match tag {
+                        "A" => LILAC,
+                        "N" => PINK,
+                        _ => DIM,
+                    };
+                    let val_col = if tag == "M" { IVORY } else { WHITE };
+                    if lbl.is_empty() {
+                        for l in c.wrap(val, plain_font, room) {
+                            if draw.is_some() {
+                                c.text(geo.x(hx0), geo.y(hy), &l, plain_font, val_col);
+                            }
+                            hy += step;
+                        }
+                    } else {
+                        let lbl_w = c.width(lbl, strong) + geo.s(10.0);
+                        let val_room = (room - lbl_w).max(geo.s(140.0));
+                        let wrapped = c.wrap(val, plain_font, val_room);
+                        for (idx, l) in wrapped.into_iter().enumerate() {
+                            if draw.is_some() {
+                                if idx == 0 {
+                                    c.text(geo.x(hx0), geo.y(hy), lbl, strong, lbl_col);
+                                }
+                                c.text(geo.x(hx0) + lbl_w, geo.y(hy), &l, plain_font, val_col);
+                            }
+                            hy += step;
+                        }
+                    }
+                } else {
+                    for l in c.wrap(plain, plain_font, room) {
+                        if draw.is_some() {
+                            c.text(geo.x(hx0), geo.y(hy), &l, plain_font, WHITE);
+                        }
+                        hy += step;
+                    }
+                }
+            }
+        }
+    }
+    hy - step
+}
+
+fn category_font(c: &mut Canvas, geo: Geo, name: &str, room: f32, active: bool) -> Font {
+    let weight = if active { 600 } else { 400 };
+    let mut font = (BODY_FACE, geo.px(8.0), weight);
+    for size in [20.0, 18.0, 16.0, 14.0, 12.0, 10.0, 9.0, 8.0] {
+        let f = (BODY_FACE, geo.px(size), weight);
+        font = f;
+        if c.width(name, f) <= room {
+            break;
+        }
+    }
+    font
+}
+
+fn paint(
+    v: &View,
+    w: u32,
+    h: u32,
+    places: &mut Vec<(Area, Hit)>,
+) -> (Option<(u32, u32, Vec<[u8; 4]>)>, Option<pointer::ScrollTrack>) {
+    if w < 64 || h < 36 {
+        return (None, None);
+    }
+    let Some(mut c) = Canvas::new(w, h, v.chinese) else {
+        return (None, None);
+    };
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
+    let area = |x0: f32, y0: f32, x1: f32, y1: f32| Area::Shares([x0 / w as f32, y0 / h as f32, x1 / w as f32, y1 / h as f32]);
     // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
     {
         let alpha = (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8;
@@ -1458,13 +2445,24 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let line_t = geo.s(1.5).max(1.0);
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
-    let label_font = (BODY_FACE, geo.px(24.0), 400);
     let help_font = (BODY_FACE, geo.px(25.0), 400);
-    let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
-    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    // Tab bar: a narrow strip over the list's width, each tab a light see-through
+    let title_font = (TITLE_FACE, geo.px(37.0), 400);
+    c.text(geo.x(33.0), geo.y(45.0), &v.title, title_font, WHITE);
+    {
+        let (text, typing) = &v.search;
+        let font = (BODY_FACE, geo.px(19.0), 400);
+        let x0 = geo.x(560.0).max(geo.x(33.0) + c.width(&v.title, title_font) + geo.s(30.0));
+        let (x1, y0, y1) = (geo.x(970.0), geo.y(26.0), geo.y(64.0));
+        c.rect(x0, y0, x1, y1, WHITE, if *typing { 0.28 } else { 0.14 }, true);
+        if *typing {
+            c.outline(x0, y0, x1, y1, line_t, PINK, 1.0);
+        }
+        let text = c.fitted(text, font, x1 - x0 - geo.s(24.0));
+        c.text(x0 + geo.s(12.0), (y0 + y1) / 2.0, &text, font, WHITE);
+        places.push((area(x0, y0, x1, y1), Hit::Search));
+    }
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
     // is in sight. The keys that turn the tabs at both ends.
@@ -1510,6 +2508,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             let off = s * ((py - ty0) / hh - 0.5);
             (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
         });
+        places.push((area(x0.max(room0), ty0, x1.min(room1), ty1), Hit::Tab(i)));
         let tw = c.width(name, tab_font);
         c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
     }
@@ -1542,42 +2541,66 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     let right_key = (room0 + row_len.min(room) + geo.s(35.0)).min(room1 + geo.s(35.0));
-    for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)] {
+    for (kname, kx, act) in [(key_l, geo.x(48.0), PREV_PAGE), (key_r, right_key, NEXT_PAGE)] {
         let kf = (HEAD_FACE, geo.px(19.0), 700);
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
         c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
         c.text(kx - kw / 2.0, tmid, kname, kf, INK);
+        places.push((area(kx - bw / 2.0, ty0, kx + bw / 2.0, ty1), Hit::Act(act)));
     }
 
-    // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
-    let (top, bottom): (f32, f32) = (171.0, 850.0);
+    let (top, bottom): (f32, f32) = (LIST_TOP, LIST_BOTTOM);
+    let has_cats = !v.categories.is_empty();
+    if has_cats {
+        let (cx0, cx1): (f32, f32) = (33.0, 355.0);
+        c.rect(geo.x(363.0), geo.y(top), geo.x(363.0) + line_t, geo.y(bottom), WHITE, 0.24, false);
+        let cat_h = ((bottom - top) / v.categories.len() as f32).min(46.0);
+        for (ci, (name, has_conflict)) in v.categories.iter().enumerate() {
+            let cy0 = top + ci as f32 * cat_h;
+            let cy1 = cy0 + cat_h;
+            let cmid = geo.y((cy0 + cy1) / 2.0);
+            let active = ci == v.category;
+            if active {
+                if v.cat_focus {
+                    c.gradient(geo.x(cx0), geo.y(cy0 + 1.5), geo.x(cx1), geo.y(cy1 - 1.5), IVORY, LILAC);
+                } else {
+                    c.rect(geo.x(cx0), geo.y(cy0 + 1.5), geo.x(cx1), geo.y(cy1 - 1.5), WHITE, 0.16, true);
+                }
+                c.rect(geo.x(cx0), geo.y(cy0 + 1.5), geo.x(cx0 + 5.0), geo.y(cy1 - 1.5), PINK, 1.0, true);
+            } else {
+                c.rect(geo.x(cx0), geo.y(cy1) - line_t, geo.x(cx1 - 8.0), geo.y(cy1), WHITE, 0.10, false);
+            }
+            places.push((area(geo.x(cx0), geo.y(cy0), geo.x(cx1), geo.y(cy1)), Hit::Category(ci)));
+            let text_right = if *has_conflict { cx1 - 34.0 } else { cx1 - 10.0 };
+            let text_room = geo.s(text_right - (cx0 + 12.0));
+            let cat_font = category_font(&mut c, geo, name, text_room, active);
+            let shown_name = c.fitted(name, cat_font, text_room);
+            let ink = if active && v.cat_focus { INK } else if active { IVORY } else { WHITE };
+            c.text(geo.x(cx0 + 12.0), cmid, &shown_name, cat_font, ink);
+            if *has_conflict {
+                c.warn_icon(geo.x(cx1 - 17.0), cmid, geo.s(18.0));
+            }
+        }
+    }
     let mut ys: Vec<(f32, f32)> = Vec::with_capacity(v.lines.len());
     let mut y = top;
     for (i, l) in v.lines.iter().enumerate() {
-        if matches!(l, Line::Heading(_)) && i > 0 {
-            y += 30.0;
+        if matches!(l, Line::Heading(..)) && i > 0 {
+            y += if matches!(v.lines[i - 1], Line::Heading(..)) { 0.0 } else { SECTION_GAP };
         }
-        ys.push((y, y + 68.0));
-        y += 68.0;
+        ys.push((y, y + LINE_H));
+        y += LINE_H;
     }
     let content_end = y;
-    let mut scroll: f32 = 0.0;
-    if let Some(&(_, end)) = ys.get(v.picked) {
-        let at = v.picked;
-        let first = if at > 0 && matches!(v.lines[at - 1], Line::Heading(_)) { at - 1 } else { at };
-        if end > bottom {
-            scroll = end - bottom;
-        }
-        if ys[first].0 - scroll < top {
-            scroll = ys[first].0 - top;
-        }
-    }
-    scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
-    let (lx0, lx1): (f32, f32) = (33.0, 970.0);
-    let arrow_right = 925.0;
+    let max_scroll = (content_end - bottom).max(0.0);
+    let scroll = v.scroll.clamp(0.0, max_scroll);
+    let (lx0, lx1): (f32, f32) = if has_cats { (372.0, 1155.0) } else { (33.0, 970.0) };
+    let arrow_right = lx1 - 45.0;
+    let has_glyphs = v.lines.iter().any(|l| matches!(l, Line::Row { glyph: Some(_), .. }));
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
+    let mut next_row = 0;
     for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
         if matches!(l, Line::Row { .. }) {
             counter.1 += 1;
@@ -1585,36 +2608,81 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 counter.0 = counter.1;
             }
         }
+        let is_row = !matches!(l, Line::Heading(_, None));
+        let at = next_row;
+        next_row += usize::from(is_row);
         let (y0, y1) = (y0 - scroll, y1 - scroll);
         if y0 < top - 0.5 || y1 > bottom + 0.5 {
             continue;
         }
-        // A heading is not left at the foot without its first row.
-        if matches!(l, Line::Heading(_)) && ys.get(i + 1).is_some_and(|&(_, next)| next - scroll > bottom + 0.5) {
+        if i != v.picked && matches!(l, Line::Heading(_, None | Some(false))) && ys.get(i + 1).is_some_and(|&(_, next)| next - scroll > bottom + 0.5) {
             continue;
         }
         let mid = geo.y((y0 + y1) / 2.0);
+        if is_row {
+            places.push((area(geo.x(lx0), geo.y(y0), geo.x(lx1), geo.y(y1)), Hit::Row(at)));
+        }
         match l {
-            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
-            Line::Row { label, value, values, control, dim, pending } => {
-                let picked = i == v.picked;
+            Line::Heading(title, None) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
+            Line::Heading(title, Some(folded)) => {
+                let ink = if i == v.picked { INK } else { WHITE };
+                if i == v.picked {
+                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                }
+                let (x, y, half) = (geo.x(lx0 + 20.0), mid, geo.s(8.0));
+                let t = geo.s(2.6).max(1.4);
+                if *folded {
+                    c.chevron(x, y, 2.0 * half, true, ink);
+                } else {
+                    c.line((x - half, y - half / 2.0), (x, y + half / 2.0), t, ink);
+                    c.line((x, y + half / 2.0), (x + half, y - half / 2.0), t, ink);
+                }
+                c.text(geo.x(lx0 + 44.0), mid, title, heading_font, ink);
+            }
+            Line::Row { label, value, values, control, dim, pending, conflict, glyph } => {
+                let picked = i == v.picked && !(has_cats && v.cat_focus);
                 let ink = if picked { INK } else if *dim { DIM } else { WHITE };
                 if picked {
                     c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
                 } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(lx1 - 20.0), geo.y(y1), WHITE, 0.18, false);
                 }
-                if *pending {
-                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
+                let label_x = if has_glyphs {
+                    if *conflict {
+                        c.warn_icon(geo.x(lx0 + 14.0), mid, geo.s(18.0));
+                    } else if *pending {
+                        c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
+                    }
+                    if let Some(kind) = *glyph {
+                        let gw = geo.s(36.0);
+                        let gh = geo.s(28.0);
+                        c.pad_glyph(geo.x(lx0 + 28.0), mid - gh * 0.5, gw, gh, kind);
+                    }
+                    lx0 + 72.0
+                } else if *conflict {
+                    c.warn_icon(geo.x(lx0 + 18.0), mid, geo.s(20.0));
+                    lx0 + 36.0
+                } else {
+                    if *pending {
+                        c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
+                    }
+                    lx0 + 16.0
+                };
+                let (label_font, room) = row_font(&mut c, geo, (label, value, values, *control), yes_no, label_x, lx1);
+                let label = c.fitted(label, label_font, room);
+                c.text(geo.x(label_x), mid, &label, label_font, ink);
+                let label_end = geo.x(label_x) + c.width(&label, label_font);
+                draw_control(&mut c, geo, *control, value, values, mid, lx1, picked, *dim, label_font, label_end, yes_no);
+                let mut place = |x0: f32, x1: f32, hit| places.push((area(x0, geo.y(y0), x1, geo.y(y1)), hit));
+                place(label_end.max(geo.x(lx0 + (lx1 - lx0) * 0.42)), geo.x(lx1), Hit::Value(at));
+                if picked && values.len() > 1 && *control == Control::Choice && v.choosing.is_none() {
+                    let middle = arrow_right - 18.0;
+                    place(geo.x(middle - 36.0), geo.x(middle), Hit::Act(LEFT));
+                    place(geo.x(middle), geo.x(middle + 36.0), Hit::Act(RIGHT));
                 }
-                let label = c.fitted(label, label_font, geo.s(520.0));
-                c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
-                let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
             }
         }
     }
-    // Where the row picked is in the list, under it at the left: "17 / 24".
     if counter.0 > 0 {
         let (cf, cy) = ((BODY_FACE, geo.px(23.0), 400), geo.y(879.0));
         let here = counter.0.to_string();
@@ -1622,68 +2690,79 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(geo.x(lx0), cy, &here, cf, WHITE);
         let hw = c.width(&here, cf);
         c.text(geo.x(lx0) + hw, cy, &rest, cf, DIM);
+        let heading = v.lines[..v.picked].iter().rposition(|l| matches!(l, Line::Heading(..)));
+        if let Some(at) = heading.filter(|&at| ys[at].0 - scroll < top - 0.5)
+            && let Line::Heading(title, _) = &v.lines[at]
+        {
+            let rw = c.width(&rest, cf);
+            c.text(geo.x(lx0 + 24.0) + hw + rw, cy, title, cf, WHITE);
+        }
     }
-    // More above or below: a thin light bar at the list's right, as long as the part shown.
+    if let Some(text) = &v.fold_all {
+        let (font, right) = ((BODY_FACE, geo.px(23.0), 400), geo.x(lx1 - 20.0));
+        let left = right - c.width(text, font);
+        c.text(left, geo.y(879.0), text, font, LILAC);
+        places.push((area(left - geo.s(10.0), geo.y(858.0), right + geo.s(10.0), geo.y(900.0)), Hit::FoldAll));
+    } else if has_cats || v.find_vk.is_some() {
+        let pf = (BODY_FACE, geo.px(19.0), 600);
+        let py = geo.y(879.0);
+        let mut right = geo.x(lx1 - 8.0);
+        let find_txt = match v.find_vk {
+            Some(vk) => larp_core::i18n::format("look.controls.find_key_active", &[&mouse::vk_name(vk)]),
+            None => t("look.controls.find_key").to_owned(),
+        };
+        let fw = c.width(&find_txt, pf);
+        let fx0 = right - fw - geo.s(14.0);
+        c.rect(fx0, geo.y(862.0), right, geo.y(896.0), if v.find_vk.is_some() { PINK } else { WHITE }, if v.find_vk.is_some() { 0.35 } else { 0.14 }, true);
+        c.text(fx0 + geo.s(7.0), py, &find_txt, pf, WHITE);
+        places.push((area(fx0, geo.y(860.0), right, geo.y(898.0)), Hit::FindKey));
+        right = fx0 - geo.s(14.0);
+        for (idx, f) in menu::ControlsFilter::ALL.into_iter().enumerate().rev() {
+            let active = v.filter == f && v.find_vk.is_none();
+            let lbl = f.label();
+            let w_pill = c.width(lbl, pf);
+            let x0 = right - w_pill - geo.s(14.0);
+            if active {
+                c.rect(x0, geo.y(862.0), right, geo.y(896.0), LILAC, 0.35, true);
+            }
+            c.text(x0 + geo.s(7.0), py, lbl, pf, if active { IVORY } else { DIM });
+            places.push((area(x0, geo.y(860.0), right, geo.y(898.0)), Hit::Filter(idx)));
+            right = x0 - geo.s(8.0);
+        }
+    }
+    let mut scroll_track = None;
     let total = content_end - top;
-    if total > bottom - top + 0.5 {
-        let (bx0, bx1) = (geo.x(978.0), geo.x(985.0));
-        let shown = (bottom - top) / total;
-        let t0 = top + (bottom - top) * (scroll / total);
-        let t1 = (t0 + (bottom - top) * shown).min(bottom);
-        c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
+    if max_scroll > 0.5 {
+        let track_h = bottom - top;
+        let thumb_h = (track_h * (track_h / total)).max(36.0).min(track_h);
+        let frac = (scroll / max_scroll).clamp(0.0, 1.0);
+        let t0 = top + (track_h - thumb_h) * frac;
+        let t1 = t0 + thumb_h;
+        let (bx0, bx1) = (geo.x(lx1 + 8.0), geo.x(lx1 + 18.0));
+        c.rect(bx0, geo.y(top), bx1, geo.y(bottom), WHITE, 0.14, true);
+        c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.55, true);
+        scroll_track = Some(pointer::ScrollTrack {
+            x0: geo.x(lx1) / w as f32,
+            x1: geo.x(lx1 + 26.0) / w as f32,
+            y0: geo.y(top) / h as f32,
+            y1: geo.y(bottom) / h as f32,
+            thumb: (geo.y(t1) - geo.y(t0)) / h as f32,
+        });
     }
 
-    // The help on the right: the title level with the first heading, a pink line under it,
-    // then the text 39 a line.
-    let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
-    let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
-    hy += 109.0;
-    let step = 39.0;
-    for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
-        hy += step;
-    }
-    if v.options.len() > 1 {
-        hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
-        hy += 40.0;
-        for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
-                break;
-            }
-            if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
-            }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
-            hy += 38.0;
-        }
-    }
-    if !v.notes.is_empty() {
-        hy += 18.0;
-        for note in &v.notes {
-            // A line after a tab: plain help under the pink warning, in white.
-            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
-                for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
-                        break;
-                    }
-                    c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
-                    hy += step;
-                }
-            }
-        }
-    }
+    // The help on the right, as small as it has to be to show all of it.
+    let sizes = [1.0, 0.9, 0.8, 0.7, 0.6];
+    let size = sizes.into_iter().find(|&size| help(&mut c, geo, v, size, None) <= 1000.0).unwrap_or(sizes[4]);
+    help(&mut c, geo, v, size, Some((places, &area)));
 
     // The foot: what the menu says, and the buttons.
     let foot_mid = geo.y(1036.0);
     let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
+        let end = right;
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
+        places.push((area(right, foot_mid - geo.s(24.0), end, foot_mid + geo.s(24.0)), Hit::Act(foot_act(*key))));
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
@@ -1710,16 +2789,22 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
             ty += 39.0;
         }
+        places.clear();
+        scroll_track = None;
         let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
-        right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        for (word, key) in [(&v.words.no, 'B'), (&v.words.yes, 'A')] {
+            let end = right;
+            right = foot_button(&mut c, geo, right, foot_mid, word, key, v.pad, foot_px);
+            places.push((area(right, foot_mid - geo.s(24.0), end, foot_mid + geo.s(24.0)), Hit::Act(foot_act(key))));
+            right -= geo.s(36.0);
+        }
     }
-    Some((w, h, c.finish()))
+    (Some((w, h, c.finish())), scroll_track)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::pointer::Click;
     use super::*;
 
     #[test]
@@ -1780,7 +2865,6 @@ mod tests {
     #[test]
     fn f10_controls_survive_a_key_rebind() {
         use super::super::extra::{STARTS, selection, start};
-        use crate::modules::gameinput::mouse;
         let untouched = "; Caméra\r\nfocus = F\r\n";
         let ini = format!("{untouched}profile = custom\r\njump = E\r\nsensitivity = 1.48\r\ninvert_y = off\r\nwheel_invert = off\r\nvehicle_auto_center = on\r\n");
         with_controls(&ini, |s, path| {
@@ -1804,12 +2888,325 @@ mod tests {
                 set_to(s, Item::Start(i), choice);
                 assert!(selection(s, i).selected(choice), "{key}");
             }
-            mouse::rebind_control("jump", b'Q').unwrap();
+            mouse::edit_control("jump", mouse::Edit::Set(b'Q')).unwrap();
             let after = std::fs::read_to_string(path).unwrap();
             assert!(after.starts_with(untouched));
             for line in ["jump = Q", "sensitivity = 2.00", "invert_y = 1", "wheel_invert = 1", "vehicle_auto_center = auto"] {
                 assert!(after.lines().any(|l| l == line), "{line} missing from {after}");
             }
+        });
+    }
+
+    /// Types `polls`, each the keys held at a poll 8 ms after the one before.
+    fn type_keys(s: &mut State, polls: &[&[u8]]) {
+        let t0 = std::time::Instant::now();
+        for (i, keys) in polls.iter().enumerate() {
+            let held = crate::modules::gameinput::settings_actions(keys);
+            menu::step(s, held, 0, keys, t0 + std::time::Duration::from_millis(8 * i as u64));
+        }
+    }
+
+    #[test]
+    fn a_key_being_bound_does_nothing_else() {
+        with_controls("profile = custom\nformat = 2\n", |s, _| {
+            menu::open_controls_at(s, "horn");
+            let place = menu::place(s);
+            type_keys(s, &[&[0x0D], &[0x0D], &[], b"Q", b"Q", &[], &[]]);
+            assert_eq!(mouse::control_vks("horn"), b"Q");
+            assert_eq!(menu::place(s), place, "tapped");
+            type_keys(s, &[&[0x0D], &[0x0D], &[], b"E", b"E", &[], b"E", &[], &[]]);
+            assert_eq!(menu::place(s), place, "bounced");
+            let up = [[].as_slice(); 70];
+            type_keys(s, &up);
+            type_keys(s, &[b"E"]);
+            assert_ne!(menu::place(s), place, "pressed for the menu");
+        });
+    }
+
+    #[test]
+    fn a_question_before_an_edit_takes_the_next_key() {
+        with_controls("profile = custom\nformat = 2\njump = J\n", |s, _| {
+            set_to(s, Item::Profile, 1);
+            menu::open_controls_at(s, "horn");
+            let place = menu::place(s);
+            type_keys(s, &[&[0x0D], &[], b"Q", &[]]);
+            assert_eq!((menu::place(s), mouse::profile()), (place, mouse::Profile::Enhanced));
+            type_keys(s, &[&[0x0D], &[], &[0x0D], &[], b"H", &[]]);
+            assert_eq!((mouse::control_vks("horn"), mouse::profile()), (vec![b'H'], mouse::Profile::Custom));
+        });
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_settings_to_their_ends() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL;
+        with_controls("profile = custom\nformat = 2\n", |s, _| {
+            let turn = |s: &mut State, notches: i16| {
+                let wparam = usize::from((notches * 120) as u16) << 16;
+                assert!(mouse::handle_window_message(0x2001 as _, WM_MOUSEWHEEL, wparam, 0));
+                type_keys(s, &[&[]]);
+            };
+            menu::open_controls_at(s, "jump");
+            super::super::set_menu_open(true);
+            let picked = menu::place(s);
+            let top0 = menu::top_at(s);
+            turn(s, -1);
+            assert_eq!(menu::place(s), picked);
+            assert_eq!(menu::top_at(s), top0 + 3);
+            turn(s, 2);
+            assert_eq!(menu::place(s), picked);
+            assert_eq!(menu::top_at(s), top0.saturating_sub(3));
+            turn(s, 200);
+            assert_eq!(menu::place(s), picked);
+            assert_eq!(menu::top_at(s), 0);
+            turn(s, -250);
+            let end_top = menu::top_at(s);
+            assert_eq!(menu::place(s), picked);
+            assert!(end_top > top0);
+            turn(s, -1);
+            assert_eq!(menu::top_at(s), end_top);
+            menu::scroll_to(s, 0.0);
+            assert_eq!(menu::top_at(s), 0);
+            assert_eq!(menu::place(s), picked);
+            menu::scroll_to(s, 1.0);
+            assert_eq!(menu::top_at(s), end_top);
+            assert_eq!(menu::place(s), picked);
+
+            menu::switch_style(s);
+            let keys_tab = tabs(s).iter().position(|tab| tab.name == KEYS_TAB).unwrap();
+            open_tab(s, keys_tab);
+            select_category(s, 3);
+            let new_picked = menu::place(s);
+            assert_eq!(scroll_at(s), 0.0);
+            turn(s, -1);
+            assert_eq!(menu::place(s), new_picked);
+            let after_one = scroll_at(s);
+            assert!(after_one > 0.0);
+            turn(s, -250);
+            let new_end = scroll_at(s);
+            assert!(new_end > after_one);
+            assert_eq!(menu::place(s), new_picked);
+            turn(s, 250);
+            assert_eq!(scroll_at(s), 0.0);
+            assert_eq!(menu::place(s), new_picked);
+            scroll_to(s, 1.0);
+            assert_eq!(scroll_at(s), new_end);
+            assert_eq!(menu::place(s), new_picked);
+            scroll_to(s, 0.0);
+            assert_eq!(scroll_at(s), 0.0);
+            let (_, track) = paint(&view(s), 1280, 720, &mut Vec::new());
+            assert!(track.is_some());
+            s.menu.look.ask_reset = true;
+            let (_, reset_track) = paint(&view(s), 1280, 720, &mut Vec::new());
+            assert!(reset_track.is_none());
+        });
+    }
+
+    #[test]
+    fn a_search_shows_what_it_finds_and_ends_on_it() {
+        with_controls("profile = custom\nformat = 2\nhorn = H\n", |s, _| {
+            menu::open_controls_at(s, "horn");
+            let (tab, row) = menu::place(s);
+            let driving = menu::control_labels(s);
+            let horn_label = driving[row].clone();
+            // Clicking another category shows only that category's rows.
+            menu::click(s, Click::Once, Some(Hit::Category(1)));
+            let on_foot = menu::control_labels(s);
+            assert!(!on_foot.contains(&horn_label), "{on_foot:?}");
+            // Searching finds Horn across categories under its Driving heading.
+            menu::click(s, Click::Once, Some(Hit::Search));
+            type_keys(s, &[b"H", &[], b"O", &[], b"R", &[], b"N", &[], &[0x0D], &[]]);
+            assert_eq!((s.menu.search.query.as_str(), s.menu.search.typing), ("horn", false));
+            let found = menu::control_labels(s);
+            assert!(found.len() < 12 && found.contains(&super::super::extra::name(mouse::Group::Driving.title_key()).to_owned()), "{found:?}");
+            let at = found.iter().position(|label| *label == horn_label).unwrap();
+            menu::click(s, Click::Twice, Some(Hit::Row(at)));
+            assert!(menu::rebinding_control(s).is_some());
+            type_keys(s, &[&[0x01], &[], b"K", &[]]);
+            assert_eq!(mouse::control_vks("horn"), b"K");
+            // Escape ends the search and switches back to the control's category.
+            type_keys(s, &[[].as_slice(); 70]);
+            type_keys(s, &[&[0x1B], &[]]);
+            assert!(menu::shown(s) && !s.menu.search.active());
+            assert_eq!((menu::place(s), menu::control_labels(s)), ((tab, row), driving));
+        });
+    }
+
+    #[test]
+    fn clicks_change_rows_in_the_new_look() {
+        with_controls("profile = custom\nformat = 2\n", |s, _| {
+            menu::open_controls_at(s, "horn");
+            menu::switch_style(s);
+            let of = |s: &State, item: Item| {
+                tabs(s).iter().enumerate().find_map(|(tab, t)| Some((tab, rows(t).iter().position(|&i| i == item)?))).unwrap()
+            };
+            let horn = Item::Control(mouse::CONTROLS.iter().position(|m| m.key == "horn").unwrap());
+            let invert = Item::Start(super::super::extra::start("invert_y").unwrap());
+            let (tab, row) = of(s, invert);
+            menu::click(s, Click::Once, Some(Hit::Tab(tab)));
+            let before = values_of(s, &invert).unwrap().1;
+            menu::click(s, Click::Once, Some(Hit::Row(row)));
+            assert_eq!(values_of(s, &invert).unwrap().1, before);
+            menu::click(s, Click::Once, Some(Hit::Value(row)));
+            assert_eq!(values_of(s, &invert).unwrap().1, 1 - before);
+            menu::click(s, Click::Once, Some(Hit::Choice(before)));
+            assert_eq!(values_of(s, &invert).unwrap().1, before);
+            // Nothing found is nothing to act on.
+            s.menu.search.query = "qqqq".to_owned();
+            search_changed(s);
+            assert!(rows(&tabs(s)[0]).is_empty());
+            for act in [UP, DOWN, NEXT_SECTION, CONFIRM, RESET_ALL, LEFT] {
+                act_on(s, act);
+            }
+            s.menu.search.query = "horn".to_owned();
+            search_changed(s);
+            let (_, row) = of(s, horn);
+            menu::click(s, Click::Once, Some(Hit::Row(row)));
+            menu::click(s, Click::Back, None);
+            assert_eq!((s.menu.look.tab, s.menu.look.row_at()), of(s, horn));
+            // Clicking a category switches only to that category, and key conflicts mark
+            // both the row and category with an icon (no conflict text on the category).
+            let on_foot_cat = 1 + mouse::Group::ALL.iter().position(|&g| g == mouse::Group::OnFoot).unwrap();
+            menu::click(s, Click::Once, Some(Hit::Category(on_foot_cat)));
+            assert_eq!(s.menu.look.keys_cat, on_foot_cat);
+            let v = view(s);
+            assert_eq!(v.categories.len(), 1 + mouse::Group::ALL.len());
+            assert_eq!(v.category, on_foot_cat);
+            assert!(!v.categories[on_foot_cat].1);
+            let mut places = Vec::new();
+            let _ = paint(&v, 1280, 720, &mut places);
+            assert!(places.iter().any(|(_, h)| *h == Hit::Category(on_foot_cat)));
+            mouse::edit_control("crouch", mouse::Edit::Set(0x20)).unwrap();
+            let v = view(s);
+            assert!(v.categories[on_foot_cat].1, "On foot category must flag conflict");
+            assert!(!v.categories[on_foot_cat].0.to_ascii_lowercase().contains("conflict"), "category must not get conflict text");
+            let conflict_rows = v.lines.iter().filter(|l| matches!(l, Line::Row { conflict: true, .. })).count();
+            assert!(conflict_rows >= 2, "both conflicting rows must flag conflict");
+        });
+    }
+
+    /// What is cut in either look, going over every row of every tab with the
+    /// largest text.
+    fn cut_texts(s: &mut State) -> std::collections::BTreeSet<String> {
+        menu::set_value(s, "text", Some(TEXTS[3].0));
+        menu::CUT.take();
+        menu::go_over_classic(s);
+        let mut c = Canvas::new(960, 540, larp_core::i18n::language().starts_with("zh")).unwrap();
+        let geo = Geo { k: 0.5, ox: 0.0, oy: 0.0, text: TEXTS[3].2 };
+        let tab_list = all_tabs(s);
+        for (tab, tdef) in tab_list.iter().enumerate() {
+            open_tab(s, tab);
+            let cat_count = if tdef.name == KEYS_TAB { tdef.sections.len() } else { 1 };
+            for cat in 0..cat_count {
+                if tdef.name == KEYS_TAB {
+                    select_category(s, cat);
+                }
+                for row in 0..rows(&tabs(s)[tab]).len() {
+                    go_to(s, row);
+                    let v = view(s);
+                    let end = help(&mut c, geo, &v, 0.6, None);
+                    if end > 1000.0 {
+                        menu::CUT.with_borrow_mut(|cut| cut.push(format!("to {end}: {}", v.help_title)));
+                    }
+                    if row == 0 {
+                        let (lx0, lx1): (f32, f32) = if v.categories.is_empty() { (33.0, 970.0) } else { (372.0, 1155.0) };
+                        for (name, has_conflict) in &v.categories {
+                            let text_right = if *has_conflict { 355.0 - 34.0 } else { 355.0 - 10.0 };
+                            let text_room = geo.s(text_right - (33.0 + 12.0));
+                            let cf = category_font(&mut c, geo, name, text_room, true);
+                            if c.width(name, cf) > text_room {
+                                menu::CUT.with_borrow_mut(|cut| cut.push(format!("category {name}")));
+                            }
+                        }
+                        let has_glyphs = v.lines.iter().any(|l| matches!(l, Line::Row { glyph: Some(_), .. }));
+                        for l in &v.lines {
+                            if let Line::Row { label, value, values, control, conflict, .. } = l {
+                                let words = (t("menu.choice.on"), t("menu.choice.off"));
+                                let label_x = lx0 + if has_glyphs { 72.0 } else if *conflict { 36.0 } else { 16.0 };
+                                let (font, room) = row_font(&mut c, geo, (label, value, values, *control), words, label_x, lx1);
+                                if c.width(label, font) > room {
+                                    menu::CUT.with_borrow_mut(|cut| cut.push(format!("row {label} = {value}")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        menu::CUT.take().into_iter().collect()
+    }
+
+    #[test]
+    fn no_text_of_the_menu_is_cut() {
+        with_controls("profile = custom\nformat = 2\n", |s, _| {
+            s.opts = super::super::test_opts();
+            mouse::set_profile(mouse::Profile::Enhanced).unwrap();
+            let mut all = Vec::new();
+            for (tag, _) in larp_core::i18n::languages() {
+                larp_core::i18n::set_language(Some(tag));
+                all.extend(cut_texts(s).into_iter().map(|text| format!("{tag}: {text}")));
+            }
+            assert!(all.is_empty(), "{}", all.join("\n"));
+        });
+    }
+
+    #[test]
+    fn f10_edits_keys_beside_a_preset_and_back() {
+        with_controls("profile = enhanced\nformat = 2\n", |s, path| {
+            let text = || std::fs::read_to_string(path).unwrap();
+            let idx = |key: &str| mouse::CONTROLS.iter().position(|m| m.key == key).unwrap();
+            // Written out, the preset's lines read as the same preset.
+            set_to(s, Item::Profile, 0);
+            set_to(s, Item::Profile, 1);
+            assert_eq!(mouse::profile(), mouse::Profile::Enhanced);
+            mouse::edit_control("menu_tab_next", mouse::Edit::Add(b'R')).unwrap();
+            assert_eq!(mouse::profile(), mouse::Profile::Custom);
+            assert_eq!(mouse::control_vks("menu_tab_next"), [b'E', b'R']);
+            menu::edit_keys(s, idx("menu_tab_next"), KeyEdit::RemoveLast);
+            assert_eq!(mouse::control_vks("menu_tab_next"), [b'E']);
+            // First Clear removes the direct override (back to inherited ui_next); second Clear sets `none`.
+            mouse::edit_control("menu_tab_next", mouse::Edit::Clear).unwrap();
+            assert!(!text().contains("menu_tab_next = none"));
+            mouse::edit_control("menu_tab_next", mouse::Edit::Clear).unwrap();
+            assert!(text().contains("menu_tab_next = none"));
+            // The default is the preset's the setup began as, not the built-in one.
+            menu::edit_keys(s, idx("menu_tab_next"), KeyEdit::Default);
+            assert_eq!(mouse::control_vks("menu_tab_next"), [b'E']);
+            mouse::edit_control("jump", mouse::Edit::Set(b'J')).unwrap();
+
+            // Back to the preset, the setup is kept; an edit there asks before replacing it.
+            let (base, _) = mouse::restore_preset().unwrap();
+            assert_eq!((base, mouse::control_vks("jump")), (mouse::Profile::Enhanced, vec![0x20]));
+            menu::edit_keys(s, idx("cover"), KeyEdit::RemoveLast);
+            assert_eq!(s.menu.note.as_deref(), Some(t("look.rebind.replaces_custom")));
+            assert_eq!(mouse::profile(), mouse::Profile::Enhanced);
+            menu::edit_keys(s, idx("screenshot"), KeyEdit::Default);
+            assert_eq!(mouse::profile(), mouse::Profile::Enhanced, "a hotkey is no preset's");
+            set_to(s, Item::Profile, 3);
+            assert_eq!(mouse::control_vks("jump"), [b'J']);
+            set_to(s, Item::Profile, 1);
+            menu::edit_keys(s, idx("cover"), KeyEdit::RemoveLast);
+            menu::edit_keys(s, idx("cover"), KeyEdit::RemoveLast);
+            assert_eq!(mouse::profile(), mouse::Profile::Custom);
+            assert_eq!((mouse::control_vks("cover"), mouse::control_vks("jump")), (vec![b'Q'], vec![0x20]));
+        });
+    }
+
+    #[test]
+    fn number_options_are_rows_too() {
+        use super::super::extra::{STARTS, selection, start};
+        with_controls("profile = custom\nwalk_scale = 0.55\nads_sensitivity = 0.5\nlmb_melee = on\n", |s, path| {
+            let walk = start("walk_scale").unwrap();
+            assert_eq!(selection(s, walk).custom, Some(0.55));
+            let ads = start("ads_sensitivity").unwrap();
+            assert_eq!(STARTS[ads].values[selection(s, ads).index].0, "0.5");
+            assert!(selection(s, start("lmb_melee").unwrap()).selected(1));
+            let drag = start("stick_drag_range").unwrap();
+            set_to(s, Item::Start(drag), 4);
+            assert_eq!(mouse::option("stick_drag_range"), 600.0);
+            assert!(std::fs::read_to_string(path).unwrap().contains("stick_drag_range = 600"));
+            // Reset puts them back at once too.
+            mouse::reset_defaults().unwrap();
+            assert_eq!((mouse::option("walk_scale"), mouse::option("lmb_melee"), mouse::option("stick_drag_range")), (0.4, 0.0, 400.0));
         });
     }
 
@@ -1844,14 +3241,22 @@ mod tests {
             control,
             dim: false,
             pending: true,
+            conflict: false,
+            glyph: None,
         };
         View {
             chinese: false,
             title: "DARLINGLUCIA SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
-            lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
+            categories: Vec::new(),
+            category: 0,
+            cat_focus: false,
+            filter: menu::ControlsFilter::All,
+            find_vk: None,
+            lines: vec![Line::Heading("H".into(), None), row("one", Control::Choice), row("two", Control::Switch(true))],
             picked: 1,
+            scroll: 0.0,
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),
             options: vec![("a".into(), true), ("b".into(), false)],
@@ -1862,9 +3267,11 @@ mod tests {
             ask_reset,
             see: 20,
             text: 1.0,
+            search: ("Search".into(), false),
+            fold_all: None,
             words: Words {
                 options: "Options".into(),
-                buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)),
+                buttons: [('Y', "RESET ALL"), ('X', "RESET"), ('T', "TAB"), ('A', "SELECT"), ('B', "BACK")].map(|(k, w)| (w.to_owned(), k)).into(),
                 reset_title: "RESET?".into(),
                 reset_text: "text".into(),
                 yes: "YES".into(),
@@ -1876,21 +3283,70 @@ mod tests {
     #[test]
     fn paints() {
         for ask in [false, true] {
-            let (w, h, px) = paint(&sample(ask), 1280, 720).expect("painted");
+            let (w, h, px) = paint(&sample(ask), 1280, 720, &mut Vec::new()).0.expect("painted");
             assert_eq!(px.len(), (w * h) as usize);
             assert!(px.iter().any(|p| p[3] == 255));
         }
-        // The background is see-through.
-        let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
+        let (_, _, px) = paint(&sample(false), 1280, 720, &mut Vec::new()).0.unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    #[test]
+    fn jump_from_search_and_find_by_key_and_adopt_confirm_work_cleanly() {
+        with_controls("profile = custom\nformat = 3\nfocus = K\n", |s, path| {
+            let keys_tab = all_tabs(s).iter().position(|t| t.name == KEYS_TAB).unwrap();
+            open_tab(s, keys_tab);
+            s.menu.search.query = "partner".into();
+            search_changed(s);
+            assert_eq!(s.menu.look.tab, 0);
+            assert!(jump_to_key(s, "ui_select"));
+            assert!(!s.menu.search.active());
+            assert_eq!(s.menu.look.tab, keys_tab);
+
+            s.menu.find_vk = Some(0x20);
+            search_changed(s);
+            assert_eq!(s.menu.look.tab, 0);
+            go_to(s, 1);
+            assert!(row_of(s).is_some());
+            s.menu.find_vk = None;
+            search_changed(s);
+            assert_eq!(s.menu.look.tab, keys_tab);
+
+            mouse::set_profile(mouse::Profile::Modern).unwrap();
+            assert!(mouse::edit_replaces_custom());
+            menu::adopt_shared_ui_with_confirm(s, None);
+            assert_eq!(mouse::profile(), mouse::Profile::Modern);
+            menu::adopt_shared_ui_with_confirm(s, None);
+            assert_eq!(mouse::profile(), mouse::Profile::Custom);
+
+            mouse::set_sensitivity(2.0).unwrap();
+            mouse::undo_last_edit().unwrap();
+            assert!((mouse::look_sensitivity() - 2.0).abs() < 0.01);
+            let disk = std::fs::read_to_string(path).unwrap();
+            assert!(disk.contains("sensitivity = 2.00"));
+
+            mouse::reset_defaults().unwrap();
+            assert!((mouse::look_sensitivity() - 1.0).abs() < 0.01);
+            mouse::undo_last_edit().unwrap();
+            assert!((mouse::look_sensitivity() - 2.0).abs() < 0.01);
+            let disk2 = std::fs::read_to_string(path).unwrap();
+            assert!(disk2.contains("sensitivity = 2.00"));
+        });
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file).
     #[test]
     #[ignore = "writes a picture; run with LARP_MENU_SHOT"]
     fn look_picture() {
+        with_controls("profile = enhanced\nformat = 2\n", |s, _| {
+            s.menu.look.tab = all_tabs(s).iter().position(|tab| tab.name == KEYS_TAB).unwrap();
+            save_picture(&view(s));
+        });
+    }
+
+    fn save_picture(v: &View) {
         let Some(path) = std::env::var_os("LARP_MENU_SHOT") else { return };
-        let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
+        let (w, h, px) = paint(v, 1920, 1080, &mut Vec::new()).0.unwrap();
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {
             ppm.extend_from_slice(&p[..3]);

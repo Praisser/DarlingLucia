@@ -345,8 +345,7 @@ pub struct Capacities {
 /// lists take a cycle: a walker spins, or a link becomes -1); and
 /// `is_free_node` accepts -1 as an index, which the merge then scales by the
 /// node's 20 bytes into a write far outside the array. Both fixes are ported
-/// from Victory-xmem (`crates/victory-loader/src/range_allocator.rs`,
-/// upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// GPL-3.0-or-later code (see NOTICE):
 /// same sites, same mechanism, with the detour's relay and copy of the
 /// displaced instructions built by `larp_loader::detour` (`apps/larp`
 /// `hooks.rs` `range_allocator`).
@@ -1345,8 +1344,8 @@ pub struct Hooks {
     pub first_person: Option<FirstPerson>,
     /// The jump to where the title turns the last frame's camera towards
     /// this one when the turn between them is above a rate (~330 deg/s)
-    /// times the frame's time (larpcity/larp #3362, via skuza-oss/vodka
-    /// v0.5.3). Motion vectors come from that clamped camera, so fast turns
+    /// times the frame's time (see NOTICE).
+    /// Motion vectors come from that clamped camera, so fast turns
     /// gave far too short ones (upscaler/FG ghosting and character breakup);
     /// made nops so fast turns keep accurate motion vectors.
     pub turn_limit: Option<Load>,
@@ -2385,7 +2384,7 @@ pub struct WeatherGlobals {
 }
 
 /// Population density getters (`larp_hle::population`), scaled on return so
-/// the crowd and traffic sliders change ambient spawns live (larpcity #2563).
+/// the crowd and traffic sliders change ambient spawns live.
 #[derive(Debug, Clone, Copy)]
 pub struct Population {
     /// The desired active pedestrian fraction (`0..=1.0` in `xmm0`).

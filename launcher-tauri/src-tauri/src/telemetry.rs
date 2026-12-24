@@ -46,7 +46,7 @@ pub async fn get_storage_stats() -> StorageStats {
 }
 
 fn get_storage_stats_blocking() -> StorageStats {
-    let s = crate::config::load_settings();
+    let s = crate::config::load_settings().unwrap_or_default();
     let root = crate::config::effective_data_dir(&s);
     let specs: &[(&'static str, &'static str, PathBuf, bool)] = &[
         ("cache", "Shader & Pipeline Cache", crate::config::effective_cache_dir(&s), true),
@@ -126,12 +126,14 @@ pub struct TelemetryRunSummary {
     pub avg_fps: f32,
     pub one_percent_low: f32,
     pub peak_vram_mb: u32,
+    pub peak_commit_gib: f64,
+    pub median_p99_ms: f64,
     pub avg_cpu_pct: Option<f32>,
     pub avg_gpu_pct: Option<f32>,
     pub has_hw_samples: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySample {
     pub t_sec: u32,
@@ -141,6 +143,21 @@ pub struct TelemetrySample {
     pub vram_mb: u32,
     pub commit_mb: Option<u32>,
     pub gpu_wait_ms: Option<f32>,
+    pub preparation_ms: Option<f64>,
+    pub draws_per_frame: Option<f64>,
+    pub present_ms: [Option<f64>; 3],
+    pub sample_id: Option<u64>,
+    pub elapsed_us: Option<u64>,
+    pub base_frames: Option<u64>,
+    pub stream_refusals: Option<u64>,
+    pub fg_multiplier: Option<u64>,
+    pub observed_fg_multiplier: Option<u64>,
+    pub presenter: Option<String>,
+    pub bands: Option<[u64; 4]>,
+    pub split_mode: Option<String>,
+    pub submission: std::collections::BTreeMap<&'static str, Option<u64>>,
+    #[serde(skip)]
+    parsed: Option<Box<crate::metrics::Sample>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,16 +190,6 @@ pub fn sidecar_path_for_log(log_path: &Path) -> PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(fname)
-}
-
-fn extract_f32_after(line: &str, marker: &str) -> Option<f32> {
-    let idx = line.find(marker)?;
-    let rest = line[idx + marker.len()..].trim_start();
-    let num: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    num.parse::<f32>().ok()
 }
 
 fn parse_metric(line: &str, keys: &[&str]) -> Option<f32> {
@@ -293,10 +300,11 @@ fn parse_samples_from_file(path: &Path) -> Vec<TelemetrySample> {
     samples
 }
 
-fn parse_samples_from_reader<R: BufRead>(reader: R) -> Vec<TelemetrySample> {
+pub(crate) fn parse_samples_from_reader<R: BufRead>(reader: R) -> Vec<TelemetrySample> {
     let mut raw: Vec<TelemetrySample> = Vec::new();
-    let mut last_vram = 0u32;
-    let mut last_commit: Option<u32> = None;
+    use crate::metrics::Event;
+    let mut metrics = crate::metrics::Reader::default();
+    let mut pending_host: Option<usize> = None;
     let mut start_tod: Option<f64> = None;
     let mut prev_tod: Option<f64> = None;
     let mut day_offset = 0.0_f64;
@@ -316,27 +324,25 @@ fn parse_samples_from_reader<R: BufRead>(reader: R) -> Vec<TelemetrySample> {
             }
         }
 
-        if line.contains("the card's own: budget ") {
-            if let Some(used) = extract_f32_after(&line, "in use ") {
-                last_vram = used.round() as u32;
+        let parsed = match metrics.ingest(&line) {
+            Some(Event::Frame(row)) => Some(row),
+            Some(Event::Vram(used)) => {
+                if let Some(i) = pending_host.take() {
+                    raw[i].vram_mb = used;
+                    if let Some(row) = raw[i].parsed.as_mut() { row.vram_mb = Some(used); }
+                }
+                continue;
             }
-            continue;
-        }
-
-        let fps = if line.contains("draws/frame") && line.contains(" fps, ") {
-            extract_f32_after(&line, "host: ").or_else(|| {
-                line.split(" fps,")
-                    .next()
-                    .and_then(|s| s.split_whitespace().last()?.parse::<f32>().ok())
-            })
-        } else {
-            parse_metric(&line, &["fps=", "avg_fps=", "fps:"])
+            Some(Event::Other) => None,
+            _ => continue,
         };
-
-        let Some(fps) = fps else {
-            continue;
+        let fps = match &parsed {
+            Some(row) => row.fps as f32,
+            None => match parse_metric(&line, &["fps=", "avg_fps=", "fps:"]) {
+                Some(fps) => fps,
+                None => continue,
+            },
         };
-
         let t_sec = match (start_tod, prev_tod) {
             (Some(s0), Some(cur)) => ((cur + day_offset) - s0).max(0.0).round() as u32,
             _ => {
@@ -346,13 +352,12 @@ fn parse_samples_from_reader<R: BufRead>(reader: R) -> Vec<TelemetrySample> {
             }
         };
 
-        if let Some(commit) = extract_f32_after(&line, "commit ") {
-            last_commit = Some(commit.round() as u32);
-        }
-        let gpu_wait_ms = extract_f32_after(&line, "ms on the GPU");
-
-        let vram_mb = parse_metric(&line, &["vram=", "vram_mb=", "vram:"])
-            .map_or(last_vram, |v| v.round() as u32);
+        if parsed.is_some() { pending_host = Some(raw.len()); }
+        let row = parsed.as_deref();
+        let gpu_wait_ms = row.and_then(|s| s.wait_ms).map(|v| v as f32);
+        let vram_mb = row.and_then(|s| s.vram_mb)
+            .or_else(|| parse_metric(&line, &["vram=", "vram_mb=", "vram:"]).map(|v| v.round() as u32))
+            .unwrap_or(0);
         // Never invent fake 0% flatlines — leave None when absent from log.
         let cpu_pct = parse_metric(&line, &["cpu=", "cpu_pct=", "cpu:"]);
         let gpu_pct = parse_metric(&line, &["gpu=", "gpu_pct=", "gpu:", "gpu busy "]);
@@ -363,8 +368,22 @@ fn parse_samples_from_reader<R: BufRead>(reader: R) -> Vec<TelemetrySample> {
             cpu_pct,
             gpu_pct,
             vram_mb,
-            commit_mb: last_commit,
+            commit_mb: row.and_then(|s| s.commit_mb),
             gpu_wait_ms,
+            preparation_ms: row.and_then(|s| s.preparation_ms),
+            draws_per_frame: row.map(|s| s.draws),
+            present_ms: row.map_or([None; 3], |s| s.percentiles_ms),
+            sample_id: row.and_then(|s| s.id),
+            elapsed_us: row.filter(|s| s.id.is_some()).map(|s| s.elapsed_us),
+            base_frames: row.filter(|s| s.id.is_some()).map(|s| s.frames),
+            stream_refusals: row.and_then(|s| s.refusals),
+            fg_multiplier: row.and_then(|s| s.fg_multiplier),
+            observed_fg_multiplier: row.and_then(|s| s.observed_fg_multiplier),
+            presenter: row.and_then(|s| s.presenter.clone()),
+            bands: row.and_then(|s| s.bands),
+            split_mode: row.and_then(|s| s.split_mode.clone()),
+            submission: row.map(|s| crate::metrics::COUNTERS.into_iter().zip(s.counters).collect()).unwrap_or_default(),
+            parsed,
         });
     }
 
@@ -386,18 +405,44 @@ fn downsample_buckets(raw: Vec<TelemetrySample>, cap: usize) -> Vec<TelemetrySam
     let last_idx = raw.len() - 1;
     let bucket_count = cap.saturating_sub(2);
     let mut out = Vec::with_capacity(cap);
-    out.push(raw[0]);
+    out.push(raw[0].clone());
 
     let inner = &raw[1..last_idx];
-    let step = inner.len() as f64 / bucket_count as f64;
     for i in 0..bucket_count {
-        let start = (i as f64 * step).floor() as usize;
-        let end = (((i + 1) as f64 * step).ceil() as usize).min(inner.len());
+        // Disjoint ranges keep counters exact even for uneven buckets.
+        let start = i * inner.len() / bucket_count;
+        let end = (i + 1) * inner.len() / bucket_count;
         if start >= end {
             continue;
         }
         let slice = &inner[start..end];
         let mid = &slice[slice.len() / 2];
+        if slice.len() == 1 {
+            out.push(mid.clone());
+            continue;
+        }
+        let total = |f: &dyn Fn(&TelemetrySample) -> Option<u64>| {
+            slice.iter().try_fold(0u64, |sum, s| sum.checked_add(f(s)?))
+        };
+        let base_frames = total(&|s| s.base_frames);
+        let elapsed_us = total(&|s| s.elapsed_us);
+        let per_frame = |f: fn(&TelemetrySample) -> Option<f64>| {
+            let weight = |s: &TelemetrySample| s.base_frames.unwrap_or(1) as f64;
+            let sum = slice.iter().try_fold(0., |sum, s| Some(sum + f(s)? * weight(s)))?;
+            Some(sum / slice.iter().map(weight).sum::<f64>())
+        };
+        let mut times: Vec<_> = slice.iter().filter_map(|s| s.parsed.as_ref())
+            .flat_map(|s| s.present_us.iter().copied()).collect();
+        times.sort_unstable();
+        let submission = mid.submission.keys().map(|&key| {
+            (key, total(&|s| s.submission.get(key).copied().flatten()))
+        }).collect();
+        let bands = slice.iter().try_fold([0u64; 4], |mut counts, s| {
+            for (count, value) in counts.iter_mut().zip(s.bands?) {
+                *count = count.checked_add(value)?;
+            }
+            Some(counts)
+        });
 
         let mut fps_sum = 0.0f64;
         let mut vram_sum = 0u64;
@@ -432,7 +477,8 @@ fn downsample_buckets(raw: Vec<TelemetrySample>, cap: usize) -> Vec<TelemetrySam
         }
 
         let n = slice.len() as f64;
-        let fps = (fps_sum / n) as f32;
+        let fps = base_frames.zip(elapsed_us)
+            .map_or(fps_sum / n, |(frames, us)| frames as f64 * 1e6 / us as f64) as f32;
         let vram_mb = (vram_sum / slice.len() as u64) as u32;
         let cpu_pct = (cpu_cnt > 0).then(|| ((cpu_sum / cpu_cnt as f64) as f32 * 10.0).round() / 10.0);
         let gpu_pct = (gpu_cnt > 0).then(|| ((gpu_sum / gpu_cnt as f64) as f32 * 10.0).round() / 10.0);
@@ -446,14 +492,28 @@ fn downsample_buckets(raw: Vec<TelemetrySample>, cap: usize) -> Vec<TelemetrySam
             gpu_pct,
             vram_mb,
             commit_mb,
-            gpu_wait_ms,
+            gpu_wait_ms: per_frame(|s| s.gpu_wait_ms.map(f64::from)).map(|v| v as f32).or(gpu_wait_ms),
+            preparation_ms: per_frame(|s| s.preparation_ms),
+            draws_per_frame: per_frame(|s| s.draws_per_frame),
+            present_ms: [50, 95, 99].map(|p| crate::metrics::percentile(&times, p)),
+            elapsed_us,
+            base_frames,
+            stream_refusals: total(&|s| s.stream_refusals),
+            fg_multiplier: mid.fg_multiplier.filter(|_| slice.iter().all(|s| s.fg_multiplier == mid.fg_multiplier)),
+            observed_fg_multiplier: mid.observed_fg_multiplier
+                .filter(|_| slice.iter().all(|s| s.observed_fg_multiplier == mid.observed_fg_multiplier)),
+            presenter: mid.presenter.clone().filter(|_| slice.iter().all(|s| s.presenter == mid.presenter)),
+            split_mode: mid.split_mode.clone().filter(|_| slice.iter().all(|s| s.split_mode == mid.split_mode)),
+            submission,
+            bands,
+            ..Default::default()
         });
     }
-    out.push(raw[last_idx]);
+    out.push(raw[last_idx].clone());
     out
 }
 
-fn summarize(path: &Path, samples: &[TelemetrySample]) -> TelemetryRunSummary {
+pub(crate) fn summarize(path: &Path, samples: &[TelemetrySample]) -> TelemetryRunSummary {
     let meta = fs::metadata(path).ok();
     let modified_epoch_s = meta
         .as_ref()
@@ -466,8 +526,12 @@ fn summarize(path: &Path, samples: &[TelemetrySample]) -> TelemetryRunSummary {
         .map_or_else(String::new, |n| n.to_string_lossy().to_string());
 
     let n = samples.len().max(1) as f32;
-    let avg_fps = samples.iter().map(|s| s.fps).sum::<f32>() / n;
-    let peak_vram_mb = samples.iter().map(|s| s.vram_mb).max().unwrap_or(0);
+    let stats = crate::metrics::summarize(samples.iter().filter_map(|s| s.parsed.as_deref()));
+    let has_host = samples.iter().any(|s| s.parsed.is_some());
+    let avg_fps = if has_host { stats.fps as f32 } else { samples.iter().map(|s| s.fps).sum::<f32>() / n };
+    let peak_vram_mb = if stats.peak_vram > 0 { stats.peak_vram } else {
+        samples.iter().map(|s| s.vram_mb).max().unwrap_or(0)
+    };
 
     let cpu_vals: Vec<f32> = samples.iter().filter_map(|s| s.cpu_pct).collect();
     let avg_cpu_pct = (!cpu_vals.is_empty())
@@ -482,7 +546,7 @@ fn summarize(path: &Path, samples: &[TelemetrySample]) -> TelemetryRunSummary {
     let mut sorted_fps: Vec<f32> = samples.iter().map(|s| s.fps).collect();
     sorted_fps.sort_by(|a, b| a.total_cmp(b));
     let low_idx = ((sorted_fps.len() as f32) * 0.01).floor() as usize;
-    let one_percent_low = sorted_fps.get(low_idx).copied().unwrap_or(0.0);
+    let one_percent_low = if has_host { stats.low as f32 } else { sorted_fps.get(low_idx).copied().unwrap_or(0.0) };
 
     TelemetryRunSummary {
         id: file_name.clone(),
@@ -494,6 +558,8 @@ fn summarize(path: &Path, samples: &[TelemetrySample]) -> TelemetryRunSummary {
         avg_fps: (avg_fps * 10.0).round() / 10.0,
         one_percent_low: (one_percent_low * 10.0).round() / 10.0,
         peak_vram_mb,
+        peak_commit_gib: stats.peak_commit_gib,
+        median_p99_ms: stats.median_p99,
         avg_cpu_pct,
         avg_gpu_pct,
         has_hw_samples,
@@ -583,7 +649,7 @@ pub async fn export_support_zip() -> Result<String, String> {
 }
 
 fn export_support_zip_blocking() -> Result<String, String> {
-    let settings = crate::config::load_settings();
+    let settings = crate::config::load_settings().unwrap_or_default();
     let logs_dir = crate::config::effective_logs_dir(&settings);
     let data_root = crate::config::data_root();
     let saves_dir = crate::config::effective_saves_dir(&settings);
@@ -704,6 +770,18 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn joins_host_memory_and_wait_with_the_correct_report() {
+        let host = crate::metrics::HOST;
+        let card = "the card's own: budget 7117 MB, in use";
+        let log = format!("{host}\n{card} 6100 MB\n{host}\n{card} 6400 MB\n");
+        let rows = parse_samples_from_reader(Cursor::new(log));
+        assert_eq!(rows[0].commit_mb, Some(17597));
+        assert_eq!(rows[0].gpu_wait_ms, Some(2.1));
+        assert_eq!(rows[0].vram_mb, 6100);
+        assert_eq!(rows[1].vram_mb, 6400);
+    }
+
+    #[test]
     fn parses_real_log_fps_line() {
         let line = "2026-12-11T11:40:38.736579Z  INFO larp_gpu::host: 38.4 fps, 26.0 ms/frame (6.2 ms preparing: 2080 draws/frame)";
         let samples = parse_samples_from_reader(Cursor::new(line));
@@ -759,6 +837,20 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_chart_buckets_preserve_interval_totals() {
+        let log = (1..=11).map(|id| crate::metrics::INTERVAL.replace("sample_id=1", &format!("sample_id={id}")))
+            .collect::<Vec<_>>().join("
+");
+        let reduced = downsample_buckets(parse_samples_from_reader(Cursor::new(log)), 6);
+        assert_eq!(reduced.len(), 6);
+        assert_eq!(reduced.iter().filter_map(|s| s.base_frames).sum::<u64>(), 44);
+        assert_eq!(reduced.iter().filter_map(|s| s.submission["original_misses"]).sum::<u64>(), 22);
+        assert_eq!(reduced.iter().filter_map(|s| s.bands.map(|b| b[3])).sum::<u64>(), 44);
+        assert!(reduced.iter().all(|s| s.present_ms[2] == Some(110.) && s.draws_per_frame == Some(3000.)));
+        assert_eq!(reduced[1].sample_id, None);
+    }
+
+    #[test]
     fn downsample_buckets_handles_dense_sparse_all_absent_and_boundaries() {
         let make = |t: u32, cpu: Option<f32>, gpu: Option<f32>, commit: Option<u32>, wait: Option<f32>| TelemetrySample {
             t_sec: t,
@@ -768,6 +860,7 @@ mod tests {
             vram_mb: 4000 + t,
             commit_mb: commit,
             gpu_wait_ms: wait,
+            ..Default::default()
         };
         // Dense
         let dense: Vec<_> = (0..400).map(|t| make(t, Some(50.0), Some(80.0), Some(8000), Some(1.5))).collect();

@@ -1,0 +1,262 @@
+arcade foot A
+arcade foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight A B Y
+arcade foot View
+arcade foot Up+Down+Left+Right
+arcade foot LeftStick A
+arcade foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight A
+games foot Left+Right A B Y
+map car Right LeftStick RightStick A B X LeftShoulder RightShoulder
+map car Right LeftStick RightStick A B X
+map car Right LeftStick RightStick A B X LeftShoulder RightShoulder View
+map car View
+map car A B LeftShoulder RightShoulder
+map car B LeftShoulder RightShoulder
+map foot Right LeftStick RightStick A B X LeftShoulder RightShoulder
+map foot B LeftShoulder RightShoulder
+menu car A B X
+menu car A B
+menu car B
+menu foot A B X
+menu foot A B
+menu foot LeftStick RightStick B X Y LeftShoulder RightShoulder
+menu foot A B LeftShoulder RightShoulder
+menu foot B X Y LeftShoulder RightShoulder
+menu foot Up Down Left Right LeftStick LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStick RightStickUp+RightStickLeft+RightStickDown+RightStickRight A B X Y LeftShoulder LeftTrigger RightShoulder RightTrigger Menu View
+menu foot A B X LeftShoulder RightShoulder
+menu foot LeftStick A B X Y
+menu foot A B X Y
+menu foot B
+menu foot LeftStick B X Y
+menu foot B Y
+menu foot Up+Down A B X LeftShoulder RightShoulder
+menu foot Up Down Left Right LeftStick LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStick RightStickUp+RightStickLeft+RightStickDown+RightStickRight B X Y LeftShoulder LeftTrigger RightShoulder RightTrigger Menu View
+menu foot Up Down Left Right LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStick RightStickUp+RightStickLeft+RightStickDown+RightStickRight A B X Y LeftShoulder LeftTrigger RightShoulder RightTrigger Menu View
+menu foot RightStick B Y LeftShoulder RightShoulder
+menu foot RightStickUp+RightStickLeft+RightStickDown+RightStickRight A B LeftShoulder RightShoulder
+menu foot Right LeftStick RightStick A B X LeftShoulder RightShoulder
+menu foot LeftStick LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight A B X Y LeftShoulder LeftTrigger RightShoulder RightTrigger
+menu foot Up+Down A B Y LeftShoulder RightShoulder
+menu foot LeftStick RightStick RightStickUp+RightStickLeft+RightStickDown+RightStickRight B X Y LeftShoulder RightShoulder
+menu foot Up+Down A B Y
+menu foot A B Y LeftShoulder RightShoulder
+menu foot RightStickUp+RightStickLeft+RightStickDown+RightStickRight B X Y LeftShoulder RightShoulder
+menu foot A B Y
+menu foot Up+Down B
+menu foot Up+Down A B
+menu foot Down B X Y LeftShoulder RightShoulder
+menu foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickUp+RightStickLeft+RightStickDown+RightStickRight A B X
+menu foot Down Left Right LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStick RightStickUp+RightStickLeft+RightStickDown+RightStickRight A B X Y LeftShoulder LeftTrigger RightShoulder RightTrigger Menu View
+menu foot Up Down Right LeftStick LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStick RightStickUp+RightStickLeft+RightStickDown+RightStickRight A B X Y LeftShoulder LeftTrigger RightShoulder RightTrigger Menu View
+menu foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStick RightStickUp+RightStickLeft+RightStickDown+RightStickRight A B X Y LeftShoulder LeftTrigger RightShoulder RightTrigger Menu View
+menu foot B X LeftShoulder RightShoulder
+menu foot RightStick RightStickUp+RightStickDown B Y LeftShoulder RightShoulder
+menu foot B LeftShoulder RightShoulder
+menu foot LeftStick RightStick B X Y LeftShoulder LeftTrigger RightShoulder
+menu foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickUp+RightStickLeft+RightStickDown+RightStickRight
+menu foot Right LeftStick RightStick A B X
+menu foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight B X Y LeftShoulder RightShoulder
+menu foot LeftStick RightStick A B X
+menu foot RightStick B X Y LeftShoulder RightShoulder
+menu foot A B X Y LeftShoulder RightShoulder
+menu foot LeftStick RightStick B X Y LeftShoulder RightShoulder View
+menu foot Up+Down
+menu foot RightStick A B Y LeftShoulder RightShoulder
+menu foot Y
+menu foot Down Left LeftStick RightStick B X Y LeftShoulder RightShoulder
+menu foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickUp+RightStickLeft+RightStickDown+RightStickRight A B
+menu foot B X
+menu foot A
+menu foot B X Y LeftShoulder LeftTrigger RightShoulder RightTrigger
+menu foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight A B X Y
+menu foot LeftStick RightStick A B X LeftShoulder RightShoulder
+menu foot Up+Down B X LeftShoulder RightShoulder
+menu foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight A B Y
+menu foot RightStick B Y
+phone car B
+phone car A B
+phone car A B View
+phone car Up
+phone car A B X
+phone car B View
+phone car View
+phone foot B
+phone foot A B
+phone foot A B X
+bed foot Up B X
+phone foot RightStick B
+phone foot Left Right B
+phone foot Up Left+Right A B
+phone foot RightStickUp+RightStickDown A B
+phone foot B RightShoulder
+phone foot RightStick B View
+phone foot B RightShoulder View
+phone foot B View
+phone foot Up
+phone foot B Y
+phone foot Up+Down A B
+phone foot A B View
+phone foot A
+phone foot A B X LeftShoulder RightShoulder
+phone foot View
+phone foot Up B RightShoulder
+phone foot Up View
+phone foot Up RightStick B
+phone foot Up B
+play car RightStick
+play car Up
+play car View
+play car Up View
+play car RightStick X LeftShoulder RightShoulder Menu
+play car LeftStickRight LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickLeft RightStickUp+RightStickLeft+RightStickDown+RightStickRight
+play car X View
+play car LeftStickRight LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickLeft RightStickUp+RightStickLeft+RightStickDown+RightStickRight View
+play car RightStickDown RightStickUp+RightStickLeft+RightStickDown+RightStickRight View
+play car X LeftTrigger RightTrigger
+play car X
+play car B
+play car LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickUp+RightStickLeft+RightStickDown+RightStickRight View
+play car A LeftShoulder RightShoulder
+play car RightStick A LeftShoulder RightShoulder
+play car Down
+play car RightStickDown RightStickUp+RightStickLeft+RightStickDown+RightStickRight
+play car X Y RightShoulder
+play foot LeftTrigger
+play foot Y
+play foot Up X Y
+play foot B X LeftTrigger
+play foot B LeftTrigger RightTrigger
+play foot X RightShoulder
+play foot X LeftTrigger
+play foot A Y
+play foot Up
+play foot Left+Right A B LeftShoulder RightShoulder
+play foot B Y LeftShoulder RightShoulder
+play foot LeftStickUp+LeftStickDown Y LeftTrigger
+play foot RightShoulder
+play foot A B
+play foot B
+play foot A B LeftTrigger RightTrigger
+play foot X LeftShoulder RightShoulder Menu
+play foot B X Y RightShoulder
+play foot View
+play foot RightTrigger
+play foot LeftTrigger RightTrigger
+play foot LeftStickUp LeftStickUp+LeftStickDown Y LeftTrigger
+play foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight B RightTrigger
+play foot X Y LeftShoulder
+play foot Up Y
+play foot B RightShoulder
+play foot LeftStickLeft+LeftStickRight B
+play foot B Y RightShoulder
+play foot Y LeftTrigger
+play foot B Y
+play foot LeftShoulder
+play foot B X Y LeftTrigger
+play foot LeftStickLeft
+play foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickUp+RightStickLeft+RightStickDown+RightStickRight
+play foot LeftStickUp LeftTrigger RightTrigger
+play foot Left B RightShoulder
+play foot A
+play foot RightStick
+play foot A Y LeftTrigger
+play foot Left+Right LeftTrigger
+play foot LeftStickDown LeftTrigger RightTrigger
+play foot A B Y LeftTrigger
+play foot Up View
+play foot LeftStickRight
+play foot LeftStickDown LeftStickUp+LeftStickDown Y LeftTrigger RightTrigger
+play foot X
+play foot RightTrigger View
+play foot LeftStickRight LeftTrigger RightTrigger
+play foot A X LeftTrigger RightShoulder
+play foot Down X RightShoulder
+play foot X Y RightShoulder
+play foot B X Y LeftShoulder
+play foot Left
+play foot Up LeftTrigger RightTrigger
+play foot Left+Right LeftShoulder LeftTrigger
+play foot Y RightTrigger
+play foot Down
+play foot B Y RightTrigger
+play foot Left+Right LeftStick RightStick LeftShoulder LeftTrigger
+play foot B X
+play foot Down X LeftShoulder RightShoulder Menu
+play foot Left+Right LeftStick RightStick LeftTrigger
+play foot Y View
+play foot X Y LeftTrigger
+play foot LeftStickUp+LeftStickDown
+play foot A LeftTrigger
+play foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickUp+RightStickLeft+RightStickDown+RightStickRight Y
+play foot Up X Y LeftShoulder
+play foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight Y LeftTrigger
+play foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickUp+RightStickLeft+RightStickDown+RightStickRight B Y
+play foot A LeftTrigger RightTrigger
+play foot X RightShoulder View
+play foot LeftTrigger RightShoulder
+play foot X Y LeftShoulder View
+play foot A View
+play foot B RightTrigger
+play foot LeftStickLeft+LeftStickRight A B
+play foot B X Y RightShoulder View
+play foot B LeftTrigger
+play foot A B View
+play foot B Y LeftTrigger
+play foot Left Y
+play foot LeftStick RightStick
+play foot Up RightStick X Y
+play foot Left B LeftTrigger RightShoulder
+play foot RightStick X LeftShoulder RightShoulder Menu View
+play foot B View
+play foot Up RightTrigger
+play foot Up Y View
+play foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickUp+RightStickLeft+RightStickDown+RightStickRight B
+play foot RightStick RightTrigger
+play foot A X Y LeftTrigger
+play foot Y LeftShoulder
+play foot X LeftTrigger RightShoulder RightTrigger
+play foot A B X
+play foot Y RightTrigger View
+play foot B Y View
+play foot LeftStickUp+LeftStickDown LeftTrigger
+play foot B LeftTrigger RightTrigger View
+play foot LeftTrigger RightTrigger View
+play foot Up Left Y
+play foot A LeftTrigger RightShoulder
+play foot Up Left
+play foot RightStick Y
+play foot LeftStickUp+LeftStickLeft+LeftStickDown+LeftStickRight RightStickUp+RightStickLeft+RightStickDown+RightStickRight X Y
+play foot A B X Y LeftShoulder
+play foot Up LeftShoulder
+play foot B LeftTrigger RightShoulder
+play foot LeftTrigger View
+play foot LeftStickUp+LeftStickDown A LeftTrigger
+play foot B X LeftTrigger View
+play foot A B X RightShoulder
+play foot A B X Y
+play foot A B Y
+play foot LeftShoulder LeftTrigger
+wheel car RightStick RightStickUp+RightStickDown A X LeftShoulder RightShoulder
+wheel car RightStick A LeftShoulder RightShoulder
+wheel car RightStick RightStickUp+RightStickDown A LeftShoulder RightShoulder
+wheel car RightStick A X LeftShoulder RightShoulder
+wheel car RightStick RightStickUp+RightStickDown A X LeftShoulder LeftTrigger RightShoulder RightTrigger
+wheel car X Y RightShoulder
+wheel foot X Y RightShoulder
+wheel foot A LeftTrigger RightShoulder RightTrigger
+wheel foot X Y LeftTrigger RightShoulder RightTrigger
+wheel foot A B X RightShoulder
+wheel foot LeftTrigger RightShoulder RightTrigger
+wheel foot A X Y RightShoulder
+wheel foot A RightShoulder
+wheel foot Up+Down A RightShoulder
+wheel foot RightShoulder
+wheel foot X Y LeftTrigger RightShoulder RightTrigger View
+wheel foot A B X LeftTrigger RightShoulder RightTrigger
+wheel foot X Y RightShoulder View
+wheel foot RightStick B X Y RightShoulder
+wheel foot B X Y RightShoulder
+wheel foot X Y LeftShoulder
+play car B X LeftShoulder RightShoulder Menu
+play foot A LeftTrigger RightShoulder RightTrigger
+menu foot A B RightTrigger
+menu foot Left+Right A B RightTrigger

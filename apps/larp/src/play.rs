@@ -1,4 +1,4 @@
-//! Compatibility layer for `DarlingLucia.exe play` (launcher and `GTAVI-Bench`).
+//! Compatibility layer for `DarlingLucia.exe play` (launcher and benchmark tools).
 //!
 //! Translates v1 launcher flags (`--series-s`, `--res`, `--dlss`, `--framegen`,
 //! `--framegen-ready`, `--fg-type`, `--fps`, `--preload`, `--stream-budget`,
@@ -317,6 +317,11 @@ pub fn apply_victory_env_process() {
     apply_runtime_sdk_discovery();
 }
 
+fn nvidia_sdk_dirs(dirs: &[PathBuf]) -> [(&'static str, Option<&PathBuf>); 2] {
+    let find = |name: &str| dirs.iter().find(|d| d.join(name).is_file());
+    [("LARP_DLSS_PATH", find("nvngx_dlss.dll")), ("LARP_STREAMLINE_DIR", find("sl.interposer.dll"))]
+}
+
 /// Populates `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, and `LARP_FSR_PATH` from
 /// launcher-managed `%LOCALAPPDATA%\victory` or adjacent `<exe_dir>` SDK folders
 /// when the explicit `LARP_*` variables are unset.
@@ -341,18 +346,14 @@ fn apply_runtime_sdk_discovery() {
         if let Some(ref home) = vhome {
             dlss_candidates.push(home.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
         }
-        if let Some(found) = dlss_candidates.into_iter().find(|d| {
-            d.join("nvngx_dlss.dll").is_file()
-                || d.join("nvngx_dlssg.dll").is_file()
-                || d.join("sl.interposer.dll").is_file()
-        }) {
-            if is_unset("LARP_DLSS_PATH") {
+        // Super Resolution and the Streamline interposer may live in different
+        // packages. An FG-only folder must not hide a later model directory.
+        for (key, found) in nvidia_sdk_dirs(&dlss_candidates) {
+            if is_unset(key)
+                && let Some(found) = found
+            {
                 // SAFETY: invoked synchronously before worker threads read the environment.
-                unsafe { std::env::set_var("LARP_DLSS_PATH", &found) };
-            }
-            if is_unset("LARP_STREAMLINE_DIR") && found.join("sl.interposer.dll").is_file() {
-                // SAFETY: invoked synchronously before worker threads read the environment.
-                unsafe { std::env::set_var("LARP_STREAMLINE_DIR", &found) };
+                unsafe { std::env::set_var(key, found) };
             }
         }
     }
@@ -396,6 +397,7 @@ pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
     let log_path = open_unique_play_log(&log_dir, local_timestamp())
         .with_context(|| format!("opening session log in {}", log_dir.display()))?;
 
+    larp_gpu::pipeline::set_play_log(&log_path);
     let stamp = build_stamp();
     let console_label = if matches!(plan.console, Some(Console::SeriesS)) {
         "series-s"
@@ -893,12 +895,6 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
         }
     }
 
-    if !has_larp("LARP_DLSS_PATH")
-        && let Some(sl_dir) = get_vic("VICTORY_STREAMLINE_DIR")
-    {
-        out.insert("LARP_DLSS_PATH".to_owned(), sl_dir.to_owned());
-    }
-
     if !has_larp("LARP_UPSCALER")
         && let Some(raw) = get_vic("VICTORY_UPSCALER")
     {
@@ -1390,6 +1386,22 @@ fn write_live_snapshot(status: &str) {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn nvidia_sdk_finds_model_and_plugins_independently() {
+        let root = std::env::temp_dir().join(format!("dl-sdk-split-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dirs = [root.join("fg"), root.join("sr")];
+        for dir in &dirs { std::fs::create_dir(dir).unwrap(); }
+        std::fs::write(dirs[0].join("sl.interposer.dll"), [1]).unwrap();
+        std::fs::write(dirs[0].join("nvngx_dlssg.dll"), [1]).unwrap();
+        assert_eq!(nvidia_sdk_dirs(&dirs)[0].1, None);
+        std::fs::write(dirs[1].join("nvngx_dlss.dll"), [1]).unwrap();
+        assert_eq!(nvidia_sdk_dirs(&dirs), [
+            ("LARP_DLSS_PATH", Some(&dirs[1])), ("LARP_STREAMLINE_DIR", Some(&dirs[0])),
+        ]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[derive(Parser)]
     struct TestCli {

@@ -15,8 +15,8 @@
 //! stream's commands always run on the same thread in FIFO order; setting `0`
 //! executes synchronously when queued.
 //!
-//! Async offload architecture for bounded Opus decode worker threads /
-//! `ReTerryDavis/ReVIctory` PR `#37` (`073fc17`, `GPL-3.0-or-later`).
+//! Async offload architecture for bounded Opus decode worker threads:
+//! ported GPL-3.0-or-later code, see NOTICE.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 

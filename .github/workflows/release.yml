@@ -31,6 +31,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -67,6 +69,16 @@ jobs:
           }
           Write-Host "Using DXC: $working"
           "DXC=$working" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Report Rust headroom and shader cache impact
+        shell: pwsh
+        run: |
+          $base = git tag --merged HEAD^ --sort=-version:refname --list "v*" | Select-Object -First 1
+          if (-not $base -or $base -match '^0+$') { $base = 'HEAD^' }
+          $report = cargo xtask impact --base $base
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report
+          $report | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Policy check
         run: cargo xtask policy
@@ -248,6 +260,7 @@ jobs:
           .\launcher-tauri\scripts\gen-icons.ps1
           New-Item -ItemType Directory -Force -Path 'launcher-tauri\src-tauri\resources\bin' | Out-Null
           Copy-Item 'target\release\DarlingLucia.exe' 'launcher-tauri\src-tauri\resources\bin\DarlingLucia.exe' -Force
+          Copy-Item 'target\release\DarlingLucia.exe' 'launcher-tauri\src-tauri\resources\bin\victory.exe' -Force
           # SDL3 (zlib license) beside the runtime: DualShock 4 / DualSense pads, rumble and triggers.
           $sdlZip = Join-Path $env:RUNNER_TEMP 'SDL3-3.4.22-win32-x64.zip'
           curl.exe -sSL --retry 3 -o $sdlZip 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip'
@@ -259,6 +272,9 @@ jobs:
           $sdlDll = Get-ChildItem -Path $sdlDir -Recurse -Filter 'SDL3.dll' | Select-Object -First 1
           if (-not $sdlDll) { throw 'SDL3.dll not found in the SDL3 archive' }
           Copy-Item $sdlDll.FullName 'launcher-tauri\src-tauri\resources\bin\SDL3.dll' -Force
+          $stage = 'launcher-tauri\src-tauri\resources\bin'
+          cargo xtask verify-stage --runtime 'target\release\DarlingLucia.exe' --bin $stage --sdl $sdlDll.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Push-Location 'launcher-tauri'
           npm ci
           if ($LASTEXITCODE -ne 0) { npm install }
@@ -267,7 +283,7 @@ jobs:
           npm run build
           if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
           Pop-Location
-          cargo build --release --manifest-path launcher-tauri\src-tauri\Cargo.toml
+          cargo build --release --locked --manifest-path launcher-tauri\src-tauri\Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
           if (-not $makensis -and (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
@@ -282,20 +298,34 @@ jobs:
             $makensis = (Get-ChildItem -Path $nsisDir -Filter 'makensis.exe' -Recurse | Select-Object -First 1).FullName
           }
           if (-not $makensis -or -not (Test-Path $makensis)) { throw "makensis.exe not found" }
+          & 'launcher-tauri\scripts\test-installer.ps1' -MakeNsis $makensis
           $installer = Join-Path (Get-Location) "DarlingLucia-$tag-Setup.exe"
+          # Recheck the exact NSIS inputs after the launcher build.
+          cargo xtask verify-stage --runtime 'target\release\DarlingLucia.exe' --bin $stage --sdl $sdlDll.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runtimeHash = (Get-FileHash 'target\release\DarlingLucia.exe' -Algorithm SHA256).Hash
+          $verified = (Get-Content -Raw 'DarlingLucia.exe.sha256').Split(' ')[0]
+          if ($runtimeHash -ne $verified) { throw "Runtime changed after PE verification" }
+          $launcher = Get-Item -LiteralPath 'launcher-tauri\src-tauri\target\release\darlinglucia-launcher.exe' -ErrorAction Stop
+          if ($launcher.Length -eq 0) { throw "Empty launcher" }
           & $makensis "/DAPP_VERSION=$ver" "/DOUT_FILE=$installer" 'launcher-tauri\installer\installer.nsi'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & 'launcher-tauri\scripts\make-portable.ps1' -Launcher $launcher.FullName -BinDir $stage -OutFile "DarlingLucia-$tag-Portable.zip"
 
-      - name: Stage Installer-Only Release and SHA256SUMS.txt
+      - name: Stage installer, portable ZIP and SHA256SUMS.txt
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0, 7))" }
           $installer = "DarlingLucia-$tag-Setup.exe"
           if (-not (Test-Path $installer)) { throw "NSIS Setup.exe not found: $installer" }
+          $portable = "DarlingLucia-$tag-Portable.zip"
+          if (-not (Test-Path $portable)) { throw "Portable ZIP not found: $portable" }
           $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
-          Set-Content -Path 'SHA256SUMS.txt' -Value "$hash  $installer" -Encoding ascii
+          $zipHash = (Get-FileHash -Algorithm SHA256 $portable).Hash.ToLowerInvariant()
+          Set-Content -Path 'SHA256SUMS.txt' -Value "$hash  $installer", "$zipHash  $portable" -Encoding ascii
           Get-Content 'SHA256SUMS.txt'
           "RELEASE_INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_PORTABLE=$portable" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           $exeHash = (Get-FileHash -Algorithm SHA256 'target\release\DarlingLucia.exe').Hash.ToLowerInvariant()
           $mode = if ('${{ steps.pgo.outputs.pgo_active }}' -eq 'true') { 'LLVM PGO + Fat LTO' } else { 'Standard Fat LTO' }
           $bt = [char]96
@@ -306,7 +336,8 @@ jobs:
             "- **Codegen Mode:** $mode",
             "- **PGO Profile SHA-256:** $bt$pgoSha$bt",
             "- **DarlingLucia.exe SHA-256:** $bt$exeHash$bt",
-            "- **$installer SHA-256:** $bt$hash$bt"
+            "- **$installer SHA-256:** $bt$hash$bt",
+            "- **$portable SHA-256:** $bt$zipHash$bt"
           )
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
@@ -329,7 +360,7 @@ jobs:
           $existing = $releases | Where-Object { $_.tag_name -eq $tag } | Select-Object -First 1
           if ($existing) {
             Write-Host "Found existing release $($existing.id) for $tag (draft=$($existing.draft), prerelease=$isPrerelease); uploading assets with --clobber."
-            gh release upload $tag $env:RELEASE_INSTALLER SHA256SUMS.txt --clobber
+            gh release upload $tag $env:RELEASE_INSTALLER $env:RELEASE_PORTABLE SHA256SUMS.txt --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $editArgs = @('release', 'edit', $tag)
             if ($existing.draft -eq $true) {
@@ -354,24 +385,31 @@ jobs:
           ### DarlingLucia __TAG__
 
           #### Quick start (Installer)
-          1. Download and run **`DarlingLucia-__TAG__-Setup.exe`** (per-user Windows installer — **no Administrator prompt required**, installs to `%LOCALAPPDATA%\DarlingLucia Launcher` with Desktop & Start Menu shortcuts and clean uninstallation).
+          1. Download and run **`DarlingLucia-__TAG__-Setup.exe`** (per-user Windows installer — **no Administrator prompt required**, with Desktop & Start Menu shortcuts and clean uninstallation).
           2. Open **DarlingLucia Launcher**. On the **Play** page, the readiness checks show what's missing: pick your local title folder and click **Install** for the **D3D12 Agility SDK** (plus **DLSS** on NVIDIA or **FSR** on AMD / Intel). The **Auto** profile sets the rest from your VRAM and RAM.
           3. **NVIDIA users:** Approve the one-time **NVIDIA Shader Heap** prompt (raises the 512 MiB driver default to 1024/2048 MiB to prevent `0x887A0005` Device Removed crashes).
           4. Click **Play** (1st run compiles shaders cold — measure FPS on your 2nd+ run).
 
+          #### Portable ZIP
+          Prefer no installer? Extract **`DarlingLucia-__TAG__-Portable.zip`** anywhere and run **DarlingLucia Launcher.exe**. Settings, saves, cache, logs and SDK downloads stay in its own `Data` folder. To update, extract the new ZIP over the old folder.
+
           Licensed under **GPL-3.0-or-later**. Contains no game executables or assets. See `SHA256SUMS.txt` for checksum verification.
           '@.Replace('__TAG__', $tag)
+          $changesFile = "docs/releases/$tag.md"
+          $changes = if (Test-Path $changesFile) { Get-Content -Raw -Encoding utf8 $changesFile } else { '' }
+          if ($changes) { $notes = $changes.TrimEnd() + "`n`n" + $notes }
           if ($isPrerelease) {
             $notes = $warningBanner + $notes
           }
           Set-Content -Path $notesFile -Value $notes -Encoding utf8 -NoNewline
           $createArgs = @(
             'release', 'create', $tag,
-            $env:RELEASE_INSTALLER, 'SHA256SUMS.txt',
+            $env:RELEASE_INSTALLER, $env:RELEASE_PORTABLE, 'SHA256SUMS.txt',
             '--title', "DarlingLucia $tag",
-            '--notes-file', $notesFile,
-            '--generate-notes'
+            '--notes-file', $notesFile
           )
+          # A hand-written list of changes takes the place of the generated one.
+          if (-not $changes) { $createArgs += '--generate-notes' }
           if ($isPrerelease) {
             $createArgs += '--prerelease'
           }

@@ -24,8 +24,14 @@ pub(super) enum Store {
     WheelInvert,
     ScopeZoom,
     KeyboardLayout,
+    KeyboardDriving,
+    MenuControls,
+    WeaponWheelMouse,
+    WheelScrollReverse,
     VehicleAutoCenter,
     MouseCamera,
+    /// One of `mouse`'s number options, by its key.
+    Number,
 }
 
 /// A row backed by the menu file or the live controls store.
@@ -41,6 +47,11 @@ pub(super) struct Start {
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
+const AUTO_OFF_ON: &[(&str, &str)] = &[
+    ("-1", "menu.choice.auto"),
+    ("0", "menu.choice.off"),
+    ("1", "menu.choice.on"),
+];
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
@@ -75,6 +86,51 @@ pub(super) const STARTS: &[Start] = &[
             ("qwertz", "QWERTZ"),
         ],
         first: Some("LARP_KEYBOARD_LAYOUT"),
+    },
+    Start { key: "keyboard_driving", store: Store::KeyboardDriving, values: OFF_ON, first: None },
+    Start { key: "menu_controls", store: Store::MenuControls, values: ON_OFF, first: None },
+    Start { key: "weapon_wheel_mouse", store: Store::WeaponWheelMouse, values: ON_OFF, first: None },
+    Start { key: "wheel_scroll_reverse", store: Store::WheelScrollReverse, values: OFF_ON, first: None },
+    Start { key: "wheel_slot_keys", store: Store::Number, values: ON_OFF, first: None },
+    Start { key: "wheel_slot_cycle", store: Store::Number, values: ON_OFF, first: None },
+    Start { key: "lmb_melee", store: Store::Number, values: OFF_ON, first: None },
+    Start { key: "aim_toggle", store: Store::Number, values: OFF_ON, first: None },
+    Start { key: "sprint_toggle", store: Store::Number, values: OFF_ON, first: None },
+    Start {
+        key: "walk_scale",
+        store: Store::Number,
+        values: &[("0.4", "40 %"), ("0.2", "20 %"), ("0.3", "30 %"), ("0.5", "50 %"), ("0.6", "60 %"), ("0.7", "70 %"), ("0.8", "80 %")],
+        first: None,
+    },
+    Start {
+        key: "ads_sensitivity",
+        store: Store::Number,
+        values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2")],
+        first: None,
+    },
+    Start { key: "flight_mouse", store: Store::Number, values: OFF_ON, first: None },
+    Start {
+        key: "stick_drag_range",
+        store: Store::Number,
+        values: &[("400", "400"), ("100", "100"), ("200", "200"), ("300", "300"), ("600", "600"), ("800", "800"), ("1200", "1200")],
+        first: None,
+    },
+    Start { key: "map_mouse", store: Store::Number, values: ON_OFF, first: None },
+    Start { key: "map_wheel_invert", store: Store::Number, values: OFF_ON, first: None },
+    Start { key: "map_drag_invert", store: Store::Number, values: OFF_ON, first: None },
+    Start {
+        key: "map_drag_sens",
+        store: Store::Number,
+        values: &[("2.5", "2.5"), ("0.5", "0.5"), ("1", "1"), ("1.5", "1.5"), ("2", "2"), ("3.5", "3.5"), ("5", "5"), ("8", "8")],
+        first: None,
+    },
+    Start { key: "invert_y_flight", store: Store::Number, values: AUTO_OFF_ON, first: None },
+    Start { key: "invert_y_drag", store: Store::Number, values: AUTO_OFF_ON, first: None },
+    Start {
+        key: "vehicle_auto_center_delay",
+        store: Store::Number,
+        values: &[("1.5", "1.5 s"), ("0.5", "0.5 s"), ("1", "1.0 s"), ("2", "2.0 s"), ("3", "3.0 s"), ("5", "5.0 s")],
+        first: None,
     },
     Start {
         key: "controls",
@@ -184,6 +240,197 @@ pub(super) const STARTS: &[Start] = &[
     },
 ];
 
+/// The options that decide what the keys of a situation do: both menus show
+/// them over its keys.
+pub(super) fn of_group(group: mouse::Group) -> &'static [&'static str] {
+    use mouse::Group;
+    match group {
+        Group::OnFoot => &["sprint_toggle", "lmb_melee", "walk_scale"],
+        Group::Aiming => &["aim_toggle", "scroll_scope_zoom"],
+        Group::Wheel => &["wheel_slot_cycle", "wheel_slot_keys", "weapon_wheel_mouse", "wheel_scroll_reverse"],
+        Group::Driving => &["keyboard_driving", "vehicle_auto_center", "vehicle_auto_center_delay"],
+        Group::Aircraft => &["flight_mouse", "invert_y_flight"],
+        Group::Menus => &["menu_controls"],
+        Group::Map => &["map_mouse", "map_wheel_invert", "map_drag_invert", "map_drag_sens"],
+        Group::Prompts => &["stick_drag_range", "invert_y_drag"],
+        Group::Hotkeys
+        | Group::Ui
+        | Group::Base
+        | Group::Focusing
+        | Group::Swimming
+        | Group::Quick
+        | Group::VehicleMenu
+        | Group::Phone
+        | Group::Arcade => &[],
+    }
+}
+
+/// The label or the about text of `STARTS[i]`.
+pub(super) fn text_of(i: usize, part: &str) -> &'static str {
+    larp_core::i18n::lookup(&format!("look.start.{}.{part}", STARTS[i].key)).unwrap_or(STARTS[i].key)
+}
+
+/// What the option `key` does; `keyboard_driving` names its keys.
+pub(super) fn about(key: &str) -> String {
+    let message = format!("look.start.{key}.about");
+    if key == "keyboard_driving" {
+        let keys = ["drive_gas", "drive_brake", "handbrake", "on_foot_mode"].map(mouse::format_binding);
+        return larp_core::i18n::format(&message, &[&keys[0], &keys[1], &keys[2], &keys[3]]);
+    }
+    larp_core::i18n::lookup(&message).unwrap_or(key).to_owned()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum FactTone {
+    /// Highlighted provenance or impact (cyan/green label, bright value).
+    Accent,
+    /// Attention / yielded / disabled note (amber label, text value).
+    Notice,
+    /// Secondary reference metadata (muted label, crisp value).
+    Muted,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct KeyFact {
+    pub(super) label: String,
+    pub(super) value: String,
+    pub(super) tone: FactTone,
+}
+
+impl KeyFact {
+    fn new(label: impl Into<String>, value: impl Into<String>, tone: FactTone) -> Self {
+        Self { label: label.into(), value: value.into(), tone }
+    }
+
+    /// Splits a localized `"Label: value"` (or full-width `"Label：value"`) line into a structured fact.
+    fn from_localized(text: String, tone: FactTone) -> Self {
+        if let Some((l, r)) = text.split_once(':') {
+            Self::new(format!("{}:", l.trim()), r.trim().to_owned(), tone)
+        } else if let Some((l, r)) = text.split_once('：') {
+            Self::new(format!("{}：", l.trim()), r.trim().to_owned(), tone)
+        } else {
+            Self::new(String::new(), text, tone)
+        }
+    }
+}
+
+/// The notes on the keys of `meta`: warnings first (conflicts / inactive),
+/// then each metadata fact on its own structured line.
+pub(super) struct KeyNotes {
+    pub(super) warnings: Vec<String>,
+    pub(super) facts: Vec<KeyFact>,
+}
+
+pub(super) fn key_notes(meta: &mouse::ControlMeta) -> KeyNotes {
+    use larp_core::i18n::format;
+    let uses = mouse::other_uses(meta.key);
+    let mut warnings = Vec::new();
+    if let Some(option) = mouse::turned_off(meta) {
+        warnings.push(format("look.rebind.off", &[&name_of(option)]));
+    }
+    let clashes: Vec<String> = uses.iter().filter(|u| u.clash).map(|u| format!("{} ({})", u.text, name(u.group.title_key()))).collect();
+    // A key may have twenty uses: where they are says enough.
+    let mut elsewhere: Vec<&str> = Vec::new();
+    for group in uses.iter().filter(|u| !u.clash).map(|u| name(u.group.title_key())) {
+        if !elsewhere.contains(&group) {
+            elsewhere.push(group);
+        }
+    }
+    if !clashes.is_empty() {
+        warnings.push(format("look.rebind.conflict", &[&clashes.join(", ")]));
+    }
+    let res = mouse::resolved_binding(meta.key);
+    let keys = mouse::key_names_of(meta.key);
+    let mut facts = Vec::new();
+    match res.source {
+        mouse::Source::Ui(parent) => {
+            let pname = mouse::short_source_name(parent);
+            facts.push(KeyFact::new(
+                larp_core::i18n::text("look.rebind.inherited_label"),
+                format("look.rebind.inherited_value", &[&pname]),
+                FactTone::Accent,
+            ));
+        }
+        mouse::Source::Base(base) => {
+            facts.push(KeyFact::new(
+                larp_core::i18n::text("look.rebind.fallback_label"),
+                format("look.rebind.fallback_value", &[&mouse::short_source_name(base)]),
+                FactTone::Accent,
+            ));
+        }
+        mouse::Source::Disabled => {
+            let status_key = if mouse::blocks_base_on_none(meta.key) {
+                if mouse::has_ui_parent(meta.key) {
+                    "look.rebind.status_off_ui_base"
+                } else {
+                    "look.rebind.status_off_base"
+                }
+            } else if mouse::has_ui_parent(meta.key) {
+                "look.rebind.status_off_ui"
+            } else {
+                "look.rebind.status_unbound"
+            };
+            facts.push(KeyFact::new(
+                larp_core::i18n::text("look.rebind.status_label"),
+                larp_core::i18n::text(status_key),
+                FactTone::Notice,
+            ));
+        }
+        _ => {}
+    }
+    if !res.yielded.is_empty() {
+        let y: Vec<String> = res
+            .yielded
+            .iter()
+            .map(|&(vk, other)| format!("{} -> {}", mouse::vk_name(vk), mouse::meta(other).map_or(other, mouse::control_label)))
+            .collect();
+        facts.push(KeyFact::new(larp_core::i18n::text("look.rebind.yielded_label"), y.join(", "), FactTone::Notice));
+    }
+    if matches!(meta.group, mouse::Group::Ui | mouse::Group::Base) {
+        let (inherited, overridden, disabled) = mouse::shared_usage_summary(meta.key);
+        let total = inherited.len() + overridden.len() + disabled.len();
+        if total > 0 {
+            facts.push(KeyFact::new(
+                larp_core::i18n::text("look.rebind.used_by_label"),
+                format(
+                    "look.rebind.used_by_value",
+                    &[&inherited.len(), &overridden.len(), &disabled.len()],
+                ),
+                FactTone::Accent,
+            ));
+        }
+    }
+    if keys.len() > 1 {
+        facts.push(KeyFact::from_localized(
+            format("look.rebind.first_key", &[&keys[0]]),
+            FactTone::Accent,
+        ));
+    }
+    if !elsewhere.is_empty() {
+        facts.push(KeyFact::from_localized(
+            format("look.rebind.elsewhere", &[&elsewhere.join(", ")]),
+            FactTone::Muted,
+        ));
+    }
+    facts.push(KeyFact::from_localized(
+        format("look.rebind.default", &[&mouse::default_binding(meta.key)]),
+        FactTone::Muted,
+    ));
+    KeyNotes { warnings, facts }
+}
+
+/// The label of the option `key`.
+fn name_of(key: &str) -> &str {
+    larp_core::i18n::lookup(&format!("look.start.{key}.label")).unwrap_or(key)
+}
+
+/// The value of a [`Store::Number`] row as shown.
+pub(super) fn number_shown(i: usize) -> String {
+    let o = &STARTS[i];
+    let at = nearest(o, mouse::option(o.key));
+    at.custom.map_or_else(|| name(o.values[at.index].1).to_owned(), |v| v.to_string())
+}
+
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
 }
@@ -197,12 +444,22 @@ pub(super) fn name(text: &'static str) -> &'static str {
 pub(super) fn live_now(o: &Start) -> bool {
     match o.store {
         Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
-        Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::ScopeZoom | Store::KeyboardLayout => true,
+        Store::KeyboardDriving => crate::vehicle::known_build_loaded(),
+        Store::Sensitivity
+        | Store::InvertY
+        | Store::WheelInvert
+        | Store::ScopeZoom
+        | Store::KeyboardLayout
+        | Store::MenuControls
+        | Store::WeaponWheelMouse
+        | Store::WheelScrollReverse
+        | Store::Number => true,
         Store::MouseCamera => false,
         Store::Menu => matches!(
             o.key,
             "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "reflex_sleep"
-        ) || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
+        ) || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+            || (o.key == "prompts" && crate::modules::gameinput::prompt_style_mode_live()),
     }
 }
 
@@ -311,18 +568,21 @@ fn startup_menu_index(o: &Start) -> Option<usize> {
     normalized.and_then(|n| o.values.iter().position(|(v, _)| *v == n))
 }
 
+/// The choice nearest to `now`, with `now` itself when it is none of them.
+fn nearest(o: &Start, now: f32) -> Selection {
+    let (index, distance) = o.values.iter().enumerate()
+        .map(|(i, (value, _))| (i, (value.parse::<f32>().expect("numeric choice") - now).abs()))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("numeric choices");
+    Selection { index, custom: (distance != 0.0).then_some(now) }
+}
+
 /// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
     let index = match o.store {
-        Store::Sensitivity => {
-            let sens = mouse::look_sensitivity();
-            let (index, distance) = o.values.iter().enumerate()
-                .map(|(i, (value, _))| (i, (value.parse::<f32>().expect("numeric sensitivity choice") - sens).abs()))
-                .min_by(|a, b| a.1.total_cmp(&b.1))
-                .expect("sensitivity presets");
-            return Selection { index, custom: (distance != 0.0).then_some(sens) };
-        }
+        Store::Sensitivity => return nearest(o, mouse::look_sensitivity()),
+        Store::Number => return nearest(o, mouse::option(o.key)),
         Store::InvertY => usize::from(mouse::look_invert_y()),
         Store::WheelInvert => usize::from(mouse::wheel_invert()),
         Store::ScopeZoom => usize::from(!mouse::scope_wheel_zoom()),
@@ -330,6 +590,10 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
             let value = mouse::keyboard_layout().as_str();
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
         }
+        Store::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
+        Store::MenuControls => usize::from(!mouse::menu_controls()),
+        Store::WeaponWheelMouse => usize::from(!mouse::weapon_wheel_mouse()),
+        Store::WheelScrollReverse => usize::from(mouse::wheel_scroll_reverse()),
         Store::VehicleAutoCenter => {
             let value = mouse::vehicle_auto_center_mode().ini_value();
             o.values.iter().position(|&(v, _)| v == value).unwrap_or(0)
@@ -337,6 +601,10 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         Store::MouseCamera => usize::from(!mouse::mouse_camera_direct()),
         Store::Menu => match o.key {
             "reflex_sleep" => usize::from(!larp_gpu::reflex::sleep_enabled()),
+            "prompts" if crate::modules::gameinput::prompt_style_mode_live() => {
+                let live = crate::modules::gameinput::prompt_style_mode_value();
+                o.values.iter().position(|(v, _)| *v == live).unwrap_or(0)
+            }
             _ => {
                 if s.sync.active() && !s.menu.edited_starts.contains(o.key) {
                     if let Some(idx) = startup_menu_index(o) {
@@ -408,10 +676,15 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         Store::KeyboardLayout => Some(mouse::set_keyboard_layout(
             mouse::KeyboardLayout::parse(value).unwrap_or(mouse::KeyboardLayout::Auto),
         )),
+        Store::KeyboardDriving => Some(mouse::set_keyboard_driving(value == "1")),
+        Store::MenuControls => Some(mouse::set_menu_controls(value == "1")),
+        Store::WeaponWheelMouse => Some(mouse::set_weapon_wheel_mouse(value == "1")),
+        Store::WheelScrollReverse => Some(mouse::set_wheel_scroll_reverse(value == "1")),
         Store::VehicleAutoCenter => Some(mouse::set_vehicle_auto_center_mode(
             mouse::AutoCenterMode::parse(value).expect("vehicle auto-center choice"),
         )),
         Store::MouseCamera => Some(mouse::set_mouse_camera_direct(value == "direct")),
+        Store::Number => Some(mouse::set_option(o.key, value)),
         Store::Menu => None,
     };
     if let Some(result) = saved {
@@ -424,9 +697,8 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 if live_now(o) { "" } else { " at the next start" }
             ),
             Err(e) => {
-                let note = format!("Could not save controls.ini ({e}).");
-                println!("settings       menu: {note}");
-                s.menu.note = Some(note);
+                println!("settings       menu: Could not save controls.ini ({e}).");
+                s.menu.note = Some(larp_core::i18n::format("look.controls.save_failed", &[&e]));
             }
         }
         return;
@@ -464,6 +736,15 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
         println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "prompts" {
+        let now = crate::modules::gameinput::set_prompt_style_mode(value);
+        println!(
+            "settings       menu: prompts -> {}{}",
+            name(o.values[to].1),
+            if now { "" } else { " at the next start" }
+        );
         return;
     }
     if o.key == "reflex_sleep" {

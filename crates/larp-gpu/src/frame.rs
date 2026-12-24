@@ -205,7 +205,14 @@ static TITLE_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 static USER_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
 const UNCAPPED: u64 = u64::MAX;
 
-/// Most recent un-paced present-to-present raw frame work duration in microseconds (0 before first present).
+/// Sample work before the local smoothing delay, even with no local pacer.
+pub(crate) fn note_work(previous: Option<Instant>) {
+    if let Some(start) = previous {
+        LAST_FRAME_US.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Most recent frame work duration, in microseconds.
 pub fn last_frame_us() -> u64 {
     LAST_FRAME_US.load(Ordering::Relaxed)
 }
@@ -382,7 +389,6 @@ impl PaceFloor {
             return None;
         };
         let raw_us = now.saturating_duration_since(prev).as_micros().min(u128::from(u64::MAX)) as u64;
-        LAST_FRAME_US.store(raw_us, Ordering::Relaxed);
         if raw_us > OUTLIER_US {
             // Loading screen / alt-tab pause: do not poison EMA.
             self.last_present = Some(now);

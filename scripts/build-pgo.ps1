@@ -8,6 +8,7 @@ param(
     [switch]$ExportZst,
     [switch]$StageForLauncher,
 
+    [string]$TargetCpu = "",
     [string]$ProfileDir = "target\pgo-data",
     [string]$ProfilePath = ""
 )
@@ -53,7 +54,11 @@ function Build-EncodedRustflags([string[]]$ExtraArgs) {
     }
     if (-not $hasCpu) {
         [void]$parts.Add("-C")
-        [void]$parts.Add("target-cpu=x86-64-v3")
+        if ($TargetCpu) {
+            [void]$parts.Add("target-cpu=$TargetCpu")
+        } else {
+            [void]$parts.Add("target-cpu=x86-64-v3")
+        }
     }
     foreach ($arg in $ExtraArgs) {
         [void]$parts.Add($arg)
@@ -140,7 +145,7 @@ try {
         Write-Host ""
         Write-Host "Instrumented build ready: $exePath" -ForegroundColor Green
         Write-Host "Next steps:" -ForegroundColor Yellow
-        Write-Host "  1. Copy '$exePath' into your launcher bin folder (e.g. D:\DarlingLucia\bin\DarlingLucia.exe)."
+        Write-Host "  1. Copy '$exePath' into your launcher bin folder."
         Write-Host "  2. Run a 3-5 minute dense driving session and close the game cleanly so .profraw files flush into:"
         Write-Host "     $absProfileDir"
         Write-Host "  3. Merge and build the PGO-optimized binary:"

@@ -81,6 +81,63 @@ fn find_mfg_dll() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// MFG Unlocker's settings, beside the running program, and the key its menu
+/// gets when they name none: End (`VK_END`). Its own default is Backspace,
+/// which is "back" in the title's menus.
+const MFG_SETTINGS: &str = "MFG-Unlocker\\RTX40MFG-UI.ini";
+const MFG_MENU_KEY: u32 = 0x23;
+
+/// The menu key MFG Unlocker's settings name (`[Overlay] ToggleKey`), and the
+/// line its `[Overlay]` section starts on.
+fn mfg_menu_key_in(text: &str) -> (Option<&str>, Option<usize>) {
+    let (mut section, mut inside) = (None, false);
+    for (at, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = section.is_none() && line.eq_ignore_ascii_case("[Overlay]");
+            if inside {
+                section = Some(at);
+            }
+        } else if inside
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("ToggleKey")
+        {
+            return (Some(value.trim()), section);
+        }
+    }
+    (None, section)
+}
+
+/// `text` with [`MFG_MENU_KEY`] as the menu key, or nothing if it names one.
+fn with_mfg_menu_key(text: &str) -> Option<String> {
+    let (None, section) = mfg_menu_key_in(text) else { return None };
+    let own = format!("ToggleKey={MFG_MENU_KEY}");
+    let mut lines: Vec<&str> = text.lines().collect();
+    match section {
+        Some(at) => lines.insert(at + 1, &own),
+        None => lines.extend(["[Overlay]", &own]),
+    }
+    Some(lines.join("\r\n") + "\r\n")
+}
+
+/// Gives MFG Unlocker's menu its key before it reads its settings, unless they
+/// name one, and says which key opens the menu.
+fn set_mfg_menu_key() -> &'static str {
+    let Some(path) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(MFG_SETTINGS))) else {
+        return "Backspace opens its menu";
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return "its settings could not be read",
+    };
+    let Some(new) = with_mfg_menu_key(&text) else {
+        return if mfg_menu_key_in(&text).0 == Some("35") { "End opens its menu" } else { "the key you chose opens its menu" };
+    };
+    let written = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, new));
+    if written.is_ok() { "End opens its menu" } else { "Backspace opens its menu" }
+}
+
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when requested.
 pub fn load_mfg() {
     let Some(dll) = find_mfg_dll() else {
@@ -91,11 +148,21 @@ pub fn load_mfg() {
         }
         return;
     };
-    match load_library(&dll) {
+    // Held until it is loaded: what runs is what was checked.
+    let approved = match larp_gpu::mfgtrust::approve(&dll) {
+        Ok(approved) => approved,
+        Err(why) => {
+            tracing::warn!(path = %dll.display(), "MFG Unlocker not loaded: {why}");
+            eprintln!("MFG Unlocker not loaded ({}): {why}", dll.display());
+            return;
+        }
+    };
+    let menu = set_mfg_menu_key();
+    match load_library(approved.path()) {
         Ok(_) => {
             MFG_LOADED.store(true, Ordering::Relaxed);
-            tracing::info!(path = %dll.display(), "MFG Unlocker loaded (Backspace opens its menu)");
-            eprintln!("MFG Unlocker loaded ({}). Backspace opens its menu.", dll.display());
+            tracing::info!(path = %dll.display(), "MFG Unlocker loaded ({menu})");
+            eprintln!("MFG Unlocker loaded ({}): {menu}.", dll.display());
         }
         Err(code) => {
             tracing::warn!(path = %dll.display(), error = code, "MFG Unlocker failed to load");
@@ -314,3 +381,23 @@ pub fn title_mapped(image_base: usize, image_size: u64, exe: &Path) {
 
 #[cfg(not(windows))]
 pub fn title_mapped(_image_base: usize, _image_size: u64, _exe: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mfg_menu_key_is_set_only_where_none_is_named() {
+        let end = "[Overlay]\r\nToggleKey=35\r\n";
+        assert_eq!(with_mfg_menu_key("").as_deref(), Some(end));
+        assert_eq!(
+            with_mfg_menu_key("[Diagnostics]\r\nLogging=0\r\n[overlay]\r\nLayoutScale=1.0\r\n").as_deref(),
+            Some("[Diagnostics]\r\nLogging=0\r\n[overlay]\r\nToggleKey=35\r\nLayoutScale=1.0\r\n")
+        );
+        // Another section's key of that name is not the menu's.
+        assert!(with_mfg_menu_key("[Keybinds]\nToggleKey=8\n").is_some_and(|t| t.ends_with(end)));
+        // A key someone chose stays, Backspace too.
+        assert_eq!(with_mfg_menu_key("[Overlay]\nLayoutScale=1\n togglekey = 8\n"), None);
+        assert_eq!(with_mfg_menu_key(end), None);
+    }
+}

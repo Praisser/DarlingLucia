@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
-/// Fast non-cryptographic hasher for internal shadow maps/sets (VODKA #4270).
+/// Fast non-cryptographic hasher for internal shadow maps/sets.
 #[derive(Default)]
 struct FastHasher(u64);
 
@@ -104,6 +104,7 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Pending>,
+    pending_count: std::sync::atomic::AtomicU32,
     /// How many submissions not yet copied back declared each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
     flights: Mutex<Flights>,
@@ -1290,7 +1291,11 @@ fn wide(jobs: Vec<Job>) {
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new((
+        std::sync::atomic::AtomicUsize::new(jobs.len()),
+        Mutex::new(()),
+        std::sync::Condvar::new(),
+    ));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let jobs = jobs
@@ -1299,10 +1304,9 @@ fn wide(jobs: Vec<Job>) {
                 let left = left.clone();
                 Box::new(move || {
                     job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
+                    if left.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        let _g = left.1.lock().unwrap_or_else(|e| e.into_inner());
+                        left.2.notify_all();
                     }
                 }) as Job
             })
@@ -1330,12 +1334,14 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    let rem = left.0.load(Ordering::Acquire);
+    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, rem as u64);
+    if rem > 0 {
+        let mut g = left.1.lock().unwrap_or_else(|e| e.into_inner());
+        while left.0.load(Ordering::Acquire) > 0 {
+            g = left.2.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
     }
-    drop(n);
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -1717,7 +1723,7 @@ pub(crate) fn owned_copies() -> [u64; 3] {
 /// length) and whether it is a window outside buffers. Read only.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn owned_in(from: u64, to: u64) -> Vec<(u64, u64, bool)> {
-    let mut seen = FastSet::default();
+    let mut seen = crate::host::FastSet::default();
     let mut out = Vec::new();
     let mut add = |s: &Arc<Shadow>| {
         if s.owned && !s.taken && !s.fed && !s.pieces && s.uploaded.is_none() && seen.insert(Arc::as_ptr(s) as usize) {
@@ -1729,7 +1735,7 @@ pub(crate) fn owned_in(from: u64, to: u64) -> Vec<(u64, u64, bool)> {
             add(s);
         }
     }
-    for s in LOOSE.lock().unwrap_or_else(|e| e.into_inner()).range((from, 0)..(to, 0)) {
+    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).range((from, 0)..(to, 0)) {
         add(s.1);
     }
     out
@@ -1854,7 +1860,7 @@ pub(crate) fn windows() -> [u64; 3] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_use() -> [u64; 7] {
     let mut out = [0u64; 7];
-    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
@@ -1948,7 +1954,7 @@ fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
             Vec::new()
         } else {
@@ -2007,17 +2013,19 @@ fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
         }
     }
 
-    // Reclaim excess 16 MiB upload arenas from OWNED_SENDS outside its lock.
-    let keep_idle_arenas = if avail.is_some_and(|a| a < (2 << 30)) { 0 } else { 2 };
-    let reclaimed_arenas = {
+    // Upload arenas go once idle for seconds ([`trim_uploads`]). Without
+    // that rule: every arena past `keep_idle_arenas` that no submission
+    // uses at this moment.
+    if !crate::perf_flags::opt_sweep_idle() {
+        let keep_idle_arenas = if avail.is_some_and(|a| a < (2 << 30)) { 0 } else { 2 };
         let finished = crate::host::finished();
-        OWNED_SENDS
+        let reclaimed_arenas = OWNED_SENDS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .staging
-            .reclaim_idle(finished, keep_idle_arenas)
-    };
-    drop(reclaimed_arenas);
+            .reclaim_idle(finished, keep_idle_arenas);
+        drop(reclaimed_arenas);
+    }
 
     // Trim idle or memory-pressured snapshot Vec<u8> buffers outside POOL's lock.
     let idle_ms = now_ms.saturating_sub(POOL_USED_AT.load(Ordering::Relaxed));
@@ -2045,7 +2053,7 @@ pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
-        let mut seen = FastSet::default();
+        let mut seen = crate::host::FastSet::default();
         let bytes: u64 = loose
             .values()
             .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
@@ -2295,6 +2303,7 @@ impl Shadow {
             clean_spans: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            pending_count: std::sync::atomic::AtomicU32::new(0),
             flights: Mutex::default(),
             before: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
@@ -2672,6 +2681,7 @@ impl Shadow {
             return;
         }
         pending.push(range);
+        self.pending_count.store(pending.len() as u32, Ordering::Release);
         pending.closed.insert(range);
     }
 
@@ -2955,6 +2965,7 @@ impl Shadow {
                 pending.retain(|r| !free.contains(r));
             }
         }
+        self.pending_count.store(pending.len() as u32, Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -2987,7 +2998,7 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.pending_count.load(Ordering::Acquire) != 0
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -3005,7 +3016,7 @@ impl Shadow {
     pub(crate) fn stale_why(&self, address: usize, len: usize) -> Option<usize> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
-        if from >= to {
+        if from >= to || self.pending_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         let busy: Vec<(usize, usize)> = self
@@ -3182,14 +3193,17 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        let mut busy: Vec<(usize, usize)> = if self.pending_count.load(Ordering::Acquire) == 0 {
+            Vec::new()
+        } else {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect()
+        };
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
@@ -4161,7 +4175,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
     }
     if take.is_some() {
         let windows = {
-            let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
             loose.range((start.saturating_sub(WINDOW), 0)..(end, 0)).filter(|(k, _)| k.0 + k.1 > start).count()
         };
         for _ in 0..windows {
@@ -4348,6 +4362,7 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
     }
+    crate::host::reap_now(0, released);
 }
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4444,9 +4459,29 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+#[repr(align(64))]
+struct ShadowLock(std::sync::Mutex<()>);
+
+static SHADOW_UPLOAD_LOCKS: [ShadowLock; 32] = [const { ShadowLock(std::sync::Mutex::new(())) }; 32];
+static OWNED_WRITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn shadow_stripe(shadow: &Arc<Shadow>) -> usize {
+    (Arc::as_ptr(shadow) as usize >> 6) & 31
+}
+
+struct OwnedWriteGuard;
+
+impl Drop for OwnedWriteGuard {
+    fn drop(&mut self) {
+        OWNED_WRITING.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
+/// `shadow.len` bytes at least). Drops `OWNED_SENDS` before acquiring the
+/// per-shadow stripe lock and reading title memory into the WC upload piece.
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
@@ -4455,7 +4490,15 @@ fn owned_upload_held(
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
+    OWNED_WRITING.fetch_add(1, Ordering::AcqRel);
+    let _write_guard = OwnedWriteGuard;
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    OWNED_WAITING.store(true, Ordering::Release);
+    drop(sends);
+
+    let _order = SHADOW_UPLOAD_LOCKS[shadow_stripe(shadow)].0.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the upload memory's mapping, `len` bytes at least; `OWNED_WRITING`
+    // keeps `owned_sends()` from returning to `Host::submit` until `_write_guard` drops.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
     match &shadow.uploaded {
         Some(object) => {
@@ -4517,8 +4560,11 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    OWNED_WAITING.store(true, Ordering::Release);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `SFENCE` drains CPU WC stores into the upload buffer before `_write_guard` drops.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4538,6 +4584,16 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+    }
+    drop(s);
+    let mut spins = 0u32;
+    while OWNED_WRITING.load(Ordering::Acquire) != 0 {
+        if spins < 2000 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
     }
     sends
 }
@@ -4998,7 +5054,7 @@ pub(crate) fn padded_report(frames: f64) {
 /// the two heaps, and their bytes.
 #[cfg(feature = "diagnostics")]
 fn windows_in_heaps() -> (u64, u64) {
-    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     loose
         .values()
         .filter(|s| crate::bufobj::counts_miss(s.asked[0].load(Ordering::Relaxed) as usize))
@@ -5399,7 +5455,7 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// which is copied once for each.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_cover() -> u64 {
-    let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     cover(loose.keys().copied())
 }
 
@@ -5419,7 +5475,7 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 }
 
 /// Copies of title memory outside buffers, by (start, length).
-static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
 /// The title memory an ask through a window reads, as (address, bytes):
 /// its own range `[address, end)`, or, for an ask without a length (a root
@@ -5432,26 +5488,13 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
-    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (start, len) = window_of(address, end, WINDOW);
-    // A window that would begin in the first 64 KiB, for an ask above it
-    // ([`NULL_PAGE`]): none either. One run refused every ask below
-    // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
-    // 4.6 ms): an ask at 0x10000 or a little above, outside every buffer,
-    // makes the 4 MiB window from 0 all the same. Such asks come from the
-    // directory of title memory by address (`crate::memory`), which makes
-    // a copy for a 64 KiB page a shader reached by a raw address (the
-    // structure builder's stages reached page 0x10000) and asks for the page's start
-    // without a length; on Wine 0x10000 holds a thread's stack ("a copy of
-    // title memory spans a guard page ... copy=0x0+0x400000 region=0x11000").
     if start < NULL_PAGE {
-        drop(map);
         #[cfg(feature = "diagnostics")]
         say_null_ask(address, end - address, std::panic::Location::caller());
         NULL_ASKS.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         crate::host::note_used(&shadow.used);
         shadow.asked[0].fetch_min(address, Ordering::Relaxed);
@@ -5460,6 +5503,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.get(&(start, len)) {
+            let need_write = unsized_ask && {
+                let (at, bytes) = window_reach(address, end, start + len, true);
+                crate::regions::touches_taken(at as usize, bytes as usize)
+            };
+            if !need_write {
+                note(shadow);
+                return Some(Arc::clone(shadow));
+            }
+        }
+    }
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     if let Some(shadow) = map.get(&(start, len)) {
         // An ask without a length reads on to the window's end: it may
         // reach a buffer taken since the window was made, or one a sized
@@ -5578,7 +5635,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     };
     let replacement = Arc::new(replacement);
     let old = if copy.window {
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = map.get_mut(&(start, len)).filter(|s| Arc::ptr_eq(s, copy)) else {
             return false;
         };
@@ -5620,7 +5677,7 @@ pub(crate) fn near(va: u64) -> String {
         .collect();
     all.extend(
         LOOSE
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .map(|s| (s.gpu, s.start, s.len)),
@@ -5770,7 +5827,7 @@ mod leak_bound_tests {
 
     #[test]
     fn let_go_idle_reclaims_carded_and_pool_when_loose_is_empty() {
-        assert!(super::LOOSE.lock().unwrap().is_empty());
+        assert!(super::LOOSE.read().unwrap().is_empty());
         {
             let mut carded = super::CARDED.lock().unwrap();
             carded.extend((0..512).map(|_| std::sync::Weak::new()));
@@ -6107,5 +6164,17 @@ mod take_stored_tests {
         let last = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
         assert!((last + 1) * 4 <= super::HEAP_TABLE_BYTES);
         const { assert!(super::HEAP_TABLE_BYTES > super::NULL_PAGE) };
+    }
+
+    #[test]
+    fn owned_writing_guard_decrements_on_unwind() {
+        let before = super::OWNED_WRITING.load(super::Ordering::Acquire);
+        let res = std::panic::catch_unwind(|| {
+            super::OWNED_WRITING.fetch_add(1, super::Ordering::AcqRel);
+            let _g = super::OwnedWriteGuard;
+            panic!("simulated fault");
+        });
+        assert!(res.is_err());
+        assert_eq!(super::OWNED_WRITING.load(super::Ordering::Acquire), before);
     }
 }

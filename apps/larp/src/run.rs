@@ -158,6 +158,8 @@ pub fn run(
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
         let mode = match env_lc.as_deref() {
+            // The keyboard's binds go by the prompts on screen, whatever they look like.
+            Some("xbox") if larp_hle::modules::gameinput::mouse::mnk_enabled() => Some(Mode::Fixed(Style::Xbox)),
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(Mode::Fixed(Style::PlayStation)),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Mode::Fixed(Style::KeyCaps)),
@@ -171,12 +173,11 @@ pub fn run(
                 Mode::Fixed(Style::Xbox) => "Xbox",
             };
 
-            if matches!(mode, Mode::Dynamic(_) | Mode::Fixed(Style::KeyCaps))
-                && larp_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                larp_game::prompts::use_bound_keys(
-                    larp_hle::modules::gameinput::mouse::bound_keys(),
-                );
+            if larp_hle::modules::gameinput::mouse::mnk_enabled() {
+                use larp_hle::modules::gameinput::mouse::{bound_keys, preset_keys};
+                larp_game::prompts::follow_icons();
+                larp_game::prompts::use_bound_keys(bound_keys());
+                larp_game::prompts::use_preset_keys(preset_keys());
             }
 
             if let Some(b) = build {
@@ -279,7 +280,7 @@ pub fn run(
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mousehook::install(image.base()) };
+    unsafe { larp_hle::mousehook::install(&hash, image.base()) };
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
@@ -428,13 +429,18 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
     Ok(hooked && dlss::rr_at_start())
 }
 
-fn rr_bypass_enabled(rr_active: bool) -> bool {
-    if !rr_active {
-        return false;
+// The startup patch persists even if a later frame falls back to SR.
+fn rr_bypass_enabled(rr_active: bool, setting: Option<&str>) -> bool {
+    rr_active && setting.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+#[test]
+fn rr_bypass_requires_explicit_opt_in_and_startup_rr() {
+    for value in [None, Some(""), Some("0"), Some("invalid")] {
+        assert!(!rr_bypass_enabled(true, value));
     }
-    !std::env::var("LARP_RR_BYPASS")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    assert!(!rr_bypass_enabled(false, Some("1")));
+    assert!(rr_bypass_enabled(true, Some("ON")));
 }
 
 fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
@@ -447,7 +453,7 @@ fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
         ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
     } else if setting == "1" {
         ("", &[])
-    } else if rr_bypass_enabled(rr_active) {
+    } else if rr_bypass_enabled(rr_active, std::env::var("LARP_RR_BYPASS").ok().as_deref()) {
         ("DLSS Ray Reconstruction", &[build.denoiser_filters])
     } else {
         ("", &[])

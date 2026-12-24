@@ -43,7 +43,7 @@ impl Default for GraphicsConfig {
             console_profile: "series-s".into(),
             stream_budget_mb: 2048,
             lod_scale: "0.5".into(),
-            texture_detail: "1 level down".into(),
+            texture_detail: "full".into(),
             recording_workers: "6".into(),
             reverb: "dry".into(),
             ray_tracing: false,
@@ -115,6 +115,8 @@ pub struct LastRunStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LauncherSettings {
+    #[serde(default)]
+    pub revision: u64,
     pub runtime_exe: String,
     pub game_dir: String,
     #[serde(default)]
@@ -188,7 +190,98 @@ pub fn import_backdrop(path: String) -> Result<String, String> {
     Ok(dst.to_string_lossy().into_owned())
 }
 
+/// The portable ZIP carries this file beside the launcher. With it there,
+/// everything the launcher and the game write goes to `Data` in that folder,
+/// not to `%LOCALAPPDATA%`.
+const PORTABLE_MARKER: &str = "portable.txt";
+
+/// The launcher's own folder when this is a portable copy.
+pub(crate) fn portable_home() -> Option<&'static Path> {
+    static HOME: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        let dir = exe.parent()?;
+        dir.join(PORTABLE_MARKER).is_file().then(|| dir.to_path_buf())
+    })
+    .as_deref()
+}
+
+/// Points the game and its download tools at the portable folder, through the
+/// environment they inherit, and returns the folder for the window's own files.
+/// Call before any of them starts.
+pub(crate) fn enter_portable() -> Option<PathBuf> {
+    portable_home()?;
+    let data = data_root();
+    std::env::set_var("VICTORY_HOME", data.join("SDK"));
+    std::env::set_var("LARP_SCREENSHOT_DIR", data.join("Screenshots"));
+    Some(data.join("WebView"))
+}
+
+fn stored_paths(cfg: &mut LauncherSettings) -> [&mut String; 7] {
+    [
+        &mut cfg.runtime_exe,
+        &mut cfg.game_dir,
+        &mut cfg.data_dir,
+        &mut cfg.saves_dir,
+        &mut cfg.cache_dir,
+        &mut cfg.logs_dir,
+        &mut cfg.appearance.custom_media_path,
+    ]
+}
+
+/// Writes paths inside the portable folder as `.\...`, so that a copied or
+/// moved folder uses its own files and not those of the place it came from.
+fn shorten_paths(home: &Path, cfg: &mut LauncherSettings) {
+    for path in stored_paths(cfg) {
+        if let Ok(rest) = Path::new(path.as_str()).strip_prefix(home) {
+            *path = format!(".\\{}", rest.display());
+        }
+    }
+}
+
+fn expand_paths(home: &Path, cfg: &mut LauncherSettings) {
+    for path in stored_paths(cfg) {
+        if let Some(rest) = path.strip_prefix(".\\") {
+            *path = home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+}
+
+/// The settings as they are kept on disk.
+pub(crate) fn stored(cfg: &LauncherSettings) -> LauncherSettings {
+    let mut cfg = cfg.clone();
+    if let Some(home) = portable_home() {
+        shorten_paths(home, &mut cfg);
+    }
+    cfg
+}
+
+#[test]
+fn a_moved_portable_folder_uses_its_own_files() {
+    let (old, new) = (Path::new(r"D:\staging\a"), Path::new(r"E:\staging\b"));
+    let mut cfg = LauncherSettings {
+        runtime_exe: r"D:\staging\a\bin\DarlingLucia.exe".into(),
+        game_dir: r"G:\title".into(),
+        data_dir: r"D:\staging\a\Data".into(),
+        cache_dir: r"D:\staging\ab\Cache".into(),
+        ..Default::default()
+    };
+    shorten_paths(old, &mut cfg);
+    assert_eq!(cfg.data_dir, r".\Data");
+    expand_paths(new, &mut cfg);
+    assert_eq!(cfg.runtime_exe, r"E:\staging\b\bin\DarlingLucia.exe");
+    assert_eq!(cfg.data_dir, r"E:\staging\b\Data");
+    assert_eq!(cfg.game_dir, r"G:\title", "a path outside the folder is kept");
+    assert_eq!(cfg.cache_dir, r"D:\staging\ab\Cache", "so is a folder whose name only starts the same");
+    assert_eq!(cfg.saves_dir, "", "an unset path stays unset");
+}
+
 pub fn data_root() -> PathBuf {
+    if let Some(home) = portable_home() {
+        let dir = home.join("Data");
+        let _ = fs::create_dir_all(&dir);
+        return dir;
+    }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let dir = PathBuf::from(local).join("DarlingLucia");
         let _ = fs::create_dir_all(&dir);
@@ -211,10 +304,6 @@ pub fn default_bundled_runtime() -> String {
             }
         }
     }
-    let fallback = PathBuf::from(r"G:\DarlingLucia-v2-play\bin\DarlingLucia.exe");
-    if fallback.is_file() {
-        return fallback.to_string_lossy().to_string();
-    }
     String::new()
 }
 
@@ -230,23 +319,13 @@ fn discover_game_dir() -> String {
             }
         }
     }
-    // Check previous WPF launcher settings.json for seamless migration
-    let legacy = PathBuf::from(r"G:\DarlingLucia-v2-play\settings.json");
-    if let Ok(raw) = fs::read_to_string(legacy) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(g) = val.get("Game").and_then(|v| v.as_str()) {
-                if !g.is_empty() && Path::new(g).exists() {
-                    return g.to_string();
-                }
-            }
-        }
-    }
     String::new()
 }
 
 impl Default for LauncherSettings {
     fn default() -> Self {
         Self {
+            revision: 0,
             runtime_exe: default_bundled_runtime(),
             game_dir: discover_game_dir(),
             data_dir: String::new(),
@@ -312,19 +391,19 @@ pub fn effective_logs_dir(settings: &LauncherSettings) -> PathBuf {
 }
 
 pub fn current_cache_dir() -> PathBuf {
-    effective_cache_dir(&load_settings())
+    effective_cache_dir(&load_settings().unwrap_or_default())
 }
 
 pub fn current_logs_dir() -> PathBuf {
-    effective_logs_dir(&load_settings())
+    effective_logs_dir(&load_settings().unwrap_or_default())
 }
 
 pub fn current_saves_dir() -> PathBuf {
-    effective_saves_dir(&load_settings())
+    effective_saves_dir(&load_settings().unwrap_or_default())
 }
 
 pub fn current_data_dir() -> PathBuf {
-    effective_data_dir(&load_settings())
+    effective_data_dir(&load_settings().unwrap_or_default())
 }
 
 /// Whether `runtime` is the game of another launcher install (its folder, the
@@ -350,45 +429,53 @@ fn runs_another_install(runtime: &str, own: &str) -> bool {
     !same(rt, Path::new(own))
 }
 
-fn settings_file() -> PathBuf {
-    data_root().join("launcher-settings.json")
+#[test]
+fn migration_is_idempotent_and_preserves_user_paths_and_overrides() {
+    let mut raw = serde_json::to_value(LauncherSettings::default()).unwrap();
+    raw.as_object_mut().unwrap().remove("revision");
+    raw["lastKnownGood"] = "v2.2.0".into();
+    raw["cacheDir"] = "custom-cache".into();
+    raw["f10Overrides"] = serde_json::json!({"future_option":"pending"});
+    let mut cfg: LauncherSettings = serde_json::from_value(raw).unwrap();
+    normalize(&mut cfg);
+    let once = serde_json::to_value(&cfg).unwrap();
+    normalize(&mut cfg);
+    assert_eq!(serde_json::to_value(&cfg).unwrap(), once);
+    assert_eq!(cfg.revision, 0);
+    assert_eq!(cfg.last_known_good, concat!("v", env!("CARGO_PKG_VERSION")));
+    assert_eq!(cfg.cache_dir, "custom-cache");
+    assert_eq!(cfg.f10_overrides["future_option"], "pending");
+}
+
+pub(crate) fn normalize(parsed: &mut LauncherSettings) {
+    if let Some(home) = portable_home() {
+        expand_paths(home, parsed);
+    }
+    let own = default_bundled_runtime();
+    if parsed.runtime_exe.is_empty()
+        || !Path::new(&parsed.runtime_exe).is_file()
+        || runs_another_install(&parsed.runtime_exe, &own)
+    {
+        parsed.runtime_exe = own;
+    }
+    if parsed.last_known_good == "v2.2.0" {
+        parsed.last_known_good = concat!("v", env!("CARGO_PKG_VERSION")).into();
+    }
 }
 
 #[tauri::command]
-pub fn load_settings() -> LauncherSettings {
-    let path = settings_file();
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(mut parsed) = serde_json::from_str::<LauncherSettings>(&raw) {
-            let own = default_bundled_runtime();
-            if parsed.runtime_exe.is_empty()
-                || !Path::new(&parsed.runtime_exe).is_file()
-                || runs_another_install(&parsed.runtime_exe, &own)
-            {
-                parsed.runtime_exe = own;
-            }
-            // The old built-in fallback, shown when the game's version could not be read.
-            if parsed.last_known_good == "v2.2.0" {
-                parsed.last_known_good = concat!("v", env!("CARGO_PKG_VERSION")).into();
-            }
-            return parsed;
-        }
-    }
-    LauncherSettings::default()
+pub fn load_settings() -> Result<LauncherSettings, String> {
+    crate::settings_store::read()
 }
 
 #[tauri::command]
-pub fn save_settings(settings: LauncherSettings) -> Result<(), String> {
-    let path = settings_file();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+pub fn save_settings(settings: LauncherSettings, base: LauncherSettings) -> Result<LauncherSettings, String> {
+    crate::settings_store::save(base, settings, None)
 }
 
 #[tauri::command]
 pub fn get_app_paths() -> serde_json::Value {
-    let s = load_settings();
+    let s = load_settings().unwrap_or_default();
     let root = effective_data_dir(&s);
     let saves = effective_saves_dir(&s);
     let cache = effective_cache_dir(&s);

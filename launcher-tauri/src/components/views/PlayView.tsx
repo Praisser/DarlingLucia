@@ -70,6 +70,7 @@ const PRESET_NAMES: Record<SpecPresetId, string> = {
   'low-spec': 'Performance',
   balanced: 'Balanced',
   'high-1440p': 'Ultra 1440p',
+  testing: 'Testing Preset',
   custom: 'Custom',
 }
 
@@ -373,7 +374,7 @@ export default function PlayView({
                           Quick Display Profile
                         </h3>
                         <p className="text-[11.5px] text-[#888888]">
-                          Adjust common visuals here or open Game Tuning for all 113 options.
+                          Adjust common visuals here or open Game Tuning for all options.
                         </p>
                       </div>
                       <button
@@ -385,14 +386,15 @@ export default function PlayView({
                       </button>
                     </div>
 
-                    {/* 5 Presets */}
-                    <div className="grid grid-cols-5 gap-1.5 bg-[#0a0a0a] p-1 rounded-xl border border-[#222222]">
+                    {/* Presets */}
+                    <div className="grid grid-cols-3 gap-1.5 bg-[#0a0a0a] p-1 rounded-xl border border-[#222222]">
                       {(
                         [
                           'auto',
                           'low-spec',
                           'balanced',
                           'high-1440p',
+                          'testing',
                           'custom',
                         ] as SpecPresetId[]
                       ).map((p) => {

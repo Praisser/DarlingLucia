@@ -1,6 +1,5 @@
 //! Host card adapter identity, driver version, and D3D12 capability checks,
-//! logged once at startup. Ported from DropItLikeItsHot (`hostcaps.rs`,
-//! GPL-3.0-or-later).
+//! logged once at startup. Ported GPL-3.0-or-later code; see NOTICE.
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;

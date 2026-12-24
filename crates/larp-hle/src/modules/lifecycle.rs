@@ -240,8 +240,20 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    ensure_default_cursor(hwnd);
     super::theme::apply(hwnd);
     detach_ime(hwnd);
+}
+
+fn ensure_default_cursor(hwnd: HWND) {
+    unsafe {
+        if wm::GetClassLongPtrW(hwnd, wm::GCLP_HCURSOR) == 0 {
+            let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+            if !arrow.is_null() {
+                wm::SetClassLongPtrW(hwnd, wm::GCLP_HCURSOR, arrow as _);
+            }
+        }
+    }
 }
 
 /// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
@@ -300,7 +312,7 @@ extern "system" fn window_proc(
         return 0;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+        return if message == wm::WM_SETCURSOR { 1 } else { 0 };
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
@@ -490,5 +502,48 @@ mod suspend_tests {
         assert_eq!(s.suspend.register(Some(save), ctx, &mut id), 0);
         constrain_then_suspend(&constrained, &s.suspend);
         assert_eq!(*s.calls.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn title_window_with_null_class_cursor_restores_arrow_on_wm_setcursor() {
+        let class_name = w!("larp.test.null_cursor_class");
+        unsafe {
+            let instance =
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+            let wc = wm::WNDCLASSEXW {
+                cbSize: std::mem::size_of::<wm::WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wm::DefWindowProcW),
+                hInstance: instance,
+                hCursor: std::ptr::null_mut(),
+                lpszClassName: class_name,
+                ..std::mem::zeroed()
+            };
+            let atom = wm::RegisterClassExW(&wc);
+            assert_ne!(atom, 0);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name,
+                w!("null cursor test"),
+                0,
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+            assert!(!arrow.is_null());
+            assert_eq!(wm::GetClassLongPtrW(hwnd, wm::GCLP_HCURSOR), arrow as usize);
+            wm::SetCursor(std::ptr::null_mut());
+            assert!(wm::GetCursor().is_null());
+            wm::SendMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize);
+            assert_eq!(wm::GetCursor(), arrow);
+            wm::DestroyWindow(hwnd);
+            wm::UnregisterClassW(class_name, instance);
+        }
     }
 }

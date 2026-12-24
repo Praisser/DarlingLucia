@@ -1,6 +1,6 @@
 //! Strictly capped FP16 export variant tracker (`LARP_FP16_CLAMP=1`).
 //!
-//! Adapted from Kelvaroq's `pipeline/host/fp16_exports.rs` (GPL-3.0-or-later)
+//! Adapted GPL-3.0-or-later code (see NOTICE)
 //! with a hard cap of `MAX_FP16_VARIANTS_PER_SHADER = 4` derived variants per
 //! pixel shader hash to prevent unbounded PSO / Commit memory bloat.
 

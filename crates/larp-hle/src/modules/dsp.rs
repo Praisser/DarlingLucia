@@ -13,8 +13,8 @@
 //! offload), while unsupported/disabled streams complete synchronously as
 //! silence (`LARP_DSP_CONVOLVE=0`), or pass their input through with the
 //! command's gain ramp and no reverb (`LARP_DSP_CONVOLVE=dry`, or
-//! `LARP_DSP_REVERB=0`). Async offload architecture for bounded DSP worker threads /
-//! `ReTerryDavis/ReVIctory` PR `#37` (`073fc17`, `GPL-3.0-or-later`); `audio_gain = 1`
+//! `LARP_DSP_REVERB=0`). Async offload architecture for bounded DSP worker threads is
+//! ported GPL-3.0-or-later code (see NOTICE); the `audio_gain = 1`
 //! clipping fix (`IFFT_SCALE = 1.0 / FFT_SIZE`, `LARP_DSP_GAIN`,
 //! `LARP_DSP_CONVOLVE`) eliminates 2x (+6 dB) convolution overdrive clipping.
 //!

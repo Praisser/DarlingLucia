@@ -24,8 +24,11 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
-pub mod mouse;
+mod band;
+mod feedback;
+mod feel;
 mod haptics;
+pub mod mouse;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -35,6 +38,9 @@ mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
+
+pub(crate) use feedback::set_feedback_strength;
+use feedback::Feedback;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -157,6 +163,41 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
     playstation::set_live_trigger_intensity(spec);
 }
 
+static PROMPT_STYLE_RESET_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub fn prompt_style_mode_live() -> bool {
+    larp_game::prompts::live_style_switch_ready()
+}
+
+pub fn prompt_style_mode_value() -> &'static str {
+    if larp_game::prompts::style_is_dynamic() {
+        return "auto";
+    }
+    match larp_game::prompts::active_style() {
+        larp_game::prompts::Style::Xbox => "xbox",
+        larp_game::prompts::Style::PlayStation => "playstation",
+        larp_game::prompts::Style::KeyCaps => "keys",
+    }
+}
+
+pub fn set_prompt_style_mode(spec: &str) -> bool {
+    use larp_game::prompts::Style;
+    if !larp_game::prompts::live_style_switch_ready() {
+        return false;
+    }
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "auto" => {
+            larp_game::prompts::configure_style(larp_game::prompts::active_style(), true);
+            PROMPT_STYLE_RESET_GEN.fetch_add(1, Ordering::AcqRel);
+        }
+        "xbox" => larp_game::prompts::configure_style(Style::Xbox, false),
+        "playstation" | "ps" | "dualsense" => larp_game::prompts::configure_style(Style::PlayStation, false),
+        "keys" | "keycaps" | "keyboard" | "kb" => larp_game::prompts::configure_style(Style::KeyCaps, false),
+        _ => return false,
+    }
+    true
+}
+
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
 pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
@@ -174,16 +215,16 @@ const ASYNC_ENUMERATION: u32 = 1;
 /// Gamepad buttons; the title maps each bit to one of its pad buttons.
 const MENU: u32 = 0x1;
 const VIEW: u32 = 0x2;
-const A: u32 = 0x4;
-const B: u32 = 0x8;
+pub(crate) const A: u32 = 0x4;
+pub(crate) const B: u32 = 0x8;
 const X: u32 = 0x10;
 const Y: u32 = 0x20;
-const UP: u32 = 0x40;
-const DOWN: u32 = 0x80;
-const LEFT: u32 = 0x100;
-const RIGHT: u32 = 0x200;
-const LEFT_SHOULDER: u32 = 0x400;
-const RIGHT_SHOULDER: u32 = 0x800;
+pub(crate) const UP: u32 = 0x40;
+pub(crate) const DOWN: u32 = 0x80;
+pub(crate) const LEFT: u32 = 0x100;
+pub(crate) const RIGHT: u32 = 0x200;
+pub(crate) const LEFT_SHOULDER: u32 = 0x400;
+pub(crate) const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
@@ -429,55 +470,56 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
     }
 }
 
-/// Virtual key for the performance panel (`VK_F3` / `0x72`, freeing `F9` for PresentMon).
-const PERF_TOGGLE_VK: u8 = 0x72;
-
-/// Pure edge detector and filter for [`perf_key`]: returns `(toggled, filtered_keys)`.
-fn step_perf_key(
+/// Pure edge detector and filter for [`perf_key`] and [`screenshot_key`]:
+/// whether one of `vks` was just pressed, and the keys without them. While
+/// `rebind_active`, held state still tracks the key so finishing a rebind never
+/// fires a spurious toggle, while keys pass through unstripped for rebind
+/// capture and reserved-key feedback.
+fn step_hotkey(
     held_state: &std::sync::atomic::AtomicBool,
     mut keys: Vec<KeyState>,
+    vks: &[u8],
+    rebind_active: bool,
 ) -> (bool, Vec<KeyState>) {
-    let held = keys.iter().any(|k| k.virtual_key == PERF_TOGGLE_VK);
-    let toggled = held_state.swap(held, Ordering::Relaxed) != held && held;
-    keys.retain(|k| k.virtual_key != PERF_TOGGLE_VK);
+    let held = mouse::any_key_held(&keys, vks);
+    let was = held_state.swap(held, Ordering::Relaxed);
+    if rebind_active {
+        return (false, keys);
+    }
+    let toggled = was != held && held;
+    keys.retain(|k| !vks.iter().any(|&vk| mouse::key_is(vk, k)));
     (toggled, keys)
 }
 
-/// The performance panel's key, F3 (`larp_gpu::overlay::perf`): each
-/// press shows or hides the panel. The title is not given the key.
+/// The performance panel's keys, `perf_overlay` in `controls.ini` (F3 by
+/// default, freeing F9 for PresentMon; `larp_gpu::overlay::perf`): each
+/// press shows or hides the panel. The title is not given the keys.
 fn perf_key(keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if crate::modmenu::uses_f3() {
-        HELD.store(false, Ordering::Relaxed);
-        return keys;
-    }
-    let (toggled, keys) = step_perf_key(&HELD, keys);
+    let perf_keys: Vec<u8> = mouse::hotkeys()
+        .perf_overlay
+        .into_iter()
+        .filter(|&vk| !(crate::modmenu::uses_f3() && vk == 0x72))
+        .collect();
+    let (toggled, keys) = step_hotkey(
+        &HELD,
+        keys,
+        &perf_keys,
+        crate::settings::is_rebind_active(),
+    );
     if toggled {
         larp_gpu::overlay::perf::toggle();
     }
     keys
 }
 
-/// Virtual key for full-resolution D3D12 backbuffer screenshots (`VK_F12` / `0x7B`).
-const SCREENSHOT_VK: u8 = 0x7B;
-
-/// Pure edge detector and filter for [`screenshot_key`]: returns `(triggered, filtered_keys)`.
-fn step_screenshot_key(
-    held_state: &std::sync::atomic::AtomicBool,
-    mut keys: Vec<KeyState>,
-) -> (bool, Vec<KeyState>) {
-    let held = keys.iter().any(|k| k.virtual_key == SCREENSHOT_VK);
-    let triggered = held_state.swap(held, Ordering::Relaxed) != held && held;
-    keys.retain(|k| k.virtual_key != SCREENSHOT_VK);
-    (triggered, keys)
-}
-
-/// Full-resolution D3D12 backbuffer screenshot hotkey, F12 (`0x7B`): active in
-/// release and debug builds regardless of controller or keyboard/mouse mode.
-/// Strips only `VK_F12` so controller button prompts and other keys/menus are unaffected.
+/// Full-resolution D3D12 backbuffer screenshot hotkey (`screenshot` in
+/// `controls.ini`, F12 by default): active in release and debug builds
+/// regardless of controller or keyboard/mouse mode. Strips only its keys so
+/// controller button prompts and other keys/menus are unaffected.
 fn screenshot_key(keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let (triggered, keys) = step_screenshot_key(&HELD, keys);
+    let (triggered, keys) = step_hotkey(&HELD, keys, &mouse::hotkeys().screenshot, crate::settings::is_rebind_active());
     if triggered {
         larp_gpu::capture::request_screenshot();
     }
@@ -511,15 +553,14 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 }
 
 /// Maps held keyboard virtual keys to settings-menu actions.
-fn menu_keys_held(keys: &[KeyState]) -> u32 {
+/// `toggle_vks` are the `settings_menu` keys (F1 / F10 by default),
+/// `first_person_vks` the `first_person` ones (F7).
+fn menu_keys_held(keys: &[KeyState], toggle_vks: &[u8], first_person_vks: &[u8]) -> u32 {
     use crate::settings as menu;
-    // Virtual keys: F1 / F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
-    // Q and E (the tabs of the new look), Space and F (back to the default:
-    // the row, the tab).
-    const KEYS: [(u8, u32); 16] = [
-        (0x70, menu::TOGGLE),
-        (0x79, menu::TOGGLE),
-        (0x76, menu::FIRST_PERSON),
+    // Virtual keys: arrows and WASD, Enter, Escape, Tab, Page Up and Page Down
+    // (the sections/categories), Q and E (top tabs), Space and F (back to the
+    // default: row, tab), Delete and Backspace (the keys of a row).
+    const ALWAYS_KEYS: [(u8, u32); 12] = [
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -527,16 +568,45 @@ fn menu_keys_held(keys: &[KeyState]) -> u32 {
         (0x0D, menu::CONFIRM),
         (0x1B, menu::BACK),
         (0x09, menu::NEXT_PAGE),
-        (0x21, menu::PREV_PAGE),
-        (0x22, menu::NEXT_PAGE),
-        (0x51, menu::PREV_PAGE),
-        (0x45, menu::NEXT_PAGE),
+        (0x21, menu::PREV_SECTION),
+        (0x22, menu::NEXT_SECTION),
         (0x20, menu::RESET),
-        (0x46, menu::RESET_ALL),
+        (0x2E, menu::CLEAR_KEYS),
+        (0x08, menu::REMOVE_KEY),
     ];
-    KEYS.iter()
+    const LETTER_KEYS: [(u8, u32); 7] = [
+        (0x57, menu::UP),    // W
+        (0x53, menu::DOWN),  // S
+        (0x41, menu::LEFT),  // A
+        (0x44, menu::RIGHT), // D
+        (0x51, menu::PREV_PAGE), // Q
+        (0x45, menu::NEXT_PAGE), // E
+        (0x46, menu::RESET_ALL), // F
+    ];
+    let ctrl_held = keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3));
+    let hotkeys = [(toggle_vks, menu::TOGGLE), (first_person_vks, menu::FIRST_PERSON)]
+        .into_iter()
+        .filter(|(vks, _)| mouse::any_key_held(keys, vks))
+        .fold(0, |all, (_, action)| all | action);
+    let base = ALWAYS_KEYS
+        .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
-        .fold(0, |all, (_, action)| all | action)
+        .fold(hotkeys, |all, (_, action)| all | action);
+    if ctrl_held {
+        base
+    } else {
+        LETTER_KEYS
+            .iter()
+            .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+            .fold(base, |all, (_, action)| all | action)
+    }
+}
+
+/// The settings menu's actions for `vks`.
+#[cfg(test)]
+pub(crate) fn settings_actions(vks: &[u8]) -> u32 {
+    let keys: Vec<KeyState> = vks.iter().map(|&vk| KeyState { virtual_key: vk, ..Default::default() }).collect();
+    menu_keys_held(&keys, &[], &[])
 }
 
 /// Extracts the settings-menu action bitmask, digital gamepad button bitmask
@@ -556,7 +626,8 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         (X, menu::RESET),
         (Y, menu::RESET_ALL),
     ];
-    let keyboard_held = menu_keys_held(keys);
+    let hotkeys = mouse::hotkeys();
+    let keyboard_held = menu_keys_held(keys, &hotkeys.settings_menu, &hotkeys.first_person);
     let mut held = keyboard_held;
     for pad in pads.iter().flatten() {
         // Controller toggle for the F1 / F10 settings menu (Issue #32):
@@ -591,9 +662,14 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
-    let keyboard_held = menu_keys_held(keys);
+    let hotkeys = mouse::hotkeys();
+    let keyboard_held = menu_keys_held(keys, &hotkeys.settings_menu, &hotkeys.first_person);
     let anything = !keys.is_empty() || pad_pressed;
-    if crate::modmenu::input(held, keyboard_held, anything, &raw_vks) {
+    crate::modmenu::tick_persistent();
+    if !menu::is_open()
+        && !menu::is_rebind_active()
+        && crate::modmenu::input(held, keyboard_held, anything, &raw_vks)
+    {
         return true;
     }
     menu::input_with_state(held, pad_buttons, &raw_vks)
@@ -880,6 +956,7 @@ struct State {
 #[derive(Default)]
 struct InputPromptTracker {
     current: Option<larp_game::prompts::Style>,
+    reset_gen: u64,
     pad_buttons: [u32; PADS],
     pad_dirs: [[i8; 6]; PADS],
     prev_keys: [u64; 4],
@@ -897,6 +974,11 @@ impl InputPromptTracker {
         (clicked, dx, dy): (bool, i32, i32),
     ) -> Option<larp_game::prompts::Style> {
         use larp_game::prompts::Style;
+        let reset_gen = PROMPT_STYLE_RESET_GEN.load(Ordering::Acquire);
+        if self.reset_gen != reset_gen {
+            self.reset_gen = reset_gen;
+            self.current = None;
+        }
         let mut active_pad = None;
         for s in 0..PADS {
             let Some(pad) = pads[s] else {
@@ -995,8 +1077,9 @@ pub struct Hub {
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
     /// The motor levels `(low, high, left_trigger, right_trigger)` the title asked
-    /// for last on each pad and the rumble thread has not set yet.
-    pending_rumble: Mutex<[Option<(u16, u16, u16, u16)>; PADS]>,
+    /// for last on each pad and the rumble thread has not set yet, with the
+    /// strength slider's state at that time.
+    pending_rumble: Mutex<[Option<(Feedback, (u16, u16, u16, u16))>; PADS]>,
     prompts: Mutex<InputPromptTracker>,
     state: Mutex<State>,
     /// A device callback returned.
@@ -1079,12 +1162,13 @@ impl Hub {
                 .name("gameinput: rumble".into())
                 .spawn(move || {
                     larp_tracy::thread_name("gameinput: rumble");
+                    let mut seen = Feedback::current();
                     loop {
                         std::thread::sleep(POLL);
                         if larp_loader::is_exiting() || larp_gpu::pipeline::exiting() {
                             break;
                         }
-                        hub.rumble();
+                        hub.rumble(&mut seen);
                     }
                 })
             {
@@ -1095,13 +1179,19 @@ impl Hub {
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad, atomically across all four motors.
-    fn rumble(&self) {
+    /// time, the newest per pad, atomically across all four motors. When the
+    /// in-game strength slider is moved to 0 every pad is stopped once.
+    fn rumble(&self, seen: &mut Feedback) {
+        let now = Feedback::current();
+        let changed = std::mem::replace(seen, now) != now;
         let pending = std::mem::take(&mut *lock(&self.pending_rumble));
-        for (slot, speeds) in pending.into_iter().enumerate() {
-            if let Some((low, high, left_trigger, right_trigger)) = speeds {
-                (lock(&self.rumbler))(slot, low, high, left_trigger, right_trigger);
-            }
+        for (slot, asked) in pending.into_iter().enumerate() {
+            let (low, high, left_trigger, right_trigger) = match asked {
+                Some((feedback, speeds)) if feedback.allows() => speeds,
+                None if !changed => continue,
+                _ => (0, 0, 0, 0),
+            };
+            (lock(&self.rumbler))(slot, low, high, left_trigger, right_trigger);
         }
     }
 
@@ -1118,7 +1208,7 @@ impl Hub {
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let kinds: [_; PADS] = std::array::from_fn(|slot| source.pad_kind(slot));
-            // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
+            // `LARP_TRAINER=1`: publish host pad buttons to a mod menu's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
             if held_by_trainer != 0 {
@@ -1135,19 +1225,27 @@ impl Hub {
         let keys = record_keys(keys);
         let keys = perf_key(keys);
         let keys = screenshot_key(keys);
-        if let Some(style) = lock(&self.prompts).observe(
-            Instant::now(),
-            mouse::controls_mode(),
-            &pads,
-            &kinds,
-            &keys,
-            mouse::take_activity(),
-        ) {
-            if style != larp_game::prompts::Style::KeyCaps {
-                mouse::reset_activity();
+        let mnk_device_active = {
+            let mut prompts = lock(&self.prompts);
+            if let Some(style) = prompts.observe(
+                Instant::now(),
+                mouse::controls_mode(),
+                &pads,
+                &kinds,
+                &keys,
+                mouse::take_activity(),
+            ) {
+                if style != larp_game::prompts::Style::KeyCaps {
+                    mouse::reset_activity();
+                }
+                larp_game::prompts::set_active_style(style);
             }
-            larp_game::prompts::set_active_style(style);
-        }
+            prompts.current == Some(larp_game::prompts::Style::KeyCaps)
+        };
+        let mnk_active = mouse::mnk_enabled()
+            && maps_keys()
+            && (mouse::controls_mode() == mouse::ControlsMode::Mnk || mnk_device_active);
+        crate::vehicle::set_mnk_input_active(mnk_active);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
@@ -1211,6 +1309,7 @@ impl State {
             // Relative mouse packets received during the other device's turn
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
+            mouse::show_play_prompts();
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
@@ -1721,6 +1820,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS {
         return;
     }
+    let feedback = Feedback::current();
+    if !feedback.enabled() {
+        return;
+    }
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
@@ -1728,7 +1831,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     if playstation::enabled() {
-        playstation::set_levels(left_trigger, right_trigger);
+        playstation::set_levels(feedback, left_trigger, right_trigger);
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
@@ -1737,10 +1840,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // source's lock it held up the readings as well.
     let asked = Instant::now();
     lock(&device.hub().pending_rumble)[device.index] = Some((
-        speed(low),
-        speed(high),
-        speed(left_trigger),
-        speed(right_trigger),
+        feedback,
+        (speed(low), speed(high), speed(left_trigger), speed(right_trigger)),
     ));
     stats::rumble(asked.elapsed());
 }
@@ -2130,12 +2231,12 @@ mod host {
 }
 
 /// `LARP_TRAINER=1` (off by default): a page shared with a mod menu running inside the title
-/// (the Z-ROX trainer). We publish the host pads' buttons there, and while the menu says it is
+/// (a trainer). We publish the host pads' buttons there, and while the menu says it is
 /// open, the buttons that drive it (D-pad, A, B, LB, RB) are held back from the title, so they
 /// move the menu and not the game. The menu writes a heartbeat; one that stops (the menu gone)
 /// ends the hold within a second. Without the switch no page is mapped and nothing changes.
 ///
-/// Ported from Darner / Zettrox's `cgbj-controller-hold.patch` (Z-ROX), GPL-3.0.
+/// Ported GPL-3.0 code; see NOTICE.
 mod menu_share {
     use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -2217,6 +2318,7 @@ mod hotkey_tests {
     #[test]
     fn perf_hotkey_uses_f3_and_leaves_f9_untouched() {
         let held = AtomicBool::new(false);
+        let step_perf_key = |held: &AtomicBool, keys| step_hotkey(held, keys, &[0x72], false);
 
         // Pressing F9 (0x78) never toggles perf overlay and passes through to caller.
         let (toggled, out) = step_perf_key(&held, vec![key(0x78), key(b'W')]);
@@ -2242,12 +2344,60 @@ mod hotkey_tests {
     }
 
     #[test]
+    fn perf_hotkey_rebound_frees_f3_for_the_title() {
+        let held = AtomicBool::new(false);
+        let (toggled, out) = step_hotkey(&held, vec![key(0x72), key(b'W')], &[0x78], false);
+        assert!(!toggled);
+        assert_eq!(out, vec![key(0x72), key(b'W')]);
+        let (toggled, out) = step_hotkey(&held, vec![key(0x78)], &[0x78], false);
+        assert!(toggled);
+        assert!(out.is_empty());
+        // Unbound: nothing toggles and every key passes.
+        let (toggled, out) = step_hotkey(&held, vec![key(0x72), key(0x78)], &[], false);
+        assert!(!toggled);
+        assert_eq!(out, vec![key(0x72), key(0x78)]);
+    }
+
+    #[test]
+    fn perf_hotkey_passes_through_while_rebinding_without_toggling() {
+        let held = AtomicBool::new(false);
+        // During rebind capture, F3 passes through unstripped and does not toggle.
+        let (toggled, out) = step_hotkey(&held, vec![key(0x72)], &[0x72], true);
+        assert!(!toggled);
+        assert_eq!(out, vec![key(0x72)]);
+        // Swallowing release after rebinding to F9 keeps HELD synced without toggling.
+        let (toggled, out) = step_hotkey(&held, vec![key(0x78)], &[0x78], true);
+        assert!(!toggled);
+        assert_eq!(out, vec![key(0x78)]);
+        // Still held once rebind finishes: no spurious toggle.
+        let (toggled, out) = step_hotkey(&held, vec![key(0x78)], &[0x78], false);
+        assert!(!toggled);
+        assert!(out.is_empty());
+        // After release, a fresh press toggles.
+        let _ = step_hotkey(&held, Vec::new(), &[0x78], false);
+        let (toggled, out) = step_hotkey(&held, vec![key(0x78)], &[0x78], false);
+        assert!(toggled);
+        assert!(out.is_empty());
+    }
+
+    #[test]
     fn settings_menu_hotkey_accepts_both_f1_and_f10_not_f3_or_f9() {
         use crate::settings as menu;
-        assert_eq!(menu_keys_held(&[key(0x70)]) & menu::TOGGLE, menu::TOGGLE);
-        assert_eq!(menu_keys_held(&[key(0x79)]) & menu::TOGGLE, menu::TOGGLE);
-        assert_eq!(menu_keys_held(&[key(0x72)]) & menu::TOGGLE, 0);
-        assert_eq!(menu_keys_held(&[key(0x78)]) & menu::TOGGLE, 0);
+        let defaults = [0x70, 0x79];
+        assert_eq!(menu_keys_held(&[key(0x70)], &defaults, &[0x76]) & menu::TOGGLE, menu::TOGGLE);
+        assert_eq!(menu_keys_held(&[key(0x79)], &defaults, &[0x76]) & menu::TOGGLE, menu::TOGGLE);
+        assert_eq!(menu_keys_held(&[key(0x72)], &defaults, &[0x76]) & menu::TOGGLE, 0);
+        assert_eq!(menu_keys_held(&[key(0x78)], &defaults, &[0x76]) & menu::TOGGLE, 0);
+    }
+
+    #[test]
+    fn settings_menu_hotkey_follows_its_binding() {
+        use crate::settings as menu;
+        // Rebound to F10 only: F1 is free for a game control.
+        assert_eq!(menu_keys_held(&[key(0x70)], &[0x79], &[0x76]) & menu::TOGGLE, 0);
+        assert_eq!(menu_keys_held(&[key(0x79)], &[0x79], &[0x76]) & menu::TOGGLE, menu::TOGGLE);
+        // A generic Shift binding matches the left / right keys the host reports.
+        assert_eq!(menu_keys_held(&[key(0xA1)], &[0x10], &[0x76]) & menu::TOGGLE, menu::TOGGLE);
     }
 
     #[test]
@@ -2255,25 +2405,31 @@ mod hotkey_tests {
         let held = AtomicBool::new(false);
 
         // F1/F10/F3/W pass through without triggering screenshot.
-        let (triggered, out) = step_screenshot_key(&held, vec![key(0x70), key(0x72), key(0x79), key(b'W')]);
+        let (triggered, out) = step_hotkey(&held, vec![key(0x70), key(0x72), key(0x79), key(b'W')], &[0x7B], false);
         assert!(!triggered);
         assert_eq!(out, vec![key(0x70), key(0x72), key(0x79), key(b'W')]);
 
         // Rising edge on F12 (0x7B) triggers once and leaves other keys untouched.
-        let (triggered, out) = step_screenshot_key(&held, vec![key(0x7B), key(0x70), key(b'W')]);
+        let (triggered, out) = step_hotkey(&held, vec![key(0x7B), key(0x70), key(b'W')], &[0x7B], false);
         assert!(triggered);
         assert_eq!(out, vec![key(0x70), key(b'W')]);
 
         // Holding F12 across polls does not re-trigger.
-        let (triggered, out) = step_screenshot_key(&held, vec![key(0x7B)]);
+        let (triggered, out) = step_hotkey(&held, vec![key(0x7B)], &[0x7B], false);
         assert!(!triggered);
         assert!(out.is_empty());
 
         // Releasing and pressing F12 again triggers once more.
-        let (triggered, _) = step_screenshot_key(&held, Vec::new());
+        let (triggered, _) = step_hotkey(&held, Vec::new(), &[0x7B], false);
         assert!(!triggered);
-        let (triggered, out) = step_screenshot_key(&held, vec![key(0x7B)]);
+        let (triggered, out) = step_hotkey(&held, vec![key(0x7B)], &[0x7B], false);
         assert!(triggered);
         assert!(out.is_empty());
+
+        // While rebinding, F12 passes through without triggering a screenshot.
+        let _ = step_hotkey(&held, Vec::new(), &[0x7B], false);
+        let (triggered, out) = step_hotkey(&held, vec![key(0x7B)], &[0x7B], true);
+        assert!(!triggered);
+        assert_eq!(out, vec![key(0x7B)]);
     }
 }

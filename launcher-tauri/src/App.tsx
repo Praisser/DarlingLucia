@@ -39,6 +39,7 @@ import {
   fetchGithubReleases,
   getBufferedLogs,
   getPortWatchStatus,
+  isFirstRun,
   getStorageStats,
   importBackdrop,
   importBackdropFromPath,
@@ -57,7 +58,6 @@ import {
   restoreFromTrayPreview,
   runPreflight,
   runRuntimeTool,
-  saveF10All,
   saveF10Menu,
   saveSettings,
   scanHardware,
@@ -68,6 +68,8 @@ import {
   stopPresentMonCapture,
   subscribeDownloadProgress,
   subscribeGameExited,
+  subscribeSettingsSynced,
+  applySyncedF10,
   subscribeRuntimeLogs,
   subscribeTrayPreview,
   switchActiveBuild,
@@ -157,6 +159,7 @@ export default function App() {
   const [storage, setStorage] = useState<StorageStats | null>(null)
   const [installedBuilds, setInstalledBuilds] = useState<InstalledBuild[]>([])
   const [releases, setReleases] = useState<GithubReleaseItem[]>([])
+  const [firstRun, setFirstRun] = useState(false)
   const [portWatch, setPortWatch] = useState<PortWatchStatus | null>(null)
   const [validationReport, setValidationReport] =
     useState<PortWatchValidationReport | null>(null)
@@ -243,12 +246,10 @@ export default function App() {
       setIsRefreshingPreflight(true)
 
       // Phase 1: Fast local config only (<150ms) so UI is immediately interactive
-      const [loadedCfg, loadedControls, builds] = await Promise.all([
-        loadSettings(),
-        loadF10Menu(),
-        listInstalledBuilds(),
-      ])
-      const loadedF10 = await loadF10All(loadedCfg)
+      const [loadedCfg, loadedControls] = await Promise.all([loadSettings(), loadF10Menu()])
+      const [loadedF10, builds] = await Promise.all([loadF10All(loadedCfg), listInstalledBuilds()])
+      const active = builds.find((b) => b.active)
+      if (active) loadedCfg.activeBuildVersion = active.version
       if (!mounted) return
 
       setSettings(loadedCfg)
@@ -263,7 +264,9 @@ export default function App() {
           if (!mounted) return
           setHardware(hw)
           const pf = await runPreflight(loadedCfg, loadedF10)
-          if (mounted) setPreflight(pf)
+          if (!mounted) return
+          setPreflight(pf)
+          setFirstRun(isFirstRun())
         })
         .catch(() => {})
         .finally(() => {
@@ -300,11 +303,24 @@ export default function App() {
         .catch(() => {})
     }
 
-    void init()
+    void init().catch((error) => {
+      if (mounted) {
+        setIsRefreshingPreflight(false)
+        pushToast('error', 'Could not load settings', String(error))
+      }
+    })
 
     let unsubProg: (() => void) | undefined
     let unsubLogs: (() => void) | undefined
     let unsubExit: (() => void) | undefined
+    const sync = subscribeSettingsSynced(
+      (saved, overrides) => {
+        if (!mounted) return
+        setSettings(saved)
+        setF10Values((current) => applySyncedF10(current, overrides))
+      },
+      (message) => pushToast('error', 'Could not save session settings', message),
+    )
 
     void subscribeDownloadProgress((p) => setDownloadProgress(p)).then((u) => {
       unsubProg = u
@@ -339,7 +355,7 @@ export default function App() {
       } else if (ev.elapsedSecs < 3 && ev.lastError) {
         pushToast('error', 'Session Exited Immediately', ev.lastError)
       } else {
-        pushToast('info', 'Session Ended', 'Settings synced cleanly')
+        pushToast('info', 'Session Ended')
       }
     }).then((u) => {
       unsubExit = u
@@ -354,6 +370,7 @@ export default function App() {
       unsubProg?.()
       unsubLogs?.()
       unsubExit?.()
+      void sync.then((unsubscribe) => unsubscribe())
       unsubTray()
     }
   }, [pushToast])
@@ -428,34 +445,32 @@ export default function App() {
     return latest.tagName !== settings.activeBuildVersion ? latest.tagName : null
   }, [releases, settings.activeBuildVersion])
 
+  const persist = useCallback(async (write: Promise<void>) => {
+    try {
+      await write
+      pulseSavedIndicator()
+      return true
+    } catch (error) {
+      pushToast('error', 'Could not save settings', String(error))
+      return false
+    }
+  }, [pulseSavedIndicator, pushToast])
+
   // Handlers
   const handleUpdateSettings = useCallback(
     async (patch: Partial<LauncherSettings>) => {
-      pulseSavedIndicator()
       const next: LauncherSettings = { ...settings, ...patch }
+      const nextF10 = applyQuickDockToF10(f10Values, next, settings)
       setSettings(next)
-      await saveSettings(next)
-      await refreshAllDiagnostics(next, f10Values)
-    },
-    [f10Values, pulseSavedIndicator, refreshAllDiagnostics, settings],
-  )
-
-  const handleUpdateQuickDock = useCallback(
-    async (patch: Partial<LauncherSettings>) => {
-      pulseSavedIndicator()
-      const nextSettings: LauncherSettings = { ...settings, ...patch }
-      const nextF10 = applyQuickDockToF10(f10Values, nextSettings)
-      setSettings(nextSettings)
       setF10Values(nextF10)
-      await Promise.all([saveSettings(nextSettings), saveF10All(nextF10)])
-      await refreshAllDiagnostics(nextSettings, nextF10)
+      if (!(await persist(saveSettings(next, nextF10, settings, f10Values)))) return
+      await refreshAllDiagnostics(next, nextF10)
     },
-    [f10Values, pulseSavedIndicator, refreshAllDiagnostics, settings],
+    [f10Values, persist, refreshAllDiagnostics, settings],
   )
 
   const handleSelectSpecPreset = useCallback(
     async (preset: SpecPresetId) => {
-      pulseSavedIndicator()
       const mfgInstalled = preflight.sdks.some((s) => s.id === 'mfg' && s.installed)
       const dlssInstalled = preflight.sdks.some((s) => s.id === 'dlss' && s.installed)
       const mfgReady = hardware.gpuVendor === 'nvidia' && mfgInstalled && dlssInstalled
@@ -467,74 +482,74 @@ export default function App() {
         mfgReady,
       }
       const effective = preset === 'auto' ? resolveAutoTier(hwCtx) : preset
-      const isNvidia = hardware.gpuVendor === 'nvidia'
       const nextF10 = buildPresetF10Values(preset, hwCtx)
       const nextSettings: LauncherSettings = {
         ...settings,
-        specPreset: preset,
-        resolution: effective === 'high-1440p' ? '1440p' : '1080p',
-        fpsCap:
-          effective === 'high-1440p'
-            ? 60
-            : effective === 'balanced' && hardware.cpuThreads >= 12
-              ? 40
-              : 30,
-        upscaler:
-          effective === 'low-spec'
-            ? preset === 'auto'
-              ? isNvidia
-                ? 'dlss-balanced'
-                : 'fsr3-balanced'
-              : isNvidia
-                ? 'dlss-perf'
-                : 'fsr3-perf'
-            : effective === 'high-1440p'
-              ? isNvidia
-                ? 'dlss-quality'
-                : 'fsr3-quality'
-              : isNvidia
-                ? 'dlss-balanced'
-                : 'fsr3-balanced',
-        consoleProfile: effective === 'high-1440p' ? 'series-x' : 'series-s',
         rayTracing: true,
-        dlssRayReconstruction: hardware.vramTotalGb <= 8 ? false : settings.dlssRayReconstruction,
-        fgBackend: mfgReady ? 'dlss' : settings.fgBackend,
+        dlssRayReconstruction: nextF10.dlss_rr !== 'off' && settings.dlssRayReconstruction,
+        fgBackend: nextF10.frame_generator === 'dlss' ? 'dlss' : 'auto',
+      }
+      for (const key of ['resolution', 'frame_rate', 'upscaler', 'console']) {
+        Object.assign(nextSettings, deriveQuickDockPatchFromF10(key, nextF10[key], nextF10))
+      }
+      nextSettings.specPreset = preset
+      nextF10.dlss_rr = nextSettings.dlssRayReconstruction ? 'on' : 'off'
+      // Presets set quality. The window, language, camera and tone stay as chosen.
+      nextF10.display_mode = settings.displayMode
+      nextF10.nvapi_cvv = settings.nvapiCpuVisibleVram ? 'on' : 'off'
+      nextF10.language = f10Values.language ?? 'default'
+      if (preset !== 'testing') {
+        for (const key of Object.keys(nextF10)) {
+          if (/^(fov_|first_person$|gamma$|exposure$)/.test(key)) nextF10[key] = f10Values[key] ?? nextF10[key]
+        }
       }
       setSettings(nextSettings)
       setF10Values(nextF10)
-      await Promise.all([saveSettings(nextSettings), saveF10All(nextF10)])
+      if (!(await persist(saveSettings(nextSettings, nextF10, settings)))) return
       await refreshAllDiagnostics(nextSettings, nextF10)
       const tierNote =
         preset === 'auto'
           ? `AUTO (${effective.toUpperCase()} · ${hardware.vramTotalGb} GB VRAM)`
           : preset.toUpperCase()
       pushToast('info', `Profile switched to ${tierNote}`)
+      if (preset === 'testing' && hardware.vramTotalGb < 12) {
+        pushToast(
+          'warn',
+          '4K output wants 12 GB of video memory',
+          `This card has ${hardware.vramTotalGb} GB: expect low frame rates.`,
+        )
+      }
     },
-    [hardware.cpuThreads, hardware.gpuVendor, hardware.systemRamGb, hardware.vramTotalGb, preflight.sdks, pulseSavedIndicator, pushToast, refreshAllDiagnostics, settings],
+    [f10Values, hardware.cpuThreads, hardware.gpuVendor, hardware.systemRamGb, hardware.vramTotalGb, preflight.sdks, persist, pushToast, refreshAllDiagnostics, settings],
   )
+
+  // A new install starts on Auto, so give it Auto's settings for this PC.
+  useEffect(() => {
+    if (!firstRun) return
+    setFirstRun(false)
+    void handleSelectSpecPreset('auto')
+  }, [firstRun, handleSelectSpecPreset])
 
   const handleChangeF10Value = useCallback(
     async (key: string, value: string) => {
-      pulseSavedIndicator()
       const nextF10: F10Values = { ...f10Values, [key]: value }
       const dockPatch = deriveQuickDockPatchFromF10(key, value, nextF10)
       const nextSettings: LauncherSettings = { ...settings, ...dockPatch }
       setF10Values(nextF10)
       setSettings(nextSettings)
-      await Promise.all([saveF10All(nextF10), saveSettings(nextSettings)])
+      if (!(await persist(saveSettings(nextSettings, nextF10, settings, f10Values)))) return
       await refreshAllDiagnostics(nextSettings, nextF10)
     },
-    [f10Values, pulseSavedIndicator, refreshAllDiagnostics, settings],
+    [f10Values, persist, refreshAllDiagnostics, settings],
   )
 
   const handleUpdateControls = useCallback(
     async (patch: Partial<ControlsConfig>) => {
-      pulseSavedIndicator()
       const next: ControlsConfig = { ...controls, ...patch }
       setControls(next)
-      await saveF10Menu(next)
+      if (!(await persist(saveF10Menu(next)))) return
     },
-    [controls, pulseSavedIndicator],
+    [controls, persist],
   )
 
   const handlePlayOrStop = useCallback(async () => {
@@ -547,7 +562,7 @@ export default function App() {
     }
     setLaunchStage('Syncing display profile & launching...')
     try {
-      await launchGame(settings, f10Values)
+      await launchGame()
       setIsGameRunning(true)
     } catch (err) {
       pushToast('error', 'Launch Failed', String(err))
@@ -555,7 +570,7 @@ export default function App() {
     } finally {
       setLaunchStage(null)
     }
-  }, [f10Values, isGameRunning, pushToast, settings])
+  }, [isGameRunning, pushToast])
 
   const handleWarmShaders = useCallback(async () => {
     setIsWarmingShaders(true)
@@ -683,14 +698,13 @@ export default function App() {
     setDownloadingTag(newerReleaseTag)
     try {
       await selfUpdateLauncher(newerReleaseTag)
-      const builds = await listInstalledBuilds()
-      setInstalledBuilds(builds)
-      await handleUpdateSettings({ activeBuildVersion: newerReleaseTag })
-      pushToast('success', `Updated to ${newerReleaseTag}`)
+      pushToast('info', 'Update started', 'The installer will run after the launcher closes.')
     } catch (err) {
       const msg = String(err)
       if (/cancel/i.test(msg)) {
         pushToast('warn', 'Update Cancelled')
+      } else if (msg.startsWith('Portable copy:')) {
+        pushToast('info', 'Get the new ZIP', msg)
       } else {
         pushToast('error', 'Update Failed', msg)
       }
@@ -699,20 +713,29 @@ export default function App() {
       setDownloadingTag(null)
       setDownloadProgress(null)
     }
-  }, [handleUpdateSettings, newerReleaseTag, pushToast])
+  }, [newerReleaseTag, pushToast])
 
   const handleDownloadReleaseItem = useCallback(
     async (rel: GithubReleaseItem) => {
       setDownloadingTag(rel.tagName)
       try {
-        const builds = await downloadRelease(rel)
-        setInstalledBuilds(builds)
-        await handleUpdateSettings({ activeBuildVersion: rel.tagName })
+        const result = await downloadRelease(rel)
+        if (result.kind === 'installer') {
+          pushToast('info', 'Installer started', 'Complete setup to use the new version.')
+          return
+        }
+        setSettings((current) => ({
+          ...current, activeBuildVersion: rel.tagName,
+          paths: { ...current.paths, runtimeExe: result.path },
+        }))
+        setInstalledBuilds(result.builds)
         pushToast('success', `Installed ${rel.tagName}`)
       } catch (err) {
         const msg = String(err)
         if (/cancel/i.test(msg)) {
           pushToast('warn', 'Download Cancelled')
+        } else if (msg.startsWith('Portable copy:')) {
+          pushToast('info', 'Get the new ZIP', msg)
         } else {
           pushToast('error', 'Download Failed', msg)
         }
@@ -721,7 +744,7 @@ export default function App() {
         setDownloadProgress(null)
       }
     },
-    [handleUpdateSettings, pushToast],
+    [pushToast],
   )
 
   const paletteActions = useMemo<CommandItem[]>(
@@ -782,7 +805,7 @@ export default function App() {
       },
       {
         id: 'nav-f10',
-        label: 'Advanced Engine Parameters (113 F10 Levers)',
+        label: 'Advanced Engine Parameters',
         category: 'Navigation',
         icon: PALETTE_ICONS.SlidersHorizontal,
         onSelect: () => {
@@ -954,7 +977,7 @@ export default function App() {
                     void refreshAllDiagnostics(settings, f10Values)
                   }
                   onRunPreflightAction={(id) => void handleRunPreflightAction(id)}
-                  onUpdateQuickDock={(patch) => void handleUpdateQuickDock(patch)}
+                  onUpdateQuickDock={(patch) => void handleUpdateSettings(patch)}
                   onSelectSpecPreset={(p) => void handleSelectSpecPreset(p)}
                   onEnableWeatherFix={() => {
                     void handleUpdateSettings({ dynamicWeatherFix: true })
@@ -1003,7 +1026,7 @@ export default function App() {
                   hardware={hardware}
                   modifiedF10Count={modifiedF10Count}
                   onSelectSpecPreset={(p) => void handleSelectSpecPreset(p)}
-                  onUpdateQuickDock={(p) => void handleUpdateQuickDock(p)}
+                  onUpdateQuickDock={(p) => void handleUpdateSettings(p)}
                   onUpdateSettings={(p) => void handleUpdateSettings(p)}
                   onChangeF10Value={(k, v) => void handleChangeF10Value(k, v)}
                   onUpdateControls={(p) => void handleUpdateControls(p)}
@@ -1134,6 +1157,7 @@ export default function App() {
                     clearBufferedLogs()
                     setLogs([])
                   }}
+                  onUseTestingPreset={() => void handleSelectSpecPreset('testing')}
                   onRecheckPortWatch={() => {
                     void getPortWatchStatus(settings, f10Values).then(setPortWatch)
                   }}
@@ -1267,11 +1291,15 @@ export default function App() {
         onDownloadRelease={(rel) => void handleDownloadReleaseItem(rel)}
         onCancelDownload={() => void cancelDownload()}
         onSwitchBuild={(ver) => {
-          void switchActiveBuild(ver).then(async (builds) => {
+          void switchActiveBuild(ver).then((builds) => {
             setInstalledBuilds(builds)
-            await handleUpdateSettings({ activeBuildVersion: ver })
+            const active = builds.find((b) => b.active)
+            if (!active || active.version !== ver) throw new Error('Runtime selection changed')
+            setSettings((current) => ({
+              ...current, activeBuildVersion: ver, paths: { ...current.paths, runtimeExe: active.path },
+            }))
             pushToast('success', `Switched to ${ver}`)
-          })
+          }).catch((error) => pushToast('error', 'Could not switch runtime', String(error)))
         }}
         onRequestDeleteBuild={setConfirmDeleteBuild}
       />

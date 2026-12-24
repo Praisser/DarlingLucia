@@ -669,7 +669,7 @@ mod sampler {
                     spans: vec![span(0, label, Tone::Dim)],
                 });
             }
-            Panel { columns: COLUMNS, rows }
+            Panel { columns: COLUMNS, rows, scrollbar: None }
         }
     }
 

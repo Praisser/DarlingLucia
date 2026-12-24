@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -253,14 +253,34 @@ fn enabled_by_env() -> bool {
 }
 
 static USES_F3: AtomicBool = AtomicBool::new(false);
+static OPEN: AtomicBool = AtomicBool::new(false);
+static HOTKEY_IDX: AtomicUsize = AtomicUsize::new(0);
 
 fn state() -> &'static Mutex<MenuState> {
     static STATE: OnceLock<Mutex<MenuState>> = OnceLock::new();
     STATE.get_or_init(|| {
         let prefs = Preferences::load();
         USES_F3.store(prefs.uses_f3(), Ordering::Relaxed);
+        HOTKEY_IDX.store(prefs.hotkey, Ordering::Relaxed);
         Mutex::new(MenuState { prefs, pos: prefs.pos, opacity_idx: prefs.opacity, ..MenuState::default() })
     })
+}
+
+pub(crate) fn is_open() -> bool {
+    OPEN.load(Ordering::Acquire)
+}
+
+pub(crate) fn hotkey_vks() -> &'static [u8] {
+    if !enabled_by_env() {
+        return &[];
+    }
+    let _ = state();
+    let idx = HOTKEY_IDX.load(Ordering::Relaxed);
+    let mut prefs = Preferences::default();
+    if idx < KEYS.len() {
+        prefs.hotkey = idx;
+    }
+    prefs.menu_keys()
 }
 
 pub(crate) fn uses_f3() -> bool {
@@ -300,13 +320,18 @@ fn scan_mods_folder() -> Vec<String> {
     found
 }
 
+pub(crate) fn tick_persistent() {
+    if enabled_by_env() {
+        gameplay::tick();
+    }
+}
+
 /// Polled from `gameinput::menu_input`. Returns `true` when the Mod Menu is open
 /// (or swallowing release keys right after closing) so the game receives no input.
 pub(crate) fn input(held_actions: u32, keyboard_actions: u32, anything_held: bool, raw_vks: &[u8]) -> bool {
     if !enabled_by_env() {
         return false;
     }
-    gameplay::tick();
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
 
     let toggle_down = st.prefs.menu_key_down(raw_vks);
@@ -449,6 +474,7 @@ pub(crate) fn input(held_actions: u32, keyboard_actions: u32, anything_held: boo
 impl MenuState {
     fn open_menu(&mut self) {
         self.open = true;
+        OPEN.store(true, Ordering::Release);
         self.page = Page::Main;
         self.cursor = 0;
         self.scroll = 0;
@@ -462,6 +488,7 @@ impl MenuState {
 
     fn close(&mut self) {
         self.open = false;
+        OPEN.store(false, Ordering::Release);
         self.swallow_after_close = true;
         self.search_mode = false;
         self.search_query.clear();
@@ -488,6 +515,7 @@ impl MenuState {
         self.prefs.pos = self.pos;
         self.prefs.opacity = self.opacity_idx;
         USES_F3.store(self.prefs.uses_f3(), Ordering::Relaxed);
+        HOTKEY_IDX.store(self.prefs.hotkey, Ordering::Relaxed);
         if let Err(err) = self.prefs.save() {
             self.log_activity(format!("Preferences could not be saved: {err}"));
         }
@@ -658,7 +686,7 @@ impl MenuState {
                 }
             }
             ActionId::ToggleMouseCamera => {
-                let direct = mouse::mouse_camera_direct_at_boot();
+                let direct = mouse::mouse_camera_direct();
                 RowItem {
                     id,
                     label: "Direct 1:1 Mouse Camera".into(),
@@ -710,7 +738,7 @@ impl MenuState {
                 id,
                 label: "Switch Controls Profile".into(),
                 right: mouse::profile().label().replace(" (default)", ""),
-                description: "Press Enter to switch between Modern PC and Classic PC keybinds.".into(),
+                description: "Press Enter to cycle between Modern PC, Enhanced PC, and Classic PC keybinds.".into(),
                 is_submenu: false,
                 active_on: None,
             },
@@ -1020,7 +1048,7 @@ impl MenuState {
                 self.log_activity(format!("Mouse & Keyboard -> {}", if next { "ON" } else { "OFF" }));
             }
             ActionId::ToggleMouseCamera => {
-                let next = !mouse::mouse_camera_direct_at_boot();
+                let next = !mouse::mouse_camera_direct();
                 let _ = mouse::set_mouse_camera_direct(next);
                 self.log_activity(format!("Mouse Camera -> {}", if next { "Direct" } else { "Stick" }));
             }
@@ -1055,11 +1083,15 @@ impl MenuState {
                 self.log_activity(format!("Vehicle Auto-Center -> {next:?}"));
             }
             ActionId::ToggleControlsProfile => {
-                let to_classic = mouse::profile() != Profile::Classic;
-                let _ = mouse::set_profile(if to_classic { Profile::Classic } else { Profile::Modern });
+                let next = match mouse::profile() {
+                    Profile::Modern => Profile::Enhanced,
+                    Profile::Enhanced => Profile::Classic,
+                    Profile::Classic | Profile::Custom => Profile::Modern,
+                };
+                let _ = mouse::set_profile(next);
                 self.log_activity(format!(
                     "Controls Profile -> {}",
-                    if to_classic { "Classic PC" } else { "Modern PC" }
+                    next.label().replace(" (default)", "")
                 ));
             }
             ActionId::ToggleSkipBink => {

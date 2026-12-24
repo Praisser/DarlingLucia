@@ -1,5 +1,8 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
+mod benchmark;
+#[path = "../../launcher-tauri/src-tauri/src/metrics.rs"]
+pub mod metrics;
 mod policy;
 
 use std::path::{Path, PathBuf};
@@ -24,6 +27,22 @@ enum Cmd {
         #[arg(long)]
         staged: bool,
     },
+    /// Report Rust source headroom and shader cache impact since a revision.
+    Impact {
+        #[arg(long, default_value = "HEAD")]
+        base: String,
+    },
+    /// Verify the runtime, alias and SDL files staged for the installer.
+    VerifyStage {
+        #[arg(long)]
+        runtime: PathBuf,
+        #[arg(long)]
+        bin: PathBuf,
+        #[arg(long)]
+        sdl: PathBuf,
+    },
+    /// Compare runtime logs by draw band. Reads the supplied files only.
+    Benchmark(benchmark::Args),
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
 }
@@ -32,6 +51,9 @@ fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::Impact { base } => policy::impact(&root, &base),
+        Cmd::VerifyStage { runtime, bin, sdl } => policy::verify_stage(&runtime, &bin, &sdl),
+        Cmd::Benchmark(args) => benchmark::run(args),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])

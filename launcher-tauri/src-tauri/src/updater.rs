@@ -5,11 +5,76 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 
-static CANCEL_DOWNLOAD: AtomicBool = AtomicBool::new(false);
+// The progress UI and cancel command address one download at a time.
+// Reserve it before waiting for headers and keep cancellation latched until
+// the worker exits. Publication is the point after which cancel is too late.
+const IDLE: u8 = 0;
+const ACTIVE: u8 = 1;
+const CANCELLED: u8 = 2;
+const PUBLISHING: u8 = 3;
+static DOWNLOAD: AtomicU8 = AtomicU8::new(IDLE);
+
+struct Download<'a>(&'a AtomicU8);
+
+impl Drop for Download<'_> {
+    fn drop(&mut self) {
+        self.0.store(IDLE, Ordering::Release);
+    }
+}
+
+impl<'a> Download<'a> {
+    fn begin(state: &'a AtomicU8) -> Result<Self, String> {
+        state.compare_exchange(IDLE, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "A download is already running.".to_owned())?;
+        Ok(Self(state))
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.0.load(Ordering::Acquire) == CANCELLED {
+            return Err("Download cancelled.".into());
+        }
+        Ok(())
+    }
+
+    fn install(
+        &self,
+        dest: &Path,
+        write: impl FnOnce(&mut fs::File) -> Result<(), String>,
+        verify: impl FnOnce(&Path) -> Result<(), String>,
+        launch: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.publish(dest, write, verify)?;
+        launch(dest)
+    }
+
+    fn publish(
+        &self,
+        dest: &Path,
+        write: impl FnOnce(&mut fs::File) -> Result<(), String>,
+        verify: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.check()?;
+        let tmp = dest.with_extension(format!("exe.{}.part", std::process::id()));
+        let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+        let written = write(&mut file).and_then(|()| file.sync_all().map_err(|e| e.to_string()));
+        drop(file);
+        let result = written.and_then(|()| {
+            self.check()?;
+            verify(&tmp)?;
+            self.0.compare_exchange(ACTIVE, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| "Download cancelled.".to_owned())?;
+            fs::rename(&tmp, dest).map_err(|e| e.to_string())
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(tmp);
+        }
+        result
+    }
+}
 
 const USER_AGENT: &str = concat!("DarlingLucia-Launcher/", env!("CARGO_PKG_VERSION"));
 
@@ -164,8 +229,12 @@ pub async fn download_release(
     kind: String,
     current_runtime: Option<String>,
 ) -> Result<DownloadResult, String> {
+    if kind == "installer" {
+        refuse_setup_when_portable(&tag)?;
+    }
+    let job = Download::begin(&DOWNLOAD)?;
     tauri::async_runtime::spawn_blocking(move || {
-        download_release_sync(&app, tag, url, kind, current_runtime)
+        download_release_sync(&job, &app, tag, url, kind, current_runtime)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -190,14 +259,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 }
 
 fn stream_to_file(
+    job: &Download<'_>,
     app: &AppHandle,
     tag: &str,
     mut resp: reqwest::blocking::Response,
-    out_path: &Path,
+    f: &mut fs::File,
 ) -> Result<(), String> {
-    CANCEL_DOWNLOAD.store(false, Ordering::SeqCst);
     let total = resp.content_length().unwrap_or(0);
-    let mut f = fs::File::create(out_path).map_err(|e| e.to_string())?;
     let mut buf = [0u8; 65536];
     let mut downloaded = 0u64;
     let mut last_pct = 255u8;
@@ -205,11 +273,7 @@ fn stream_to_file(
     let mut last_emit = start;
 
     loop {
-        if CANCEL_DOWNLOAD.load(Ordering::SeqCst) {
-            drop(f);
-            let _ = fs::remove_file(out_path);
-            return Err("Download cancelled.".into());
-        }
+        job.check()?;
         let n = resp.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
@@ -273,7 +337,11 @@ fn safe_tag_name(tag: &str) -> String {
 
 #[tauri::command]
 pub fn cancel_download() {
-    CANCEL_DOWNLOAD.store(true, Ordering::SeqCst);
+    cancel(&DOWNLOAD);
+}
+
+fn cancel(state: &AtomicU8) {
+    let _ = state.compare_exchange(ACTIVE, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
 }
 
 /// Runs off the window's thread: it reads the disk.
@@ -432,18 +500,31 @@ fn parse_expected_sha(text: &str, asset_name: &str) -> Option<String> {
     })
 }
 
+/// Setup would install a portable copy: shortcuts, uninstall entry and all.
+fn refuse_setup_when_portable(tag: &str) -> Result<(), String> {
+    if crate::config::portable_home().is_none() {
+        return Ok(());
+    }
+    if is_clean_tag(tag) {
+        let _ = crate::preflight::open_external_url(format!("https://github.com/Praisser/DarlingLucia/releases/tag/{tag}"));
+    }
+    Err("Portable copy: download the new ZIP and extract it over this folder. Your Data folder is kept.".into())
+}
+
 #[tauri::command]
 pub async fn self_update_launcher(
     app: AppHandle,
     tag: String,
     url: String,
 ) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || self_update_launcher_sync(&app, &tag, &url))
+    refuse_setup_when_portable(&tag)?;
+    let job = Download::begin(&DOWNLOAD)?;
+    tauri::async_runtime::spawn_blocking(move || self_update_launcher_sync(&job, &app, &tag, &url))
         .await
         .map_err(|e| e.to_string())?
 }
 
-fn self_update_launcher_sync(app: &AppHandle, tag: &str, url: &str) -> Result<String, String> {
+fn self_update_launcher_sync(job: &Download<'_>, app: &AppHandle, tag: &str, url: &str) -> Result<String, String> {
     if !is_trusted_release_url(url, tag) {
         return Err("Security check: blocked untrusted updater URL.".into());
     }
@@ -463,8 +544,11 @@ fn self_update_launcher_sync(app: &AppHandle, tag: &str, url: &str) -> Result<St
     let fname = format!("DarlingLucia-{safe_tag}-Setup.exe");
     let temp_dir = std::env::temp_dir();
     let setup_path = temp_dir.join(&fname);
-    stream_to_file(app, tag, resp, &setup_path)?;
-    verify_sha256_published(&client, tag, &fname, &setup_path)?;
+    job.publish(
+        &setup_path,
+        |file| stream_to_file(job, app, tag, resp, file),
+        |tmp| verify_sha256_published(&client, tag, &fname, tmp),
+    )?;
 
     let pid = std::process::id();
     let current_exe = std::env::current_exe()
@@ -586,6 +670,7 @@ fn verify_sha256_published(
 }
 
 fn download_release_sync(
+    job: &Download<'_>,
     app: &AppHandle,
     tag: String,
     url: String,
@@ -616,9 +701,12 @@ fn download_release_sync(
         fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
         let fname = format!("DarlingLucia-{safe_tag}-Setup.exe");
         let out_path = dl_dir.join(&fname);
-        stream_to_file(app, &tag, resp, &out_path)?;
-        verify_sha256_published(&client, &tag, &fname, &out_path)?;
-        let _ = Command::new(&out_path).spawn();
+        job.install(
+            &out_path,
+            |file| stream_to_file(job, app, &tag, resp, file),
+            |tmp| verify_sha256_published(&client, &tag, &fname, tmp),
+            |path| Command::new(path).spawn().map(|_| ()).map_err(|e| format!("Could not start installer: {e}")),
+        )?;
         return Ok(DownloadResult {
             kind,
             path: out_path.to_string_lossy().to_string(),
@@ -629,8 +717,11 @@ fn download_release_sync(
     let bin_dir = data_root().join("builds").join(&safe_tag).join("bin");
     fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
     let exe_path = bin_dir.join("DarlingLucia.exe");
-    stream_to_file(app, &tag, resp, &exe_path)?;
-    verify_sha256_published(&client, &tag, "DarlingLucia.exe", &exe_path)?;
+    job.publish(
+        &exe_path,
+        |file| stream_to_file(job, app, &tag, resp, file),
+        |tmp| verify_sha256_published(&client, &tag, "DarlingLucia.exe", tmp),
+    )?;
 
     if let Some(cur) = current_runtime {
         if let Some(cur_bin) = PathBuf::from(cur).parent() {
@@ -645,8 +736,78 @@ fn download_release_sync(
     Ok(DownloadResult {
         kind: "exe".into(),
         path: exe_path.to_string_lossy().to_string(),
-        message: format!("Downloaded {tag} into builds/{safe_tag} and switched active runtime."),
+        message: format!("Verified and downloaded {tag} into builds/{safe_tag}."),
     })
+}
+
+#[test]
+fn installer_lifecycle_offline_cancelled_failed_and_retried() {
+    let state = AtomicU8::new(IDLE);
+    let dir = std::env::temp_dir().join(format!("installer-lifecycle-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("simulated-setup");
+    let mut starts = 0;
+    for case in ["offline", "cancel", "verification", "spawn", "success"] {
+        let job = Download::begin(&state).unwrap();
+        let result = job.install(&path, |file| {
+            if case == "offline" { return Err("offline".into()); }
+            file.write_all(b"fixture").map_err(|e| e.to_string())?;
+            if case == "cancel" { cancel(&state); }
+            Ok(())
+        }, |temp| {
+            assert_eq!(fs::read(temp).unwrap(), b"fixture");
+            if case == "verification" { Err("verification".into()) } else { Ok(()) }
+        }, |verified| {
+            assert_eq!(state.load(Ordering::Acquire), PUBLISHING);
+            assert_eq!(fs::read(verified).unwrap(), b"fixture");
+            starts += 1;
+            if case == "spawn" { Err("spawn".into()) } else { Ok(()) }
+        });
+        assert_eq!(result.is_ok(), case == "success");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), usize::from(matches!(case, "spawn" | "success")));
+        drop(job);
+        assert_eq!(state.load(Ordering::Acquire), IDLE);
+    }
+    assert_eq!(starts, 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn download_only_publishes_a_complete_verified_file() {
+    let state = AtomicU8::new(IDLE);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("update-test-{}-{stamp}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dest = dir.join("runtime.exe");
+    fs::write(&dest, b"previous").unwrap();
+    let write = |file: &mut fs::File| file.write_all(b"new").map_err(|e| e.to_string());
+    {
+        let job = Download::begin(&state).unwrap();
+        assert!(Download::begin(&state).is_err());
+        state.store(CANCELLED, Ordering::Release);
+        assert!(job.publish(&dest, |_| panic!("cancel before headers"), |_| Ok(())).is_err());
+    }
+    {
+        let job = Download::begin(&state).unwrap();
+        assert!(job.publish(&dest, |file| {
+            write(file)?;
+            Err("timed out".into())
+        }, |_| panic!("incomplete transfer")).is_err());
+        assert!(job.publish(&dest, write, |_| Err("mismatch".into())).is_err());
+        assert!(job.publish(&dest, write, |_| {
+            state.store(CANCELLED, Ordering::Release);
+            Ok(())
+        }).is_err());
+    }
+    assert_eq!(fs::read(&dest).unwrap(), b"previous");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    Download::begin(&state).unwrap().publish(&dest, write, |path| {
+        assert_eq!(fs::read(path).unwrap(), b"new");
+        Ok(())
+    }).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), b"new");
+    fs::remove_file(dest).unwrap();
+    fs::remove_dir(dir).unwrap();
 }
 
 #[cfg(test)]

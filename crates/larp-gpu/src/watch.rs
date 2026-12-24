@@ -162,7 +162,7 @@ fn journal_shard(page: usize) -> usize {
 
 fn journal_shard_read(shard: usize) -> std::sync::RwLockReadGuard<'static, crate::cold_skip::Written> {
     let lock = &JOURNALS[shard];
-    let g = match lock.try_read() {
+    match lock.try_read() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -174,16 +174,15 @@ fn journal_shard_read(shard: usize) -> std::sync::RwLockReadGuard<'static, crate
             if us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, Ordering::Relaxed);
             }
+            crate::stall::took(1);
             g
         }
-    };
-    crate::stall::took(1);
-    g
+    }
 }
 
 fn journal_shard_write(shard: usize) -> std::sync::RwLockWriteGuard<'static, crate::cold_skip::Written> {
     let lock = &JOURNALS[shard];
-    let g = match lock.try_write() {
+    match lock.try_write() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -195,11 +194,10 @@ fn journal_shard_write(shard: usize) -> std::sync::RwLockWriteGuard<'static, cra
             if us >= 100 {
                 LOCK_WAITS[3].fetch_add(1, Ordering::Relaxed);
             }
+            crate::stall::took(1);
             g
         }
-    };
-    crate::stall::took(1);
-    g
+    }
 }
 
 #[cfg(test)]
@@ -1571,7 +1569,7 @@ fn publish_clean(first: usize, last: usize) {
 // block is guarded, and per alias when it is written.
 
 /// A page shown at more addresses than this is guarded at the address a
-/// copy took alone (the fork larp-amd's bound, c6dc4d8c:
+/// copy took alone (a bound taken from ported code, see NOTICE:
 /// the title shows one page wherever it has nothing, at thousands of
 /// addresses, and guarding all of them would be thousands of protection
 /// changes for a page nothing writes).
@@ -1709,7 +1707,7 @@ fn known_view(at: usize) -> bool {
 }
 
 fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
-    let g = match GUARDS.try_read() {
+    match GUARDS.try_read() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1721,11 +1719,10 @@ fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
             if us >= 100 {
                 LOCK_WAITS[2].fetch_add(1, Ordering::Relaxed);
             }
+            crate::stall::took(0);
             g
         }
-    };
-    crate::stall::took(0);
-    g
+    }
 }
 
 fn guards_mut() -> std::sync::RwLockWriteGuard<'static, Guards> {
@@ -1741,10 +1738,10 @@ fn guards_mut() -> std::sync::RwLockWriteGuard<'static, Guards> {
             if us >= 100 {
                 LOCK_WAITS[2].fetch_add(1, Ordering::Relaxed);
             }
+            crate::stall::took(0);
             g
         }
     };
-    crate::stall::took(0);
     // Bump generation inside the exclusive write lock so every TLS unguarded-range
     // cache slot (`LARP_WATCH_FAST_FILTER`) invalidates on any mutation of `GUARDS`.
     GUARDS_GEN.fetch_add(1, Ordering::Release);

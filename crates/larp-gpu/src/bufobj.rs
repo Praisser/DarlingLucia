@@ -502,6 +502,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn lock_opened(object: &Object) {
     object.open.fetch_add(1, Relaxed);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
+    crate::host::bump_bind_epoch();
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
 }

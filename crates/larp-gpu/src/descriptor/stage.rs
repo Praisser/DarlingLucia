@@ -654,6 +654,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
+        crate::host::bump_bind_epoch();
         if log.len() == LOG {
             log.pop_front();
         }
@@ -745,6 +746,7 @@ static MOVED: AtomicU64 = AtomicU64::new(0);
 
 fn moved_now() {
     MOVED.fetch_add(1, Release);
+    crate::host::bump_bind_epoch();
 }
 
 /// [`MOVED`], read before the [`quick`] loads it is to stand for.
@@ -879,6 +881,7 @@ impl Drop for Kept {
 
 /// The kept views of table entries, by the entry's index, in pages made at
 /// their first use.
+#[repr(align(64))]
 #[derive(Default)]
 struct Entry {
     /// The record words it answers and its slot: the generation (with
@@ -897,6 +900,7 @@ struct Entry {
     /// (0: never given), moved when it ends ([`left`]).
     generation: AtomicU32,
 }
+const _: () = assert!(std::mem::size_of::<Entry>() <= 64);
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
@@ -936,24 +940,8 @@ fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
 
-/// Hints L1 with the staging entry addressed by `r` without allocating pages
-/// or dereferencing revocable view pointers.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-pub(crate) fn prefetch_entry(r: &super::Record) {
-    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-    let entry = match r.generation >> KIND_SHIFT {
-        0 => entry_made(r.i),
-        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
-        _ => None,
-    };
-    if let Some(entry) = entry {
-        // SAFETY: `made()` bounds-checks the index and acquires a permanently owned page.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
-    }
-}
-
 /// Whether the entry key `key` answers for records of `generation`.
+#[inline(always)]
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
 }
@@ -1221,10 +1209,14 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             })
         }
         PLACED | MIP => {
-            if r.generation >> KIND_SHIFT == PLACED
-                && let Some(c) = carried(r)
-            {
-                return Some(Quick { index: c.index, texture: false, carried: true });
+            if r.generation >> KIND_SHIFT == PLACED {
+                match r.carried[3] {
+                    ENTRY => {}
+                    BYTES => return None,
+                    _ => {
+                        return carried(r).map(|c| Quick { index: c.index, texture: false, carried: true });
+                    }
+                }
             }
             let (i, generation) = carried_entry(r)?;
             let key = PLACED_TABLE.made(i)?.key.load(Acquire);
@@ -1471,18 +1463,26 @@ pub(crate) enum Got {
 /// reference count.
 #[inline]
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
+    take_at(r, live, now())
+}
+
+pub(crate) fn take_at(r: &Record, live: &Live, now: u64) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
-        0 => take_kept(r.i, r.generation),
-        PLACED => {
-            if let Some(c) = carried(r)
-                && let Some(taken) = take_carried(&c)
-            {
-                return Got::Staged(taken);
+        0 => take_kept(r.i, r.generation, now),
+        PLACED => match r.carried[3] {
+            ENTRY => take_entry(r, true, now),
+            BYTES => take_placed(r.i, r.generation, true),
+            _ => {
+                if let Some(c) = carried(r)
+                    && let Some(taken) = take_carried(&c)
+                {
+                    return Got::Staged(taken);
+                }
+                take_placed(r.i, r.generation, true)
             }
-            take_entry(r, true)
-        }
-        MIP => take_entry(r, true),
+        },
+        MIP => take_entry(r, true, now),
         _ => Got::Gone,
     }
 }
@@ -1499,12 +1499,12 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
         }
         PLACED => match carried(r).and_then(|c| take_carried(&c)) {
             Some(taken) => Some(taken),
-            None => match take_entry(r, false) {
+            None => match take_entry(r, false, now()) {
                 Got::Staged(taken) => Some(taken),
                 _ => None,
             },
         },
-        MIP => match take_entry(r, false) {
+        MIP => match take_entry(r, false, now()) {
             Got::Staged(taken) => Some(taken),
             _ => None,
         },
@@ -1524,12 +1524,13 @@ fn take_carried(c: &Carried) -> Option<Taken> {
 }
 
 /// The frame number a use is noted at.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     crate::frame::current() + 1
 }
 
 /// A use at frame `now` noted in `used`: written only if it is another
 /// frame's, so a view's word is written once a frame, not at every use.
+#[inline(always)]
 fn touch(used: &AtomicU64, now: u64) {
     if used.load(Relaxed) != now {
         used.store(now, Relaxed);
@@ -1539,6 +1540,7 @@ fn touch(used: &AtomicU64, now: u64) {
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
+#[inline(always)]
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
         && k.staged.index == key as u32
@@ -1552,6 +1554,7 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
 /// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
 /// with no lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
+#[inline(always)]
 fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
     if !answers(key, generation) {
         return None;
@@ -1576,8 +1579,7 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
 }
 
 /// The kept view of table entry `i` at `generation`, found or made now.
-fn take_kept(i: u32, generation: u32) -> Got {
-    let now = now();
+fn take_kept(i: u32, generation: u32, now: u64) -> Got {
     let Some(e) = entry(i) else {
         // Past the table: made at a single slot of the list's.
         return match view_at(i, generation) {
@@ -1654,7 +1656,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
 #[inline]
-fn take_entry(r: &Record, make: bool) -> Got {
+fn take_entry(r: &Record, make: bool, now: u64) -> Got {
     let Some((i, generation)) = carried_entry(r) else {
         return take_placed(r.i, r.generation, make);
     };
@@ -1662,7 +1664,6 @@ fn take_entry(r: &Record, make: bool) -> Got {
         return take_placed(r.i, r.generation, make);
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let now = now();
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
         touch(&e.used, now);
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });

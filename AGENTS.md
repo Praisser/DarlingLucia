@@ -46,7 +46,7 @@ cargo build --release --locked -p darlinglucia-launcher
 > **Temp folder tip:** if tests fail creating temp files on a nearly full system drive, point `$env:TMP` and `$env:TEMP` at a folder on a drive with free space.
 
 ### Version Bump (one release = these five stamps, nothing else)
-`apps/larp/src/version.rs` (`DL_VERSION`), `launcher-tauri/package.json`, `launcher-tauri/src-tauri/tauri.conf.json`, `launcher-tauri/src-tauri/Cargo.toml` and the `darlinglucia-launcher` entry in `launcher-tauri/src-tauri/Cargo.lock`. CI checks that they agree. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds the installer and publishes the release with notes generated from merged PRs.
+`apps/larp/src/version.rs` (`DL_VERSION`), `launcher-tauri/package.json`, `launcher-tauri/src-tauri/tauri.conf.json`, `launcher-tauri/src-tauri/Cargo.toml` and the `darlinglucia-launcher` entry in `launcher-tauri/src-tauri/Cargo.lock`. CI checks that they agree. Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds the installer and the portable ZIP and publishes the release. Its notes start with `docs/releases/vX.Y.Z.md`; without that file GitHub lists the merged PRs.
 
 > **Disk space tip:** Debug incremental caches under `target\debug\incremental` can grow past 15 GB. Clear `target\debug\incremental` if the linker fails on low-space drives.
 
@@ -145,7 +145,7 @@ With RT off the title's rays all report open sky, so the runtime patches several
 - **Known open:** a slight bed flicker indoors, present with either gloss pass.
 
 ### Launcher Auto Profile
-`launcher-tauri/src/lib/autoProfile.ts` picks settings from VRAM tiers (8/12/16/24/32 GB) and RAM tiers (16/24/32/64 GB); the baseline is an RTX 3070 Laptop 8 GB with 16 GB RAM (1080p DLSS Quality, Series S, stream 2048, RT on, 6 workers). Ray tracing is on in every tier and preset. `src/lib/streamBudget.ts` mirrors the runtime's automatic stream-budget formula; keep the two in step if the runtime formula changes. A setting saved as `default` is removed from `settings.ini` so the title's own value applies.
+`launcher-tauri/src/data/f10Schema.ts` picks the preset for a PC (`resolveAutoTier`) and builds each preset's values (`buildPresetF10Values`). Textures are full in every preset, and on cards with 12 GB or more only the Performance preset lowers a picture option. Ray tracing is on in every preset. `src/lib/streamBudget.ts` mirrors the runtime's automatic stream-budget formula; keep the two in step if the runtime formula changes. A setting saved as `default` is removed from `settings.ini` so the title's own value applies.
 
 ---
 
@@ -154,7 +154,7 @@ With RT off the title's rays all report open sky, so the runtime patches several
 - Keep Rust files below the 786,432-byte policy limit. Preserve headroom in `crates/larp-gpu/src/host.rs` by putting new code in modules under `crates/larp-gpu/src/host/`. Do not grow `host.rs`.
 - Changes under `crates/larp-shader/` or `shaders/replace/` invalidate every player’s shader cache (`Cache: FULL`). Leave both trees unchanged unless that reset is explicitly planned.
 
-- **Clean-room policy:** Never commit proprietary files, retail title/executable/location names, or user machine paths. Keep upstream author/project credits strictly in `README.md` (not scattered in code comments).
+- **Clean-room policy:** Never commit proprietary files, retail title/executable/location names, or user machine paths. Keep upstream credits strictly in `NOTICE` (project name, licence and commit; no personal names), and write "see NOTICE" in code comments. Never drop a licence notice.
 - **Never commit build artifacts:** Keep `target/`, `bin/`, `cache/`, `data/`, `Logs/`, and compiled `.exe` files out of git.
 - **Respect user hardware guardrails:** Never modify user GPU clock locks, local title directories, or save directories.
 - **Never `git push` without explicit user confirmation.**

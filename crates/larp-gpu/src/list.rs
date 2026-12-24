@@ -133,6 +133,7 @@ struct List {
     syncs: std::sync::atomic::AtomicU32,
     /// True when `state` is an untouched `State::default()` or `spare_state()`.
     fresh_state: std::sync::atomic::AtomicBool,
+    fg: crate::dlssfg::RecordingInputs,
     /// With `LARP_DEFER_LISTS=1`/`auto`, of a title's list: its calls written
     /// down ([`thin`]); it has no host list then.
     thin: thin::Front,
@@ -224,7 +225,12 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 pub(crate) fn host_lists_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
     // SAFETY: the submitter owns the closed list throughout iteration.
     let list = unsafe { this.cast::<List>().as_ref() };
-    list.into_iter().flat_map(|l| l.earlier.iter().map(|p| &p.host).chain(l.host.as_ref()))
+    list.into_iter().flat_map(|l| {
+        // Inline submission collects the entire iterator before executing.
+        // A missing final part must fail even if earlier parts still exist.
+        let last = l.host.as_ref().unwrap_or_else(|| crate::host::fail(format_args!("missing recorded command list")));
+        l.earlier.iter().map(|p| &p.host).chain(std::iter::once(last))
+    })
 }
 
 /// Whether submission of this title list orders the whole batch behind
@@ -352,12 +358,109 @@ fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
 /// new one.
 fn spare_list(compute: bool) -> Option<crate::host::HostList> {
     idle_list(compute).or_else(|| {
-        crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list_for(compute).ok()?;
+        crate::host::host().map(|h| {
+            let mut list = h.new_closed_list_for(compute).unwrap_or_else(|e| {
+                crate::host::fail(format_args!("creating replacement command list (compute={compute}): {e}"))
+            });
             list.mark_title();
-            Some(list)
+            list
         })
     })
+}
+
+// Neither detach path may skip work. A prior split may already be on the
+// GPU, so retrying the batch here would also be incorrect.
+fn replace_recording<T>(slot: &mut Option<T>, spare: Option<T>) -> Result<T, &'static str> {
+    let recorded = slot.as_mut().ok_or("missing recorded command list")?;
+    Ok(std::mem::replace(recorded, spare.ok_or("missing replacement command list")?))
+}
+
+pub(crate) fn recording_inputs<'a>(this: This) -> Option<&'a crate::dlssfg::RecordingInputs> {
+    // SAFETY: callers hold the translated list through dispatch or submission.
+    unsafe { this.cast::<List>().as_ref() }.map(|list| &list.fg)
+}
+
+pub(crate) struct Reservations(std::vec::IntoIter<(This, crate::host::HostList)>);
+
+fn reserve<T>(lists: &[This], mut make: impl FnMut(This) -> Option<T>) -> Option<Vec<(This, T)>> {
+    let mut ready = Vec::with_capacity(lists.len());
+    for (i, &list) in lists.iter().enumerate() {
+        if !list.is_null() && !lists[..i].contains(&list) {
+            ready.push((list, make(list)?));
+        }
+    }
+    Some(ready)
+}
+
+fn compatible_repeats(lists: &[This], cut: usize, waits: impl Fn(This) -> bool) -> bool {
+    for (i, &p) in lists.iter().enumerate().skip(cut) {
+        if !p.is_null() && let Some(first) = lists[..i].iter().position(|&earlier| earlier == p)
+            && (first < cut || lists[first..i].iter().copied().any(&waits))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+impl Reservations {
+    pub(crate) fn new(lists: &[This], cut: usize) -> Self {
+        // Validate every wait boundary before the first group can be sent.
+        if !compatible_repeats(lists, cut, cut_list) {
+            crate::host::fail(format_args!("repeated recording across queue wait"));
+        }
+        let ready = reserve(lists, |this| spare_list(host_list(this)?.is_compute()))
+            .unwrap_or_else(|| crate::host::fail(format_args!("incomplete command list submission")));
+        Self(ready.into_iter())
+    }
+
+    fn take(&mut self, list: This) -> Option<crate::host::HostList> {
+        self.0.next().filter(|(key, _)| *key == list).map(|(_, spare)| spare)
+    }
+}
+
+#[test]
+fn lifecycle_reservation_failure_at_every_position_is_atomic() {
+    let lists = [1usize, 2, 2, 0, 3, 4].map(|id| id as This);
+    for failed in 1..=4 {
+        let mut slots = [Some(1), Some(2), Some(3), Some(4)];
+        let mut calls = Vec::new();
+        let transaction = reserve(&lists, |p| {
+            calls.push(p as usize);
+            (p as usize != failed).then_some(99)
+        });
+        if let Some(ready) = transaction {
+            for (p, spare) in ready {
+                replace_recording(&mut slots[p as usize - 1], Some(spare)).unwrap();
+            }
+        }
+        assert_eq!(calls, (1..=failed).collect::<Vec<_>>());
+        assert_eq!(slots, [Some(1), Some(2), Some(3), Some(4)]);
+    }
+    let ready = reserve(&lists, |p| Some(p as usize)).unwrap();
+    assert_eq!(ready.iter().map(|(_, id)| *id).collect::<Vec<_>>(), [1, 2, 3, 4]);
+}
+
+#[test]
+fn failed_replacement_cannot_publish_a_partial_batch() {
+    let a = 1usize as This;
+    let b = 2usize as This;
+    let c = 3usize as This;
+    let lists = [a, std::ptr::null(), a, b, c];
+    assert!(compatible_repeats(&lists, 3, |p| p == b));
+    assert!(!compatible_repeats(&[a, b, a], 1, |p| p == b));
+    assert!(!compatible_repeats(&[a, b, a], 0, |p| p == b));
+    assert!(compatible_repeats(&[b, a, a], 0, |p| p == b));
+    let mut slots = [Some(1), Some(2), Some(3)];
+    let mut submit = |fail| {
+        let ready = reserve(&lists, |p| (p != fail).then_some(p as usize + 3))?;
+        slots.iter_mut().zip(ready).map(|(slot, (_, spare))| replace_recording(slot, Some(spare)).ok())
+            .collect::<Option<Vec<_>>>()
+    };
+    assert_eq!(submit(b), None);
+    assert_eq!(submit(c), None);
+    assert_eq!(submit(std::ptr::null()), Some(vec![1, 2, 3]));
+    assert_eq!(slots, [Some(4), Some(5), Some(6)]);
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -376,7 +479,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 state.clear();
                 states.push(state);
             }
-            drop(_uploads);
+            if let Some(arc) = _uploads
+                && let Ok(bufs) = std::sync::Arc::try_unwrap(arc)
+            {
+                thin::recycle_uploads(bufs);
+            }
             if !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -427,7 +534,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 spare.push(state);
             }
         }
-        drop(_uploads);
+        if let Some(arc) = _uploads
+            && let Ok(bufs) = std::sync::Arc::try_unwrap(arc)
+        {
+            thin::recycle_uploads(bufs);
+        }
         if !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -671,8 +782,8 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// last.
 /// shortcut: a list the submission names a second time runs again only if
 /// it has no wait and its host lists are in the entry being filled;
-/// otherwise the second naming is dropped (logged once).
-pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+/// incompatible repeats are rejected before any group is submitted.
+pub(crate) fn detach_parts(lists: &[This], spares: &mut Reservations) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
@@ -684,28 +795,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
                 Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
-                _ => {
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        tracing::warn!(
-                            "command lists: a list named twice by a submission that waits for memory values runs once \
-                             (said once)"
-                        )
-                    });
-                }
+                _ => crate::host::fail(format_args!("incompatible repeated recording after reservation")),
             }
             continue;
         }
-        let compute = host_list(this).is_some_and(crate::host::HostList::is_compute);
-        let Some(fresh) = spare_list(compute) else {
-            continue;
-        };
+        let fresh = spares.take(this);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
+        let host = replace_recording(&mut list.host, fresh)
+            .unwrap_or_else(|why| crate::host::fail(format_args!("detaching command list: {why}")));
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
@@ -781,7 +880,7 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// and which of them run in what order. A list cut at its bottom-of-pipe
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
-pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+pub(crate) fn detach(lists: &[This], spares: &mut Reservations) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::new();
     // The lists taken, with the places of their host lists in `taken`.
     let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
@@ -794,16 +893,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let compute = host_list(this).is_some_and(crate::host::HostList::is_compute);
-        let Some(fresh) = spare_list(compute) else {
-            continue;
-        };
+        let fresh = spares.take(this);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
+        let host = replace_recording(&mut list.host, fresh)
+            .unwrap_or_else(|why| crate::host::fail(format_args!("detaching command list: {why}")));
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -970,6 +1065,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         fresh_state: std::sync::atomic::AtomicBool::new(true),
+        fg: Default::default(),
         thin: thin::Front::default(),
     })
 }
@@ -1012,13 +1108,17 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let drained = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    if !drained.is_empty() {
+        thin::recycle_uploads(drained);
+    }
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     let fresh_state = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.fg.reset();
         list.earlier.clear();
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1135,20 +1235,48 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut stack = [UAV_BARRIER; 16];
+        let mut stack_len = 0usize;
+        let mut spill: Option<Vec<Barrier>> = None;
+        for b in barriers {
+            if let Some(hb) = host_barrier(list, b) {
+                if let Some(vec) = spill.as_mut() {
+                    vec.push(hb);
+                } else if stack_len < stack.len() {
+                    stack[stack_len] = hb;
+                    stack_len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(barriers.len() + 1);
+                    vec.extend_from_slice(&stack);
+                    vec.push(hb);
+                    spill = Some(vec);
+                }
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
+            if let Some(vec) = spill.as_mut() {
+                vec.push(UAV_BARRIER);
+            } else if stack_len < stack.len() {
+                stack[stack_len] = UAV_BARRIER;
+                stack_len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(stack.len() + 1);
+                vec.extend_from_slice(&stack);
+                vec.push(UAV_BARRIER);
+                spill = Some(vec);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
-        if !host.is_empty() {
+        let host_slice: &[Barrier] = match spill.as_ref() {
+            Some(vec) => vec.as_slice(),
+            None => &stack[..stack_len],
+        };
+        if !host_slice.is_empty() {
             let _zone10 = crate::cardzones::segment(list, "w10 barrier", crate::prep_meter::wave10::options().barriers);
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
@@ -1159,12 +1287,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // released through this slice.
             let host = unsafe {
                 std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
+                    host_slice.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                    host_slice.len(),
                 )
             };
             // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            unsafe { list.raw_shadowed().ResourceBarrier(host) };
         }
     }
     0
@@ -1285,17 +1413,17 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
-            list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
-            list.list.ResourceBarrier(&[crate::host::transition(
+            list.raw_shadowed().CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            list.raw_shadowed().ResourceBarrier(&[crate::host::transition(
                 &through,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
-            list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+            list.raw_shadowed().CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
-            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            list.raw_shadowed().CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
     crate::barriers::copy_buffer_wait(list, false, &from.buffer, &to.buffer);
@@ -1362,7 +1490,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
-        unsafe { list.list.CopyResource(to, from) };
+        unsafe { list.raw_shadowed().CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1526,7 +1654,7 @@ extern "system" fn copy_texture_region(
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
-        list.list.CopyTextureRegion(
+        list.raw_shadowed().CopyTextureRegion(
             (&raw const to_location).cast(),
             x,
             y,
@@ -1559,7 +1687,7 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::copy_buffer_wait(list, true, &shadow.buffer, &shadow.buffer);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -1578,8 +1706,8 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
-        list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
-        list.list.ResourceBarrier(&[crate::host::transition(
+        list.raw_shadowed().CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        list.raw_shadowed().ResourceBarrier(&[crate::host::transition(
             &through,
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1654,16 +1782,16 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::copy_buffer_wait(list, true, &buffer, &buffer);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
         // title's.
         unsafe {
-            list.list
+            list.raw_shadowed()
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        crate::barriers::copy_buffer_wait(list, false, &buffer, &buffer);
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
@@ -1689,7 +1817,7 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     unsafe {
-        list.list
+        list.raw_shadowed()
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
@@ -1737,7 +1865,7 @@ pub(crate) fn copy_into_block(
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     if let Some([to_barrier, _]) = bracket {
-        crate::barriers::record_textures(&list.list, &[to_barrier]);
+        crate::barriers::record_textures(&list.raw_shadowed(), &[to_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     }
@@ -1754,10 +1882,10 @@ pub(crate) fn copy_into_block(
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
-        list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        list.raw_shadowed().CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     if let Some([_, from_barrier]) = bracket {
-        crate::barriers::record_textures(&list.list, &[from_barrier]);
+        crate::barriers::record_textures(&list.raw_shadowed(), &[from_barrier]);
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
@@ -1816,9 +1944,9 @@ extern "system" fn resolve(
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
+                list.raw_shadowed()
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else if let Ok(list1) = list.raw_shadowed().cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -1895,7 +2023,7 @@ extern "system" fn clear_rtv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
+        list.raw_shadowed().ClearRenderTargetView(rtv, color, rects);
     }
 }
 
@@ -1950,7 +2078,7 @@ extern "system" fn clear_dsv(
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        list.list
+        list.raw_shadowed()
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
     };
 }
@@ -2051,7 +2179,7 @@ extern "system" fn clear_uav_uint(
         note_uav_clear_use(list, &view, track, &host_res);
         // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
         unsafe {
-            list.list.ClearUnorderedAccessViewUint(
+            list.raw_shadowed().ClearUnorderedAccessViewUint(
                 host_gpu,
                 host_cpu,
                 &host_res,
@@ -2086,7 +2214,7 @@ extern "system" fn clear_uav_float(
         note_uav_clear_use(list, &view, track, &host_res);
         // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
         unsafe {
-            list.list.ClearUnorderedAccessViewFloat(
+            list.raw_shadowed().ClearUnorderedAccessViewFloat(
                 host_gpu,
                 host_cpu,
                 &host_res,
@@ -2637,8 +2765,9 @@ fn count_draw() {
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
-extern "system" fn execute_indirect(
-    this: This,
+pub(super) fn execute_indirect_with_state(
+    list: &crate::host::HostList,
+    s: &mut crate::draw::State,
     signature: This,
     max: u32,
     arguments: This,
@@ -2646,8 +2775,6 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
-    count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2660,9 +2787,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-        });
+        ran = s.execute_indirect(list, (kind, stride, max), address, counter);
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
@@ -2688,6 +2813,22 @@ extern "system" fn execute_indirect(
             "indirect execution: dropped (said once per signature)"
         );
     }
+}
+
+extern "system" fn execute_indirect(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    count_draw();
+    with_state(this, |list, s| {
+        execute_indirect_with_state(list, s, signature, max, arguments, offset, count, count_offset);
+    });
 }
 
 /// Indirect executions dropped since the last call.

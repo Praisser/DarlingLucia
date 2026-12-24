@@ -1,8 +1,8 @@
 [package]
 name = "darlinglucia-launcher"
-version = "2.5.0"
+version = "2.5.1"
 description = "DarlingLucia Desktop Launcher"
-authors = ["Praisser"]
+authors = ["DarlingLucia contributors"]
 edition = "2021"
 
 [lib]
@@ -29,6 +29,8 @@ sysinfo = "0.33"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
   "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Graphics_Dxgi",
   "Win32_Graphics_Dxgi_Common",
   "Win32_System_SystemInformation",

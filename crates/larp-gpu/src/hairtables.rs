@@ -1,4 +1,4 @@
-//! Snapshot hair colour uploads when recording the copy (#4932, larpcity/larp#3450).
+//! Snapshot hair colour uploads when recording the copy.
 //!
 //! The title fills two small textures from a buffer every frame. Each character
 //! references rows whose positions can change as characters come and go. At

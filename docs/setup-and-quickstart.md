@@ -8,6 +8,8 @@
 
 Recommended way to install and run: use **DarlingLucia Launcher** (from the `DarlingLucia-vX.Y.Z-Setup.exe` installer). Its **Play** page runs readiness checks and installs the Agility SDK (`D3D12\D3D12Core.dll`) and the DLSS or FSR runtimes (`dlss\`, `fsr\`) with one click, and its **Auto** profile picks settings from your VRAM and RAM. **Console & Logs** shows the live console and zips logs for bug reports.
 
+**Portable ZIP:** `DarlingLucia-vX.Y.Z-Portable.zip` holds the same launcher and runtime without an installer. Extract it anywhere. The file `portable.txt` beside the launcher makes it keep settings, saves, shader cache, logs, screenshots and SDK downloads in `Data` in that folder instead of `%LOCALAPPDATA%`. Extract a newer ZIP over the folder to update; each copy of the folder uses its own `Data`.
+
 For standalone or manual setups, `DarlingLucia.exe` embeds all compiled replacement shaders (`shader-replace`) directly inside the executable, so no external `shader-replace\` folder is required (an adjacent `shader-replace\` folder or `LARP_SHADER_REPLACE=<dir>` still overrides it if present).
 
 Expected runtime folder layout beside `DarlingLucia.exe`:

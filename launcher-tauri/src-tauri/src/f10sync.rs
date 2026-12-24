@@ -12,8 +12,8 @@ use std::fs;
 use std::path::PathBuf;
 
 /// The delta file the runtime writes for this launcher.
-pub fn sync_path() -> PathBuf {
-    crate::config::current_saves_dir().join("f10-sync.json")
+pub fn sync_path(settings: &crate::config::LauncherSettings) -> PathBuf {
+    crate::config::effective_saves_dir(settings).join("f10-sync.json")
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,13 +33,17 @@ pub struct SyncOutcome {
 }
 
 /// Removes a stale delta before a session so only this session's edits are read.
-pub fn clear() {
-    let _ = fs::remove_file(sync_path());
+pub fn clear(path: &std::path::Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Could not clear previous F10 changes: {e}")),
+    }
 }
 
 /// Reads this session's delta, if the runtime wrote one.
-pub fn read_changes() -> Option<BTreeMap<String, String>> {
-    let raw = fs::read_to_string(sync_path()).ok()?;
+pub fn read_changes(path: &std::path::Path) -> Option<BTreeMap<String, String>> {
+    let raw = fs::read_to_string(path).ok()?;
     let parsed: SyncFile = serde_json::from_str(&raw).ok()?;
     (parsed.version == 1 && !parsed.changes.is_empty()).then_some(parsed.changes)
 }
@@ -106,6 +110,35 @@ fn on_off(v: &str) -> Option<bool> {
     }
 }
 
+/// Reconcile both launch inputs before persisting the session result.
+/// Keep default markers so a stale INI entry cannot resurrect an override.
+pub fn reconcile(cfg: &mut crate::config::LauncherSettings, changes: &BTreeMap<String, String>) -> SyncOutcome {
+    let mut outcome = apply_changes(&mut cfg.graphics, changes);
+    for (key, value) in changes {
+        let Some(item) = F10_SCHEMA.iter().find(|it| it.key == key) else {
+            continue;
+        };
+        let clean = if is_default(value) {
+            "default".to_owned()
+        } else if item.page == "launcher_env" && matches!(key.as_str(), "console" | "stream_budget")
+            && item.choices.contains(&value.as_str())
+        {
+            value.clone()
+        } else if let Some(clean) = sanitize_ini_value(key, value) {
+            clean
+        } else {
+            continue;
+        };
+        cfg.f10_overrides.insert(key.clone(), clean);
+        // Some INI-only rows have no corresponding quick setting.
+        let line = format!("{key} = {}", value.trim());
+        if let Some(index) = outcome.skipped.iter().position(|s| s == &line) {
+            outcome.applied.push(outcome.skipped.remove(index));
+        }
+    }
+    outcome
+}
+
 /// Maps the runtime's F10 keys into the launcher's graphics settings.
 pub fn apply_changes(g: &mut GraphicsConfig, changes: &BTreeMap<String, String>) -> SyncOutcome {
     let mut out = SyncOutcome::default();
@@ -142,6 +175,11 @@ pub fn apply_changes(g: &mut GraphicsConfig, changes: &BTreeMap<String, String>)
                 _ => None,
             }
             .map(|cap| g.frame_cap = cap.into()),
+            "frame_generator" => match v {
+                "default" => Some("auto"),
+                "dlss" | "fsr" | "mvfg" | "ditto" | "xess" => Some(v),
+                _ => None,
+            }.map(|generator| g.fg_backend = generator.into()),
             "frame_generation" => match v {
                 "off" | "default" => {
                     g.fg_enabled = false;
@@ -159,11 +197,13 @@ pub fn apply_changes(g: &mut GraphicsConfig, changes: &BTreeMap<String, String>)
                 .then(|| g.texture_detail = v.into()),
             "lod_scale" => match v {
                 "default" | "1" => Some("default"),
-                "0.75" | "0.5" | "0.25" => Some(v),
+                "0.75" | "0.5" | "0.25" | "1.5" | "2" | "4" => Some(v),
                 _ => None,
             }
             .map(|l| g.lod_scale = l.into()),
             "display_mode" => matches!(v, "windowed" | "borderless").then(|| g.window_mode = v.into()),
+            "dlss_rr" => on_off(v).or_else(|| is_default(v).then_some(false)).map(|on| g.dlss_ray_reconstruction = on),
+            "nvapi_cvv" => on_off(v).or_else(|| is_default(v).then_some(false)).map(|on| g.nvapi_cvv = on),
             "hdr" => on_off(v).map(|on| g.hdr_output = on),
             "console" => matches!(v, "series-s" | "series-x").then(|| g.console_profile = v.into()),
             "controls" => match v {
@@ -173,8 +213,8 @@ pub fn apply_changes(g: &mut GraphicsConfig, changes: &BTreeMap<String, String>)
             }
             .map(|c| g.control_mode = c.into()),
             "stream_budget" => match v {
-                "" | "default" => Some(0),
-                _ => v.parse::<u32>().ok().filter(|mb| [2048, 2500, 3072, 4096, 6144].contains(mb)),
+                "" | "default" | "auto" => Some(0),
+                _ => v.parse::<u32>().ok().filter(|mb| [2048, 2500, 3072, 4096, 4608, 6144].contains(mb)),
             }
             .map(|mb| g.stream_budget_mb = mb),
             _ => None,
@@ -192,9 +232,12 @@ pub fn apply_changes(g: &mut GraphicsConfig, changes: &BTreeMap<String, String>)
 /// Resolves the active title data folder (`%LOCALAPPDATA%\DarlingLucia\data\<title_id>`)
 /// dynamically without hardcoding any title identifier.
 fn title_data_dir() -> Option<PathBuf> {
-    let base = crate::config::current_saves_dir();
+    title_at(&crate::config::current_saves_dir())
+}
+
+pub(crate) fn title_at(base: &std::path::Path) -> Option<PathBuf> {
     let mut fallback: Option<PathBuf> = None;
-    if let Ok(rd) = fs::read_dir(&base) {
+    if let Ok(rd) = fs::read_dir(base) {
         for entry in rd.flatten() {
             let p = entry.path();
             if !p.is_dir() {
@@ -251,7 +294,11 @@ fn write_ini_updates_inner(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let existing = fs::read_to_string(path).unwrap_or_default();
+    let existing = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.to_string()),
+    };
     let mut remaining: BTreeMap<String, (&str, &str)> = updates
         .iter()
         .map(|&(k, v)| (k.to_ascii_lowercase(), (k, v)))
@@ -270,7 +317,11 @@ fn write_ini_updates_inner(
                     let key_trim = k.trim();
                     let key_low = key_trim.to_ascii_lowercase();
                     if clean_settings_ini && !is_settings_ini_key(&key_low) {
-                        // Strip previously leaked unknown / launcher-only keys on save.
+                        // Keep future runtime options, excluding known launcher-only leaks.
+                        if !matches!(key_low.as_str(), "hdr" | "alpha_shadows")
+                            && !F10_SCHEMA.iter().any(|it| it.key.eq_ignore_ascii_case(&key_low)) {
+                            out_lines.push(line.to_owned());
+                        }
                         continue;
                     }
                     if let Some((orig_k, new_v)) = remaining.remove(&key_low) {
@@ -286,9 +337,14 @@ fn write_ini_updates_inner(
                         }
                         continue;
                     }
+                    if updates.iter().any(|(k, _)| k.eq_ignore_ascii_case(key_trim)) {
+                        continue; // A duplicate line must not undo a replacement or deletion.
+                    }
                     if clean_settings_ini {
                         if let Some(clean_v) = sanitize_ini_value(key_trim, old_v.trim()) {
                             out_lines.push(format!("{key_trim} = {clean_v}"));
+                        } else if !is_default(old_v) {
+                            out_lines.push(line.to_owned());
                         }
                         continue;
                     }
@@ -311,10 +367,7 @@ fn write_ini_updates_inner(
     }
 
     let content = format!("{}\n", out_lines.join("\n"));
-    let tmp = path.with_extension("ini.tmp");
-    fs::write(&tmp, content).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
+    crate::settings_store::atomic(path, content.as_bytes())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,7 +381,7 @@ pub struct F10MenuConfig {
     pub fov_third_vehicle: String,
     pub fov_first_on_foot: String,
     pub fov_first_vehicle: String,
-    /// World CPU sliders (skuza-oss/vodka v0.5.0): the runtime's choice text
+    /// World CPU sliders: the runtime's choice text
     /// (`"20%"`..`"150%"`) or `"default"`.
     pub draw_scale: String,
     pub crowd_density: String,
@@ -417,28 +470,16 @@ pub fn load_f10_menu() -> F10MenuConfig {
 
 #[tauri::command]
 pub fn save_f10_menu(cfg: F10MenuConfig) -> Result<(), String> {
-    let dir = title_data_dir().ok_or_else(|| {
+    crate::settings_store::with_settings(|settings| save_controls(&settings, cfg))
+}
+
+fn save_controls(settings: &crate::config::LauncherSettings, cfg: F10MenuConfig) -> Result<(), String> {
+    let dir = title_at(&crate::config::effective_saves_dir(settings)).ok_or_else(|| {
         "Launch the title once first so its data folder is initialized.".to_string()
     })?;
     let b = |v: bool| if v { "1" } else { "0" };
 
-    write_ini_updates(
-        &dir.join("settings.ini"),
-        &[
-            ("language", &cfg.language),
-            ("upscaler_sharpening", &cfg.upscaler_sharpening),
-            ("exposure", &cfg.exposure),
-            ("fov_third_on_foot", &cfg.fov_third_on_foot),
-            ("fov_third_vehicle", &cfg.fov_third_vehicle),
-            ("fov_first_on_foot", &cfg.fov_first_on_foot),
-            ("fov_first_vehicle", &cfg.fov_first_vehicle),
-            ("draw_scale", &cfg.draw_scale),
-            ("crowd_density", &cfg.crowd_density),
-            ("traffic_density", &cfg.traffic_density),
-        ],
-        Some("[picture]"),
-    )?;
-
+    // This command edits controls and menu style only. Picture options belong to the revisioned writer.
     write_ini_updates(
         &dir.join("menu_style.ini"),
         &[
@@ -544,8 +585,8 @@ const fn lever(
 pub const F10_SCHEMA: &[F10SchemaItem] = &[
     // 4 Engine, Audio & Runtime Levers
     lever("console", "launcher_env", "key", "Console Profile", "Target console asset and memory budget profile chosen at startup.", &["series-s", "series-x"], "start", Some("Requires restart to switch console asset pool."), Some("LARP_CONSOLE"), Some("series-s"), Some("-2.2 GB VRAM & smoother streaming on 8-12 GB GPUs.")),
-    lever("stream_budget", "launcher_env", "textures", "Stream Budget (MiB)", "Memory ceiling for world asset streaming (2048-4096 MiB recommended).", &["2048", "2500", "3072", "4096", "6144"], "start", Some("Safe floor is 2048 MiB on 16 GB RAM."), Some("LARP_STREAM_BUDGET"), Some("2048"), Some("Bounds streaming VRAM and prevents commit spikes on 16 GB RAM.")),
-    lever("LARP_SUBRENDER_WORKERS", "launcher_env", "key", "Subrender Workers", "Command-list recording worker threads (6 recommended on 6C/8C CPUs).", &["5", "6", "7", "8"], "start", Some("Applied at startup."), Some("LARP_SUBRENDER_WORKERS"), Some("6"), Some("Lowest p99 stutter without oversubscribing 6C/8C CPUs.")),
+    lever("stream_budget", "launcher_env", "textures", "Stream Budget (MiB)", "Memory ceiling for world asset streaming (2048-4096 MiB recommended).", &["2048", "2500", "3072", "4096", "4608", "6144"], "start", Some("Safe floor is 2048 MiB on 16 GB RAM."), Some("LARP_STREAM_BUDGET_MB"), Some("2048"), Some("Bounds streaming VRAM and prevents commit spikes on 16 GB RAM.")),
+    lever("LARP_SUBRENDER_WORKERS", "launcher_env", "key", "Subrender Workers", "Command-list recording worker threads (6 recommended on 6C/8C CPUs).", &["4", "5", "6", "7", "8", "12"], "start", Some("Applied at startup."), Some("LARP_SUBRENDER_WORKERS"), Some("6"), Some("Lowest p99 stutter without oversubscribing 6C/8C CPUs.")),
     lever("LARP_DSP_CONVOLVE", "launcher_env", "key", "Audio Reverb DSP", "Audio convolution reverb mode (dry recommended to reduce CPU overhead).", &["dry", "on", "off"], "start", Some("Applied at startup."), Some("LARP_DSP_CONVOLVE"), Some("dry"), Some("Saves CPU FFT convolution (+1-2.8 FPS) with full stem loudness.")),
 
     // Display & Upscaling (22)
@@ -622,7 +663,7 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     item("transfer_queues_enabled", "untested", "lighting", "Transfer Queues", "Lets the title use dedicated transfer queues.", SW, "now", None),
 
     // Textures & Streaming (23)
-    lever("texture_detail", "picture", "textures", "Texture Detail", "Streamed textures one or two levels coarser than requested.", &["full","1 level down","2 levels down"], "now", None, Some("LARP_TEXTURE_DETAIL"), Some("1 level down"), Some("Cuts ~75% nearest-mip VRAM & eases 16 GB RAM commit pressure.")),
+    lever("texture_detail", "picture", "textures", "Texture Detail", "Streamed textures one or two levels coarser than requested.", &["full","1 level down","2 levels down"], "now", None, Some("LARP_TEXTURE_DETAIL"), Some("full"), Some("One level down cuts ~75% nearest-mip VRAM & eases 16 GB RAM commit pressure.")),
     item("texture_quality", "untested", "textures", "Texture Quality", "Base texture quality tier.", Q, "now", None),
     item("texture_streaming_quality", "untested", "textures", "Texture Streaming Quality", "Quality of texture streaming.", Q, "now", None),
     item("max_tex_upgrades_per_frame", "untested", "textures", "Texture Upgrades / Frame", "Maximum texture upgrades per frame.", &["1","2","5","10","20","40"], "now", None),
@@ -679,18 +720,32 @@ pub fn get_f10_schema() -> &'static [F10SchemaItem] {
 }
 
 #[tauri::command]
-pub fn load_f10_all() -> BTreeMap<String, String> {
-    let mut merged = crate::config::load_settings().f10_overrides;
-    if let Some(dir) = title_data_dir() {
-        let on_disk = parse_ini_map(&dir.join("settings.ini"));
-        for (k, v) in on_disk {
-            let reset = merged.get(&k).is_some_and(|m| is_default(m));
-            if !v.is_empty() && !reset {
-                merged.insert(k, v);
+pub fn load_f10_all() -> Result<BTreeMap<String, String>, String> {
+    crate::settings_store::with_settings(|cfg| {
+        let dir = title_at(&crate::config::effective_saves_dir(&cfg));
+        let mut merged = cfg.f10_overrides;
+        if let Some(dir) = dir {
+            for (k, v) in parse_ini_map(&dir.join("settings.ini")) {
+                if !v.is_empty() {
+                    merged.entry(k).or_insert(v);
+                }
             }
         }
-    }
-    merged
+        // Legacy profiles may only have graphics fields. Display their
+        // effective values until the user explicitly edits the matching row.
+        let g = cfg.graphics;
+        for (key, value) in [
+            ("LARP_SUBRENDER_WORKERS", g.recording_workers),
+            ("LARP_DSP_CONVOLVE", g.reverb),
+            ("lod_scale", g.lod_scale),
+            ("texture_detail", g.texture_detail),
+            ("frame_generation", if g.fg_enabled { g.fg_mode } else { "off".into() }),
+            ("stream_budget", if g.stream_budget_mb == 0 { "auto".into() } else { g.stream_budget_mb.to_string() }),
+        ] {
+            merged.entry(key.into()).or_insert(value);
+        }
+        Ok(merged)
+    })
 }
 
 pub fn is_settings_ini_key(key: &str) -> bool {
@@ -839,13 +894,24 @@ pub fn sanitize_ini_value(key: &str, raw: &str) -> Option<String> {
 }
 
 #[tauri::command]
-pub fn save_f10_all(values: BTreeMap<String, String>) -> Result<(), String> {
+pub fn save_f10_all(values: BTreeMap<String, String>, base: crate::config::LauncherSettings,
+    settings: crate::config::LauncherSettings) -> Result<crate::config::LauncherSettings, String> {
+    crate::settings_store::save(base, settings, Some(values))
+}
+
+pub(crate) fn apply_overrides(cfg: &mut crate::config::LauncherSettings, values: BTreeMap<String, String>) {
     let valid: BTreeMap<String, String> = values
         .into_iter()
         .filter_map(|(k, v)| {
             let item = F10_SCHEMA.iter().find(|it| it.key == k)?;
             if item.page == "launcher_env" {
-                Some((k, v))
+                let value = match (k.as_str(), v.as_str()) {
+                    ("reflex_with_xefg", "on") => "1",
+                    ("reflex_with_xefg", "off") => "0",
+                    ("stream_budget", "auto") => "default",
+                    _ => v.trim(),
+                };
+                (is_default(value) || item.choices.contains(&value)).then(|| (k, value.to_owned()))
             } else if is_default(&v) {
                 Some((k, "default".to_owned()))
             } else {
@@ -854,37 +920,19 @@ pub fn save_f10_all(values: BTreeMap<String, String>) -> Result<(), String> {
         })
         .collect();
 
-    let mut cfg = crate::config::load_settings();
-    if let Some(v) = valid.get("console").filter(|v| !is_default(v)) {
-        cfg.graphics.console_profile = v.clone();
+    // Use the same conversion as exit synchronization. Otherwise a stale
+    // graphics value can override the INI through the next launch environment.
+    apply_changes(&mut cfg.graphics, &valid);
+    if let Some(v) = valid.get("LARP_SUBRENDER_WORKERS") {
+        cfg.graphics.recording_workers.clone_from(v);
     }
-    if let Some(v) = valid.get("stream_budget") {
-        // `default` is the runtime's own estimate from the card's memory (0).
-        cfg.graphics.stream_budget_mb = if is_default(v) { 0 } else { v.trim().parse().unwrap_or(cfg.graphics.stream_budget_mb) };
+    if let Some(v) = valid.get("LARP_DSP_CONVOLVE") {
+        cfg.graphics.reverb.clone_from(v);
     }
-    if let Some(v) = valid.get("LARP_SUBRENDER_WORKERS").filter(|v| !is_default(v)) {
-        cfg.graphics.recording_workers = v.clone();
-    }
-    if let Some(v) = valid.get("LARP_DSP_CONVOLVE").filter(|v| !is_default(v)) {
-        cfg.graphics.reverb = v.clone();
-    }
-    if let Some(v) = valid.get("nvapi_cvv") {
-        cfg.graphics.nvapi_cvv = v == "on" || v == "1";
-    }
-    if let Some(v) = valid.get("dlss_rr") {
-        cfg.graphics.dlss_ray_reconstruction = v == "on" || v == "1" || v == "true";
-    }
-    cfg.f10_overrides = valid.clone();
-    crate::config::save_settings(cfg)?;
-
-    flush_f10_to_ini(&valid)
+    cfg.f10_overrides.extend(valid);
 }
 
-/// Flushes F10 settings into `settings.ini` atomically before spawning `DarlingLucia.exe`.
-pub fn flush_f10_to_ini(values: &BTreeMap<String, String>) -> Result<(), String> {
-    let Some(dir) = title_data_dir() else {
-        return Ok(());
-    };
+pub(crate) fn flush_at(dir: &std::path::Path, values: &BTreeMap<String, String>) -> Result<(), String> {
     let sanitized: Vec<(&str, String)> = values
         .iter()
         .filter(|(k, _)| is_settings_ini_key(k))
@@ -905,6 +953,28 @@ mod tests_catalog {
     use super::*;
 
     #[test]
+    fn launcher_only_and_graphics_choices_stay_in_sync() {
+        let mut cfg = crate::config::LauncherSettings::default();
+        let rows = |workers: &str, reverb: &str, budget: &str| BTreeMap::from([
+            ("LARP_SUBRENDER_WORKERS".into(), workers.into()),
+            ("LARP_DSP_CONVOLVE".into(), reverb.into()),
+            ("stream_budget".into(), budget.into()),
+            ("reflex_with_xefg".into(), "on".into()),
+            ("lod_scale".into(), "1.5".into()),
+        ]);
+        apply_overrides(&mut cfg, rows("8", "dry", "4608"));
+        assert_eq!(cfg.graphics.recording_workers, "8");
+        assert_eq!(cfg.graphics.reverb, "dry");
+        assert_eq!(cfg.graphics.stream_budget_mb, 4608);
+        assert_eq!(cfg.graphics.lod_scale, "1.5");
+        assert_eq!(cfg.f10_overrides["reflex_with_xefg"], "1");
+        apply_overrides(&mut cfg, rows("default", "default", "auto"));
+        assert_eq!(cfg.graphics.recording_workers, "default");
+        assert_eq!(cfg.graphics.reverb, "default");
+        assert_eq!(cfg.graphics.stream_budget_mb, 0);
+    }
+
+    #[test]
     fn f10_schema_has_unique_entries() {
         let mut keys = std::collections::BTreeSet::new();
         for item in F10_SCHEMA {
@@ -920,6 +990,18 @@ mod tests {
 
     fn changes(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+    }
+
+    #[test]
+    fn persistence_repeated_defaults_remove_duplicate_keys_and_preserve_future_options() {
+        let dir = std::env::temp_dir().join(format!("f10-defaults-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        fs::write(&path, "frame_generation = 4x\nFRAME_GENERATION = 2x\nfuture_option = keep\n").unwrap();
+        let overrides = changes(&[("frame_generation", "default")]);
+        for _ in 0..2 { flush_at(&dir, &overrides).unwrap(); }
+        assert_eq!(fs::read_to_string(&path).unwrap(), "future_option = keep\n");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -961,6 +1043,29 @@ mod tests {
         let raw = fs::read_to_string(&path).unwrap();
         assert_eq!(raw.matches("draw_scale").count(), 1, "updated in place, not appended twice");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_changes_survive_relaunch_and_default_reset() {
+        let mut cfg = crate::config::LauncherSettings {
+            f10_overrides: changes(&[("frame_generation", "2x"), ("upscaler", "dlss"), ("lod_scale", "0.5")]),
+            ..Default::default()
+        };
+        reconcile(&mut cfg, &changes(&[("frame_generation", "4x"), ("upscaler", "fsr"), ("dlss_rr", "off")]));
+        let mut cfg: crate::config::LauncherSettings = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg.graphics.fg_mode, "4x");
+        assert!(cfg.graphics.fg_enabled);
+        assert_eq!(cfg.f10_overrides["frame_generation"], "4x");
+        assert_eq!(cfg.f10_overrides["upscaler"], "fsr");
+        assert_eq!(cfg.graphics.upscaler, "fsr-performance");
+        for mode in ["off", "default"] {
+            reconcile(&mut cfg, &changes(&[("frame_generation", mode)]));
+            assert!(!cfg.graphics.fg_enabled);
+            assert_eq!(cfg.f10_overrides["frame_generation"], mode);
+        }
+        reconcile(&mut cfg, &changes(&[("frame_generation", "invalid")]));
+        assert_eq!(cfg.f10_overrides["frame_generation"], "default");
+        assert_eq!(cfg.f10_overrides["lod_scale"], "0.5");
     }
 
     #[test]

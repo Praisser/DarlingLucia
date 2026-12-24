@@ -610,6 +610,8 @@ mod tests {
         assert_eq!(resolve_dlss_dirs(Some(custom)).unwrap(), (custom.to_path_buf(), custom.to_path_buf()));
         assert_eq!(resolve_fsr_dir(Some(custom)).unwrap(), custom);
         assert_eq!(resolve_mfg_dir(Some(custom)).unwrap(), custom);
+        // What is installed is what the runtime agrees to load.
+        assert!(FETCH_MFG_PS1.contains(&format!("$moduleHash = '{}'", larp_gpu::mfgtrust::MODULE_SHA256)));
     }
 
     #[test]

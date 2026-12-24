@@ -445,7 +445,7 @@ type Hashes = BTreeMap<(u32, u32), (u64, Kind, bool)>;
 
 /// A change of a handle's level set ([`hand_out`], [`set_levels`]).
 /// One mask per slice, with a bit set for each detiled mip level (<= 16 levels).
-/// Keeps up to four slices inline with zero heap allocation (VODKA #2764 / a39824e).
+/// Keeps up to four slices inline with zero heap allocation.
 enum PieceMasks {
     Inline([u16; 4]),
     Heap(Vec<u16>),

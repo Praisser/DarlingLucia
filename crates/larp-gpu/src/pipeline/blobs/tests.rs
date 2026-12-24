@@ -409,9 +409,12 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     let (before_from_blob, before_compiled) = in_play_counts();
 
     // No entry yet: compiled without one, its blob kept for the next.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    let cold = in_play(|| driver.request(&store, BLOB_A, false));
+    assert_eq!(cold.from_blob, Some(false));
     // The kept blob: created from it.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    let warm = in_play(|| driver.request(&store, BLOB_A, false));
+    assert_eq!(warm.from_blob, Some(true));
+    assert!(CREATION.get().is_none());
     driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
 
     let (from_blob, compiled) = in_play_counts();
@@ -461,4 +464,21 @@ fn unless_on_disk_resets_warming_state_if_make_panics() {
     assert_eq!(&*direct.unwrap(), BLOB_A);
     assert!(!passed_over());
     assert_eq!(WARMING.get(), (false, false));
+}
+
+#[test]
+fn worker_timing_does_not_charge_the_title_or_leak_across_calls() {
+    let timing = measure_creation(false, || {
+        let micros = Duration::from_micros;
+        note_in_play(true, micros(42), micros(500), Duration::ZERO);
+        let nested = measure_creation(false, || {
+            note_in_play(false, micros(12), micros(300), micros(100));
+        });
+        assert_eq!(nested.driver, micros(400));
+        assert_eq!(nested.from_blob, Some(false));
+    });
+    assert_eq!(timing.driver.as_micros(), 500);
+    assert_eq!(timing.lookup.as_micros(), 42);
+    assert_eq!(timing.from_blob, Some(true));
+    assert!(CREATION.get().is_none());
 }

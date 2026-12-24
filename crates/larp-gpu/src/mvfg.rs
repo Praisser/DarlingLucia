@@ -2,7 +2,7 @@
 //! generators, beside NVIDIA's and AMD's. It needs neither vendor's runtime, so it runs on any card, and it generates
 //! one, two or three frames to each of the title's (2x to 4x).
 //!
-//! Ported from the frame generator written for the PS5 version of the same title (`mvfg.hlsl` says where from). Its
+//! Ported from the frame generator written for the PS5 version of the same title (see NOTICE). Its
 //! rules were tuned there against real frames: B's texels are carried to the time being generated (the nearest wins a
 //! place), the gaps that leaves get their motion from a pyramid fill checked against A's own motion, and each pixel of
 //! the generated frame is taken from A and B where both see it, from the one that does where only one does, and from

@@ -10,7 +10,7 @@
 //! HUD-less picture: the interface is kept out of the generated frames. Works with any upscaler of the layer's (FSR,
 //! XeSS, DLSS), not with the title's own (no dispatch of ours gives the inputs).
 //!
-//! Ported from MrEikka/jaxe (GPL-3.0, as larp), `crates/jaxe-gpu/src/xefg.rs`. While its swap chain presents,
+//! Ported GPL-3.0 code; see NOTICE. While its swap chain presents,
 //! FSR/DLSS frame generation ([`crate::dlssfg`]) and AMD's swap chain ([`crate::fsrfg`]) stay off: one generator.
 
 use std::ffi::{CStr, c_char, c_void};
@@ -194,6 +194,12 @@ pub(crate) fn presents() -> bool {
 static PRESENTS: AtomicBool = AtomicBool::new(false);
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
+static CONFIGURED: AtomicU32 = AtomicU32::new(0);
+static ACTIVE: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn configured() -> u32 { CONFIGURED.load(Acquire) }
+pub(crate) fn active() -> u32 { ACTIVE.load(Acquire) }
+pub(crate) fn observed() -> u32 { SHOWN_EACH.load(Relaxed).saturating_sub(1) }
+
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
@@ -215,7 +221,7 @@ fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
             return Ok(candidate);
         }
     }
-    Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found beside exe, in xess\\, or in D:\\VIctory Data\\intel-xess\\)".to_owned())
+    Err("LARP_XESS_PATH unset (and libxess_fg.dll/libxell.dll not found beside exe or in xess\\)".to_owned())
 }
 
 fn load() -> Result<Api, String> {
@@ -460,7 +466,7 @@ pub(crate) fn swap_chain(
         CAPPED_TO.store(0, Relaxed);
     }
     // SAFETY: as above.
-    unsafe { (api.set_interpolated)(fg, interpolated) };
+    let configured = unsafe { (api.set_interpolated)(fg, interpolated) };
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
@@ -478,6 +484,11 @@ pub(crate) fn swap_chain(
     );
     *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
     SHOWN_EACH.store(0, Relaxed);
+    if configured != SUCCESS {
+        tracing::warn!(configured, "XeSS: multiplier rejected, generation disabled");
+    }
+    CONFIGURED.store(if configured == SUCCESS { interpolated } else { 0 }, Release);
+    ACTIVE.store(0, Release);
     PRESENTS.store(true, Release);
     Some(swap_chain)
 }
@@ -598,15 +609,41 @@ fn sleep(api: &Api, r: &mut Running) {
 }
 
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
+    let on = on && configured() > 0;
     if r.enabled != on {
         // SAFETY: a live context.
-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        let result = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        if result != SUCCESS {
+            tracing::warn!(result, on, "XeSS: enable change refused");
+            return;
+        }
+        ACTIVE.store(if on { configured() } else { 0 }, Release);
         r.enabled = on;
         if !on {
             r.meter.pauses += 1;
             SHOWN_EACH.store(0, Relaxed);
         }
     }
+}
+
+pub(crate) fn window_lost() {
+    if PRESENTS.swap(false, Release) {
+        *held() = None;
+        CONFIGURED.store(0, Release);
+        ACTIVE.store(0, Release);
+    }
+}
+
+pub(crate) fn resizing() -> bool {
+    if !presents() { return true; }
+    let mut running = held();
+    let Some(r) = running.as_mut() else { return true };
+    let Some(api) = api() else { return false };
+    set_enabled(api, r, false);
+    if r.enabled { return false; }
+    r.tagged = false;
+    SHOWN_EACH.store(0, Relaxed);
+    true
 }
 
 /// Right before the present call: the frame's id handed to the swap chain.
@@ -648,11 +685,11 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
+    SHOWN_EACH.store(status.frames_presented, Relaxed);
     if status.frames_presented > 1 {
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
     }
 }
 

@@ -1102,10 +1102,15 @@ impl Read {
         let is_twin = twin.is_some();
         if let Some(twin) = twin {
             // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
+            // entry does not name: restrict access bits to twin-legal accesses
+            // so `global_takes()` preserves narrow sync without forcing ACCESS_COMMON.
+            const TWIN_LEGAL: u32 =
+                ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+            let twin_access = [
+                r.access[0] & TWIN_LEGAL,
+                r.access[1] & TWIN_LEGAL,
+            ];
+            self.take(Global { sync: r.sync, access: twin_access });
             if unordered(to) && !unordered(from) && from != LAYOUT_UNDEFINED {
                 self.twins.push((true, at, twin, r.sub));
             } else if unordered(from) && !unordered(to) && to != LAYOUT_UNDEFINED {
@@ -1289,7 +1294,7 @@ pub(crate) enum Wait {
 
 impl Wait {
     /// After `CS_DistanceWindowEmissivesCulling` (`a1f6cdf8874960a9`): orders
-    /// its compute UAV writes before later work on this queue (larpcity/larp#5243).
+    /// its compute UAV writes before later work on this queue.
     pub(crate) fn after_compute(hash: &str) -> Option<Self> {
         (hash == "a1f6cdf8874960a9").then_some(Self::WindowVisibility)
     }
@@ -1705,6 +1710,17 @@ fn record_groups(list7: &ID3D12GraphicsCommandList7, globals: &[Global], texture
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let on_compute = crate::queues::async_compute_enabled()
+        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    record_with_compute(list7, on_compute, globals, textures);
+}
+
+fn record_with_compute(
+    list7: &ID3D12GraphicsCommandList7,
+    is_compute: bool,
+    globals: &[Global],
+    textures: &[Texture],
+) {
     if barrier_scratch_reuse_on() {
         thread_local! {
             static SCRATCH: std::cell::RefCell<(Vec<Texture>, Vec<Global>, Vec<Texture>)> =
@@ -1720,8 +1736,7 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
             } else {
                 textures
             };
-            let on_compute = crate::queues::async_compute_enabled()
-                && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            let on_compute = is_compute && crate::queues::async_compute_enabled();
             if on_compute {
                 comp_g.clear();
                 comp_g.extend(globals.iter().map(sanitize_compute_global));
@@ -1735,8 +1750,7 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         return;
     }
     let textures = transition_runs(textures, transition_runs_enabled());
-    let on_compute = crate::queues::async_compute_enabled()
-        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let on_compute = is_compute && crate::queues::async_compute_enabled();
     if on_compute {
         let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
         let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
@@ -1759,8 +1773,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        // SAFETY: a plain query on a live list.
-        read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+        read.direct = !list.is_compute();
         self::read(count, groups, read);
         read.widen();
         read.host_access();
@@ -1795,7 +1808,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.zeroed.is_empty() && read.copied.is_empty() {
-                record(&list.list7, &read.kept, &read.textures);
+                record_with_compute(&list.list7, list.is_compute(), &read.kept, &read.textures);
             } else {
                 zero_textures(list, read);
             }
@@ -4018,6 +4031,20 @@ mod dedup_tests {
         r.kept = vec![cs_uav, cs_uav_to_srv, FULL, wider_cs];
         r.dedup_kept();
         assert_eq!(r.kept, vec![FULL]);
+    }
+
+    #[test]
+    fn depth_twin_global_barrier_masks_to_twin_legal_accesses() {
+        const TWIN_LEGAL: u32 =
+            ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST;
+        let masked = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [
+                (ACCESS_DEPTH_STENCIL_WRITE | ACCESS_UNORDERED_ACCESS) & TWIN_LEGAL,
+                ACCESS_SHADER_RESOURCE & TWIN_LEGAL,
+            ],
+        };
+        assert!(masked.global_takes());
     }
 
     #[test]

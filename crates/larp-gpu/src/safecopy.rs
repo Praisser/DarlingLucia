@@ -174,20 +174,35 @@ std::arch::global_asm!(
     ".seh_endprologue",
     "mov rdi, rcx",
     "mov rsi, rdx",
-    "mov r9, r8",
-    "shr r9, 7",
     ".globl larp_read_in_place_avx2_u4_at",
     "larp_read_in_place_avx2_u4_at:",
+    // Entry guarantees len >= 128; align rdi to 64B (WC cache line) before 128B unrolled loop.
+    "mov eax, edi",
+    "neg eax",
+    "and eax, 63",
+    "jz 2f",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "add rsi, rax",
+    "add rdi, rax",
+    "sub r8, rax",
+    "2:",
+    "mov r9, r8",
+    "shr r9, 7",
     "jz 4f",
+    ".p2align 5",
     "3:",
+    "prefetcht0 [rsi + 512]",
     "vmovdqu ymm0, ymmword ptr [rsi]",
     "vmovdqu ymm1, ymmword ptr [rsi + 32]",
     "vmovdqu ymm2, ymmword ptr [rsi + 64]",
     "vmovdqu ymm3, ymmword ptr [rsi + 96]",
-    "vmovdqu ymmword ptr [rdi], ymm0",
-    "vmovdqu ymmword ptr [rdi + 32], ymm1",
-    "vmovdqu ymmword ptr [rdi + 64], ymm2",
-    "vmovdqu ymmword ptr [rdi + 96], ymm3",
+    "vmovdqa ymmword ptr [rdi], ymm0",
+    "vmovdqa ymmword ptr [rdi + 32], ymm1",
+    "vmovdqa ymmword ptr [rdi + 64], ymm2",
+    "vmovdqa ymmword ptr [rdi + 96], ymm3",
     "add rsi, 128",
     "add rdi, 128",
     "dec r9",
@@ -549,7 +564,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         // hand, or shown by views the runtime mapped committed, and stay
         // committed while `_held` is held.
         let done = crate::vmcalls::timed(
-            || unsafe { larp_read_in_place(dst, src, len) } == 0,
+            || unsafe { read_in_place(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
         step_read(if done { taken } else { how::FAULTED });
@@ -616,5 +631,45 @@ mod tests {
         unsafe { VirtualFree(base, 0, MEM_RELEASE) };
         assert!(!ok, "expected VEH recovery to return false on unmapped second page");
         assert!(dst.iter().all(|&b| b == 0), "expected full zeroing after fault");
+    }
+
+    #[test]
+    fn avx2_u4_wc_aligned_head_and_veh_head_fault() {
+        let mut src_buf = vec![0u8; 512];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37) ^ 0x5A) as u8;
+        }
+        const CANARY: u8 = 0xAA;
+        let mut dst_buf = vec![CANARY; 1024];
+        for &dst_off in &[1usize, 17, 63] {
+            for &len in &[128usize, 129, 191, 255, 256] {
+                dst_buf.fill(CANARY);
+                let src_slice = &src_buf[0..len];
+                let dst_start = 64 + dst_off;
+                let ok = copy_known(
+                    src_slice.as_ptr(),
+                    unsafe { dst_buf.as_mut_ptr().add(dst_start) },
+                    len,
+                );
+                assert!(ok, "copy_known failed dst_off={dst_off} len={len}");
+                assert_eq!(&dst_buf[dst_start..dst_start + len], src_slice);
+                assert!(dst_buf[..dst_start].iter().all(|&b| b == CANARY));
+                assert!(dst_buf[dst_start + len..].iter().all(|&b| b == CANARY));
+            }
+        }
+
+        // Head-fault VEH recovery test (fault in first 64B alignment head).
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE * 2, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        unsafe { VirtualAlloc(base, PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        let src = unsafe { (base as *const u8).add(PAGE - 8) };
+        let mut dst = vec![0xDDu8; 256];
+        let ok = copy_known(src, unsafe { dst.as_mut_ptr().add(1) }, 128);
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        assert!(!ok, "expected VEH recovery on alignment-head fault");
     }
 }

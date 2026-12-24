@@ -398,25 +398,34 @@ fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     Some(v)
 }
 
-// Both SR and RR call took() on success. This survives the periodic reset
-// of the DLSS diagnostics counters, including during a G-buffer probe.
+// Only a successful evaluation publishes its history. A failed RR attempt
+// can still be followed by a successful SR evaluation in the same dispatch.
+#[derive(Debug, Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Denoiser {
+    Sr = 1,
+    Rr,
+    Fsr,
+    Ditto,
+    XeSs,
+}
+
 fn has_evaluated() -> bool {
-    LAST_TAKEN.load(Relaxed) != 0
-}
-
-pub(crate) fn switching(by_rr: bool) -> bool {
-    let want = if by_rr { 2 } else { 1 };
     let last = LAST_TAKEN.load(Relaxed);
-    last != 0 && last != want
+    last == Denoiser::Sr as u8 || last == Denoiser::Rr as u8
 }
 
-pub(crate) fn took(by_rr: bool) {
-    let want = if by_rr { 2 } else { 1 };
-    let before = LAST_TAKEN.swap(want, Relaxed);
-    if before != 0 && before != want {
+pub(crate) fn switching(next: Denoiser) -> bool {
+    let last = LAST_TAKEN.load(Relaxed);
+    last != 0 && last != next as u8
+}
+
+pub(crate) fn took(next: Denoiser) {
+    let before = LAST_TAKEN.swap(next as u8, Relaxed);
+    if before != 0 && before != next as u8 {
         let switches = SWITCHES.fetch_add(1, Relaxed) + 1;
         if switches <= 10 || switches.is_multiple_of(100) {
-            tracing::info!(switches, to = if by_rr { "Ray Reconstruction" } else { "DLSS SR" }, "DLSS: switched denoiser");
+            tracing::info!(switches, to = ?next, "upscaler: switched denoiser");
         }
     }
 }
@@ -693,15 +702,24 @@ mod tests {
     fn switching_triggers_reset_only_when_changing_mode() {
         LAST_TAKEN.store(0, Relaxed);
         assert!(!has_evaluated());
-        assert!(!switching(true) && !switching(false));
-        took(false);
+        assert!(!switching(Denoiser::Rr) && !switching(Denoiser::Sr));
+        took(Denoiser::Sr);
         assert!(has_evaluated());
-        assert!(!switching(false));
-        assert!(switching(true));
-        took(true);
+        assert!(!switching(Denoiser::Sr));
+        assert!(switching(Denoiser::Rr));
+        took(Denoiser::Rr);
         assert!(has_evaluated());
-        assert!(!switching(true));
-        assert!(switching(false));
+        assert!(!switching(Denoiser::Rr));
+        assert!(switching(Denoiser::Sr));
+        for next in [Denoiser::Fsr, Denoiser::XeSs, Denoiser::Ditto] {
+            assert!(switching(next));
+            // Unsuccessful attempts leave RR history current.
+            assert!(!switching(Denoiser::Rr));
+            took(next);
+            assert!(!switching(next));
+            assert!(switching(Denoiser::Rr) && switching(Denoiser::Sr));
+            took(Denoiser::Rr);
+        }
         LAST_TAKEN.store(0, Relaxed);
     }
 

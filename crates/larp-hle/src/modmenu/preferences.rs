@@ -57,6 +57,10 @@ impl Preferences {
         ))
     }
 
+    pub(super) fn menu_keys(self) -> &'static [u8] {
+        KEY_CODES[self.hotkey]
+    }
+
     pub(super) fn menu_key_down(self, keys: &[u8]) -> bool {
         KEY_CODES[self.hotkey].iter().any(|key| keys.contains(key))
     }

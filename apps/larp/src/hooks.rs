@@ -656,8 +656,7 @@ unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize
 /// second, `is_free_node(-1)` is true and the "mint a node" path hands -1 to
 /// that merge. Call before the title runs.
 ///
-/// Ported from Victory-xmem's `crates/victory-loader/src/range_allocator.rs`
-/// (upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// Ported GPL-3.0-or-later code (see NOTICE):
 /// the same two fixes at the same three RVAs, with `larp_loader::detour`
 /// building the relay, the copy of the displaced prologue and the jump back,
 /// so no page is written executable and writable at once and no hand-written
@@ -1326,11 +1325,15 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// that simulation's end (`larp_gpu::reflex`); first, a weapon wheel slot
+/// hotkey's equip (`larp_hle::weapon_equip`).
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_hle::reflex::tick_begin();
+    // A weapon wheel slot hotkey's equip, before the tick's simulation.
+    larp_hle::weapon_equip::on_tick();
+    larp_hle::vehicle::sync_control_scheme_on_tick();
     let result = original(state);
     larp_hle::reflex::tick_end();
     result
@@ -1377,7 +1380,9 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
-                if std::ptr::eq(original, &POST_FRAME_TOKEN) {
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    larp_hle::weapon_equip::tick_hooked();
+                } else if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
                 }
             }
@@ -1417,21 +1422,37 @@ thread_local! {
 /// every rewrite; the layer reads them as each draw is recorded
 /// (`larp_gpu` `table_lists`), where a draw on one thread met another
 /// thread's rewrite and read that entry as null for one frame.
+#[inline(always)]
+fn is_block_written(index: usize) -> bool {
+    if index >= GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed) {
+        return false;
+    }
+    // SAFETY: the title's array of a byte per block, in its image.
+    let set = unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
+    if set {
+        std::sync::atomic::fence(Ordering::Acquire);
+    }
+    set
+}
+
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if is_block_written(index) || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            for _ in 0..512 {
+                if is_block_written(index) {
+                    return original(context, block);
+                }
+                std::hint::spin_loop();
+            }
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
                 tracing::debug!(
@@ -1443,6 +1464,10 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
             GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
+    if is_block_written(index) {
+        drop(held);
+        return original(context, block);
+    }
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     let drained = larp_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
@@ -2506,8 +2531,8 @@ extern "C" fn first_person_select() {
 }
 
 /// Removes the title's limit on the camera's turn between two frames, which
-/// made the motion vectors of fast turns far too short (larpcity/larp #3362
-/// via skuza-oss/vodka v0.5.3; `LARP_TURN_LIMIT=1` leaves the clamp in place).
+/// made the motion vectors of fast turns far too short
+/// (`LARP_TURN_LIMIT=1` leaves the clamp in place; see NOTICE).
 /// Call before the title runs.
 pub fn turn_limit(blake3_hex: &str, base: usize) {
     let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
@@ -2601,7 +2626,7 @@ fn install_population_group(
 
 /// Detours the title's population density getters in the image at `base`, if
 /// it is a build we have them for, so the crowd and traffic density options
-/// change ambient spawns live (larpcity #2563, via skuza-oss/vodka v0.5.0). A
+/// change ambient spawns live (see NOTICE). A
 /// group not wholly placed stays at 100%. Call before the title runs.
 pub fn population(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {

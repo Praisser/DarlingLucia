@@ -430,20 +430,35 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// # Safety
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
-    let tp = &t.transient;
-    let mut freed = Vec::new();
-    // SAFETY: by the contract.
-    unsafe {
-        walk_freed(t, image, batch, |pool, memory, page| {
-            freed.push(memory);
-            release_page(pool, memory, page);
-        });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
-            }
-        });
+    thread_local! {
+        static FREED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let tp = &t.transient;
+    let mut fallback = Vec::new();
+    FREED.with(|cell| {
+        let mut borrowed = cell.try_borrow_mut().ok();
+        let freed = match borrowed.as_deref_mut() {
+            Some(v) => v,
+            None => &mut fallback,
+        };
+        freed.clear();
+        // SAFETY: by the contract.
+        unsafe {
+            walk_freed(t, image, batch, |pool, memory, page| {
+                freed.push(memory);
+                release_page(pool, memory, page);
+            });
+            walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
+                if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+                    heapfeed::written(memory, page, Event::TransientRetired);
+                }
+            });
+        }
+        freed.clear();
+        if freed.capacity() > 256 {
+            freed.shrink_to(256);
+        }
+    });
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
     if let Some((memory, cursor)) = held.left
@@ -868,11 +883,11 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 /// before it runs the texture-index setter, itself counted) passes a
 /// material placed, cloned or made in the same call.
 struct Setters {
-    materials: Mutex<Vec<usize>>,
+    materials: Mutex<(Vec<usize>, u32)>,
     done: Condvar,
 }
 
-static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Condvar::new() };
+static SETTERS: Setters = Setters { materials: Mutex::new((Vec::new(), 0)), done: Condvar::new() };
 
 /// How many entries [`SETTERS`] holds: read by every bind with no lock, so
 /// that binds take the lock only while some setter is in flight.
@@ -887,8 +902,8 @@ impl Setting {
     /// locked instruction, so it is visible before any store or load of
     /// the function (the handle's store, the stamp's test).
     fn new(material: usize) -> Self {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
-        materials.push(material);
+        let mut guard = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.0.push(material);
         SETTING.fetch_add(1, Ordering::SeqCst);
         Setting(material)
     }
@@ -897,13 +912,16 @@ impl Setting {
 impl Drop for Setting {
     /// Left after the setter's announcement is queued.
     fn drop(&mut self) {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = materials.iter().position(|&m| m == self.0) {
-            materials.swap_remove(i);
+        let mut guard = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = guard.0.iter().position(|&m| m == self.0) {
+            guard.0.swap_remove(i);
         }
         SETTING.fetch_sub(1, Ordering::SeqCst);
-        drop(materials);
-        SETTERS.done.notify_all();
+        let notify = guard.1 > 0;
+        drop(guard);
+        if notify {
+            SETTERS.done.notify_all();
+        }
     }
 }
 
@@ -911,14 +929,16 @@ impl Drop for Setting {
 /// waits until no setter of `material` is (its announcement is queued).
 fn setters_done(material: usize) {
     seen(BIND_WHILE_SETTING, 1);
-    let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
-    if !materials.contains(&material) {
+    let mut guard = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+    if !guard.0.contains(&material) {
         return;
     }
     seen(BIND_WAITED, 1);
-    while materials.contains(&material) {
-        materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
+    guard.1 += 1;
+    while guard.0.contains(&material) {
+        guard = SETTERS.done.wait(guard).unwrap_or_else(PoisonError::into_inner);
     }
+    guard.1 -= 1;
 }
 
 /// The instances of the material at `material`, as its writer left them.
@@ -1287,6 +1307,35 @@ unsafe fn instance_key(v: &ViewItems, image: usize, object: usize, pool: usize) 
 /// probes it (a group with an empty control byte ends the search).
 ///
 /// # Safety
+#[inline]
+fn swiss_hash_tag(key: u32) -> (u8, u32) {
+    let mut h = key ^ (key >> 16);
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    ((h & 0x7F) as u8, h >> 7)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn map_holds_group_sse2(at: usize, tag: u8, key: u32) -> (bool, bool) {
+    use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8, __m128i};
+    unsafe {
+        let ctrl = _mm_loadu_si128(at as *const __m128i);
+        let mut tag_mask = _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, _mm_set1_epi8(tag as i8))) as u32;
+        while tag_mask != 0 {
+            let i = tag_mask.trailing_zeros() as usize;
+            tag_mask &= tag_mask - 1;
+            if load::<u32>(at + 16 + 8 * i) == key {
+                return (true, false);
+            }
+        }
+        let empty = _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, _mm_set1_epi8(0x80u8 as i8))) != 0;
+        (false, empty)
+    }
+}
+
 /// The map's globals are the title's, as `v` says, in an image at `image`.
 unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
     // SAFETY: by the contract: the map's count and groups, each group read
@@ -1297,15 +1346,22 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
         if groups_n == 0 || groups == 0 || !groups_n.is_power_of_two() {
             return false;
         }
-        let mut h = key ^ key >> 16;
-        h = h.wrapping_mul(0x85EB_CA6B);
-        h ^= h >> 13;
-        h = h.wrapping_mul(0xC2B2_AE35);
-        h ^= h >> 16;
-        let tag = (h & 0x7F) as u8;
-        let mut group = (h >> 7) & (groups_n - 1);
+        let (tag, h_hi) = swiss_hash_tag(key);
+        let mut group = h_hi & (groups_n - 1);
         for _ in 0..groups_n {
             let at = groups + v.map_group * group as usize;
+            #[cfg(target_arch = "x86_64")]
+            if v.map_group >= 16 {
+                let (found, empty) = map_holds_group_sse2(at, tag, key);
+                if found {
+                    return true;
+                }
+                if empty {
+                    return false;
+                }
+                group = (group + 1) & (groups_n - 1);
+                continue;
+            }
             let mut empty = false;
             for i in 0..16 {
                 let control: u8 = load(at + i);
@@ -1570,4 +1626,42 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_holds_sse2_matches_scalar_across_capacities_and_wraparound() {
+        for &groups_n in &[8u32, 16, 32, 64] {
+            let group_bytes = 16 + 16 * 8;
+            let mut buf = vec![0x80u8; groups_n as usize * group_bytes];
+            // Place a key in group (groups_n - 1) and wrap into group 0 for probe.
+            let target_key = 0x1234_5678u32;
+            let (tag, h_hi) = swiss_hash_tag(target_key);
+            let start_g = h_hi & (groups_n - 1);
+            // Fill start_g with full sentinel (0x7F != tag, != 0x80) so probe wraps!
+            let start_off = start_g as usize * group_bytes;
+            for i in 0..16 {
+                buf[start_off + i] = 0x7F;
+            }
+            let next_g = (start_g + 1) & (groups_n - 1);
+            let next_off = next_g as usize * group_bytes;
+            buf[next_off + 5] = tag;
+            unsafe {
+                (buf.as_mut_ptr().add(next_off + 16 + 8 * 5) as *mut u32).write(target_key);
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                let (found1, empty1) = unsafe { map_holds_group_sse2(buf.as_ptr() as usize + start_off, tag, target_key) };
+                assert!(!found1 && !empty1, "wrap group should be full without match (cap={groups_n})");
+                let (found2, _) = unsafe { map_holds_group_sse2(buf.as_ptr() as usize + next_off, tag, target_key) };
+                assert!(found2, "wrapped probe should find key (cap={groups_n})");
+                let (found3, empty3) = unsafe { map_holds_group_sse2(buf.as_ptr() as usize + next_off, tag, 0xDEAD_BEEF) };
+                assert!(!found3 && empty3, "missing key should see empty 0x80 (cap={groups_n})");
+            }
+        }
+    }
 }

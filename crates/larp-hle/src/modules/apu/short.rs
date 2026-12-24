@@ -1,6 +1,6 @@
 //! Per-worker TLS cache of short decoded Opus clips (`LARP_APU_SHORT_CACHE=1`).
 //!
-//! Adapted from PengVIn's `pengvin-hle/src/modules/apu/short.rs` (GPL-3.0-or-later).
+//! Adapted GPL-3.0-or-later code; see NOTICE.
 //! Caches up to 128 clips of `<= 8` packets (`<= 960` frames each) per worker thread,
 //! avoiding redundant Opus decoding for frequently repeated short SFX bursts.
 

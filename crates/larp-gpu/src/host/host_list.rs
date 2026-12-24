@@ -130,6 +130,7 @@ impl HostList {
             self.clear();
         }
         self.shadow_invalidate();
+        self.rt_heap_epoch.store(0, Ordering::Relaxed);
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -139,6 +140,7 @@ impl HostList {
     /// with nothing recorded since: it is opened, and holds nothing of what
     /// it held before.
     pub(crate) fn open(&self) {
+        self.rt_heap_epoch.store(0, Ordering::Relaxed);
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -205,8 +207,7 @@ impl HostList {
         crate::query::reset(self);
         self.zones.reset();
         self.named.lock().unwrap_or_else(|e| e.into_inner()).reuse();
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).reuse();
-        self.away.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_open_uses.store(false, Ordering::Relaxed);
         self.has_ends_at_write.store(false, Ordering::Relaxed);
@@ -216,12 +217,11 @@ impl HostList {
         self.has_barrier.store(false, Ordering::Relaxed);
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
+        self.rt_heap_epoch.store(0, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.pass_state.store(false, Ordering::Relaxed);
         self.last_used_pipeline.store(0, Ordering::Relaxed);
-        self.used_pipeline_ptrs.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).reuse();
@@ -358,14 +358,14 @@ impl HostList {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
             named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).entries.push((copy.clone(), sub, layout));
     }
 
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     pub(super) fn layouts_submitted(&self) {
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (copy, sub, layout) in self.record.lock().unwrap_or_else(|e| e.into_inner()).entries.iter() {
             copy.stated(*sub, *layout);
         }
     }
@@ -392,8 +392,8 @@ impl HostList {
     ) -> Option<u32> {
         let initial = copy.layout_of(subresource)?;
         let shape = copy.shape();
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+        let record = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        let relevant = record.entries.iter().filter_map(|(held, sub, stated)| {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
@@ -409,7 +409,8 @@ impl HostList {
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
         let from = {
-            let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
+            let mut record = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            let away = &mut record.away;
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
             let from = at.map_or(rest, |at| away[at].1);
             match at {
@@ -439,7 +440,7 @@ impl HostList {
             return;
         }
         let on_compute = self.compute && crate::queues::async_compute_enabled();
-        let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
+        let away = std::mem::take(&mut self.record.lock().unwrap_or_else(|e| e.into_inner()).away);
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
             .iter()
             .filter_map(|(copy, state)| {
@@ -552,6 +553,30 @@ impl HostList {
         self.pass_state.store(true, Ordering::Relaxed);
     }
 
+    /// Returns the native `ID3D12GraphicsCommandList` after unconditionally invalidating
+    /// the per-list COM state shadow so external callers cannot leave stale root-sig/PSO state.
+    #[inline(always)]
+    pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+        self.shadow_invalidate();
+        &self.list
+    }
+
+    /// Access the underlying D3D12 command list for operations that NEVER mutate
+    /// graphics/compute pipeline state, root signatures, descriptor tables, or IA bindings
+    /// (e.g., ResourceBarrier, CopyBufferRegion, CopyTextureRegion, ClearRenderTargetView,
+    /// ClearDepthStencilView, BeginQuery/EndQuery/ResolveQueryData).
+    #[inline(always)]
+    pub(crate) fn raw_non_state(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
+    /// Internal accessor for shadowed `State::bind` / `draw.rs` / `list.rs` callers that
+    /// maintain `ListStateShadow` or do not mutate root signatures, PSOs, topology, or IBV.
+    #[inline(always)]
+    pub(crate) fn raw_shadowed(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
     /// Before a draw or dispatch sets anything on the list: whether the
     /// list holds the state of the pass that draws a depth plane's twin
     /// into the plane ([`HostList::twin_out`]), which the caller replaces
@@ -564,6 +589,7 @@ impl HostList {
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn shadow_is_redundant_pso(&self, ptr: usize) -> bool {
         if !crate::list_shadow::enabled() {
@@ -572,22 +598,7 @@ impl HostList {
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_pso(ptr)
     }
 
-    #[inline(always)]
-    pub(crate) fn shadow_is_redundant_gfx_root_sig(&self, ptr: usize) -> bool {
-        if !crate::list_shadow::enabled() {
-            return false;
-        }
-        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_gfx_root_sig(ptr)
-    }
-
-    #[inline(always)]
-    pub(crate) fn shadow_is_redundant_cmp_root_sig(&self, ptr: usize) -> bool {
-        if !crate::list_shadow::enabled() {
-            return false;
-        }
-        self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_cmp_root_sig(ptr)
-    }
-
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn shadow_is_redundant_topology(&self, topo: u32) -> bool {
         if !crate::list_shadow::enabled() {
@@ -596,6 +607,7 @@ impl HostList {
         self.shadow.lock().unwrap_or_else(|e| e.into_inner()).is_redundant_topology(topo)
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn shadow_is_redundant_ibv(&self, va: u64, size: u32, fmt: u32) -> bool {
         if !crate::list_shadow::enabled() {
@@ -777,6 +789,16 @@ impl HostList {
         self.rt_read.store(true, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub(crate) fn rt_heap_epoch(&self) -> u64 {
+        self.rt_heap_epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn set_rt_heap_epoch(&self, epoch: u64) {
+        self.rt_heap_epoch.store(epoch, Ordering::Relaxed);
+    }
+
     /// Notes a ray-tracing structure / positions write on this list, so another queue's
     /// submission reading or writing them is ordered against it.
     pub(crate) fn note_rt_write(&self) {
@@ -822,16 +844,21 @@ impl HostList {
                 return;
             }
             self.last_used_pipeline.store(pso_ptr, Ordering::Relaxed);
-            let mut ptrs = self.used_pipeline_ptrs.lock().unwrap_or_else(|e| e.into_inner());
-            if ptrs.contains(&pso_ptr) {
+            let mut record = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            if record.used_pipeline_ptrs.contains(&pso_ptr) {
                 return;
             }
-            ptrs.push(pso_ptr);
+            record.used_pipeline_ptrs.push(pso_ptr);
+            return;
         }
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
+        let mut record = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        if !record.pipelines.contains(name) {
+            record.pipelines.insert(name.to_owned());
         }
+    }
+
+    pub(super) fn pipelines_snapshot(&self) -> std::collections::BTreeSet<String> {
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).pipelines.clone()
     }
 
     /// Notes a pipeline the list binds.

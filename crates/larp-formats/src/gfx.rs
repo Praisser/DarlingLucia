@@ -120,6 +120,13 @@ pub struct ShapeBody {
     bytes: Vec<u8>,
 }
 
+impl ShapeBody {
+    /// The bytes after the id, which shapes drawn alike share.
+    pub fn after_id(&self) -> &[u8] {
+        self.bytes.get(size_of::<u16>()..).unwrap_or_default()
+    }
+}
+
 /// What one placement tag does at its depth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {

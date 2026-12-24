@@ -1,5 +1,5 @@
 //! Native call-site hooking support for the mouse camera
-//! (`larp_hle::mousehook`). Unchanged but for this note.
+//! (`larp_hle::mousehook`) and [`replace_calls`]. Unchanged but for this note.
 //!
 //! Small hooks in the title's code: a `call rel32` redirected to a thunk
 //! (call-site redirect), or a function entry turned into a jump to one
@@ -159,6 +159,34 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     unsafe { write_code(site, &call) }
 }
 
+/// Points the `call target` or `jmp target` at each of `sites` to `with`
+/// instead, which then runs in `target`'s place there. Refuses (and changes
+/// nothing) unless the 5 bytes at every one are that.
+///
+/// # Safety
+/// `sites` are mapped title code that no thread runs yet, and `with` is a
+/// function of `target`'s signature.
+pub unsafe fn replace_calls(sites: &[usize], target: usize, with: usize) -> Result<()> {
+    let Some(&first) = sites.first() else { return Ok(()) };
+    for &site in sites {
+        // SAFETY: the caller's mapped code.
+        let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+        let call = [0xE8, found[1], found[2], found[3], found[4]];
+        if !matches!(found[0], 0xE8 | 0xE9) || !is_call_to(&call, site, target) {
+            bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
+        }
+    }
+    let mut jump = vec![0xFF, 0x25, 0, 0, 0, 0]; // jmp [rip]
+    jump.extend((with as u64).to_le_bytes());
+    let thunk = place(first, &jump)?;
+    let reach = sites.iter().map(|&site| Ok((site + 1, rel32(site + 5, thunk)?))).collect::<Result<Vec<_>>>()?;
+    for (at, rel) in reach {
+        // SAFETY: the caller's promise.
+        unsafe { write_code(at, &rel)? };
+    }
+    Ok(())
+}
+
 /// Turns the function entry at `entry`, whose first bytes must be
 /// `prologue` (whole instructions, position independent, at least 5
 /// bytes), into a jump to a thunk that runs `before`, then the prologue,
@@ -311,6 +339,47 @@ mod tests {
         assert_eq!((seen[0].rcx, seen[0].rdx, seen[0].r8, seen[0].r9), (1, 2, 3, 4));
         assert_eq!(seen[0].ret as usize, site + 5);
         assert_eq!((seen[1].rcx, seen[1].r9), (5, 8));
+    }
+
+    extern "C" fn instead(a: u64, b: u64, c: u64, d: u64) -> u64 {
+        target(a, b, c, d) + 1
+    }
+
+    #[test]
+    fn only_the_calls_named_go_elsewhere() {
+        let t = target as *const () as usize;
+        let page = crate::tls::near(t, 0).unwrap() as usize;
+        // Three routines: a call, a call left alone, a tail jump.
+        let call = |at: usize| {
+            let mut code = vec![0x48, 0x83, 0xEC, 0x28, 0xE8];
+            code.extend(rel32(page + at + 9, t).unwrap());
+            code.extend([0x48, 0x83, 0xC4, 0x28, 0xC3]);
+            code
+        };
+        let mut code = call(0);
+        code.resize(16, 0xCC);
+        code.extend(call(16));
+        code.resize(32, 0xCC);
+        code.push(0xE9);
+        code.extend(rel32(page + 37, t).unwrap());
+        // SAFETY: our fresh page.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page as *mut u8, code.len()) };
+        let mut old = 0;
+        // SAFETY: our page.
+        unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) };
+        let run = |at: usize| {
+            // SAFETY: one of the routines above, of `target`'s signature.
+            let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(page + at) };
+            f(1, 2, 3, 4)
+        };
+        let with = instead as *const () as usize;
+        // The second site is no call: neither is changed.
+        // SAFETY: our page, not running.
+        assert!(unsafe { replace_calls(&[page + 4, page + 16], t, with) }.is_err());
+        assert_eq!([run(0), run(16), run(32)], [1234; 3]);
+        // SAFETY: as above.
+        unsafe { replace_calls(&[page + 4, page + 32], t, with) }.unwrap();
+        assert_eq!([run(0), run(16), run(32)], [1235, 1234, 1235]);
     }
 
     #[test]

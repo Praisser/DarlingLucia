@@ -383,12 +383,19 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
 pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
-    let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let mut title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
     let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
+    let denoiser = match runtime.library {
+        ffx::Library::Amd => crate::rr::Denoiser::Fsr,
+        ffx::Library::Ditto => crate::rr::Denoiser::Ditto,
+    };
+    if crate::rr::switching(denoiser) {
+        title.reset = 1;
+    }
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -416,7 +423,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         if missing.is_empty() {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
-            d.command_list = list.list.as_raw();
+            d.command_list = list.raw().as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
@@ -456,6 +463,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
         }
+        crate::rr::took(denoiser);
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
         // The frame's depth, motion vectors and camera, for the frame

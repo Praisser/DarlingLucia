@@ -1,6 +1,6 @@
 //! Live crowd/traffic population scaling (`larp_game::hooks::Population`) for
-//! reducing dense-scene CPU and draw overhead. Ported from skuza-oss/vodka
-//! v0.5.0 (larpcity #2563), GPL-3.0-or-later.
+//! reducing dense-scene CPU and draw overhead. Ported GPL-3.0-or-later
+//! code; see NOTICE.
 //!
 //! Population density getters in the title return a `f32` multiplier in `xmm0`.
 //! Multiplying those return values live scales ambient pedestrian counts,
