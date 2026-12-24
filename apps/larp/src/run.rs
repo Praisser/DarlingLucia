@@ -158,6 +158,8 @@ pub fn run(
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
         let mode = match env_lc.as_deref() {
+            // The keyboard's binds go by the prompts on screen, whatever they look like.
+            Some("xbox") if larp_hle::modules::gameinput::mouse::mnk_enabled() => Some(Mode::Fixed(Style::Xbox)),
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(Mode::Fixed(Style::PlayStation)),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(Mode::Fixed(Style::KeyCaps)),
@@ -171,12 +173,11 @@ pub fn run(
                 Mode::Fixed(Style::Xbox) => "Xbox",
             };
 
-            if matches!(mode, Mode::Dynamic(_) | Mode::Fixed(Style::KeyCaps))
-                && larp_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                larp_game::prompts::use_bound_keys(
-                    larp_hle::modules::gameinput::mouse::bound_keys(),
-                );
+            if larp_hle::modules::gameinput::mouse::mnk_enabled() {
+                use larp_hle::modules::gameinput::mouse::{bound_keys, preset_keys};
+                larp_game::prompts::follow_icons();
+                larp_game::prompts::use_bound_keys(bound_keys());
+                larp_game::prompts::use_preset_keys(preset_keys());
             }
 
             if let Some(b) = build {
@@ -279,7 +280,7 @@ pub fn run(
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::mousehook::install(image.base()) };
+    unsafe { larp_hle::mousehook::install(&hash, image.base()) };
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };

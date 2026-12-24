@@ -1326,11 +1326,15 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// that simulation's end (`larp_gpu::reflex`); first, a weapon wheel slot
+/// hotkey's equip (`larp_hle::weapon_equip`).
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_hle::reflex::tick_begin();
+    // A weapon wheel slot hotkey's equip, before the tick's simulation.
+    larp_hle::weapon_equip::on_tick();
+    larp_hle::vehicle::sync_control_scheme_on_tick();
     let result = original(state);
     larp_hle::reflex::tick_end();
     result
@@ -1377,7 +1381,9 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
-                if std::ptr::eq(original, &POST_FRAME_TOKEN) {
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    larp_hle::weapon_equip::tick_hooked();
+                } else if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
                 }
             }

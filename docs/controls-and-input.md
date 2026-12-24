@@ -9,8 +9,8 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
-- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
-- **Release mouse:** Press **`F1`** or **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`). Returning via `Alt+Tab` or the taskbar re-captures automatically if the mouse was captured before focus loss; clicking the window title bar or frame leaves the cursor free.
+- **Release mouse:** Press **`F10`** (and **`F1`** in Modern/Classic PC, opening the settings overlay), **`F6`** (release mouse hotkey), or **`Alt+Tab`** out of the window. All DarlingLucia hotkeys are rebindable in `F10 → Controls` (Hotkeys section).
 
 ### Default PC Keyboard & Mouse Bindings
 
@@ -41,10 +41,30 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 
 - **Screenshots (`F12`):** Press `F12` at any time (with either KB+M or a controller active, with or without the `F1`/`F3`/`F10` overlays visible) to capture the full-resolution D3D12 swapchain backbuffer losslessly to `%LOCALAPPDATA%\victory\screenshots\darlinglucia-YYYYMMDD-HHMMSS.png` (override via `LARP_SCREENSHOT_DIR`).
 
-### Controls profiles
-`F1` / `F10` → Controls starts with a **Controls profile** row. **Modern PC (default)** is the built-in layout above (the ini names follow Xbox buttons: `sprint` is A, `jump` is X, `crouch` is L3). **Classic PC** maps traditional PC action-game keys onto the title's Default pad scheme so the in-game *effects* match: `Shift` runs (L3, not A), `Space` jumps (A, not X), `Ctrl` crouches (B, not L3), `F`/`E` interact or enter (Y), `Q` takes cover (RB), `Tab` is the loadout (LB), `C` looks behind (R3), `Caps Lock` is Focus, `Mouse3`/`B` melee (X), `V`/`M` the map (View), `T` the phone, and — in a vehicle — `G` horn (L3), `Q` radio / vehicle menu (D-pad Left), `H` headlights (B), `Space` handbrake (A); in an aircraft's pilot seat the flight keys (below); `Mouse4` / `Mouse5` held for the puzzle drag (below). A `profile = classic` file written before those keys existed stays Classic PC and takes them at the next start. Picking a preset replaces every binding (sensitivity and the other options stay); changing even one binding turns the profile into **Custom**. It is saved as `profile = modern|classic|custom` in `controls.ini`; a file without that line is Modern PC when it binds nothing, Classic PC when it holds exactly that layout, and Custom otherwise, so existing files keep working unchanged. This Classic PC mapping is for the title's **Default** control scheme.
+### Controls Presets, Hierarchy, and the `F10 → Controls` Tab
+`F1` / `F10` → **Controls** lets you search, filter, fold sections, and rebind every action with keyboard or mouse (click tabs/rows to focus, click toggles, double-click to rebind, right-click to go back, `Ctrl+F` to search, or **Find key** to inspect bindings by pressing any key). Section headings fold and unfold, and `Space` toggles all sections.
 
-In **F1 / F10 → Controls**, mouse sensitivity, invert Y, wheel direction and vehicle auto-center remain editable even when their environment variables are set. On startup, each row uses the value in `controls.ini` if present. Otherwise it starts from `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`, `LARP_WHEEL_SCROLL_INVERT` or `LARP_VEHICLE_AUTO_CENTER`, respectively. Selecting a value saves it in `controls.ini` for the next launch. Mouse and wheel changes take effect immediately. Vehicle auto-center takes effect immediately when its camera hook is active.
+- **Controls presets (`profile = modern|enhanced|classic|custom`):**
+  - **Modern PC (default):** Built-in stock layout above with every context-specific bind left unbound.
+  - **Enhanced PC:** Full PC-first layout adding shared UI binds (`ui_*`), base fallbacks (`base_*`), menu/phone/map/arcade controls, weapon wheel toggle (`Tab`) and direct weapon slots (`1`–`4`, `` ` ``, `F1`–`F3`), Quick Options toggle (`Y`), Partner Menu toggle (`T`, with Partner Swap on `Tab`), Radio menu toggle (`LAlt`), WAiNK IT (`V`), Vitals HUD toggle (`H`), Focus (`CapsLock` / `Mouse4`), Crouch (`C`), Look Behind (`Mouse3`), scope/binocular scroll zoom (`WheelUp` / `WheelDown`), keyboard driving (`W`/`S` gas/brake, `E`/`LCtrl` lean, `LShift` horn, `Q` headlights, `B` cinematic), aircraft flight controls (`Shift`/`Ctrl` throttle, `W`/`S`/`A`/`D` pitch/roll, `Q`/`E` yaw, `Mouse1` fire, `Mouse2` free look, `G` gear), and `F10` / `F11` for Settings / Performance Overlay so `F1`–`F3` stay free for weapon slots.
+  - **Classic PC:** Traditional PC action-game layout mapped onto the title's Default pad scheme (`Shift` sprint, `Space` jump/handbrake, `Ctrl` crouch, `F`/`E` enter/interact, `Q` cover, `Tab` loadout, `C` look behind, `CapsLock` focus, `Mouse3`/`B` melee, `V`/`M` map, `T` phone, `G`/`Q`/`H` horn/radio/headlights, numpad/IJKL flight keys, and `Mouse4`/`Mouse5` stick drag).
+  - **Custom:** Editing any binding switches to `Custom`. Your `Custom` layout is saved when you try another preset and restored if you switch back to `Custom`. DarlingLucia hotkeys stay unchanged when switching presets unless the preset explicitly sets them.
+- **Inheritance & Base Fallbacks (`format = 3`):**
+  - Shared **`ui_*`** bindings (`ui_select`, `ui_back`, `ui_x`, `ui_y`, `ui_prev`, `ui_next`, `ui_up`, `ui_down`, `ui_left`, `ui_right`) are inherited automatically by Menus, Phone, Map, Weapon Wheel, Radio Menu, Quick Options, Partner Menu, Prompts, and Arcade unless overridden per section. Pressing `ui_back` (`Mouse2`, `Esc`, or `Backspace` in Enhanced PC) also cleanly dismisses toggled Quick Options, Partner Menu, and toggled Cinematic Camera.
+  - **`base_*`** bindings act as a safety net whenever an on-screen prompt shows a controller button that no active context or gameplay bind claims. Controls with an active fallback display it directly; clearing a control that has no fallback shows `None` (or `Off here` when explicit `none` blocks inheritance).
+  - **Conflict detection** highlights keys used twice in the same situation while allowing safe reuse across separate situations (such as on foot vs. driving, menus, or wheels).
+- **Weapon Wheel & Direct Slot Hotkeys:**
+  - `wheel_slot_1` through `wheel_slot_8` equip slots directly on foot using live ECS inventory reading (no external cache file) and holster to fists (`wheel_slot_3`) both on foot and in vehicles. `wheel_slot_keys` (on by default) draws each slot's hotkey on its wheel card, and `weapon_wheel_mouse` (on by default) enables mouse steering in the wheel.
+  - Picking a weapon closes a toggled wheel; picking an item keeps it open; cancelling without picking reverts to the originally equipped weapon.
+- **Toggle Modes, Prompts & Minigames:**
+  - `aim_toggle` and `sprint_toggle` (off by default) turn Aim and Sprint into one-press toggles on foot (sprint ends automatically when you stop moving).
+  - Context prompts (`prompt_click`, `prompt_back`, `prompt_lb`, `prompt_left`/`right`/`up`/`down`, `focus_*`, `swim_up`/`down`, `catch_photo`) only activate when matching prompts are on screen. `prompt_lb` (`E`) answers ground pickup prompts while leaving loadout containers (weapon lockers, vehicle trunks, and trunkless vehicle backs) on `Tab`.
+  - **Mouse wheel zooms scopes/binoculars (`scroll_scope_zoom`, on by default):** While aiming on foot, `aim_zoom_in` / `aim_zoom_out` (and scroll wheel when enabled) zoom rifle scopes, binoculars, and other zoomable sights.
+  - **Native stick minigames & keypads:** Break-in minigames (slim jim, lockpick, hotwiring), rotate-stick fishing, diegetic keypads, and script cameras work natively with mouse and keyboard without modifying your in-game difficulty settings.
+  - **Engine scheme sync:** While MnK is active on the supported console build, Modern PC and Enhanced PC sync the live control scheme to Classic (and Classic PC syncs to the engine's Default scheme) so melee, sprint, and prompts stay consistent, restoring your saved scheme automatically when switching back to a gamepad.
+  - **Mouse wheel as a bindable key:** `WheelUp` and `WheelDown` can be bound to most gameplay, menu, and prompt controls (application hotkeys and hold-only actions such as movement, steering, and drag sticks remain keyboard/button bindings).
+
+In **F1 / F10 → Controls**, mouse sensitivity, invert Y, wheel direction, and vehicle auto-center remain editable even when their environment variables are set. On startup, each row uses the value in `controls.ini` if present, otherwise falling back to `LARP_MOUSE_SENS`, `LARP_MOUSE_INVERT_Y`, `LARP_WHEEL_SCROLL_INVERT`, or `LARP_VEHICLE_AUTO_CENTER`. Changes save to `controls.ini` and take effect immediately.
 
 ### Optional Vehicle Controls (off by default)
 - **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`.
@@ -67,10 +87,10 @@ Mouse movement normally feeds the right stick as a *speed* (it springs back to t
 F10 saves `controls.ini` as UTF-8. It reads UTF-16 files with a byte order mark and converts them to UTF-8 on the first save. Editing a setting or binding preserves an existing UTF-8 byte order mark. **Reset defaults** in the classic menu writes a fresh UTF-8 file without one.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
-```powershell
-$env:LARP_PROMPTS = 'keys'
-```
+With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. Key-cap prompts update live to reflect the active context (gameplay, menus, phone, wheels, Partner Menu, prompts), yield keys you are already holding to the next free binding, and apply live rebinds without a restart. To force key caps even with a pad plugged in, set `LARP_PROMPTS=keys` (or switch the Prompts setting in `F10`).
+
+### Diagnosing Unbound Prompts (`LARP_LOG_HUD=1`)
+Setting `LARP_LOG_HUD=1` logs HUD component transitions, camera directors, active on-screen prompt text, and any prompt that falls back to a `base_*` binding (`base fallback shown` / `base fallback press`) so missing context-specific bindings can be identified and added.
 
 ---
 

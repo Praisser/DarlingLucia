@@ -22,6 +22,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+mod pointer;
 mod sync;
 
 use std::path::{Path, PathBuf};
@@ -32,11 +33,29 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    BACK, CLEAR_KEYS, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, NEXT_SECTION, PREV_PAGE, PREV_SECTION, REMOVE_KEY, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
+    input_with_state, is_open, is_rebind_active,
 };
+/// Every option, as of a file that sets none.
+#[cfg(test)]
+fn test_opts() -> Vec<Opt> {
+    let opt = |def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None, env_locked: false };
+    larp_game::settings::SETTINGS.iter().map(opt).collect()
+}
+
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
+pub(crate) use pointer::on_message as on_pointer;
+
+/// Shows `keys` over the slots of the title's weapon wheel, or nothing.
+pub(crate) fn show_slot_keys(keys: Option<[String; 8]>) {
+    match keys {
+        Some(keys) => {
+            larp_gpu::overlay::show_on_wheel(std::sync::Arc::new(move |w, h| look::paint_slot_keys(&keys, w, h)));
+        }
+        None => larp_gpu::overlay::hide_on_wheel(),
+    }
+}
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -99,10 +118,10 @@ impl Opt {
         }
         match self.def.when {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
-                When::Start("no hook of the condition of the settings manager's update")
+                When::Start("live settings changes are not supported on this build")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                When::Start("upscaler cannot switch live on this build")
             }
             When::Now if self.def.target == Target::DlssRr && larp_gpu::dlss::rr_gated() => {
                 When::Start("Requires RT ON + DLSS")
@@ -139,7 +158,7 @@ impl Opt {
             None => {
                 let title_word = larp_core::i18n::text("menu.value.title");
                 match self.title {
-                    Some(v) => format!("{title_word} ({})", self.number(v)),
+                    Some(v) => format!("{title_word} ({})", display_choice(self.def.target, &self.number(v))),
                     None => title_word.to_owned(),
                 }
             }

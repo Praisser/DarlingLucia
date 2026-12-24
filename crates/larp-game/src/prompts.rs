@@ -11,8 +11,8 @@
 //! and the title's animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use larp_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -71,10 +71,62 @@ impl Style {
 
 static ACTIVE_STYLE: AtomicU8 = AtomicU8::new(Style::KeyCaps as u8);
 static DYNAMIC: AtomicBool = AtomicBool::new(false);
+static LIVE_STYLE_SWITCH: AtomicBool = AtomicBool::new(false);
+
+/// Whether loaded icons are followed in every style ([`follow_icons`]).
+pub(crate) static FOLLOW_ICONS: AtomicBool = AtomicBool::new(false);
+/// Whether the icons on screen are looked for ([`watch_shown_controls`]).
+pub(crate) static WATCH_ICONS: AtomicBool = AtomicBool::new(false);
+/// The numbers ([`ICONS`]) of the icons on screen, a bit each.
+pub(crate) static SHOWN_ICONS: AtomicU64 = AtomicU64::new(0);
+
+/// Has the prompt hook, placed after this, follow the icons in every style, so
+/// that [`watch_shown_controls`] can come later.
+pub fn follow_icons() {
+    FOLLOW_ICONS.store(true, Ordering::Release);
+}
+
+/// Has the live prompt hook note which button prompts are on screen, for
+/// [`shown_controls`].
+pub fn watch_shown_controls() {
+    WATCH_ICONS.store(true, Ordering::Release);
+}
+
+/// The controls each button prompt on screen pictures, one entry per icon.
+/// Empty unless [`watch_shown_controls`] was called.
+#[must_use]
+pub fn shown_controls() -> Vec<&'static [PadControl]> {
+    let shown = SHOWN_ICONS.load(Ordering::Acquire);
+    ICONS
+        .iter()
+        .filter(|&&(number, _)| 1u64.checked_shl(number).is_some_and(|bit| shown & bit != 0))
+        .map(|&(_, controls)| controls)
+        .collect()
+}
+
+/// The controls of every icon there is.
+#[must_use]
+pub fn icon_controls() -> Vec<&'static [PadControl]> {
+    ICONS.iter().map(|&(_, controls)| controls).collect()
+}
 
 pub fn configure_style(initial: Style, dynamic: bool) {
     DYNAMIC.store(dynamic, Ordering::Release);
     ACTIVE_STYLE.store(initial as u8, Ordering::Release);
+}
+
+pub(crate) fn mark_live_style_switch_ready() {
+    LIVE_STYLE_SWITCH.store(true, Ordering::Release);
+}
+
+#[must_use]
+pub fn live_style_switch_ready() -> bool {
+    LIVE_STYLE_SWITCH.load(Ordering::Acquire)
+}
+
+#[must_use]
+pub fn style_is_dynamic() -> bool {
+    DYNAMIC.load(Ordering::Acquire)
 }
 
 #[must_use]
@@ -207,16 +259,19 @@ pub(crate) struct Glyph {
 }
 
 /// What a key cap shows for a virtual key; `None` for a key without one.
-/// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
+/// Mouse buttons (virtual keys 1, 2, 4, 5 and 6), the wheel's directions
+/// (`0xE8` and `0xE9`, which Windows leaves unused) and the modifiers are there
 /// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
 /// pad binds none of them.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
     Some(match virtual_key {
-        0x01 => "LMB",
-        0x02 => "RMB",
-        0x04 => "MMB",
+        0x01 => "\u{E001}",
+        0x02 => "\u{E002}",
+        0x04 => "\u{E003}",
+        0xE8 => "\u{E004}",
+        0xE9 => "\u{E005}",
         0x05 => "M4",
         0x06 => "M5",
         VK_BACK => "\u{232B}",
@@ -250,6 +305,32 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        0x60 => "Num0",
+        0x61 => "Num1",
+        0x62 => "Num2",
+        0x63 => "Num3",
+        0x64 => "Num4",
+        0x65 => "Num5",
+        0x66 => "Num6",
+        0x67 => "Num7",
+        0x68 => "Num8",
+        0x69 => "Num9",
+        0x6A => "Num*",
+        0x6B => "Num+",
+        0x6D => "Num-",
+        0x6E => "Num.",
+        0x6F => "Num/",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "~",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -275,21 +356,120 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
     PRINTED.set(printed).is_ok()
 }
 
-/// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
-/// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
-
-/// Has the prompts show `keys` (each control's keys, first choice first)
-/// instead of the stand-in pad's. Called before the hook is placed; `false`
-/// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
-pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+/// Each control's keys, first choice first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ControlKeys {
+    pub keys: Vec<(PadControl, Vec<u8>)>,
+    /// For an icon of one of these controls alone, instead of `keys`.
+    pub alone: Vec<(PadControl, Vec<u8>)>,
+    /// Controls whose own icon shows nothing: one key stands for it and the
+    /// icon beside it.
+    pub blank: Vec<PadControl>,
 }
 
+impl ControlKeys {
+    fn labels(&self, controls: &[PadControl]) -> Option<Vec<&'static str>> {
+        match controls {
+            [one] if self.blank.contains(one) => Some(Vec::new()),
+            _ => labels_for(Some(self.for_icon(controls)), controls),
+        }
+    }
+
+    fn for_icon(&self, controls: &[PadControl]) -> &[(PadControl, Vec<u8>)] {
+        match controls {
+            [one] if self.alone.iter().any(|(control, _)| control == one) => &self.alone,
+            _ => &self.keys,
+        }
+    }
+}
+
+/// The keys F1's MOUSE AND KEYBOARD binds to each control, when it is on: the
+/// prompts show those in place of the stand-in pad's. One set for each
+/// situation that has keys of its own; the first is play on foot.
+static BOUND_KEYS: Mutex<Option<Arc<Vec<ControlKeys>>>> = Mutex::new(None);
+/// The sets of the presets the player can switch to ([`use_preset_keys`]).
+static PRESET_KEYS: OnceLock<Vec<ControlKeys>> = OnceLock::new();
+/// Counts the changes to [`BOUND_KEYS`].
+static BOUND_KEYS_CHANGES: AtomicU64 = AtomicU64::new(0);
+/// The set of [`BOUND_KEYS`] shown now ([`show_bound_keys`]).
+static SHOWN_KEYS: AtomicU8 = AtomicU8::new(0);
+
+/// Has the prompts show `sets` instead of the stand-in pad's keys: before the
+/// hook is placed, and again whenever a key is bound to something else. A
+/// control that none of its keys can name (not bound at all: the right stick
+/// is the mouse) keeps its gamepad picture.
+pub fn use_bound_keys(sets: Vec<ControlKeys>) {
+    *BOUND_KEYS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(sets));
+    BOUND_KEYS_CHANGES.fetch_add(1, Ordering::Release);
+}
+
+/// Has the icon movie come with the labels of `sets` too, so that switching
+/// to a preset needs no reload. Called before the hook is placed.
+pub fn use_preset_keys(sets: Vec<ControlKeys>) {
+    let _ = PRESET_KEYS.set(sets);
+}
+
+/// Picks the set of [`use_bound_keys`] the key caps name: that of the
+/// situation the player is in.
+pub fn show_bound_keys(set: u8) {
+    if SHOWN_KEYS.swap(set, Ordering::AcqRel) != set {
+        tracing::debug!(set, "prompts: key caps of another situation");
+    }
+}
+
+/// What the icons should show now, as one number: it changes when the style,
+/// the situation or a key does.
+pub(crate) fn shown_state() -> u64 {
+    let style = u64::from(ACTIVE_STYLE.load(Ordering::Acquire));
+    let set = u64::from(SHOWN_KEYS.load(Ordering::Acquire));
+    BOUND_KEYS_CHANGES.load(Ordering::Acquire) << 16 | set << 8 | style
+}
+
+/// The bound keys, by situation, and the situation shown.
+#[derive(Clone, Default)]
+pub(crate) struct BoundKeys(Option<Arc<Vec<ControlKeys>>>, usize);
+
+impl BoundKeys {
+    pub(crate) fn now() -> Self {
+        let shown = usize::from(SHOWN_KEYS.load(Ordering::Acquire));
+        Self(BOUND_KEYS.lock().unwrap_or_else(PoisonError::into_inner).clone(), shown)
+    }
+
+    /// The labels of `controls` in the situation shown, none for an icon
+    /// that shows nothing.
+    pub(crate) fn labels(&self, controls: &[PadControl]) -> Option<Vec<&'static str>> {
+        self.labels_in(self.1, controls)
+    }
+
+    fn labels_in(&self, set: usize, controls: &[PadControl]) -> Option<Vec<&'static str>> {
+        let keys = self.0.as_ref().and_then(|sets| sets.get(set).or_else(|| sets.first()));
+        keys.map_or_else(|| labels_for(None, controls), |keys| keys.labels(controls))
+    }
+
+    /// Every label the icons can show without another key being bound: each
+    /// key's, and those of the icons of several controls in each situation,
+    /// with these keys and with each preset's.
+    pub(crate) fn all_labels(&self) -> Vec<Vec<&'static str>> {
+        let mut all: Vec<Vec<&'static str>> = Vec::new();
+        let sets = self.0.as_ref().map_or(1, |sets| sets.len().max(1));
+        let keys = (1..=u8::MAX).filter_map(key_label).map(|label| vec![label]);
+        let icons = (0..sets).flat_map(|set| ICONS.iter().filter_map(move |&(_, controls)| self.labels_in(set, controls)));
+        let presets = PRESET_KEYS.get().into_iter().flatten();
+        let preset_icons = presets.flat_map(|set| {
+            ICONS.iter().filter_map(|&(_, controls)| set.labels(controls))
+        });
+        for label in keys.chain(icons).chain(preset_icons) {
+            if !label.is_empty() && !all.contains(&label) {
+                all.push(label);
+            }
+        }
+        all
+    }
+}
+
+/// The labels of `controls` on foot, which a movie is drawn with.
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    BoundKeys::now().labels_in(0, controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
@@ -298,7 +478,7 @@ fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
 ) -> Option<Vec<&'static str>> {
-    controls
+    let mut labels: Vec<&'static str> = controls
         .iter()
         .map(|&control| match bound {
             Some(bound) => bound
@@ -308,7 +488,232 @@ fn labels_for(
                 .find_map(|&key| key_label(key)),
             None => key_label(fallback_key(control)),
         })
+        .collect::<Option<_>>()?;
+    // Letters on the whole D-pad read as they do on a stick: WASD, not WSAD.
+    let letter = |label: &&str| label.len() == 1 && label.starts_with(|c: char| c.is_ascii_alphabetic());
+    if matches!(controls, [PadControl::Up, PadControl::Down, _, _]) && labels.iter().all(letter) {
+        labels.swap(1, 2);
+    }
+    Some(labels)
+}
+
+/// What a shape of an icon becomes on a key cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CapPart {
+    Cap,
+    Label,
+    Nothing,
+    /// Tracked only for [`SHOWN_ICONS`] (e.g. multi-frame animated sprites);
+    /// never redrawn or swapped.
+    WatchOnly,
+}
+
+/// The icons of the icon movie that can be key caps: each shape with its
+/// icon's number and what it becomes.
+pub(crate) fn cap_parts(movie: &[u8]) -> Vec<(u16, u32, CapPart)> {
+    let Ok(Icons { icons, .. }) = read_icons(movie) else {
+        return Vec::new();
+    };
+    icons
+        .iter()
+        .filter(|(_, shapes)| shapes.len() >= 2)
+        .flat_map(|(number, shapes)| {
+            shapes.iter().enumerate().map(|(at, &shape)| {
+                (shape, *number, match at {
+                    0 => CapPart::Cap,
+                    1 => CapPart::Label,
+                    _ => CapPart::Nothing,
+                })
+            })
+        })
         .collect()
+}
+
+/// Shapes of known icon sprites that [`cap_parts`] skips (such as multi-frame
+/// animated prompts), tracked watch-only so [`SHOWN_ICONS`] still sees them
+/// without altering their visuals. Only shapes owned uniquely by a single icon
+/// number are returned.
+pub(crate) fn watch_parts(movie: &[u8]) -> Vec<(u16, u32)> {
+    let Some(parsed) = Movie::parse(movie) else {
+        return Vec::new();
+    };
+    let Some(classes) = parsed.classes() else {
+        return Vec::new();
+    };
+    let mut numbers = HashSet::new();
+    let mut roots: Vec<(u16, u32)> = Vec::new();
+    let mut unlisted: Vec<u32> = Vec::new();
+    for (sprite, name) in classes {
+        let Some(number) = icon_number(name) else {
+            continue;
+        };
+        if controls(number).is_some() {
+            if numbers.insert(number) {
+                roots.push((sprite, number));
+            }
+        } else if !unlisted.contains(&number) {
+            unlisted.push(number);
+        }
+    }
+    let has_icon = |button: PadControl| {
+        ICONS
+            .iter()
+            .any(|&(number, controls)| controls == [button] && numbers.contains(&number))
+    };
+    if numbers.len() < FEWEST_ICONS || !FACE_BUTTONS.into_iter().all(has_icon) {
+        return Vec::new();
+    }
+    let Some(sprites) = parsed.sprites() else {
+        return Vec::new();
+    };
+    let sprite_map: HashMap<u16, &Sprite> = sprites.iter().map(|s| (s.id, s)).collect();
+    let definitions = parsed.shape_counts();
+    let already: HashSet<u16> = cap_parts(movie).into_iter().map(|(shape, _, _)| shape).collect();
+
+    // Map each shape ID -> Some(icon_number) if owned by one icon, None if shared.
+    let mut owner: HashMap<u16, Option<u32>> = HashMap::new();
+    for (root_sprite, number) in roots {
+        let mut stack = vec![root_sprite];
+        let mut visited = HashSet::new();
+        while let Some(sid) = stack.pop() {
+            if !visited.insert(sid) {
+                continue;
+            }
+            let Some(sprite) = sprite_map.get(&sid) else {
+                continue;
+            };
+            for placement in &sprite.placements {
+                let ch = match placement.change {
+                    Change::Place(c) | Change::Replace(c) => c,
+                    _ => continue,
+                };
+                if sprite_map.contains_key(&ch) {
+                    stack.push(ch);
+                } else if definitions.get(&ch) == Some(&1) {
+                    owner
+                        .entry(ch)
+                        .and_modify(|prev| {
+                            if *prev != Some(number) {
+                                *prev = None;
+                            }
+                        })
+                        .or_insert(Some(number));
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<(u16, u32)> = owner
+        .into_iter()
+        .filter_map(|(shape, num)| Some((shape, num?)))
+        .filter(|(shape, _)| !already.contains(shape))
+        .collect();
+    out.sort_unstable();
+    unlisted.sort_unstable();
+    if !out.is_empty() || !unlisted.is_empty() {
+        tracing::info!(
+            watch_only_shapes = out.len(),
+            ?unlisted,
+            "prompts: scanned icon movie for animated and unlisted icons"
+        );
+    }
+    out
+}
+
+/// The glyphs of every character a key's label has.
+pub(crate) fn label_glyphs(glyph: &dyn Fn(char) -> Option<Glyph>) -> HashMap<char, Glyph> {
+    let mut glyphs = HashMap::new();
+    for character in (1..=u8::MAX).filter_map(key_label).flat_map(str::chars) {
+        if !glyphs.contains_key(&character)
+            && let Some(found) = mouse_glyph(character).or_else(|| glyph(character))
+        {
+            glyphs.insert(character, found);
+        }
+    }
+    glyphs
+}
+
+/// The shape of a key cap's part, of the id 0; a label's is of `keys`.
+pub(crate) fn cap_shape(part: CapPart, keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<ShapeBody> {
+    match part {
+        CapPart::Cap => gfx::shape(0, WHITE, &[cap()]),
+        CapPart::Label => gfx::shape(0, BLACK, &label(keys, glyphs)?),
+        CapPart::Nothing => gfx::shape(0, BLACK, &[]),
+        CapPart::WatchOnly => None,
+    }
+}
+
+/// The picture of a mouse for the characters [`key_label`] gives its buttons
+/// and the wheel: the button pressed is filled, and an arrow says which way
+/// the wheel turns.
+fn mouse_glyph(character: char) -> Option<Glyph> {
+    const WIDTH: f64 = 0.72;
+    const LINE: f64 = 0.06;
+    /// The bottom of the buttons.
+    const SPLIT: f64 = 0.56;
+    let (left, right, wheel, arrow) = match character {
+        '\u{E001}' => (true, false, false, 0.0),
+        '\u{E002}' => (false, true, false, 0.0),
+        '\u{E003}' => (false, false, true, 0.0),
+        '\u{E004}' => (false, false, true, 1.0),
+        '\u{E005}' => (false, false, true, -1.0),
+        _ => return None,
+    };
+    let half = WIDTH / 2.0;
+    // Between the buttons: a line, or the wheel.
+    let middle = if wheel { 0.09 } else { LINE / 2.0 };
+    let mut contours = vec![rounded([0.0, 0.0], [WIDTH, 1.0], [half * 0.9; 4], true)];
+    let radius = half * 0.9 - LINE;
+    let mut hole = |low: EmPoint, high: EmPoint, radii: [f64; 4]| contours.push(rounded(low, high, radii, false));
+    if !left {
+        hole([LINE, SPLIT], [half - middle, 1.0 - LINE], [0.0, radius.min(half - middle - LINE), 0.0, 0.0]);
+    }
+    if !right {
+        hole([half + middle, SPLIT], [WIDTH - LINE, 1.0 - LINE], [0.0, 0.0, radius.min(half - middle - LINE), 0.0]);
+    }
+    hole([LINE, LINE], [WIDTH - LINE, SPLIT - LINE], [radius.min(SPLIT - LINE - LINE), 0.0, 0.0, radius.min(SPLIT - LINE - LINE)]);
+    if arrow != 0.0 {
+        let y = |up: f64| 0.29 + arrow * up;
+        let tip = [half, y(0.15)];
+        let (a, b) = ([half + 0.19, y(-0.1)], [half - 0.19, y(-0.1)]);
+        // Clockwise either way up.
+        let (second, third) = if arrow > 0.0 { (a, b) } else { (b, a) };
+        contours.push(Contour { start: tip, edges: vec![Edge::Line(second), Edge::Line(third), Edge::Line(tip)] });
+    }
+    Some(Glyph { contours, advance_ems: WIDTH + 0.08 })
+}
+
+/// A rectangle with its corners rounded by `radii`, from the bottom left one
+/// clockwise.
+fn rounded(low: EmPoint, high: EmPoint, radii: [f64; 4], clockwise: bool) -> Contour<EmPoint> {
+    let [x0, y0] = low;
+    let [x1, y1] = high;
+    let [bl, tl, tr, br] = radii;
+    // Clockwise with y up: up the left side first. Each corner from, control, to.
+    let mut corners = vec![
+        ([x0 + bl, y0], [x0, y0], [x0, y0 + bl]),
+        ([x0, y1 - tl], [x0, y1], [x0 + tl, y1]),
+        ([x1 - tr, y1], [x1, y1], [x1, y1 - tr]),
+        ([x1, y0 + br], [x1, y0], [x1 - br, y0]),
+    ];
+    if !clockwise {
+        corners.reverse();
+        for (from, _, to) in &mut corners {
+            std::mem::swap(from, to);
+        }
+    }
+    let start = corners[0].0;
+    let mut edges = Vec::new();
+    for (at, &(from, control, to)) in corners.iter().enumerate() {
+        if at > 0 {
+            edges.push(Edge::Line(from));
+        }
+        if from != to {
+            edges.push(Edge::Curve { control, to });
+        }
+    }
+    edges.push(Edge::Line(start));
+    Contour { start, edges }
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -386,9 +791,12 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
         return None;
     }
     let room = f64::from(CELL_TWIPS - 2 * LABEL_MARGIN_TWIPS);
+    // A picture has the label's room to itself; a letter is not drawn as large.
+    let picture = keys.len() == 1 && keys[0].chars().all(|c| mouse_glyph(c).is_some());
+    let tallest = if picture { room } else { TALLEST_ROW_TWIPS };
     let scale = (room / widest)
         .min(room / (bottom - top))
-        .min(TALLEST_ROW_TWIPS / tallest_row);
+        .min(tallest / tallest_row);
     let middle = f64::from(CELL_TWIPS) / 2.0;
     let mut contours = Vec::new();
     for (row, (low, high)) in placed.iter().zip(&widths) {
@@ -546,6 +954,7 @@ pub(crate) fn key_caps(
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
+    let glyph = |character| mouse_glyph(character).or_else(|| glyph(character));
     for character in icons
         .iter()
         .filter_map(|&(number, _)| input_labels(controls(number)?))
@@ -734,6 +1143,70 @@ mod tests {
         place, tag,
     };
     use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+
+    /// Twice a contour's area, by its points: negative clockwise with y up.
+    fn turn(contour: &super::Contour<super::EmPoint>) -> f64 {
+        let points: Vec<_> = contour.points().collect();
+        points.windows(2).map(|w| w[0][0] * w[1][1] - w[1][0] * w[0][1]).sum()
+    }
+
+    #[test]
+    fn mouse_pictures_are_outlines_with_holes_that_differ() {
+        let pictures: Vec<Glyph> = [0x01u8, 0x02, 0x04, 0xE8, 0xE9]
+            .map(|vk| super::mouse_glyph(key_label(vk).unwrap().chars().next().unwrap()).unwrap())
+            .into();
+        for (at, glyph) in pictures.iter().enumerate() {
+            for contour in &glyph.contours {
+                assert_eq!(contour.points().last(), Some(contour.start), "closed");
+                assert!(contour.points().all(|[x, y]| (0.0..=0.72).contains(&x) && (0.0..=1.0).contains(&y)));
+            }
+            assert!(turn(&glyph.contours[0]) < 0.0, "the outline is clockwise");
+            assert!(turn(&glyph.contours[1]) > 0.0, "a hole is not");
+            assert!(pictures[..at].iter().all(|other| other != glyph));
+        }
+        // The arrows are drawn inside the last hole.
+        assert!(pictures[3..].iter().all(|g| turn(g.contours.last().unwrap()) < 0.0));
+        assert_eq!(super::mouse_glyph('A'), None);
+    }
+
+    #[test]
+    fn letters_on_the_whole_dpad_read_as_on_a_stick() {
+        use PadControl as C;
+        const PAD: &[C] = &[C::Up, C::Down, C::Left, C::Right];
+        let labels = |keys: [u8; 4]| {
+            let bound: Vec<(C, Vec<u8>)> = PAD.iter().copied().zip(keys.map(|key| vec![key])).collect();
+            super::labels_for(Some(&bound), PAD).unwrap()
+        };
+        assert_eq!(labels(*b"WSAD"), ["W", "A", "S", "D"]);
+        let arrows = [0x26, 0x28, 0x25, 0x27];
+        assert_eq!(labels(arrows), arrows.map(|key| super::key_label(key).unwrap()));
+    }
+
+    #[test]
+    fn every_label_a_situation_shows_is_there_to_swap_in() {
+        use PadControl as C;
+        let keys = |a: u8, pad: [u8; 2]| super::ControlKeys {
+            keys: vec![(C::A, vec![a]), (C::Left, vec![pad[0]]), (C::Right, vec![pad[1]])],
+            ..Default::default()
+        };
+        let mut menu = keys(0x01, *b"QE");
+        menu.blank = vec![C::RightStick];
+        menu.alone = vec![(C::Left, vec![b'Z'])];
+        let bound = super::BoundKeys(Some(std::sync::Arc::new(vec![keys(0x10, *b"KL"), menu])), 0);
+        assert_eq!(bound.labels_in(1, &[C::Left]), Some(vec!["Z"]));
+        assert_eq!(bound.labels_in(1, &[C::Left, C::Right]), Some(vec!["Q", "E"]));
+        assert_eq!(bound.labels_in(0, &[C::A]), Some(vec!["Shift"]));
+        assert_eq!(bound.labels_in(1, &[C::A]), Some(vec!["\u{E001}"]));
+        assert_eq!(bound.labels_in(1, &[C::RightStick]), Some(Vec::new()));
+        assert_eq!(bound.labels_in(0, &[C::RightStick]), None);
+        // A set that is not there is play on foot.
+        assert_eq!(bound.labels_in(7, &[C::A]), Some(vec!["Shift"]));
+        let all = bound.all_labels();
+        assert!(all.iter().all(|label| !label.is_empty()));
+        for label in [vec!["G"], vec!["\u{E005}"], vec!["K", "L"], vec!["Q", "E"]] {
+            assert!(all.contains(&label), "{label:?}");
+        }
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
@@ -1100,7 +1573,7 @@ mod tests {
             (PadControl::Y, vec![b'5']),
         ];
         assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["\u{E001}"]));
         assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
         // Not bound (the right stick is the mouse): the gamepad picture stays.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
@@ -1183,5 +1656,45 @@ mod tests {
         assert_eq!(icon_number(b"icon_1a"), None);
         assert_eq!(icon_number(b""), None);
         assert_eq!(icon_number(b"icon_99999999999"), None);
+    }
+
+    #[test]
+    fn watch_parts_tracks_animated_and_nested_icons_without_shared_shapes() {
+        let mut p = parts(&known_icons());
+        // Replace icon 29 (RightStick 4-way) with a 2-frame animated sprite that
+        // places a unique frame-0 shape, a nested child sprite on frame 1, and a
+        // shared shape also placed by icon 20 (LeftStick 4-way).
+        let unique_f0 = 9001u16;
+        let unique_nested = 9002u16;
+        let shared = 9003u16;
+        let child_sprite = 61_000u16;
+        p.shapes.extend([unique_f0, unique_nested, shared]);
+        p.sprites.push((child_sprite, vec![place(1, unique_nested)]));
+
+        let sprite_of = |num: u32| -> u16 {
+            p.classes.iter().find(|(_, name)| icon_number(name.as_bytes()) == Some(num)).unwrap().0
+        };
+        let rs_sprite = sprite_of(29);
+        let ls_sprite = sprite_of(20);
+        for (id, tags) in &mut p.sprites {
+            if *id == rs_sprite {
+                *tags = vec![
+                    place(1, unique_f0),
+                    place(2, shared),
+                    tag(SHOW_FRAME, &[]),
+                    place(3, child_sprite),
+                ];
+            } else if *id == ls_sprite {
+                *tags = vec![place(1, shared)];
+            }
+        }
+
+        let bytes = p.movie();
+        let caps = super::cap_parts(&bytes);
+        assert!(caps.iter().all(|&(_, n, _)| n != 29), "animated icon 29 is not redrawn");
+        let watched = super::watch_parts(&bytes);
+        assert!(watched.contains(&(unique_f0, 29)), "frame-0 animated shape tracked: {watched:?}");
+        assert!(watched.contains(&(unique_nested, 29)), "nested frame-1 shape tracked: {watched:?}");
+        assert!(watched.iter().all(|&(s, _)| s != shared), "shared shape excluded: {watched:?}");
     }
 }

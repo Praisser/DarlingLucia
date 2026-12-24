@@ -2590,6 +2590,7 @@ fn progress_panel(made: u64, of: u64, mode: ProgressMode) -> crate::overlay::Pan
             },
             Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
         ],
+        scrollbar: None,
     }
 }
 

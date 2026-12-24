@@ -27,12 +27,25 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
+| `LARP_CONTROLS_INI` | `<file path>` | `<data_dir>\controls.ini` | Explicit path to `controls.ini` (overrides automatic lookup in the data folder and executable directory). |
 | `LARP_KEYBOARD_LAYOUT` | `auto`, `qwerty`, `azerty`, `qwertz` | `auto` | Keyboard layout mode (`auto` matches physical key scancodes so WASD works cleanly on AZERTY/QWERTZ without key overlap; `azerty` / `qwertz` also show matching keycap labels in `F10 -> Controls`). Also editable live in `F10 -> Controls` and `controls.ini`. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |
 | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
+| `LARP_INVERT_Y_FLIGHT` | `-1`, `0`, `1` | `-1` (follows `invert_y`) | Vertical pitch inversion when steering aircraft with the mouse (`-1` follows `invert_y`, `0` forces off, `1` forces on; `invert_y_flight` in `controls.ini`). |
+| `LARP_INVERT_Y_DRAG` | `-1`, `0`, `1` | `-1` (follows `invert_y`) | Vertical axis inversion for stick-drag minigames (`-1` follows `invert_y`, `0` forces off, `1` forces on; `invert_y_drag` in `controls.ini`). |
+| `LARP_MOUSE_RAW_THREAD` | `0`/`off`, `1` | `1` | Runs Raw Input mouse polling on a dedicated background message thread (`0` keeps Raw Input on the game window's message pump). |
+| `LARP_AIM_TOGGLE` | `0`, `1` | `0` | Makes Aim a one-press toggle on foot instead of hold (`aim_toggle` in `controls.ini`). |
+| `LARP_SPRINT_TOGGLE` | `0`, `1` | `0` | Makes Sprint a one-press toggle on foot, ending automatically when movement stops (`sprint_toggle` in `controls.ini`). |
+| `LARP_MENU_CONTROLS` | `0`/`off`, `1` | `1` | Enables context-specific bindings for menus, phone, map, and on-screen prompts (`menu_controls` in `controls.ini`). |
+| `LARP_MENU_HUD_HASHES` | `<hex>,...` | unset | Extra comma-separated HUD component hashes to treat as menu screens when `LARP_MENU_CONTROLS` is enabled. |
+| `LARP_PHONE_HUD_HASHES` | `<hex>,...` | unset | Extra comma-separated HUD component hashes to treat as phone screens when `LARP_MENU_CONTROLS` is enabled. |
+| `LARP_WEAPON_WHEEL_MOUSE` | `0`/`off`, `1` | `1` | Allows mouse movement to select slots on the weapon wheel (`weapon_wheel_mouse` in `controls.ini`). |
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
-| `LARP_VEHICLE_AUTO_CENTER` | `auto`, `0`, `1` | `auto` | Vehicle camera auto-center mode (`auto` re-centers after 1.5 s of idle mouse/stick, `0` keeps the camera where you left it, `1` always centers; cycles live with `F8` and in `F10 -> Controls`, `controls.ini`). |
-| `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, Space is handbrake, right / left mouse buttons are LB / RB (toggle live with `F5`, or remap `Mouse1`/`Mouse2` in `controls.ini`). |
+| `LARP_WHEEL_SLOT_KEYS` | `0`/`off`, `1` | `1` | Shows direct slot hotkey badges on weapon wheel cards (`wheel_slot_keys` in `controls.ini`). |
+| `LARP_VEHICLE_AUTO_CENTER` | `auto`, `0`, `1` | `auto` | Vehicle camera auto-center mode (`auto` re-centers after idle mouse/stick, `0` keeps the camera where you left it, `1` always centers; cycles live with `F8` and in `F10 -> Controls`, `controls.ini`). |
+| `LARP_VEHICLE_AUTO_CENTER_DELAY` | float seconds (`0.2`..`10.0`) | `1.5` | Idle delay in seconds before vehicle camera auto-center resumes when `vehicle_auto_center = auto` (`vehicle_auto_center_delay` in `controls.ini`). |
+| `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, Space is handbrake, and LMB fires (`F5` temporarily switches back to on-foot keys in vehicles; remap any key in `controls.ini`). |
+| `LARP_LOG_HUD` | `0`, `1` | `0` | Logs HUD component transitions, camera directors, active prompt context, aimed items, and any on-screen prompt or press that falls back to a `base_*` binding (`base fallback shown` / `base fallback press`) for discovering missing control entries. |
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
 | `LARP_DUALSENSE` | `0`, `1` | `1` | Enables the native PlayStation HID reader (DualSense / DualSense Edge / DualShock 4) over SDL when a Sony pad is connected (`0` falls back to SDL). |
 | `LARP_DS_TRIGGERS` | `0`/`off`, `1`/`on`, `2`, `3` | auto (active while a PS pad is connected, including late-connected pads) | `1` forces the title's native PS5 adaptive triggers (`ps5_trigger`), dynamic light bar, R2 vehicle throttle notch, and PS5 rumble curve (supported console build); `0` disables all hooks; `2` fixed strong test; `3` PS5 preset demo. Triggers are automatically released (`0x05`) and motors stopped on disconnect and exit. |
@@ -90,6 +103,9 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_STICK_DRAG_RANGE` | `50`-`5000` | `400` | Mouse counts from center to a full stick for the puzzle drag keys (`stick_drag_range`; keys `left_stick_drag` / `right_stick_drag`). |
 | `LARP_FLIGHT_MOUSE` | `1` to enable | off | In an aircraft's pilot seat, with flight keys bound (`flight_*`), the mouse flies pitch / roll instead of turning the camera (`flight_mouse`). Needs supported build. |
 | `LARP_MAP_MOUSE` | `0` to disable | on (mouse & keyboard) | Mouse on the world map: click = waypoint, drag = pan, wheel = zoom, right click = back. |
+| `LARP_MAP_DRAG_SENS` | float (e.g. `2.5`) | `2.5` | World map mouse drag panning speed multiplier (`map_drag_sens` in `controls.ini`). |
+| `LARP_MAP_DRAG_INVERT` | `0`, `1` | `0` | Inverts world map mouse drag panning direction (`map_drag_invert` in `controls.ini`). |
+| `LARP_MAP_WHEEL_INVERT` | `0`, `1` | `0` | Inverts world map scroll-wheel zoom direction (`map_wheel_invert` in `controls.ini`). |
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F1` / `F10` `first_person` row and `F7` in game). Supported console build only. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics

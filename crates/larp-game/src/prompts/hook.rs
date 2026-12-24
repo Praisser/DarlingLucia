@@ -226,11 +226,27 @@ pub unsafe fn install(
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
-    if dynamic {
+    if live_swaps() {
         // SAFETY: no title thread runs, per the caller.
         unsafe { live::install(image, offsets) }?;
+        if matches!(mode, Mode::Dynamic(_)) {
+            super::mark_live_style_switch_ready();
+        }
     }
     Ok(())
+}
+
+/// Whether the icons can be key caps.
+fn shows_key_caps() -> bool {
+    matches!(MODE.get(), Some(Mode::Dynamic(_) | Mode::Fixed(Style::KeyCaps)))
+}
+
+/// Whether the shapes of loaded icons are followed: to swap them between
+/// devices in [`Mode::Dynamic`] and between keys whenever key caps are shown,
+/// and to know which are on screen when the keyboard's binds go by them
+/// ([`super::follow_icons`]).
+fn live_swaps() -> bool {
+    shows_key_caps() || super::FOLLOW_ICONS.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// A movie in memory, as the title's address text names it:
@@ -387,7 +403,13 @@ fn redrawn(original: Box<[u8]>) -> Option<Variants> {
         }
     }
     let styles: &[Style] = match MODE.get().copied() {
-        Some(Mode::Fixed(Style::Xbox)) => return None,
+        Some(Mode::Fixed(Style::Xbox)) => {
+            if live_swaps() && super::read_icons(&original).is_ok() {
+                live::index_shapes(&original, None, None, &|_| None);
+                kept().refused.push(original);
+            }
+            return None;
+        }
         Some(Mode::Fixed(Style::PlayStation)) => &[Style::PlayStation],
         Some(Mode::Dynamic(_)) => &[Style::KeyCaps, Style::PlayStation],
         Some(Mode::Fixed(Style::KeyCaps)) | None => &[Style::KeyCaps],
@@ -410,7 +432,7 @@ fn redrawn(original: Box<[u8]>) -> Option<Variants> {
             return Some(redrawn);
         }
         let redrawn: Variants = drawn.map(|b| b.map(|v| &*Box::leak(v.into_boxed_slice())));
-        let orig_for_live = matches!(MODE.get(), Some(Mode::Dynamic(_))).then(|| original.clone());
+        let orig_for_live = live_swaps().then(|| original.clone());
         kept.drawn.push(Drawn { original, redrawn });
         drop(kept);
         for (idx, variant) in redrawn.iter().enumerate() {
@@ -433,6 +455,7 @@ fn redrawn(original: Box<[u8]>) -> Option<Variants> {
                 &orig,
                 redrawn[Style::KeyCaps as usize],
                 redrawn[Style::PlayStation as usize],
+                &glyph,
             );
         }
         return Some(redrawn);
