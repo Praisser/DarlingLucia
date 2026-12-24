@@ -48,6 +48,10 @@
   - Launcher auto-syncs `followGame` mode (F10/Launcher control 2×/3×/4× directly with 0 Insert menu opens), adds hardware-aware `Balanced` / `High 1440p` / `Low Spec` Auto-Config with 8 GB VRAM & 12+T tuning, and hardens `open_folder` / `uninstall_sdk` path validation.
 - **8 GB VRAM, 16× AF, INT8 RR & High-Draw CPU Cuts (`W6–W9b`):**
   - 512 MiB cap per placed alias-pool `ID3D12Heap` (`split_heap_bands`), Format 26 night-rainbow & live-reset fixes, 16× Anisotropic Filtering, RTX 30 INT8 Ray Reconstruction guard, `ListStateShadow`, `LARP_SUBMIT_AHEAD=0` default, auto-sized `thin` workers (2/4), `sendprep` `min_weight=24`, `LARP_AUDIO_TAIL_SMT`, `O(1) is_skipped`, zero-Arc `view_bias`, and `4 MiB` `drivercache` pieces.
+- **W10–W19 Clean Pack (`perf/v2.5.0-clean`):**
+  - **Submission & `Prep` Cuts:** `Picks` O(1) `FastMap` + lazy `BinaryHeap`, `HostList::raw_non_state()` (`ListStateShadow` preserved across barriers/copies/clears/queries), `HostList` lockless `RecordBuf`, `thin` `batch_lock` + `Plain::EXECUTE_INDIRECT` batching, inline `UPLOAD` packing + `TLS_UPLOADS`/`GLOBAL_UPLOADS` pool (`MERGE_MAX_DRAWS=64`), `64 B` `stage::Entry`, `Stage::translated` inline, per-slot `TableListsCache`, cross-PSO `heap_tables`, `stand()` `_mm_prefetch`, `global_table_bound` spin/re-check, and `larp-list-*` primary physical-core `SetThreadIdealProcessor` (`[0, 2, 4, 6]` on `<= 12T`).
+  - **Unlocked Staging & Memory:** Unlocked `heapfeed` `PendingBatch` staging + `DirectWriteGuard` + 64-stripe `STRIPE_LOCKS`, unlocked `shadow::owned_upload` (32 stripe locks), `.p2align 5` + `vmovdqa` `safecopy`, `allocators` packed `AtomicU32` + off-thread `Reset()`, `rt::prebuild` caches + `HEAP_SLOTS_EPOCH`, `xmem` `LARP_XMEM_JOIN_VIEWS=auto` (`0` on native Windows 11) + 100 ms `WorkingSet` cache, and `dstorage` `WriteMode::GrowOnly` read-only-at-cap + `2` `BELOW_NORMAL` workers on `<= 12T`.
+  - **CPU Rewriter & Defaults:** `ClearHashTableBuckets` 16-bucket AVX2 detour (`19/19` `larp-recomp`), static `.pdata` + frameless leaf-function `CLZERO` rewriter (`clzero_patched=10`), permanent `sync_interval=0` fallback + TAA jitter guard, locked `LARP_HEAP_DIRECT=0` / `LARP_HEAP_AHEAD=0` / `LARP_THIN_EARLY_HANDOVER=1`, and balanced high-FPS graphics defaults (`global_illumination_quality=medium`, `texture_detail=full`, `texture_quality=high`).
 - **Visual & Platform Safety:** `hairtables.rs` LUT snapshots (`#4932`), 14 ray-query replacement shaders, Wave32 `shadow_tile.hlsli` LDS fix, `LARP_PLACED_UNMAP_EVICT`, `LARP_SECOND_LOD_BIAS`, `LARP_MIP_PUBLISH_COMPLETE`, `LARP_INTERP_ROWS`, `LARP_RT_SHADOW_FIX` (`/9` denoiser divisor), subnormal RayQuery `tmin` clamp, Reflex first-flip simulation end, DLSS RR Preset F `< 580.00` guard, idle Ray Reconstruction guide release, `XTaskQueueGetPort` null-handle guard, MSVC SEH `Create*PipelineState` guard + PSO quarantine (`W1`), AMD RDNA 3/4 `CommittedRayT` & Wave32 PS guards, 8 GB VRAM / 16 GB RAM ASLR & purge guards, and `blobs::flush_and_join` clean exit.
 
 <details>
@@ -68,19 +72,17 @@
 
 ## Performance
 
-Measured on **Intel Core i5-12400F (6C/12T) + NVIDIA RTX 3060 12 GB + 24 GB RAM** (1080p DLSS Balanced, 30 FPS cap, `rt_local_shadows=low`, warm cache, active in-world driving `draws/frame > 1500`; latest session `1797855711` on `fb0a3f2a` vs. base session `1797524751`):
+Measured on **Intel Core i5-12400F (6C/12T) + NVIDIA RTX 3060 12 GB + 24 GB RAM** (1080p, RT on, warm cache, active in-world driving `draws/frame > 1500`; Base `session-1797524751` vs. W10 `session-1797966933` on `8117b11` vs. Latest `perf/v2.5.0-clean` `session-1798106104` / `session-1798098923` on `6b93dda`):
 
-| Metric | Base (`session-1797524751`) | Latest `v2.5.0` (`session-1797855711`) | Change |
-|---|---|---|---|
-| Median in-world FPS (30 FPS cap) | 21.8 | **27.3** | **+5.5 FPS (+25.2%)** |
-| Mean in-world FPS (30 FPS cap) | 22.22 | **26.67** | **+4.45 FPS (+20.0%)** |
-| Median frame time (prep time) | 45.9 ms | **36.9 ms (`6.0 ms` prep)** | **−9.0 ms (−19.6%)** |
-| Mean frame time | 46.80 ms | **38.75 ms** | **−8.05 ms (−17.2%)** |
-| p95 / p99 frame time | 56.1 / 63.9 ms | **46.9 / 68.6 ms** | **p95 −9.2 ms (−16.4%)** |
-| Max frame time / Hitches (`>=150 ms`) | 698.7 ms (2 hitches) | **102.4 ms (0 hitches)** | **−596.3 ms (−85.3%, zero hitches)** |
-| Warmup translation thread-time | 94.3 s (`manifest_skipped=0`) | **10.0 s (`manifest_skipped=96,144`)** | **−84.3 s (−89.4%)** |
-| Workers making (`workers_making_s`) | 264.6 s | **96.7 s** | **−167.9 s (−63.5%)** |
-| Shader & CPU optimizations active | 0 | **713 `mesh_pruned`, 147 `wave32_split`, 1917 `early_depth`, 18/18 `larp-recomp`** | **live in-game** |
+| Metric | Base (`session-1797524751`) | W10 (`session-1797966933`, `8117b11`) | Latest `v2.5.0-clean` (`6b93dda`) | Change (Latest vs. Base / W10) |
+|---|---|---|---|---|
+| Median in-world FPS | 21.8 | 24.4 (`5,671` draws) | **25.2** (`session-1798106104`, `6,329` draws) | **+3.4 FPS (+15.6%)** / **+0.8 FPS** |
+| Mean in-world FPS | 22.22 | 23.83 | **26.25** (`session-1798106104`) | **+4.03 FPS (+18.1%)** / **+2.42 FPS (+10.2%)** |
+| Median frame time | 45.9 ms | 41.0 ms | **39.7 ms** (`session-1798106104`) | **−6.2 ms (−13.5%)** / **−1.3 ms** |
+| Median CPU prep time | — | 9.85 ms (`1.74 µs/draw`) | **6.70 ms** (`session-1798098923`, `4,679` draws, `1.43 µs/draw`) | **−3.15 ms (−32.0% vs. W10)** |
+| p95 / p99 frame time | 56.1 / 63.9 ms | 50.5 / 53.4 ms | **44.7 / 46.6 ms** (`session-1798106104`) | **−20.3% / −27.1%** vs. Base (**−11.5% / −12.7%** vs. W10) |
+| Max frame time / Hitches (`>=150 ms`) | 698.7 ms (2 hitches) | 56.7 ms (0 hitches) | **46.9 ms (0 hitches)** (`session-1798106104`) | **−651.8 ms (−93.3%, 0 hitches)** / **−9.8 ms (−17.3%)** |
+| Active CPU & shader optimizations | 0 | 18/18 `larp-recomp` | **19/19 `larp-recomp`, 10 `clzero_patched`, 2,071 `mesh_pruned`, 147 `wave32_split`, 62,167 `early_depth`** | **live in-game** |
 
 Measured on the baseline laptop (Ryzen 7 6800H, RTX 3070 Laptop 8 GB, 16 GB RAM, 1080p DLSS Balanced, RT ON, Series S profile, 40 FPS cap, warm cache, in-world medians):
 
