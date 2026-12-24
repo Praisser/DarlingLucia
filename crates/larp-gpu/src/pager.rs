@@ -159,6 +159,12 @@ pub const STREAMING_PAUSE: u8 = 1 << 1;
 /// the budget) without a loan each.
 const LOAN_STEP: u64 = 64 << 20;
 
+/// The most a burst ([`Locked::burst`]) raises the lowered budget by.
+const BURST: u64 = 512 << 20;
+/// How long a burst's budget stands after it was last raised, in
+/// milliseconds; then it steps back with the use, as a loan does.
+const BURST_HOLD_MS: u64 = 15_000;
+
 /// The title's streaming categories, each with a budget of its own.
 const CATEGORIES: usize = 10;
 
@@ -206,6 +212,9 @@ fn budget_limit_for(bytes: u64, budget: u64, native_budget: u64) -> u64 {
 static CEILING: AtomicU64 = AtomicU64::new(0);
 /// Loans made since the start ([`Locked::lend`]).
 static LOANS: AtomicU64 = AtomicU64::new(0);
+/// Until when ([`burst_now`]) a burst's budget stands; 0: no burst.
+/// Written under the title's lock.
+static BURST_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Whether the launch explicitly asked for an uncapped pool (`budget == Some(0)`),
 /// suppressing auto-lowering.
 static EXPLICIT_UNCAPPED: AtomicBool = AtomicBool::new(false);
@@ -791,8 +800,11 @@ impl Locked {
     /// ceiling ([`loan_ceiling`], set at its first loan and said).
     fn lend(&self, asked: u64) -> bool {
         let lowered = LOWERED.load(Relaxed);
-        if lowered == 0 || !self.streaming_pause() {
+        if lowered == 0 {
             return false;
+        }
+        if !self.streaming_pause() {
+            return crate::perf_flags::opt_pool_burst() && self.burst(asked, crate::cardmem::room(), burst_now());
         }
         let budget = self.budget();
         let mut ceiling = CEILING.load(Relaxed);
@@ -821,10 +833,43 @@ impl Locked {
         true
     }
 
+    /// The pool is full while the game runs. Entering the world asks for
+    /// more at once than the lowered budget holds, and the title then stood
+    /// for up to two seconds on refused loads, its character already on
+    /// screen. The budget is raised by up to [`BURST`] for a short time
+    /// instead, where the card has the room; the categories' budgets stay,
+    /// so the title's fit still brings the use back down. False (refused as
+    /// before) where that is not enough or the system gives no figures.
+    fn burst(&self, asked: u64, room: u64, now: u64) -> bool {
+        let (lowered, budget) = (LOWERED.load(Relaxed), self.budget());
+        let to = burst_budget(lowered, OWN.load(Relaxed), budget, room);
+        if to <= budget || self.used().checked_add(asked).is_none_or(|need| need > to) {
+            return false;
+        }
+        self.set_budget(to);
+        if BURST_UNTIL.swap(now + BURST_HOLD_MS, Relaxed) == 0 {
+            tracing::info!(
+                used_mb = self.used() >> 20,
+                room_mb = room >> 20,
+                "streamed memory: the pool is full at {} MB; its budget is {} MB for a while",
+                budget >> 20,
+                to >> 20
+            );
+        }
+        true
+    }
+
     /// Outside the title's streaming pause, a budget raised in one steps
     /// back down with the use ([`repaid`]), to the lowered one (said once
     /// a pause ends and once the budget is back).
     fn repay(&self) {
+        let until = BURST_UNTIL.load(Relaxed);
+        if until != 0 {
+            if burst_now() < until {
+                return;
+            }
+            BURST_UNTIL.store(0, Relaxed);
+        }
         let lowered = LOWERED.load(Relaxed);
         if lowered == 0 || (CEILING.load(Relaxed) == 0 && self.budget() <= lowered) || self.streaming_pause() {
             return;
@@ -858,6 +903,22 @@ impl Locked {
 fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
     let need = used.checked_add(asked)?;
     (need <= ceiling).then(|| (need.saturating_add(LOAN_STEP).min(ceiling).max(budget)) & !0xFFFF)
+}
+
+/// The budget a burst raises the pool's to: [`BURST`] over the `lowered`
+/// one, at most the title's `own`, no further past `budget` than the card's
+/// `room`, never under `budget`; `budget` where the system gives no figures.
+fn burst_budget(lowered: u64, own: u64, budget: u64, room: u64) -> u64 {
+    if room == u64::MAX {
+        return budget;
+    }
+    own.min(lowered.saturating_add(BURST)).min(budget.saturating_add(room)).max(budget) & !0xFFFF
+}
+
+/// Milliseconds on the bursts' clock, from 1.
+fn burst_now() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 /// The most the budget is lent up to in one streaming pause: the title's
@@ -2275,6 +2336,17 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_stays_within_the_card_the_title_and_its_most() {
+        assert_eq!(burst_budget(2741 * MIB, 3977 * MIB, 2741 * MIB, 1200 * MIB), 3253 * MIB);
+        assert_eq!(burst_budget(2741 * MIB, 3977 * MIB, 2741 * MIB, 100 * MIB), 2841 * MIB);
+        assert_eq!(burst_budget(2741 * MIB, 3000 * MIB, 2741 * MIB, 1200 * MIB), 3000 * MIB);
+        assert_eq!(burst_budget(2741 * MIB, 3977 * MIB, 2741 * MIB, 0), 2741 * MIB);
+        assert_eq!(burst_budget(2741 * MIB, 3977 * MIB, 2741 * MIB, u64::MAX), 2741 * MIB);
+        // A budget still raised by a loan is never lowered by it.
+        assert_eq!(burst_budget(2741 * MIB, 3977 * MIB, 3500 * MIB, 1200 * MIB), 3500 * MIB);
+    }
+
+    #[test]
     fn a_budget_lent_steps_back_with_the_use_and_never_under_it() {
         assert_eq!(repaid(3000 * MIB, 2000 * MIB, 2500 * MIB), 2500 * MIB);
         // The use in 64 KiB, as the title counts it.
@@ -2331,6 +2403,28 @@ mod tests {
         t.repay();
         assert_eq!(CEILING.load(Relaxed), 0);
         assert_eq!(BUDGET.load(Relaxed), 2004 * MIB);
+        USED.store(1900 * MIB, Relaxed);
+        t.repay();
+        assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
+        // The pool full while the game runs: a burst, held for its time.
+        USED.store(2000 * MIB, Relaxed);
+        assert!(!t.burst(4 * MIB, u64::MAX, burst_now()), "no figures, no burst");
+        assert!(!t.burst(4 * MIB, 2 * MIB, burst_now()), "no room on the card");
+        assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
+        assert!(t.burst(4 * MIB, 3000 * MIB, burst_now()));
+        assert_eq!(BUDGET.load(Relaxed), 2512 * MIB);
+        USED.store(1900 * MIB, Relaxed);
+        t.repay();
+        assert_eq!(BUDGET.load(Relaxed), 2512 * MIB);
+        // Past the most a burst gives: refused.
+        USED.store(2510 * MIB, Relaxed);
+        assert!(!t.burst(4 * MIB, 3000 * MIB, burst_now()));
+        // Its time over: down with the use to the lowered budget.
+        BURST_UNTIL.store(1, Relaxed);
+        std::thread::sleep(Duration::from_millis(2));
+        USED.store(2300 * MIB, Relaxed);
+        t.repay();
+        assert_eq!((BUDGET.load(Relaxed), BURST_UNTIL.load(Relaxed)), (2300 * MIB, 0));
         USED.store(1900 * MIB, Relaxed);
         t.repay();
         assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);

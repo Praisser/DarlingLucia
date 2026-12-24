@@ -2013,17 +2013,19 @@ fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
         }
     }
 
-    // Reclaim excess 16 MiB upload arenas from OWNED_SENDS outside its lock.
-    let keep_idle_arenas = if avail.is_some_and(|a| a < (2 << 30)) { 0 } else { 2 };
-    let reclaimed_arenas = {
+    // Upload arenas go once idle for seconds ([`trim_uploads`]). Without
+    // that rule: every arena past `keep_idle_arenas` that no submission
+    // uses at this moment.
+    if !crate::perf_flags::opt_sweep_idle() {
+        let keep_idle_arenas = if avail.is_some_and(|a| a < (2 << 30)) { 0 } else { 2 };
         let finished = crate::host::finished();
-        OWNED_SENDS
+        let reclaimed_arenas = OWNED_SENDS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .staging
-            .reclaim_idle(finished, keep_idle_arenas)
-    };
-    drop(reclaimed_arenas);
+            .reclaim_idle(finished, keep_idle_arenas);
+        drop(reclaimed_arenas);
+    }
 
     // Trim idle or memory-pressured snapshot Vec<u8> buffers outside POOL's lock.
     let idle_ms = now_ms.saturating_sub(POOL_USED_AT.load(Ordering::Relaxed));
@@ -4360,6 +4362,7 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
     }
+    crate::host::reap_now(0, released);
 }
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

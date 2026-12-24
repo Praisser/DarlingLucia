@@ -191,6 +191,28 @@ pub(crate) fn trim_free(keep: usize) {
     drop(excess);
 }
 
+/// The fewest free allocators of each kind since [`release_unneeded`] last
+/// looked.
+static LEAST: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
+static UNNEEDED: Mutex<[crate::idlepool::Unneeded; KINDS.len()]> =
+    Mutex::new([const { crate::idlepool::Unneeded::new() }; KINDS.len()]);
+
+/// Takes out the allocators that stayed free for the last seconds
+/// ([`crate::idlepool`]), for the caller to drop. The oldest go: the last
+/// one freed is the next one taken.
+pub(crate) fn release_unneeded() -> Vec<impl Send + 'static> {
+    let mut unneeded = UNNEEDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<Arc<Pooled>> = Vec::new();
+    for (kind, pool) in free.iter_mut().enumerate() {
+        let len = pool.len();
+        let least = LEAST[kind].swap(len as u64, Relaxed).min(len as u64);
+        let excess = unneeded[kind].look(least) as usize;
+        out.extend(trim_pool_to(pool, len - excess));
+    }
+    out
+}
+
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
@@ -283,7 +305,12 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = free[kind].pop();
+        LEAST[kind].fetch_min(free[kind].len() as u64, Relaxed);
+        kept
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {
