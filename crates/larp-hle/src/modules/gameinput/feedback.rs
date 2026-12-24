@@ -1,7 +1,6 @@
 //! The in-game "Vibration & Haptics Strength" slider: the title scales its own
 //! levels for positions 1 to 10, but at 0 it still sends rumble, trigger effects
 //! and `PadHaptics` audio. At 0 all three are muted and what is queued is dropped.
-//! Adapted from GPL-3.0-or-later code; see NOTICE.
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Even: audible, odd: muted. It moves on at every edge, so a request made

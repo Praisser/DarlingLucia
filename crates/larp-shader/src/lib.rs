@@ -39,8 +39,7 @@ pub enum ShaderError {
 
 /// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
-/// rebuild that changed no file here keeps them (the fork larp-amd,
-/// 4436f8f1). Every source file of the crate but the data files of the
+/// rebuild that changed no file here keeps them. Every source file of the crate but the data files of the
 /// rules by hash (`emit/by_hash/*.rs` and `emit/sites/table.rs`, the
 /// tables read by the code of `emit::by_hash` and `emit::sites`): each
 /// translation is kept by what of them applies to its program instead

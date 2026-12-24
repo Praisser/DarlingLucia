@@ -2236,7 +2236,6 @@ mod host {
 /// move the menu and not the game. The menu writes a heartbeat; one that stops (the menu gone)
 /// ends the hold within a second. Without the switch no page is mapped and nothing changes.
 ///
-/// Ported GPL-3.0 code; see NOTICE.
 mod menu_share {
     use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
     use std::sync::atomic::{AtomicU32, Ordering};

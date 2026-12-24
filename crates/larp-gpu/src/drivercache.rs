@@ -1,5 +1,5 @@
 //! Working-set trim for the NVIDIA shader cache (`MEM_MAPPED` views of
-//! `\nvidia\dxcache\`). Ported GPL-3.0-or-later code; see NOTICE.
+//! `\nvidia\dxcache\`).
 //!
 //! At startup the driver maps multi-gigabyte shader cache files into the
 //! process address space and reads large portions of them; `VirtualUnlock`

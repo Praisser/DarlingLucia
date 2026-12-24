@@ -62,7 +62,7 @@
     0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo (#3531 / #2404)
     0xbad01f53f53248e5, // plane-shot LDS fault (#3531 / #2410)
     // TemporalResolve1_Alpha and CS_CalcRTClassificationListCounts: a group-memory read from
-    // lanes outside EXEC (frontier 96e6ddc, larp PR #4059; via SousaTrashBin/larp 959b4f0).
+    // lanes outside EXEC.
     0x34992f2b65a789a5, // TemporalResolve1_Alpha
     0x67353810417f6c19, // CS_CalcRTClassificationListCounts
 ]

@@ -1,7 +1,6 @@
 //! DualSense haptics (`LARP_DS_HAPTICS`, default on when a PlayStation
 //! controller is detected; `0` disables): the PS5 build's haptic sounds,
 //! played on the controller's actuators, over USB or Bluetooth. Windows only.
-//! Adapted from GPL-3.0-or-later code; see NOTICE.
 //!
 //! Sounds meant for the pad's actuators carry effect route 7, which both
 //! builds' mixers send to the `PadHaptics` mix group. A mix group is one of

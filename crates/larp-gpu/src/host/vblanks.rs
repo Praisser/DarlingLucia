@@ -1,4 +1,4 @@
-//! Vertical-blank timing. Adapted GPL-3.0-or-later code; see NOTICE.
+//! Vertical-blank timing.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;

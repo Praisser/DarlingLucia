@@ -1,8 +1,6 @@
 //! Recover structured fast-skip branches around expensive private lighting,
 //! shadow, and material dependency cones feeding one or more `Select` ops.
 //!
-//! Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
-//!
 //! Supports:
 //! - Statically wave-uniform predicates (`CondBr(cond, ...)`), merging via
 //!   direct `Phi([(taken, arm), (bypass, pre)])`.

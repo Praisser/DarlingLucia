@@ -56,7 +56,7 @@ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
         return product;
     }
     let zero = m.f32(0);
-    // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
+    // NVIDIA host float fast-path:
     // check only the non-constant factor when one factor is a finite non-zero normal constant;
     // for two dynamic operands fall through to the 2-compare baseline instead of emitting
     // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
@@ -2833,7 +2833,7 @@ static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is AMD's (`VendorId == 0x1002`):
-/// the AMD-only forms below are on then. From larpcity/larp's AMD builds.
+/// the AMD-only forms below are on then.
 pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2881,29 +2881,27 @@ pub fn plain_ints_enabled() -> bool {
     amd_switch("LARP_PLAIN_INTS")
 }
 
-/// `LARP_COHERENT_VIEWS` (larp #1119): the UAVs of a compute program that hands data between
+/// `LARP_COHERENT_VIEWS`: the UAVs of a compute program that hands data between
 /// its threads over group barriers are globally coherent. The console runs a group on one
 /// CU; an AMD host runs it on a WGP, two CUs with separate vector caches.
 pub fn coherent_views_enabled() -> bool {
     amd_switch("LARP_COHERENT_VIEWS")
 }
 
-/// `LARP_BVH_FENCES`: the structure builder's atomics come after a device memory fence (port
-/// of VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`).
+/// `LARP_BVH_FENCES`: the structure builder's atomics come after a device memory fence.
 pub fn bvh_fences_enabled() -> bool {
     amd_switch("LARP_BVH_FENCES")
 }
 
 /// `LARP_HEAP_FIRST_LANE`: a pixel shader's uniform descriptor index that is not a constant is
-/// read from the first lane before its clamp. On Windows `amdxc64.dll` (RDNA 2 to 4, larp
-/// #151, #636) can otherwise make an address outside the view heap of it and lose the device
-/// (`0x887A0006`). From iceboerg00/larp-amd `5d7f95f`.
+/// read from the first lane before its clamp. On Windows `amdxc64.dll` (RDNA 2 to 4) can
+/// otherwise make an address outside the view heap of it and lose the device (`0x887A0006`).
 pub fn heap_first_lane_enabled() -> bool {
     amd_switch("LARP_HEAP_FIRST_LANE")
 }
 
 /// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
-/// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
+/// float forms).
 pub fn set_host_nvidia(on: bool) {
     HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -2921,7 +2919,7 @@ thread_local! {
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
-/// stages of a graphics pipeline (`super::shader::USER_ZERO`, LarpCity #2811); compute programs
+/// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs
 /// and other GPUs read their rows as before.
 fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
@@ -5670,9 +5668,7 @@ impl<'a> Lower<'a> {
     }
 
     /// An operand read as f16 data: GFX10 puts an inline f16 constant in
-    /// the low half of the operand (upstream PR #637, checked there against
-    /// the instruction encodings; the half-and-half reading taken from PR
-    /// #458 gave the high half the constant too).
+    /// the low half of the operand.
     fn f16_operand(&mut self, inst: &Inst, op: &Operand) -> Result<V, Why> {
         match *op {
             Operand::Const(c @ 240..=248) => Ok(self.s.m.i32(inline_f16(c))),
@@ -5910,7 +5906,7 @@ impl<'a> Lower<'a> {
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even.
-    /// Keeps VODKA's 1-op `FAST_FP` `legacyF32ToF16` fast path when `fast_fp()` is on;
+    /// Keeps the 1-op `FAST_FP` `legacyF32ToF16` fast path when `fast_fp()` is on;
     /// otherwise uses [`Self::f16_short`] (19-24 ops, bit-exact) when `LARP_F16_NATIVE`
     /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
@@ -6193,7 +6189,7 @@ impl<'a> Lower<'a> {
             let t = self.binary(36, hi, third);
             return self.binary(35, lo, t);
         }
-        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
+        // Native clamp for med3(x, lo_const, hi_const).
         if host_float_bits() & 4 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
@@ -6281,7 +6277,7 @@ impl<'a> Lower<'a> {
     }
 
     /// `r`, the host's quotient `1 / a` (within a few ULP), moved to the reciprocal rounded
-    /// to nearest (ported from `larpcity/larp` #3251).
+    /// to nearest.
     fn rcp_rounded(&mut self, a: V, r: V) -> V {
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -8513,9 +8509,8 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
-        // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
-        // Darner builder_fences): the leaf and node writes before an atomic are
-        // visible across thread groups. AMD only.
+        // AMD BVH structure builder atomic ordering: the leaf and node writes
+        // before an atomic are visible across thread groups. AMD only.
         if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
             && crate::spill::is_spilled(self.x.native)
             && bvh_fences_enabled()
@@ -11794,7 +11789,7 @@ impl<'a> Lower<'a> {
             }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 // Correct 1-ULP host reciprocal error where a whole-number rounding reads
-                // it soon after (ported from `larpcity/larp` #3251; fixes 4x4 SSR squares).
+                // it soon after (fixes 4x4 SSR squares).
                 let a = f(self, 0)?;
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
@@ -12792,8 +12787,7 @@ impl<'a> Lower<'a> {
             // Toward zero, saturating at the 16-bit range (infinities
             // included); NaN gives 0. Clamped in f32 first, where every
             // f16 is exact, so the conversion never leaves i32's range
-            // (upstream PR #384's arithmetic; the source's abs and neg
-            // modifiers are applied by `half_fsrc`, as before).
+            // (the source's abs and neg modifiers are applied by `half_fsrc`).
             let a = self.half_fsrc(inst, 0)?;
             let (lo, hi) = if name == "v_cvt_u16_f16" {
                 (0.0f32, 65535.0f32)
@@ -16513,7 +16507,7 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
     }
 }
 
-/// The largest exponent field [`Lower::rcp_rounded`] corrects (`larpcity/larp` #3251).
+/// The largest exponent field [`Lower::rcp_rounded`] corrects.
 const RCP_EXP_MAX: u32 = 251;
 
 /// Roundings to a whole number: a reciprocal they read soon after is corrected

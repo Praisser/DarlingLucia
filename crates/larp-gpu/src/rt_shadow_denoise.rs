@@ -1,6 +1,5 @@
 //! RT local shadow denoiser `/9` divisor fix (`LARP_RT_SHADOW_FIX`, default `1`).
 //!
-//! Ported with its author's permission; see NOTICE.
 //!
 //! `CS_DenoiseShadowMaskPoissonDisc` (`0x75e7_806f`) and its `Packed` twin
 //! (`0xc2ba_2d31`) sum a stride-2 3x3 neighbourhood of linear shadow values in

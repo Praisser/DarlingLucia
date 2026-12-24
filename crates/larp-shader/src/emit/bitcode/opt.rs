@@ -732,9 +732,9 @@ impl Module {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
                     changed |= self.prune();
-                    // VODKA 6c80430 / PR #3969: AMD RDNA (`amdxc64.dll`) can miscompile
-                    // `br i1 (xor i1 c, true)`. Rewrite plain negated branch conditions on
-                    // AMD hosts only while keeping NVIDIA and WARP unchanged.
+                    // AMD RDNA (`amdxc64.dll`) can miscompile `br i1 (xor i1 c, true)`.
+                    // Rewrite plain negated branch conditions on AMD hosts only while
+                    // keeping NVIDIA and WARP unchanged.
                     if crate::emit::lower::host_is_amd() {
                         changed |= self.branch_on_plain_conditions();
                     }
@@ -4597,8 +4597,7 @@ impl Module {
     /// take it (`1` = uniform, `2` = non-uniform, `0` = none).
     ///
     /// Keeps a `getDimensions` non-uniform handle's index separate from a uniform load handle's
-    /// index in [`Self::merge`] so AMD's `amdxc64` does not crash (`+0x861b9f`, read `0x8`,
-    /// LarpCity `#1723`).
+    /// index in [`Self::merge`] so AMD's `amdxc64` does not crash (`+0x861b9f`, read `0x8`).
     fn heap_index_kinds(&self) -> Vec<u8> {
         const UNIFORM_INDEX: u8 = 1;
         const NON_UNIFORM_INDEX: u8 = 2;
@@ -4938,7 +4937,7 @@ impl Module {
     /// loses the branching block's values at its joins, and so do the joins
     /// of blocks that nothing reaches any more. Returns whether a branch
     /// changed.
-    /// Rewrite `br i1 (xor i1 c, true), t, f` -> `br i1 c, f, t` (VODKA 6c80430).
+    /// Rewrite `br i1 (xor i1 c, true), t, f` -> `br i1 c, f, t`.
     /// Keeps CFG edges and phi predecessors identical.
     fn branch_on_plain_conditions(&mut self) -> bool {
         let mut changed = false;
@@ -5214,7 +5213,7 @@ impl Module {
     /// Simplifies the CFG in place by folding identical-target conditional
     /// branches (`CondBr(_, t, t)` -> `Br(t)`), threading empty phi-free
     /// trampolines into phi-free targets, and coalescing single-predecessor
-    /// unconditional chains (`a: Br(b)` into `a`) (`larpcity/larp#3758`).
+    /// unconditional chains (`a: Br(b)` into `a`).
     fn simplify_cfg(&mut self, reached: Option<Vec<bool>>) -> bool {
         let n = self.blocks.len();
         if n <= 1 {
@@ -6289,7 +6288,7 @@ impl Module {
     /// three-float load at +64 of its constants; read as one float at +72 the
     /// floor came back wrong on RTX 50 cards (drivers 610.x), and the
     /// auto-exposure ran away to white in 21:9 cutscenes, where the black
-    /// bars leave the floor as the only lower bound (PR #142 by @nuntax).
+    /// bars leave the floor as the only lower bound.
     fn narrow_raw_loads(&mut self) {
         let reached = self.reached();
         // Bitmask of extracted lanes 0..=3; `0xFF` means a non-extract or status (lane 4) use.

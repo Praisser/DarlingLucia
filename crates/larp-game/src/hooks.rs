@@ -344,8 +344,7 @@ pub struct Capacities {
 /// can both pass the size test on one slot and overwrite a live node (the
 /// lists take a cycle: a walker spins, or a link becomes -1); and
 /// `is_free_node` accepts -1 as an index, which the merge then scales by the
-/// node's 20 bytes into a write far outside the array. Both fixes are ported
-/// GPL-3.0-or-later code (see NOTICE):
+/// node's 20 bytes into a write far outside the array. Both fixes:
 /// same sites, same mechanism, with the detour's relay and copy of the
 /// displaced instructions built by `larp_loader::detour` (`apps/larp`
 /// `hooks.rs` `range_allocator`).
@@ -1344,7 +1343,7 @@ pub struct Hooks {
     pub first_person: Option<FirstPerson>,
     /// The jump to where the title turns the last frame's camera towards
     /// this one when the turn between them is above a rate (~330 deg/s)
-    /// times the frame's time (see NOTICE).
+    /// times the frame's time.
     /// Motion vectors come from that clamped camera, so fast turns
     /// gave far too short ones (upscaler/FG ghosting and character breakup);
     /// made nops so fast turns keep accurate motion vectors.

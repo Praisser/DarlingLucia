@@ -296,14 +296,14 @@ fn is_icon_movie_name(name: &str) -> bool {
 }
 
 /// The address text for one of our movies, tagged with a colon-free prefix
-/// derived from the name the movie was asked for by. Using `darner_` instead
-/// of `darner:` keeps the rewritten tag distinct from the store's own tag
+/// derived from the name the movie was asked for by. Using `larp_` instead
+/// of `larp:` keeps the rewritten tag distinct from the store's own tag
 /// while guaranteeing exactly two colons (`memory:` and the single delimiter
 /// `:`) so path parsers do not treat the tag as a device-mount prefix.
 fn address_text(movie: &[u8], name: &str) -> Option<CString> {
     let sanitized = name.replace(':', "_");
     CString::new(format!(
-        "memory:${:016X},{},0:darner_{sanitized}",
+        "memory:${:016X},{},0:larp_{sanitized}",
         movie.as_ptr().addr(),
         movie.len()
     ))
@@ -476,7 +476,7 @@ fn redrawn(original: Box<[u8]>) -> Option<Variants> {
 ///
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
-    if memory.tag.starts_with("darner_") || memory.tag.starts_with("darner:") {
+    if memory.tag.starts_with("larp_") || memory.tag.starts_with("larp:") {
         return;
     }
     {
@@ -682,7 +682,7 @@ mod tests {
             Some(InMemory {
                 address: movie.as_ptr().addr(),
                 len: 9,
-                tag: "darner_our.movie",
+                tag: "larp_our.movie",
             })
         );
     }
@@ -692,9 +692,9 @@ mod tests {
         let movie = [1u8; 9];
 
         for (name, expected_tag) in [
-            ("gamepad_icons.gfx", "darner_gamepad_icons.gfx"),
-            ("device:gamepad_icons.gfx", "darner_device_gamepad_icons.gfx"),
-            ("a:b:c.gfx", "darner_a_b_c.gfx"),
+            ("gamepad_icons.gfx", "larp_gamepad_icons.gfx"),
+            ("device:gamepad_icons.gfx", "larp_device_gamepad_icons.gfx"),
+            ("a:b:c.gfx", "larp_a_b_c.gfx"),
         ] {
             let text = address_text(&movie, name).unwrap();
             let s = text.to_str().unwrap();
@@ -702,7 +702,7 @@ mod tests {
             let parsed = InMemory::parse(s).expect("parses back");
             assert_eq!(parsed.tag, expected_tag);
             assert!(!parsed.tag.contains(':'));
-            assert!(parsed.tag.starts_with("darner_"));
+            assert!(parsed.tag.starts_with("larp_"));
         }
     }
 
@@ -822,7 +822,7 @@ mod tests {
         let served = ask(3, &name, &one);
         assert_eq!(served.len(), 1);
         let ours = InMemory::parse(&served[0]).unwrap();
-        assert_eq!(ours.tag, "darner_gamepad_icons.gfx");
+        assert_eq!(ours.tag, "larp_gamepad_icons.gfx");
         assert!(!ours.tag.contains(':'));
         assert_ne!(ours.address, icons.as_ptr().addr());
         // Only a movie loaded by a movie is answered with the copy.
@@ -916,13 +916,13 @@ mod tests {
             assert_eq!(served.len(), 1, "expected rewrite for {accepted}");
             assert_eq!(served[0].bytes().filter(|&b| b == b':').count(), 2);
             let parsed = InMemory::parse(&served[0]).unwrap();
-            assert_eq!(parsed.tag, format!("darner_{accepted}"));
+            assert_eq!(parsed.tag, format!("larp_{accepted}"));
             assert!(!parsed.tag.contains(':'));
         }
     }
 
     #[test]
-    fn keep_ignores_darner_tags_and_redrawn_address_reentry() {
+    fn keep_ignores_larp_tags_and_redrawn_address_reentry() {
         let _guard = TEST_HOOK.lock().unwrap_or_else(|e| e.into_inner());
         init_test_title();
         let icons = icon_movie(&known_icons());
@@ -935,12 +935,12 @@ mod tests {
         let ours = InMemory::parse(&served[0]).unwrap();
         let drawn_before = kept().drawn.len();
 
-        for darner_tag in ["darner_gamepad_icons.gfx", "darner:gamepad_icons.gfx"] {
-            let entry = in_memory(&icons, darner_tag);
+        for larp_tag in ["larp_gamepad_icons.gfx", "larp:gamepad_icons.gfx"] {
+            let entry = in_memory(&icons, larp_tag);
             assert_eq!(ask(0, &icon_name, &entry), [""; 0]);
             assert!(
-                !kept().stored.iter().any(|s| s.tag == darner_tag),
-                "{darner_tag} must not be stored"
+                !kept().stored.iter().any(|s| s.tag == larp_tag),
+                "{larp_tag} must not be stored"
             );
         }
 

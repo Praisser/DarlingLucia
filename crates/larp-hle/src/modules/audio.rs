@@ -446,7 +446,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // its last half frame (5 ms at 48 kHz), which the next context would have
 // added to.
 //
-// Keeping the rings full and crossing input seams (ported, see NOTICE):
+// Keeping the rings full and crossing input seams:
 // - `LARP_AUDIO_PRIORITY` (on; `=0` off): raises the decoding thread into
 //   Windows' "Pro Audio" multimedia class (with `LARP_XMA_PRIORITY` /
 //   `LARP_SOUND_THREADS` overrides).
@@ -747,7 +747,7 @@ struct Taken {
 /// snapshot. A decoder pass takes `voice` for one block before moving to
 /// the next context, so an empty voice gets a turn before another is filled.
 /// When both locks are needed, take `voice` before `ring`.
-/// Scheduling is ported (see NOTICE); decoder semantics,
+/// Decoder semantics,
 /// overlap carry, input refill and ring-boundary fixes remain ours.
 struct Slot {
     /// Lock-free voice state for `pump` (`SLOT_INACTIVE`/`SLOT_ACTIVE`/`SLOT_DRAINED`).

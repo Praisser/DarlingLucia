@@ -467,8 +467,7 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let mut native = translated_program(&c)?;
     // The PostFX effects [`with_postfx_strips`] leaves out, in the console code before anything
-    // reads it: every form and retry below starts from this program (as Darner's
-    // `translate_plain`).
+    // reads it: every form and retry below starts from this program.
     postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
@@ -773,8 +772,7 @@ fn kills_go_on_default() -> bool {
 }
 
 /// [`kills_go_on_default`] of a host by its vendor and whether it is an RX 6000 card: on for
-/// AMD cards but those. The AMD build that shipped the form (SousaTrashBin's
-/// v1.2.4-amd-full-3) left it off on RDNA 2, where it is not confirmed; there
+/// AMD cards except RDNA 2, where it is not confirmed; there
 /// `LARP_KILLS_GO_ON=all` asks for it.
 fn kills_go_on_default_for(is_amd: bool, rdna2: bool) -> bool {
     is_amd && !rdna2

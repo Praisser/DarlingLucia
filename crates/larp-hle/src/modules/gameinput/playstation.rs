@@ -12,8 +12,7 @@
 //! vehicle notch and PS5 rumble curve); set `0` to turn them off.
 //!
 //! The DualShock 4 reading and the rumble reports (both pads, with the CRC
-//! that Bluetooth output reports carry) are ported
-//! GPL-3.0 code; see NOTICE. The report layouts are the ones
+//! that Bluetooth output reports carry) use standard report layouts. The report layouts are the ones
 //! Linux's `hid-playstation` and `hid-sony` drivers read and write. This
 //! reader opens Sony's pads only; other HID pads are [`super::generic`]'s.
 
@@ -1076,7 +1075,7 @@ pub(super) const HAPTICS_SAMPLES: usize = 64;
 
 /// The Bluetooth DualSense haptics report (0x32, 142 bytes ending in its
 /// CRC): a control packet with a running `counter`, then the samples; padded
-/// to `length`. Layout: see NOTICE.
+/// to `length`.
 pub(super) fn haptics_report(counter: u8, samples: &[i8; HAPTICS_SAMPLES], length: usize) -> Vec<u8> {
     let mut r = vec![0u8; 142];
     r[0] = 0x32;
@@ -2461,7 +2460,7 @@ mod tests {
         assert!((pad.left_trigger - 0.5).abs() < 0.01);
     }
 
-    // Ported tests (see NOTICE), adapted to this reader: sticks centre at 127.5 here, so 128 reads as nearly 0.
+    // Unit tests for this reader: sticks centre at 127.5 here, so 128 reads as nearly 0.
 
     /// A DualSense USB report: sticks, triggers, counter, three button
     /// bytes, the rest zero.

@@ -86,8 +86,8 @@ pub(crate) fn replace_code(code: &mut [u8]) {
     apply_rt_shadow_denoise_fix(code);
 }
 
-/// VODKA `599d6c4` (`sun_tile_tests.rs`): fixes sunlit black tile dropouts on
-/// FNV `0x7c6d_ae8c_1b0c_607b` (len `7424`) without touching emissive/UI intensity.
+/// Fixes sunlit black tile dropouts on FNV `0x7c6d_ae8c_1b0c_607b` (len `7424`)
+/// without touching emissive/UI intensity.
 fn apply_sun_tile_fix(code: &mut [u8]) {
     const LEN: usize = 7424;
     const FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
@@ -106,7 +106,7 @@ fn apply_sun_tile_fix(code: &mut [u8]) {
     }
 }
 
-/// User-authorized PengVIn RT local shadow denoiser `/9` divisor patch
+/// RT local shadow denoiser `/9` divisor patch
 /// (`CS_DenoiseShadowMaskPoissonDisc` `0x75e7_806f` and `Packed` `0xc2ba_2d31`).
 /// Redirects the final `v_add_f32` of the gated 3x3 sum into `s_code_end` padding,
 /// multiplies by `1/9` (`0x3DE3_8E39`), and branches back. Verifies exact code length

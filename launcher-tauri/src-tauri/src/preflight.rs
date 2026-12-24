@@ -304,7 +304,6 @@ pub fn resolve_game_exe(game_input: &str) -> Option<PathBuf> {
                     if name.contains("darlinglucia")
                         || name.contains("uninstall")
                         || name.contains("victory")
-                        || name.contains("darner")
                         || name.contains("setup")
                     {
                         continue;

@@ -405,7 +405,6 @@ pub enum Across {
 /// ends in either has a frame start exactly where this one ends, or has
 /// none and is padding (ones) from there to its end. Another stream, the
 /// same one from elsewhere, or a buffer of zeros is not taken for the rest.
-/// (Ported; see NOTICE.)
 pub fn read_frame_across(joined: &[u8], start: usize, seam: usize) -> Result<Frame, Across> {
     let seam_bits = seam.checked_mul(PACKET_BITS).ok_or(Across::Other)?;
     if start >= seam_bits {

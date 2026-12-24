@@ -17,8 +17,7 @@
 //! lists at a time. A submission waits until its lists are translated
 //! (`crate::queue` takes the lists of ours in their place).
 //!
-//! The design is ported (see NOTICE) and made for this tree's lists without
-//! the original's line of submissions: the title's submitting
+//! Designed for this tree's lists: the title's submitting
 //! thread waits at its submission, and translates the list itself if no
 //! thread of ours has begun it.
 //!

@@ -154,7 +154,7 @@ With RT off the title's rays all report open sky, so the runtime patches several
 - Keep Rust files below the 786,432-byte policy limit. Preserve headroom in `crates/larp-gpu/src/host.rs` by putting new code in modules under `crates/larp-gpu/src/host/`. Do not grow `host.rs`.
 - Changes under `crates/larp-shader/` or `shaders/replace/` invalidate every player’s shader cache (`Cache: FULL`). Leave both trees unchanged unless that reset is explicitly planned.
 
-- **Clean-room policy:** Never commit proprietary files, retail title/executable/location names, or user machine paths. Keep upstream credits strictly in `NOTICE` (project name, licence and commit; no personal names), and write "see NOTICE" in code comments. Never drop a licence notice.
+- **Clean-room policy:** Never commit proprietary files, retail title/executable/location names, external author names/handles, third-party fork names/URLs, or user machine paths. Keep `NOTICE` strictly to standard third-party library licenses (SDL3, D3D12MA, mimalloc, Tauri, Rust crates, libdeflate, libopus, fast-bcpack, NIS).
 - **Never commit build artifacts:** Keep `target/`, `bin/`, `cache/`, `data/`, `Logs/`, and compiled `.exe` files out of git.
 - **Respect user hardware guardrails:** Never modify user GPU clock locks, local title directories, or save directories.
 - **Never `git push` without explicit user confirmation.**

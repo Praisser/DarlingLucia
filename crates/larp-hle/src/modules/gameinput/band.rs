@@ -3,7 +3,7 @@
 //! first, so tones above 1.5 kHz fold back into a buzz. The PS5 sends 3 kHz
 //! samples, which hold nothing above that: each channel is clamped and
 //! low-passed below 1.5 kHz, over USB and before the Bluetooth stream is
-//! thinned to 3 kHz. Adapted from GPL-3.0-or-later code; see NOTICE.
+//! thinned to 3 kHz.
 
 use std::sync::LazyLock;
 

@@ -656,7 +656,6 @@ unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize
 /// second, `is_free_node(-1)` is true and the "mint a node" path hands -1 to
 /// that merge. Call before the title runs.
 ///
-/// Ported GPL-3.0-or-later code (see NOTICE):
 /// the same two fixes at the same three RVAs, with `larp_loader::detour`
 /// building the relay, the copy of the displaced prologue and the jump back,
 /// so no page is written executable and writable at once and no hand-written
@@ -2532,7 +2531,7 @@ extern "C" fn first_person_select() {
 
 /// Removes the title's limit on the camera's turn between two frames, which
 /// made the motion vectors of fast turns far too short
-/// (`LARP_TURN_LIMIT=1` leaves the clamp in place; see NOTICE).
+/// (`LARP_TURN_LIMIT=1` leaves the clamp in place).
 /// Call before the title runs.
 pub fn turn_limit(blake3_hex: &str, base: usize) {
     let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
@@ -2626,7 +2625,7 @@ fn install_population_group(
 
 /// Detours the title's population density getters in the image at `base`, if
 /// it is a build we have them for, so the crowd and traffic density options
-/// change ambient spawns live (see NOTICE). A
+/// change ambient spawns live. A
 /// group not wholly placed stays at 100%. Call before the title runs.
 pub fn population(blake3_hex: &str, base: usize) {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {

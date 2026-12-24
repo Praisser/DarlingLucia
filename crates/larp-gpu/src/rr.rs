@@ -21,8 +21,7 @@ pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,norma
 const FFX_HDR: u32 = 1 << 0;
 const GIVE_UP_AFTER: u64 = 30;
 
-// Tequila 94e3ef8 lets fades reuse guides for up to 600 frames. These
-// caches hold title addresses, not resource identities. Allow a tighter
+// These caches hold title addresses, not resource identities. Allow a tighter
 // window but never extend the existing four-frame lifetime.
 const MAX_FRESH_FRAMES: u64 = 4;
 
@@ -79,7 +78,6 @@ pub fn asked() -> bool {
             *ENV.get_or_init(|| {
                 env_flag("LARP_DLSS_RR")
                     .or_else(|| env_flag("LARP_RR"))
-                    .or_else(|| env_flag("DARNER_RR"))
                     .unwrap_or(false)
             })
         }
@@ -287,9 +285,7 @@ impl Map {
 fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_GBUFFER")
-            .or_else(|_| std::env::var("DARNER_RR_GBUFFER"))
-            .ok();
+        let raw = std::env::var("LARP_RR_GBUFFER").ok();
         let spec = raw.as_deref().unwrap_or(BUILT_IN).trim();
         if spec.eq_ignore_ascii_case("none") {
             None
@@ -363,25 +359,25 @@ pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
 }
 
-/// Whether `LARP_RR_<name>` (or `DARNER_RR_<name>`) turns a part of the
+/// Whether `LARP_RR_<name>` turns a part of the
 /// guides off: read once, as the environment is the launch's.
-fn turned_off(cell: &OnceLock<bool>, larp: &str, darner: Option<&str>) -> bool {
-    *cell.get_or_init(|| env_flag(larp).or_else(|| darner.and_then(env_flag)) == Some(false))
+fn turned_off(cell: &OnceLock<bool>, larp: &str) -> bool {
+    *cell.get_or_init(|| env_flag(larp) == Some(false))
 }
 
 fn camera_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    turned_off(&OFF, "LARP_RR_CAMERA", None)
+    turned_off(&OFF, "LARP_RR_CAMERA")
 }
 
 fn translation_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    turned_off(&OFF, "LARP_RR_TRANSLATION", None)
+    turned_off(&OFF, "LARP_RR_TRANSLATION")
 }
 
 fn hit_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
-    turned_off(&OFF, "LARP_RR_HIT", Some("DARNER_RR_HIT"))
+    turned_off(&OFF, "LARP_RR_HIT")
 }
 
 fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
@@ -773,7 +769,6 @@ mod tests {
         ASKED_OVERRIDE.store(0, Relaxed);
         if std::env::var_os("LARP_DLSS_RR").is_none()
             && std::env::var_os("LARP_RR").is_none()
-            && std::env::var_os("DARNER_RR").is_none()
         {
             assert!(!asked(), "DLSS-RR must default OFF");
         }

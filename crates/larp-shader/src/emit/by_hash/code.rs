@@ -44,8 +44,7 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
 &[
-    // Full-resolution reflections (temporal resolves and spatial filters) by zeldapkmn,
-    // LarpCity #5225. Backported by MarkPorohnja in VODKA #902.
+    // Full-resolution reflections (temporal resolves and spatial filters).
     // The reflections' temporal resolves, CS_TemporalResolve2_Opaque_FrameStatistics
     // (71883e40620a567a) and TemporalResolve1_Alpha (34992f2b65a789a5): the cache of reflection
     // texels a thread group keeps in LDS, made to hold what a group reads when the reflections

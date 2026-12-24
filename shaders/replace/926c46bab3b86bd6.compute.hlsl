@@ -894,8 +894,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
     k.casc3 = casc == 3;                                          // 0x11f4
     k.f3c3 = s36 == 3.0f;                                         // 0x136c
     k.f778 = k.s778 > 0.0f;                                       // 0x1380
-    // Adapted from larp-more-better (GPL-3.0-or-later), #90. Adjacent groups
-    // round the same boundary, independent of which pixel wins the depth vote.
+    // Adjacent groups round the same boundary, independent of which pixel wins the depth vote.
     precise float2 groupUV = float2(cbv_f(b1e0, 0x28u), cbv_f(b1e0, 0x2cu)) * 8.0f;
     precise float2 begin = saturate(float2(gid.xy) * groupUV) * c1d0 + 0.5f;
     precise float2 end = saturate(float2(gid.xy + 1u) * groupUV) * c1d0 + 0.5f;

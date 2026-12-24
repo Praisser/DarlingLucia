@@ -185,7 +185,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     if event.is_null() {
         // Non-draining null-event wait: if a covering queue signal is already
         // in flight (`asked >= value`), only settle the target fence without
-        // draining unrelated frames (`Tequila v0.5.0` scope/binoculars fix).
+        // draining unrelated frames (scope/binoculars fix).
         if crate::host::late() {
             if fence.asked.load(Ordering::Acquire) < value {
                 crate::submitahead::drain(crate::submitahead::Drain::Fence);

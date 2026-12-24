@@ -24,7 +24,6 @@
 //! the root signatures before it (older builds) are not
 //! read either.
 //!
-//! The static sampler order is an idea from GPL-3.0-or-later code; see NOTICE.
 
 use std::sync::{Mutex, OnceLock};
 

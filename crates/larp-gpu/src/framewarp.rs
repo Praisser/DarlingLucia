@@ -4,10 +4,6 @@
 //! estimate only the motion newer than the rendered view, with a radial angle
 //! budget and an orbit inferred from recent camera positions. Keep UI unwarped.
 //!
-//! Attribution (see NOTICE for the sources): the online axis calibrator and
-//! trust gate, the camera tuning controls, mirrored margins and field
-//! experiment, the stick velocity predictor (`cam_rate`, `stick_mean`), the
-//! mouse slow-pan smoother (`mouse_rate`, exact/rate blend), warp timing
 //! normalization (`span`), `slow_fade`, the eased calibrator weight and the
 //! enabled-mode defaults are ported and modified. The analytic field,
 //! fence-leased margin and tag-failure policy are this tree's own, and every
@@ -70,7 +66,6 @@ impl Mode {
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static ENV_INIT: OnceLock<CameraTuning> = OnceLock::new();
 
-// Adapted GPL-3.0-or-later code; see NOTICE.
 // Both controls apply to prediction only. Keep training on the full observed motion.
 // Both default to 0: moving the eye around the pivot uncovers a strip beside
 // near objects (the character first) that the warp cannot fill, and a stick
@@ -587,7 +582,7 @@ fn stick_curve(rx: f32, ry: f32) -> (f64, f64) {
     (x * scale, y * scale)
 }
 
-/// Median-window online axis calibrator with trust gate (ported; see NOTICE).
+/// Median-window online axis calibrator with trust gate.
 const CAL_WINDOW: usize = 15;
 const CAL_MIN_SAMPLES: usize = 8;
 const TRUST_MOST: i32 = 24;

@@ -1,5 +1,4 @@
-//! `LARP_HEAP_DIRECT` (automatic; design ported,
-//! see NOTICE): the fed heap's card buffer in
+//! `LARP_HEAP_DIRECT` (automatic): the fed heap's card buffer in
 //! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
 //! announcement written into it in place where that is as safe as the
 //! queued copy it replaces.

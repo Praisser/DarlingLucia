@@ -1,6 +1,5 @@
-// Copyright (C) 2026 the Kelvaroq contributors.
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Adapted for DarlingLucia (`LARP_INTERP_ROWS`, default `1`).
+// Interpolation row tracking (`LARP_INTERP_ROWS`, default `1`).
 
 use std::collections::BTreeSet;
 

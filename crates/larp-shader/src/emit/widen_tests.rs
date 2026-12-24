@@ -167,7 +167,7 @@ fn an_scc_join_around_a_group_barrier_in_several_waves_is_refused_not_widened() 
 }
 
 /// Both constant-cost passes need the full tile on Wave32. Only the screen-space
-/// trace has the guarded read of LDS[0] (VODKA #468).
+/// trace has the guarded read of LDS[0].
 #[test]
 fn local_shadow_tiles_use_wave_wide_with_the_trace_lds_guard() {
     use super::by_hash::Rule;

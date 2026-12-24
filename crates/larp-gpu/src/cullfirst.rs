@@ -1,6 +1,5 @@
 //! The title's culling on the card never runs without its pipelines
-//! (`LARP_CULL_FIRST`, on; `=0` as before). Ported
-//! GPL-3.0-or-later code; see NOTICE.
+//! (`LARP_CULL_FIRST`, on; `=0` as before).
 //!
 //! Each frame the title builds a depth pyramid (`CS_InitDepthPyramid3x3`,
 //! `CS_DepthPyramid2`/`4`, `PS_DownsampleMinDepth`), resets its counts

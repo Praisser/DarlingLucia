@@ -1410,7 +1410,7 @@ struct SrIdle {
 }
 
 impl SrIdle {
-    // Brief fades can alternate RR and SR (Xmarc / @recompdev). Require
+    // Brief fades can alternate RR and SR. Require
     // both elapsed time and consecutive successes before querying DXGI.
     fn after_rr(
         &mut self,

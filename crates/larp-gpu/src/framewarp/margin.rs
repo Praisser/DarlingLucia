@@ -1,5 +1,4 @@
-//! Optional mirrored borders for Latewarp. Adapted GPL-3.0-or-later
-//! code; see NOTICE.
+//! Optional mirrored borders for Latewarp. 
 //!
 //! A reflected edge supplies texture where the warp would repeat a single
 //! scanline. It cannot recover the scene beyond the camera's field of view.

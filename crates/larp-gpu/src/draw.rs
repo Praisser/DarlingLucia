@@ -6902,7 +6902,6 @@ impl State {
         // Locate a matching scene stencil plane (`Texture2D<uint2>`) for
         // stencil-aware `place_stencil`/`gather_stencil` passes (`Role::Resolve`),
         // preferring the view whose underlying resource matches `depth_res`.
-        // Adapted GPL-3.0 code; see NOTICE.
         let stencil_cand = if role == Role::Resolve
             && let Some((of, ..)) = &image_cand
             && let Some((seen, ..)) = &depth_cand

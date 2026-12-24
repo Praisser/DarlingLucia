@@ -1,7 +1,7 @@
 //! Dynamic weather progression and seasonal schedule fixes, installed before
 //! the title runs (`larp_game::hooks::Weather`).
 //!
-//! Ported from a community fix (GPL-3.0-or-later, see NOTICE); the hooks here
+//! The hooks here
 //! are rebased onto this tree's build table.
 //!
 //! All seasonal weather equivalences and cycle/subseason hashes are discovered

@@ -3,7 +3,7 @@
 //! `PadHaptics` at, the PS5's engine haptics settings per vehicle class, and
 //! the PS5's pad-shake motor levels. Every site is compared with the bytes it
 //! replaces first; the hooks act as on the PS5 only while a PlayStation pad
-//! is open. Adapted from GPL-3.0-or-later code; see NOTICE.
+//! is open.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
