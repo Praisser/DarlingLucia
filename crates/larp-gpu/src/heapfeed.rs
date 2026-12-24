@@ -2477,6 +2477,52 @@ fn requeue_remaining_batches(
     QUEUED.store(!guard.ready_batches.is_empty() || !guard.pending_small.is_empty(), Ordering::Release);
 }
 
+fn merge_out_of_order_small_batches(
+    batches: &mut std::collections::VecDeque<PendingBatch>,
+    writes: &mut Vec<SmallWrite>,
+    scratch: &mut Vec<u8>,
+    recycled_small: &mut Vec<(Vec<SmallWrite>, Vec<u8>)>,
+) {
+    let mut running_max = writes.iter().map(|w| w.seq).max().unwrap_or(0);
+    let mut merge_upto = 0usize;
+    for (idx, b) in batches.iter().enumerate() {
+        let PendingBatch::Small { writes: bw, .. } = b else {
+            break;
+        };
+        let mut b_min = u64::MAX;
+        let mut b_max = 0u64;
+        for w in bw {
+            b_min = b_min.min(w.seq);
+            b_max = b_max.max(w.seq);
+        }
+        if b_min < running_max {
+            merge_upto = idx + 1;
+        }
+        running_max = running_max.max(b_max);
+    }
+    for _ in 0..merge_upto {
+        if let Some(PendingBatch::Small { writes: mut nw, scratch: mut ns }) = batches.pop_front() {
+            let base_off = scratch.len() as u32;
+            scratch.extend_from_slice(&ns);
+            writes.reserve(nw.len());
+            for mut w in nw.drain(..) {
+                w.scratch_off += base_off;
+                writes.push(w);
+            }
+            ns.clear();
+            if recycled_small.len() < 4 {
+                if nw.capacity() > 65536 {
+                    nw.shrink_to(65536);
+                }
+                if ns.capacity() > SCRATCH_CAP {
+                    ns.shrink_to(SCRATCH_CAP / 2);
+                }
+                recycled_small.push((nw, ns));
+            }
+        }
+    }
+}
+
 /// Drains sealed/pending batches unlocked (allocating upload memory and running
 /// WC copies outside `FEED`) and returns `(queued, card_buffer)` for submission `number`.
 fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
@@ -2549,6 +2595,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             match batch {
                 PendingBatch::Large(q) => out_queued.push(q),
                 PendingBatch::Small { mut writes, mut scratch } => {
+                    merge_out_of_order_small_batches(&mut batches, &mut writes, &mut scratch, &mut recycled_small);
                     blocks.clear();
                     coalesce_spans_into(
                         &mut writes,
@@ -3247,5 +3294,31 @@ mod coalesce_tests {
         });
         assert!(s_before < s_after);
         assert_eq!(batch_q.len(), 2);
+
+        // 5. Out-of-order consecutive PendingBatch::Small (e.g., Thread B flushed higher seq
+        //    early, Thread A flushed lower seq after pending_over_cap sealed Batch 1) must
+        //    merge and replay in strict ascending WRITE_SEQ order.
+        let mut ooo_q = std::collections::VecDeque::new();
+        ooo_q.push_back(PendingBatch::Small {
+            writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 16, seq: 10 }],
+            scratch: vec![0x11; 16],
+        });
+        ooo_q.push_back(PendingBatch::Small {
+            writes: vec![SmallWrite { at: 8, scratch_off: 0, len: 16, seq: 5 }],
+            scratch: vec![0x22; 16],
+        });
+        let Some(PendingBatch::Small { mut writes, mut scratch }) = ooo_q.pop_front() else {
+            unreachable!()
+        };
+        let mut recycled = Vec::new();
+        merge_out_of_order_small_batches(&mut ooo_q, &mut writes, &mut scratch, &mut recycled);
+        assert!(ooo_q.is_empty());
+        let mut blks = Vec::new();
+        coalesce_spans_into(&mut writes, 0x8000_0000, &[], 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blks);
+        let mut merged_out = Vec::new();
+        let grp = &mut writes[blks[0].first..blks[0].first + blks[0].count];
+        assemble_block(blks[0].start, blks[0].end, grp, &scratch, &mut merged_out, |_, _| unreachable!());
+        assert_eq!(&merged_out[0..16], &[0x11u8; 16], "higher seq=10 must win on [0..16]");
+        assert_eq!(&merged_out[16..24], &[0x22u8; 8], "lower seq=5 tail [16..24] must remain");
     }
 }

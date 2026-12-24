@@ -38,7 +38,9 @@ fn for_each_made_block(
     let end = base_index.saturating_add(count);
     let mut cur = base_index;
     while cur < end {
-        let block_end = ((cur >> MADE_BLOCK_SHIFT) + 1) << MADE_BLOCK_SHIFT;
+        let block_end = ((cur >> MADE_BLOCK_SHIFT) + 1)
+            .checked_mul(block_size)
+            .unwrap_or(u32::MAX);
         let sub_end = end.min(block_end).min(cur.saturating_add(block_size));
         let off = u64::from(cur - base_index) * step;
         f(cur, sub_end - cur, base_handle + off);
@@ -5122,5 +5124,10 @@ mod tests {
         );
         let expected: Vec<(u32, u64)> = (0..40).map(|i| (14 + i, 0x1000 + u64::from(i) * 32)).collect();
         assert_eq!(visited, expected);
+
+        // Near u32::MAX does not wrap or panic.
+        let mut edge = Vec::new();
+        for_each_made_block(u32::MAX - 3, 10, 0x2000, 16, |start, len, _| edge.push((start, len)));
+        assert_eq!(edge, vec![(u32::MAX - 3, 3)]);
     }
 }

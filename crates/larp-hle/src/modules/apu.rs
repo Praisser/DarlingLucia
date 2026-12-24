@@ -96,22 +96,23 @@ fn apu_decoder_pool_on() -> bool {
     })
 }
 
+const DECODER_SAMPLE_RATE: u32 = 48_000;
 const DECODER_POOL_MAX_PER_KEY: usize = 32;
-static DECODER_POOL: Mutex<std::collections::BTreeMap<(u32, usize), Vec<Decoder>>> =
+static DECODER_POOL: Mutex<std::collections::BTreeMap<(u32, u32, usize), Vec<Decoder>>> =
     Mutex::new(std::collections::BTreeMap::new());
 
-fn take_pooled_decoder(process: u32, channels: usize) -> Option<Decoder> {
+fn take_pooled_decoder(rate: u32, process: u32, channels: usize) -> Option<Decoder> {
     let mut pool = DECODER_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let mut d = pool.get_mut(&(process, channels))?.pop()?;
+    let mut d = pool.get_mut(&(rate, process, channels))?.pop()?;
     drop(pool);
     d.reset_state();
     Some(d)
 }
 
-fn return_pooled_decoder(process: u32, decoder: Decoder) {
+fn return_pooled_decoder(rate: u32, process: u32, decoder: Decoder) {
     let channels = decoder.channels();
     let mut pool = DECODER_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let vec = pool.entry((process, channels)).or_default();
+    let vec = pool.entry((rate, process, channels)).or_default();
     if vec.len() < DECODER_POOL_MAX_PER_KEY {
         vec.push(decoder);
     }
@@ -593,7 +594,7 @@ fn run_job(job: Job) {
                     && apu_decoder_pool_on()
                     && let Some(decoder) = s.decoder.take()
                 {
-                    return_pooled_decoder(process_kind, decoder);
+                    return_pooled_decoder(DECODER_SAMPLE_RATE, process_kind, decoder);
                 }
                 #[cfg(feature = "diagnostics")]
                 opus_log(shared.connection_addr as *const Connection, stream, None);
@@ -944,11 +945,11 @@ impl Stream {
             CONVERT_PCM => None,
             _ => Some(
                 if apu_decoder_pool_on() {
-                    take_pooled_decoder(process, channels)
+                    take_pooled_decoder(DECODER_SAMPLE_RATE, process, channels)
                 } else {
                     None
                 }
-                .map_or_else(|| Decoder::new(48_000, channels), Ok)
+                .map_or_else(|| Decoder::new(DECODER_SAMPLE_RATE, channels), Ok)
                 .ok()?,
             ),
         };
@@ -2168,7 +2169,7 @@ mod tests {
             super::Decoder::Pure(d) => std::ptr::from_ref(&**d) as usize,
         };
         if let Some(dec) = s1.decoder.take() {
-            super::return_pooled_decoder(0x9999, dec);
+            super::return_pooled_decoder(super::DECODER_SAMPLE_RATE, 0x9999, dec);
         }
         let s2 = super::Stream::new(0x9999, 2, 1.0).expect("reused stream");
         let ptr2 = match s2.decoder.as_ref().expect("decoder") {
@@ -2179,17 +2180,17 @@ mod tests {
         assert!(ptr1 != 0 && ptr2 != 0);
         assert_eq!(s2.decoder.as_ref().unwrap().channels(), 2);
 
-        // Enforce 32-entry cap per (process, channels) key.
+        // Enforce 32-entry cap per (rate, process, channels) key.
         for _ in 0..40 {
-            let dec = super::Decoder::new(48_000, 1).unwrap();
-            super::return_pooled_decoder(0x9998, dec);
+            let dec = super::Decoder::new(super::DECODER_SAMPLE_RATE, 1).unwrap();
+            super::return_pooled_decoder(super::DECODER_SAMPLE_RATE, 0x9998, dec);
         }
         {
             let mut pool = super::DECODER_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            let count = pool.get(&(0x9998, 1)).map_or(0, Vec::len);
+            let count = pool.get(&(super::DECODER_SAMPLE_RATE, 0x9998, 1)).map_or(0, Vec::len);
             assert_eq!(count, super::DECODER_POOL_MAX_PER_KEY);
-            pool.remove(&(0x9998, 1));
-            pool.remove(&(0x9999, 2));
+            pool.remove(&(super::DECODER_SAMPLE_RATE, 0x9998, 1));
+            pool.remove(&(super::DECODER_SAMPLE_RATE, 0x9999, 2));
         }
     }
 }
