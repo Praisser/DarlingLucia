@@ -2290,6 +2290,7 @@ struct Picks {
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), crate::host::FastSet<u32>>,
+    watch_index: Option<crate::draw_heap_index::WatchIndex>,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -2307,6 +2308,7 @@ struct Picks {
     /// the slot again.
     stale_taken_skipped: std::collections::HashSet<u32>,
     scratch_slots: Vec<u32>,
+    scratch_written: Vec<u32>,
     scratch_out: Vec<(u32, Option<Picked>, bool)>,
     spare_watch_sets: Vec<crate::host::FastSet<u32>>,
     spare_span_maps: Vec<(SpanFromPool, SpanToPool)>,
@@ -2327,12 +2329,14 @@ impl Default for Picks {
             slots: Default::default(),
             by_entry: Default::default(),
             by_watch: Default::default(),
+            watch_index: crate::draw_heap_index::heap_watch_index_on().then(crate::draw_heap_index::WatchIndex::new),
             spans: Default::default(),
             spans_cache: Vec::new(),
             spans_bytes: 0,
             spans_dirty: true,
             stale_taken_skipped: Default::default(),
             scratch_slots: Vec::new(),
+            scratch_written: Vec::new(),
             scratch_out: Vec::new(),
             spare_watch_sets: Vec::new(),
             spare_span_maps: Vec::new(),
@@ -3029,6 +3033,7 @@ impl Picks {
         if let Some(at) = self.by_watch.get_mut(&was.watch) {
             at.remove(&slot);
             if at.is_empty() {
+                crate::draw_heap_index::WatchIndex::maintain(&mut self.watch_index, was.watch, false);
                 if let Some(mut old) = self.by_watch.remove(&was.watch) {
                     old.clear();
                     if self.spare_watch_sets.len() < 64 {
@@ -3080,9 +3085,13 @@ impl Picks {
             }
         }
         let spare_sets = &mut self.spare_watch_sets;
+        let watch_index = &mut self.watch_index;
         self.by_watch
             .entry(picked.watch)
-            .or_insert_with(|| spare_sets.pop().unwrap_or_default())
+            .or_insert_with(|| {
+                crate::draw_heap_index::WatchIndex::maintain(watch_index, picked.watch, true);
+                spare_sets.pop().unwrap_or_default()
+            })
             .insert(slot);
         self.slots.insert(slot, picked);
     }
@@ -5695,7 +5704,9 @@ impl State {
         let mut slots = std::mem::take(&mut picks.scratch_slots);
         slots.clear();
         slots.extend(host.buffer_changes());
-        let mut written_slots = slots.clone();
+        let mut written_slots = std::mem::take(&mut picks.scratch_written);
+        written_slots.clear();
+        written_slots.extend_from_slice(&slots);
         written_slots.sort_unstable();
         written_slots.dedup();
         let mut why = [0u64; 5];
@@ -5708,9 +5719,24 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                    let distinct = picks.by_watch.len();
+                    if let Some(candidates) = picks
+                        .watch_index
+                        .as_mut()
+                        .and_then(|idx| idx.candidates(&changes, distinct))
+                    {
+                        for watch in candidates {
+                            if meets(&changes, *watch)
+                                && let Some(at) = picks.by_watch.get(watch)
+                            {
+                                slots.extend(at.iter().copied());
+                            }
+                        }
+                    } else {
+                        for (watch, at) in &picks.by_watch {
+                            if meets(&changes, *watch) {
+                                slots.extend(at.iter().copied());
+                            }
                         }
                     }
                 }
@@ -6004,7 +6030,9 @@ impl State {
         let slot_count = slots.len() as u64;
         use crate::host::Reuse;
         slots.reuse();
+        written_slots.reuse();
         picks.scratch_slots = slots;
+        picks.scratch_written = written_slots;
         let (cached, bytes) = picks.spans();
         let mut spans = std::mem::take(&mut self.scratch.heap_spans);
         spans.clear();

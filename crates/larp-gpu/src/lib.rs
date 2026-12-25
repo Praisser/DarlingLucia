@@ -40,6 +40,7 @@ mod heaps;
 mod sparse;
 pub(crate) mod list_shadow;
 pub mod cardmem;
+mod draw_heap_index;
 mod idlepool;
 mod hostmem;
 mod drivercache;
