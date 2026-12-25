@@ -18,10 +18,14 @@ import TuningView from '@/components/views/TuningView'
 import {
   applyQuickDockToF10,
   buildDefaultF10Values,
+  FULL_PICTURE_VRAM_GB,
+  PRESET_REVISION,
   buildPresetF10Values,
   countModifiedF10,
   deriveQuickDockPatchFromF10,
+  oldPresetRows,
   resolveAutoTier,
+  upgradePresetRows,
   serializeSettingsIni,
 } from '@/data/f10Schema'
 import {
@@ -160,6 +164,7 @@ export default function App() {
   const [installedBuilds, setInstalledBuilds] = useState<InstalledBuild[]>([])
   const [releases, setReleases] = useState<GithubReleaseItem[]>([])
   const [firstRun, setFirstRun] = useState(false)
+  const [oldPreset, setOldPreset] = useState(false)
   const [portWatch, setPortWatch] = useState<PortWatchStatus | null>(null)
   const [validationReport, setValidationReport] =
     useState<PortWatchValidationReport | null>(null)
@@ -267,6 +272,7 @@ export default function App() {
           if (!mounted) return
           setPreflight(pf)
           setFirstRun(isFirstRun())
+          setOldPreset(!isFirstRun() && loadedCfg.presetRevision < PRESET_REVISION)
         })
         .catch(() => {})
         .finally(() => {
@@ -469,18 +475,20 @@ export default function App() {
     [f10Values, persist, refreshAllDiagnostics, settings],
   )
 
+  const hwCtx = useMemo(() => {
+    const mfgInstalled = preflight.sdks.some((s) => s.id === 'mfg' && s.installed)
+    const dlssInstalled = preflight.sdks.some((s) => s.id === 'dlss' && s.installed)
+    return {
+      vramTotalGb: hardware.vramTotalGb,
+      systemRamGb: hardware.systemRamGb,
+      gpuVendor: hardware.gpuVendor,
+      cpuThreads: hardware.cpuThreads,
+      mfgReady: hardware.gpuVendor === 'nvidia' && mfgInstalled && dlssInstalled,
+    }
+  }, [hardware.cpuThreads, hardware.gpuVendor, hardware.systemRamGb, hardware.vramTotalGb, preflight.sdks])
+
   const handleSelectSpecPreset = useCallback(
     async (preset: SpecPresetId) => {
-      const mfgInstalled = preflight.sdks.some((s) => s.id === 'mfg' && s.installed)
-      const dlssInstalled = preflight.sdks.some((s) => s.id === 'dlss' && s.installed)
-      const mfgReady = hardware.gpuVendor === 'nvidia' && mfgInstalled && dlssInstalled
-      const hwCtx = {
-        vramTotalGb: hardware.vramTotalGb,
-        systemRamGb: hardware.systemRamGb,
-        gpuVendor: hardware.gpuVendor,
-        cpuThreads: hardware.cpuThreads,
-        mfgReady,
-      }
       const effective = preset === 'auto' ? resolveAutoTier(hwCtx) : preset
       const nextF10 = buildPresetF10Values(preset, hwCtx)
       const nextSettings: LauncherSettings = {
@@ -493,6 +501,7 @@ export default function App() {
         Object.assign(nextSettings, deriveQuickDockPatchFromF10(key, nextF10[key], nextF10))
       }
       nextSettings.specPreset = preset
+      nextSettings.presetRevision = PRESET_REVISION
       nextF10.dlss_rr = nextSettings.dlssRayReconstruction ? 'on' : 'off'
       // Presets set quality. The window, language, camera and tone stay as chosen.
       nextF10.display_mode = settings.displayMode
@@ -520,8 +529,36 @@ export default function App() {
         )
       }
     },
-    [f10Values, hardware.cpuThreads, hardware.gpuVendor, hardware.systemRamGb, hardware.vramTotalGb, preflight.sdks, persist, pushToast, refreshAllDiagnostics, settings],
+    [f10Values, hardware.vramTotalGb, hwCtx, persist, pushToast, refreshAllDiagnostics, settings],
   )
+
+  // A preset saved by an older version keeps rows that presets no longer lower.
+  // Settings the player tuned are only told about it, once. Smaller cards stay
+  // as they are: a fuller picture could run them out of memory.
+  useEffect(() => {
+    if (!oldPreset) return
+    setOldPreset(false)
+    const custom = settings.specPreset === 'custom'
+    const roomy = hwCtx.vramTotalGb >= FULL_PICTURE_VRAM_GB
+    const nextF10 =
+      custom || !roomy ? f10Values : upgradePresetRows(f10Values, settings.specPreset, hwCtx)
+    const raised = Object.keys(nextF10).filter((key) => nextF10[key] !== f10Values[key]).length
+    const next: LauncherSettings = { ...settings, presetRevision: PRESET_REVISION }
+    setSettings(next)
+    setF10Values(nextF10)
+    void persist(saveSettings(next, nextF10, settings, f10Values)).then((saved) => {
+      if (!saved) return
+      if (raised > 0) {
+        pushToast('info', 'Your preset was updated', `${raised} picture settings now use this version's values.`)
+      } else if (custom && roomy && oldPresetRows(f10Values).length >= 5) {
+        pushToast(
+          'info',
+          'Some picture settings are low',
+          'If they came from an older preset, choose a preset again in Tuning for a fuller picture.',
+        )
+      }
+    })
+  }, [f10Values, hwCtx, oldPreset, persist, pushToast, settings])
 
   // A new install starts on Auto, so give it Auto's settings for this PC.
   useEffect(() => {

@@ -328,6 +328,30 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
     None
 }
 
+/// Whether the lists `next` may be prepared together with `first`, which run
+/// before them and are not sent yet (`crate::queue`'s parts): the check of a
+/// cut ([`rest_reason`]), and no step in `first` that may write title memory
+/// anywhere, which the one write-watch asking would come too early for.
+pub(crate) fn independent(first: &[&super::HostList], next: &[&super::HostList]) -> bool {
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
+    };
+    let before = summary(first, Some((&written, &by_copy)));
+    let mut rest = summary(next, Some((&written, &by_copy)));
+    rest.run |= next.iter().any(|h| h.repeat().syncs);
+    closed(before, rest)
+}
+
+fn closed(before: Summary, rest: Summary) -> bool {
+    if before.run {
+        return false;
+    }
+    let mut prefix = Prefix::default();
+    prefix.take(&[before]);
+    rest_reason(&prefix, &[rest]).is_none()
+}
+
 /// The groups of a call: title-list boundaries `[0, .., n]`, and per title
 /// list its host lists' count.
 struct Plan {
@@ -894,6 +918,27 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_join_only_when_the_later_does_not_need_the_earlier() {
+        let part = |reads: &[(usize, usize, usize, u8)], writes: &[(usize, usize, usize)]| Summary {
+            reads: reads.to_vec(),
+            writes: writes.to_vec(),
+            ..Summary::default()
+        };
+        let writer = || part(&[], &[(7, 0x100, 0x200)]);
+        assert!(closed(writer(), part(&[(0, 0x200, 0x300, K_FILL)], &[])));
+        assert!(!closed(writer(), part(&[(0, 0x1f0, 0x300, K_FILL)], &[])));
+        // A refresh of the same copy leaves its shaders' bytes alone.
+        assert!(closed(writer(), part(&[(7, 0x100, 0x200, K_REFRESH)], &[])));
+        assert!(!closed(writer(), part(&[(8, 0x100, 0x200, K_REFRESH)], &[])));
+        // The later part's copy writes what the earlier one reads.
+        let copies = Summary { title_writes: vec![(0x400, 0x500)], ..Summary::default() };
+        assert!(!closed(part(&[(0, 0x480, 0x490, K_FILL)], &[]), copies));
+        let anywhere = || Summary { run: true, ..Summary::default() };
+        assert!(!closed(anywhere(), Summary::default()));
+        assert!(!closed(Summary::default(), anywhere()));
+    }
 
     #[test]
     fn flat_parts_preserve_empty_and_split_lists() {

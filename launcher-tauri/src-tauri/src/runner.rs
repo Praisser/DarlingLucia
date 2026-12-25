@@ -439,6 +439,9 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if g.hdr_output {
         cmd.env("LARP_HDR", "1");
     }
+    if ov.get("LARP_HOLD_FPS").is_some_and(|v| v.trim() == "1") {
+        cmd.env("LARP_HOLD_FPS", "1");
+    }
     if let Some(value) = ov.get("reflex_with_xefg") {
         cmd.env("LARP_REFLEX_WITH_XEFG", value);
     }

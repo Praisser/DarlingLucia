@@ -341,6 +341,19 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     iniKey: 'lod_scale',
     description: 'Scales triangle density across mid-field city blocks.',
   },
+  {
+    key: 'LARP_HOLD_FPS',
+    label: 'Hold 30 FPS (Experimental)',
+    group: 'World & LOD',
+    kind: 'toggle',
+    defaultValue: '0',
+    applyTiming: 'start',
+    perfImpact: 'High',
+    iniSection: 'LauncherEnv',
+    iniKey: 'hold_fps',
+    envVar: 'LARP_HOLD_FPS',
+    description: 'Draws detailed objects less far away while the game runs under 30 FPS, and brings your own distance back when there is time to spare.',
+  },
   gameRow('small_cull_threshold', 'Small Object Cull Size', 'World & LOD', 'now', 'Medium', ['0', '0.5', '1', '2', '4'], 'Size under which small objects are not drawn.'),
   gameRow('imposter_quality', 'Imposter Quality', 'World & LOD', 'now', 'Medium', Q, 'Quality of flat stand-ins for distant world objects.'),
   gameRow('vehicle_lod_bias', 'Vehicle Detail Bias', 'World & LOD', 'now', 'Medium', ['-1', '-0.5', '0', '0.5', '1'], 'Detail bias of vehicles.'),
@@ -547,7 +560,7 @@ export interface HardwarePresetContext {
 }
 
 // Cards with 12 GB or more. Only the Performance preset lowers the picture there.
-const FULL_PICTURE_VRAM_GB = 12
+export const FULL_PICTURE_VRAM_GB = 12
 
 export function resolveAutoTier(
   hw?: HardwarePresetContext,
@@ -627,6 +640,52 @@ export function buildPresetF10Values(
   }
   base.desired_fps = ['30', '40', '60'].includes(base.frame_rate) ? base.frame_rate : 'default'
   return base
+}
+
+/** Goes up when presets change in a way that saved ones should follow. */
+export const PRESET_REVISION = 1
+
+/** What presets lowered up to v2.5.0. */
+const OLD_PRESET_ROWS: Record<string, string[]> = {
+  texture_detail: ['1 level down'],
+  texture_quality: ['low'],
+  ped_max_texture_quality: ['low'],
+  ped_prop_max_texture_quality: ['low'],
+  vehicle_max_texture_quality: ['low'],
+  graphics_quality_preset: ['1', '2'],
+  global_illumination_quality: ['medium'],
+  lighting_quality: ['low', 'medium'],
+  directional_shadow_quality: ['low', 'medium'],
+  local_shadow_quality: ['low'],
+  shadow_soft_shadows: ['low'],
+  rt_local_shadows: ['low'],
+  reflection_quality: ['low'],
+  mirror_quality: ['low'],
+  particle_quality: ['low'],
+  subsurface_scatter_quality: ['low'],
+  volumetrics_quality: ['low', 'medium'],
+  water_quality: ['low'],
+  water_lighting_quality: ['low'],
+  water_simulation_quality: ['low'],
+  water_surface_wave_sim_quality: ['low'],
+  lod_scale: ['0.5', '0.75'],
+}
+
+/** The rows still at a value that an older preset set. */
+export function oldPresetRows(values: F10Values): string[] {
+  return Object.keys(OLD_PRESET_ROWS).filter((key) => OLD_PRESET_ROWS[key].includes(values[key]))
+}
+
+/** Gives those rows today's value of `preset`. Rows the player changed stay. */
+export function upgradePresetRows(
+  values: F10Values,
+  preset: SpecPresetId,
+  hw?: HardwarePresetContext,
+): F10Values {
+  const today = buildPresetF10Values(preset, hw)
+  const next = { ...values }
+  for (const key of oldPresetRows(values)) next[key] = today[key]
+  return next
 }
 
 export function countModifiedF10(values: F10Values): number {

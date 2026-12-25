@@ -51,6 +51,7 @@ export interface LauncherSettings {
 
   // Quick Settings Dock (synced with F10)
   specPreset: SpecPresetId
+  presetRevision: number
   resolution: ResolutionQuickId
   upscaler: UpscalerQuickId
   consoleProfile: ConsoleProfileId

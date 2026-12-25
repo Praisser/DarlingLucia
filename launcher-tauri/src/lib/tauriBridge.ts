@@ -114,6 +114,7 @@ interface BackendLauncherSettings {
   allowNativeMods: boolean
   skipNvHeapPrompt: boolean
   specProfile: string
+  presetRevision?: number
   lastKnownGood: string
   lastRun?: unknown | null
   graphics: BackendGraphicsConfig
@@ -304,6 +305,7 @@ export const DEFAULT_SETTINGS: LauncherSettings = {
   paths: DEFAULT_PATHS,
 
   specPreset: 'balanced',
+  presetRevision: 0,
   resolution: '1080p',
   upscaler: 'dlss-balanced',
   consoleProfile: 'series-s',
@@ -636,6 +638,7 @@ function mapBackendSettingsToUi(
       logsFolder: s.logsDir || paths?.logsDir || '',
     },
     specPreset: backendToUiSpecPreset(s.specProfile || 'balanced'),
+    presetRevision: s.presetRevision ?? 0,
     resolution: backendToUiResolution(g.resolution || '1080p'),
     upscaler: backendToUiUpscaler(g.upscaler || 'balanced'),
     consoleProfile: g.consoleProfile === 'series-x' ? 'series-x' : 'series-s',
@@ -705,6 +708,7 @@ function mergeUiSettingsIntoBackend(
     cacheDir: ui.paths.cacheFolder || base.cacheDir,
     logsDir: ui.paths.logsFolder || base.logsDir,
     specProfile: uiToBackendSpecPreset(ui.specPreset),
+    presetRevision: ui.presetRevision,
     graphics: {
       ...base.graphics,
       resolution: ui.resolution,

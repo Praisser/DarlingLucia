@@ -130,6 +130,9 @@ pub struct LauncherSettings {
     pub allow_native_mods: bool,
     pub skip_nv_heap_prompt: bool,
     pub spec_profile: String,
+    /// Which version of the presets the saved values were last brought up to.
+    #[serde(default)]
+    pub preset_revision: u32,
     pub last_known_good: String,
     #[serde(default)]
     pub last_run: Option<LastRunStats>,
@@ -335,6 +338,7 @@ impl Default for LauncherSettings {
             allow_native_mods: false,
             skip_nv_heap_prompt: false,
             spec_profile: "Auto".into(),
+            preset_revision: 0,
             last_known_good: concat!("v", env!("CARGO_PKG_VERSION")).into(),
             last_run: None,
             graphics: GraphicsConfig::default(),

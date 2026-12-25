@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+mod hold;
 mod look;
 mod menu;
 mod pointer;
@@ -813,6 +814,12 @@ fn lod_hold(want: u32, at: usize) -> Option<u32> {
     Some(was)
 }
 
+/// The title's world LOD scale as it stands.
+fn lod_now(at: usize) -> Option<f32> {
+    // SAFETY: as in [`lod_hold`]: the title's own f32 global at `at`.
+    (at != 0).then(|| f32::from_bits(unsafe { (at as *const u32).read_volatile() }))
+}
+
 /// Whether a correction may be said: sixteen lines a run, then silence.
 fn lod_say(said: &AtomicU8) -> bool {
     let n = said.load(Ordering::Relaxed);
@@ -833,12 +840,17 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
 pub fn lod_scale_once() {
-    let want = LOD_WANT.load(Ordering::Relaxed);
+    let at = LOD_SCALE_AT.load(Ordering::Relaxed);
+    let mut want = LOD_WANT.load(Ordering::Relaxed);
+    if hold::on() {
+        want = hold::scale(want, || lod_now(at));
+    }
     larp_gpu::cardmem::note_world_lod(want);
-    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+    let Some(was) = lod_hold(want, at) else {
         return;
     };
-    if lod_say(&LOD_SAID) {
+    // The steps of `hold` say themselves.
+    if !hold::on() && lod_say(&LOD_SAID) {
         tracing::info!(
             "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
             f32::from_bits(want),
@@ -1259,6 +1271,7 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    hold::frame(LOD_WANT.load(Ordering::Relaxed));
     lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
