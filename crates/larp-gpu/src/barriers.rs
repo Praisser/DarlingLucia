@@ -1154,6 +1154,17 @@ fn sanitize_side_sync_access(sync: u32, access: u32) -> (u32, u32) {
     (out_sync, clean_access)
 }
 
+#[inline]
+pub(crate) fn barrier_coalesce_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_BARRIER_COALESCE").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
+
 impl Read {
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
@@ -1194,15 +1205,41 @@ impl Read {
     /// passing `self.kept` to `ID3D12GraphicsCommandList7::Barrier`, and
     /// optionally coalesces same-sync barriers whose union passes `global_takes()`.
     fn dedup_kept(&mut self) {
-        if self.kept.len() <= 1 {
+        if self.kept.len() <= 1 || !barrier_coalesce_on() {
             return;
         }
         static COALESCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let coalesce = *COALESCE
             .get_or_init(|| std::env::var("LARP_BARRIER_COALESCE_GLOBAL").as_deref() != Ok("0"));
+        const SYNC_SPLIT: u32 = 0x8000_0000;
+        const SYNC_DRAW: u32 = 0x2;
+        const SYNC_INDEX_INPUT: u32 = 0x4;
+        const SYNC_VERTEX_SHADING: u32 = 0x8;
+        const SYNC_PIXEL_SHADING: u32 = 0x10;
+        const SYNC_RENDER_TARGET: u32 = 0x40;
+        #[inline]
+        fn has_split(g: Global) -> bool {
+            g.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
+        }
+        #[inline]
+        fn expand_sync(s: u32) -> u32 {
+            let mut bits = s;
+            if s & SYNC_DRAW != 0 {
+                bits |= SYNC_INDEX_INPUT
+                    | SYNC_VERTEX_SHADING
+                    | SYNC_PIXEL_SHADING
+                    | SYNC_DEPTH_STENCIL
+                    | SYNC_RENDER_TARGET;
+            }
+            if s & SYNC_ALL_SHADING != 0 {
+                bits |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
+            }
+            bits
+        }
         #[inline]
         fn sync_covers(wider: u32, narrower: u32) -> bool {
-            wider & SYNC_ALL != 0 || (narrower & SYNC_ALL == 0 && (narrower & !wider) == 0)
+            wider & SYNC_ALL != 0
+                || (narrower & SYNC_ALL == 0 && expand_sync(wider) & expand_sync(narrower) == expand_sync(narrower))
         }
         #[inline]
         fn access_covers(wider: u32, narrower: u32) -> bool {
@@ -1212,14 +1249,16 @@ impl Read {
         }
         #[inline]
         fn subsumes(wider: Global, narrower: Global) -> bool {
-            sync_covers(wider.sync[0], narrower.sync[0])
+            !has_split(wider)
+                && !has_split(narrower)
+                && sync_covers(wider.sync[0], narrower.sync[0])
                 && sync_covers(wider.sync[1], narrower.sync[1])
                 && access_covers(wider.access[0], narrower.access[0])
                 && access_covers(wider.access[1], narrower.access[1])
         }
         if self.kept.contains(&FULL) {
-            self.kept.clear();
-            self.kept.push(FULL);
+            self.kept.retain(|&g| has_split(g));
+            self.kept.insert(0, FULL);
             return;
         }
         let mut out = 0usize;
@@ -1228,16 +1267,17 @@ impl Read {
             if self.kept[..out].iter().any(|&k| subsumes(k, g)) {
                 continue;
             }
-            if coalesce {
+            if coalesce && !has_split(g) {
                 if let Some(slot) = self.kept[..out].iter_mut().find(|k| {
-                    k.sync == g.sync
+                    !has_split(**k)
+                        && k.sync == g.sync
                         && k.access[0] != ACCESS_NO_ACCESS
                         && k.access[1] != ACCESS_NO_ACCESS
                         && g.access[0] != ACCESS_NO_ACCESS
                         && g.access[1] != ACCESS_NO_ACCESS
                         && !subsumes(g, **k)
                 }) {
-                    let merged = Global {
+                    let mut merged = Global {
                         sync: g.sync,
                         access: [
                             if slot.access[0] == ACCESS_COMMON || g.access[0] == ACCESS_COMMON {
@@ -1252,6 +1292,7 @@ impl Read {
                             },
                         ],
                     };
+                    merged.sanitize_sync_access();
                     if merged.global_takes() {
                         *slot = merged;
                         continue;
@@ -4370,9 +4411,9 @@ mod dedup_tests {
         assert_eq!(r.kept.len(), 1);
         assert_eq!(r.kept[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE]);
 
-        // Different sync scopes are never merged.
+        // Disjoint sync scopes are never merged.
         let c = Global {
-            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            sync: [SYNC_COMPUTE_SHADING, 0x10 /* SYNC_PIXEL_SHADING */],
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
         };
         r.kept = vec![a, c];
@@ -4563,5 +4604,40 @@ mod sync_access_tests {
         // SYNC_ALL + ACCESS_NO_ACCESS normalizes to (SYNC_ALL, ACCESS_COMMON).
         let (s, a) = sanitize_side_sync_access(SYNC_ALL, ACCESS_NO_ACCESS);
         assert_eq!((s, a), (SYNC_ALL, ACCESS_COMMON));
+    }
+
+    #[test]
+    fn coalesced_globals_expand_sync_preserve_split_and_keep_id1331_sanitization() {
+        let mut r = Read::default();
+        // Same-sync global barriers merge accesses and remain sanitized.
+        r.take(Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        });
+        r.take(Global {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+        });
+        r.host_access();
+        r.dedup_kept();
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].sync, [SYNC_ALL_SHADING, SYNC_ALL_SHADING]);
+        assert_eq!(
+            r.kept[0].access,
+            [
+                ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE,
+                ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS,
+            ]
+        );
+
+        // SYNC_DRAW subsumes SYNC_DEPTH_STENCIL, while SYNC_SPLIT barriers are preserved.
+        let mut r2 = Read::default();
+        r2.kept.push(Global { sync: [0x2, 0x2], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        r2.kept.push(Global { sync: [SYNC_DEPTH_STENCIL, SYNC_DEPTH_STENCIL], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        r2.kept.push(Global { sync: [0x8000_0000 | SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        r2.dedup_kept();
+        assert_eq!(r2.kept.len(), 2);
+        assert_eq!(r2.kept[0].sync, [0x2, 0x2]);
+        assert_eq!(r2.kept[1].sync, [0x8000_0000 | SYNC_ALL, SYNC_ALL]);
     }
 }
