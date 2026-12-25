@@ -1,6 +1,6 @@
 [package]
 name = "darlinglucia-launcher"
-version = "2.5.2"
+version = "2.5.3"
 description = "DarlingLucia Desktop Launcher"
 authors = ["DarlingLucia contributors"]
 edition = "2021"
