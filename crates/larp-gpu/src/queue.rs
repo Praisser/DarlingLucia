@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+mod join;
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -476,6 +478,7 @@ fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    let joining = !all && crate::host::late() && crate::host::host().is_some() && join::on();
     loop {
         at_value = false;
         let mut queues = QUEUES_TLS.with(|cell| cell.take());
@@ -488,9 +491,20 @@ fn drain_held(all: bool) {
             // ([`release`]).
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
+            // SAFETY: a live queue, as above.
+            let to = crate::queues::for_kind(unsafe { (*(q as *const Queue)).kind });
+            // Parts taken off this line and not sent yet: none is left
+            // when the line is let go.
+            let mut together = join::Together::default();
             loop {
                 let met = match held.front() {
                     None => break,
+                    // Looked at again once what is before it is sent: a
+                    // flight's write may meet it, a part not sent is none.
+                    Some(Held::Value(wait)) if !together.is_empty() && !wait.met() => {
+                        together.send(to, join::Why::Value);
+                        continue;
+                    }
                     Some(Held::Wait(fence, value))
                         if !all && crate::fence::value(fence.as_this()) < *value =>
                     {
@@ -556,14 +570,14 @@ fn drain_held(all: bool) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
-                        if crate::host::late()
+                        if joining {
+                            together.add(lists, order, after, to);
+                        } else if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            host.execute_late(lists, order, to, after);
                         } else {
                             let _ = after;
                             let ran = {
@@ -596,6 +610,7 @@ fn drain_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
+                        together.send(to, join::Why::Signal);
                         if !crate::host::late_signal(fence.as_this(), value) {
                             crate::fence::set(fence.as_this(), value);
                         }
@@ -603,6 +618,7 @@ fn drain_held(all: bool) {
                 }
                 moved = true;
             }
+            together.send(to, join::Why::End);
             if held.is_empty() {
                 lock(&WAITING).retain(|&w| w != q);
             }

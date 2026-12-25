@@ -164,7 +164,10 @@ impl Recovery {
         // Keep the bounded history alive across pressure spikes. There is no
         // benefit to discarding it after a fixed number of seconds at the menu.
         self.next_probe = now + PRESSURE_RECHECK;
-        if !commit_ok() || crate::host::available_physical_ram().is_none_or(|v| v < USED_MIN_AVAILABLE_RAM) {
+        let commit = crate::host::commit_headroom();
+        if !enough_commit(commit)
+            || crate::host::available_physical_ram().is_none_or(|v| v < used_ram_floor(commit))
+        {
             return false;
         }
         refresh_drawn_vram_guard();

@@ -10276,8 +10276,8 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            // SAFETY: closed lists and our queue (none in a group whose lists were all skipped).
+            if end > start { unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) } };
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;

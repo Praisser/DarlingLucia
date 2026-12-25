@@ -20,6 +20,8 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The flip event: the blocking wait before each present.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -210,6 +212,17 @@ pub(crate) fn note_work(previous: Option<Instant>) {
     if let Some(start) = previous {
         LAST_FRAME_US.store(start.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
+}
+
+/// Microseconds waited for a flip, and by the pacer before a present,
+/// since [`take_spare_us`] took them.
+static FLIP_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static PACE_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// The time the frames since the last call had to spare. The two waits may
+/// run side by side, so the longer one counts.
+pub fn take_spare_us() -> u64 {
+    FLIP_WAIT_US.swap(0, Ordering::Relaxed).max(PACE_WAIT_US.swap(0, Ordering::Relaxed))
 }
 
 /// Most recent frame work duration, in microseconds.
@@ -444,6 +457,8 @@ pub(crate) fn pace_present(external_pacer: bool) {
     };
     ADAPTIVE_HOLDING.store(deadline.is_some(), Ordering::Relaxed);
     if let Some(dl) = deadline {
+        let left = dl.saturating_duration_since(Instant::now());
+        PACE_WAIT_US.fetch_add(left.as_micros() as u64, Ordering::Relaxed);
         sleep_until_deadline(dl);
     }
     PACE_FLOOR.lock().unwrap_or_else(|e| e.into_inner()).presented(Instant::now());
@@ -536,6 +551,9 @@ pub(crate) extern "system" fn wait(
         crate::framewaits::Call::EventWait
     });
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    if kind == FLIP {
+        FLIP_WAIT_US.fetch_add(wait.min(limit).as_micros() as u64, Ordering::Relaxed);
+    }
     let hr = if interval.is_zero() {
         S_OK
     } else if wait > limit {

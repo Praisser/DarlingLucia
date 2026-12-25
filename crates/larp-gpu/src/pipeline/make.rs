@@ -596,9 +596,14 @@ static RELEASED: AtomicU64 = AtomicU64::new(0);
 /// Maximum previously-used graphics/quad host PSOs kept resident during menu
 /// warmup (bounded to prevent RAM bloat across tens of thousands of unused PSOs).
 const USED_RESIDENT_CAP: u64 = 5120;
-/// Minimum available physical RAM (2 GiB) required before keeping extra
-/// previously-used graphics PSOs resident during warmup.
-const USED_MIN_AVAILABLE_RAM: u64 = 2 << 30;
+/// Free physical RAM needed to keep previously-used graphics PSOs resident
+/// during warmup while commit headroom is fine: a PC with 16 GB dips under
+/// 2 GiB there for a moment, and what is left out then is made during play.
+const USED_MIN_AVAILABLE_RAM: u64 = 1280 << 20;
+/// The same while commit headroom is low or not known.
+const USED_MIN_RAM_LOW_COMMIT: u64 = 2 << 30;
+/// Free RAM above the floor before a paused guard clears.
+const USED_RAM_RECOVERY: u64 = 256 << 20;
 /// Minimum Windows commit headroom (4 GiB) before pausing quad mask variant retention.
 const QUAD_MIN_COMMIT_HEADROOM: u64 = 4 << 30;
 const QUAD_COMMIT_CHECK_STRIDE: u64 = 64;
@@ -608,12 +613,43 @@ static QUAD_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 /// during pressure spikes and resume once VRAM headroom recovers.
 static DRAWN_VRAM_LOW: AtomicBool = AtomicBool::new(false);
 
+/// The free RAM asked for at this commit headroom.
+fn used_ram_floor(commit: Option<u64>) -> u64 {
+    if commit.is_some_and(|c| c >= QUAD_MIN_COMMIT_HEADROOM) {
+        USED_MIN_AVAILABLE_RAM
+    } else {
+        USED_MIN_RAM_LOW_COMMIT
+    }
+}
+
+/// Whether free RAM allows keeping one more; unknown counts as fine.
+fn used_ram_ok(available_ram: Option<u64>, commit: Option<u64>) -> bool {
+    available_ram.is_none_or(|avail| avail >= used_ram_floor(commit))
+}
+
+/// Advances [`QUAD_COMMIT_LOW`]: a dip pauses, and it clears once free RAM is
+/// [`USED_RAM_RECOVERY`] above the floor and commit headroom is back.
+fn quad_commit_guard_next(was_low: bool, available_ram: Option<u64>, commit: Option<u64>) -> bool {
+    let floor = used_ram_floor(commit) + if was_low { USED_RAM_RECOVERY } else { 0 };
+    commit.is_some_and(|c| c < QUAD_MIN_COMMIT_HEADROOM) || available_ram.is_some_and(|a| a < floor)
+}
+
 fn refresh_quad_commit_guard() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    static RECOVERED: AtomicBool = AtomicBool::new(false);
     let headroom = crate::host::commit_headroom();
     let avail = crate::host::available_physical_ram();
-    let low = headroom.is_some_and(|h| h < QUAD_MIN_COMMIT_HEADROOM)
-        || avail.is_some_and(|a| a < USED_MIN_AVAILABLE_RAM);
-    if low && !QUAD_COMMIT_LOW.swap(true, Ordering::Relaxed) {
+    let was_low = QUAD_COMMIT_LOW.load(Ordering::Relaxed);
+    let low = quad_commit_guard_next(was_low, avail, headroom);
+    QUAD_COMMIT_LOW.store(low, Ordering::Relaxed);
+    if was_low && !low && !RECOVERED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            commit_headroom_mib = headroom.map(|h| h >> 20),
+            avail_ram_mib = avail.map(|a| a >> 20),
+            "pipelines: free memory is back; resuming quad mask variant retention"
+        );
+    }
+    if low && !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             commit_headroom_mib = headroom.map(|h| h >> 20),
             avail_ram_mib = avail.map(|a| a >> 20),
@@ -782,9 +818,10 @@ fn can_keep_used_resident_with(
     kept: u64,
     cap: u64,
     available_ram: Option<u64>,
+    commit: Option<u64>,
     vram_low: bool,
 ) -> bool {
-    !vram_low && kept < cap && available_ram.is_none_or(|avail| avail >= USED_MIN_AVAILABLE_RAM)
+    !vram_low && kept < cap && used_ram_ok(available_ram, commit)
 }
 
 fn can_keep_used_resident(key: &str) -> bool {
@@ -793,7 +830,7 @@ fn can_keep_used_resident(key: &str) -> bool {
     let cap = used_resident_cap();
     let ram = crate::host::available_physical_ram();
     let vram = DRAWN_VRAM_LOW.load(Ordering::Relaxed);
-    let ok = can_keep_used_resident_with(held, cap, ram, vram);
+    let ok = can_keep_used_resident_with(held, cap, ram, crate::host::commit_headroom(), vram);
     w8::mark(key, if ok { "eligible" } else if vram { "vram" } else if held >= cap { "cap" } else { "ram" });
     w7::residency(if ok { 0 } else if vram { 1 } else if held >= cap { 2 } else { 3 });
     ok
@@ -803,9 +840,10 @@ fn reserve_used_resident_with(
     counter: &AtomicU64,
     cap: u64,
     available_ram: Option<u64>,
+    commit: Option<u64>,
     vram_low: bool,
 ) -> bool {
-    if vram_low || available_ram.is_some_and(|avail| avail < USED_MIN_AVAILABLE_RAM) {
+    if vram_low || !used_ram_ok(available_ram, commit) {
         return false;
     }
     let mut cur = counter.load(Ordering::Relaxed);
@@ -821,12 +859,13 @@ fn reserve_used_resident_with(
 }
 
 /// Reserves a used-resident slot under [`QUEUE`] using only cached/lock-free
-/// guard state (`DRAWN_VRAM_LOW` + `available_physical_ram()`).
+/// guard state (`DRAWN_VRAM_LOW`, `available_physical_ram()`, `commit_headroom()`).
 fn reserve_used_resident_slot() -> bool {
     reserve_used_resident_with(
         &KEPT_USED_RESIDENT,
         used_resident_cap(),
         crate::host::available_physical_ram(),
+        crate::host::commit_headroom(),
         DRAWN_VRAM_LOW.load(Ordering::Relaxed),
     )
 }
@@ -2415,11 +2454,12 @@ fn progress() {
             }
             let now = Instant::now();
             let waiting = WAITING.load(Ordering::Relaxed);
-            // Sample the card's memory while a batch is being made (every 250 ms;
-            // the look is per frame), so a warmup that fills it stops preloading
-            // used pipelines and quad mask variants within a quarter of a second.
+            // Sample both memories while a batch is being made (every 250 ms;
+            // the card's look is per frame), so a warmup that fills one stops
+            // preloading used pipelines and quad mask variants within a quarter
+            // of a second, and goes on once there is room again.
             if waiting > 0 {
-                refresh_drawn_vram_guard();
+                refresh_drawn_guards();
             }
             let finished_total = FINISHED.load(Ordering::Relaxed);
             let hits_total = super::blobs::cached_hits();
@@ -3738,18 +3778,18 @@ mod tests {
     #[test]
     fn used_resident_cap_and_ram_guard_bound_warmup_retention() {
         let count = AtomicU64::new(5118);
-        assert!(can_keep_used_resident_with(5118, 5120, Some(3 << 30), false));
-        assert!(!can_keep_used_resident_with(5118, 5120, Some(3 << 30), true));
-        assert!(!can_keep_used_resident_with(5118, 5120, Some(1 << 30), false));
-        assert!(reserve_used_resident_with(&count, 5120, Some(3 << 30), false));
+        assert!(can_keep_used_resident_with(5118, 5120, Some(3 << 30), Some(8 << 30), false));
+        assert!(!can_keep_used_resident_with(5118, 5120, Some(3 << 30), Some(8 << 30), true));
+        assert!(!can_keep_used_resident_with(5118, 5120, Some(1 << 30), Some(8 << 30), false));
+        assert!(reserve_used_resident_with(&count, 5120, Some(3 << 30), Some(8 << 30), false));
         assert_eq!(count.load(Ordering::Relaxed), 5119);
-        assert!(!reserve_used_resident_with(&count, 5120, Some(3 << 30), true));
+        assert!(!reserve_used_resident_with(&count, 5120, Some(3 << 30), Some(8 << 30), true));
         assert_eq!(count.load(Ordering::Relaxed), 5119);
-        assert!(!reserve_used_resident_with(&count, 5120, Some(1 << 30), false));
+        assert!(!reserve_used_resident_with(&count, 5120, Some(1 << 30), Some(8 << 30), false));
         assert_eq!(count.load(Ordering::Relaxed), 5119);
-        assert!(reserve_used_resident_with(&count, 5120, Some(3 << 30), false));
+        assert!(reserve_used_resident_with(&count, 5120, Some(3 << 30), Some(8 << 30), false));
         assert_eq!(count.load(Ordering::Relaxed), 5120);
-        assert!(!reserve_used_resident_with(&count, 5120, Some(3 << 30), false));
+        assert!(!reserve_used_resident_with(&count, 5120, Some(3 << 30), Some(8 << 30), false));
     }
 
     #[test]
@@ -4362,6 +4402,22 @@ mod tests {
     }
 
     #[test]
+    fn a_dip_in_free_ram_pauses_retention_only_while_it_lasts() {
+        let mib = |n: u64| Some(n << 20);
+        let plenty = mib(8 << 10);
+        // A little under 2 GiB is fine with commit headroom, not without it.
+        assert!(can_keep_used_resident_with(0, 5120, mib(2023), plenty, false));
+        assert!(!can_keep_used_resident_with(0, 5120, mib(2023), mib(3 << 10), false));
+        assert!(!can_keep_used_resident_with(0, 5120, mib(2023), None, false));
+        assert!(!quad_commit_guard_next(false, mib(1280), plenty));
+        assert!(quad_commit_guard_next(false, mib(1279), plenty));
+        assert!(quad_commit_guard_next(true, mib(1535), plenty));
+        assert!(!quad_commit_guard_next(true, mib(1536), plenty));
+        assert!(quad_commit_guard_next(false, mib(8 << 10), mib(4095)));
+        assert!(!quad_commit_guard_next(true, None, None));
+    }
+
+    #[test]
     fn drawn_pipeline_limit_reads_default_none_and_counts() {
         for v in [None, Some(""), Some(" default "), Some("UNLIMITED"), Some("none")] {
             assert_eq!(parse_drawn_pipeline_limit(v), Ok(None), "{v:?}");
@@ -4921,12 +4977,12 @@ mod tests {
         use super::super::manifest::{Mode, Warm, warm_decision};
         let p = pending("pixel", "used drawn");
         p.used.store(true, Ordering::Relaxed);
-        let kept_used = p.used.load(Ordering::Relaxed) && can_keep_used_resident_with(0, 5120, Some(3 << 30), false);
+        let kept_used = p.used.load(Ordering::Relaxed) && can_keep_used_resident_with(0, 5120, Some(3 << 30), Some(8 << 30), false);
         assert!(!p.needs_blob_only(kept_used));
         for mode in [Mode::Off, Mode::On, Mode::Verify] {
             assert_eq!(warm_decision(mode, p.needs_blob_only(kept_used), true, true), Warm::Normal, "{mode:?}");
         }
-        let under_pressure = p.used.load(Ordering::Relaxed) && can_keep_used_resident_with(0, 5120, Some(3 << 30), true);
+        let under_pressure = p.used.load(Ordering::Relaxed) && can_keep_used_resident_with(0, 5120, Some(3 << 30), Some(8 << 30), true);
         assert!(p.needs_blob_only(under_pressure));
         assert_eq!(warm_decision(Mode::On, p.needs_blob_only(under_pressure), true, true), Warm::Skip);
 

@@ -588,6 +588,7 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     lever("stream_budget", "launcher_env", "textures", "Stream Budget (MiB)", "Memory ceiling for world asset streaming (2048-4096 MiB recommended).", &["2048", "2500", "3072", "4096", "4608", "6144"], "start", Some("Safe floor is 2048 MiB on 16 GB RAM."), Some("LARP_STREAM_BUDGET_MB"), Some("2048"), Some("Bounds streaming VRAM and prevents commit spikes on 16 GB RAM.")),
     lever("LARP_SUBRENDER_WORKERS", "launcher_env", "key", "Subrender Workers", "Command-list recording worker threads (6 recommended on 6C/8C CPUs).", &["4", "5", "6", "7", "8", "12"], "start", Some("Applied at startup."), Some("LARP_SUBRENDER_WORKERS"), Some("6"), Some("Lowest p99 stutter without oversubscribing 6C/8C CPUs.")),
     lever("LARP_DSP_CONVOLVE", "launcher_env", "key", "Audio Reverb DSP", "Audio convolution reverb mode (dry recommended to reduce CPU overhead).", &["dry", "on", "off"], "start", Some("Applied at startup."), Some("LARP_DSP_CONVOLVE"), Some("dry"), Some("Saves CPU FFT convolution (+1-2.8 FPS) with full stem loudness.")),
+    item("LARP_HOLD_FPS", "launcher_env", "world", "Hold 30 FPS (Experimental)", "Draws detailed objects less far away while the game runs under 30 FPS, and brings your own distance back when there is time to spare (default OFF).", &["0","1"], "start", Some("LARP_HOLD_FPS")),
 
     // Display & Upscaling (22)
     item("language", "picture", "display", "Menu Language", "Display language for the menu, performance overlay and advisor.", &["en","de","fr","pl","tr","zh-CN","zh-TW","es","pt-BR"], "now", Some("LARP_LANGUAGE")),
@@ -906,8 +907,8 @@ pub(crate) fn apply_overrides(cfg: &mut crate::config::LauncherSettings, values:
             let item = F10_SCHEMA.iter().find(|it| it.key == k)?;
             if item.page == "launcher_env" {
                 let value = match (k.as_str(), v.as_str()) {
-                    ("reflex_with_xefg", "on") => "1",
-                    ("reflex_with_xefg", "off") => "0",
+                    ("reflex_with_xefg" | "LARP_HOLD_FPS", "on") => "1",
+                    ("reflex_with_xefg" | "LARP_HOLD_FPS", "off") => "0",
                     ("stream_budget", "auto") => "default",
                     _ => v.trim(),
                 };
@@ -980,7 +981,7 @@ mod tests_catalog {
         for item in F10_SCHEMA {
             assert!(keys.insert(item.key), "duplicate F10 key: {}", item.key);
         }
-        assert_eq!(F10_SCHEMA.len(), 116);
+        assert_eq!(F10_SCHEMA.len(), 117);
     }
 }
 
