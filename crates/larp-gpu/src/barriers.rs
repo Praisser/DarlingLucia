@@ -4507,7 +4507,8 @@ mod sync_access_tests {
         mixed.sanitize_sync_access();
         assert_eq!(mixed.sync, [0x10, SYNC_ALL_SHADING]);
 
-        // End-to-end Read::host_access() sanitizes kept global barriers too.
+        // End-to-end Read::host_access() integrates upstream `sync_fits()` (falling
+        // back to ACCESS_COMMON while preserving narrow sync) and `sanitize_sync_access()`.
         let mut r = Read::default();
         r.take(Global {
             sync: [SYNC_DEPTH_STENCIL, SYNC_DEPTH_STENCIL],
@@ -4516,8 +4517,8 @@ mod sync_access_tests {
         r.widen();
         r.host_access();
         assert_eq!(r.kept.len(), 1);
-        assert_eq!(r.kept[0].sync, [SYNC_ALL_SHADING, SYNC_ALL_SHADING]);
-        assert_eq!(r.kept[0].access, [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_DEPTH_STENCIL]);
+        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
 
         // SYNC_ALL + ACCESS_NO_ACCESS normalizes to (SYNC_ALL, ACCESS_COMMON).
         let (s, a) = sanitize_side_sync_access(SYNC_ALL, ACCESS_NO_ACCESS);
