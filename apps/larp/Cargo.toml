@@ -31,6 +31,7 @@ larp-recomp.workspace = true
 larp-gpu.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+iced-x86.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true

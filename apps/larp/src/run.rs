@@ -236,6 +236,11 @@ pub fn run(
     unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     // SAFETY: image stays mapped for the process lifetime and no title thread is running yet.
     unsafe { larp_recomp::install(&hash, image.base(), image.info().size_of_image as usize) };
+    #[cfg(windows)]
+    {
+        crate::job_waits::install(&hash, image.base());
+        crate::title_opt::install(&hash, image.base(), image.info());
+    }
     if std::env::var("LARP_HW_RT").as_deref() != Ok("0") {
         bvh_builder(&image, &hash)?;
     } else {
