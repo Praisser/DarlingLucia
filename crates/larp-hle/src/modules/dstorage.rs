@@ -36,7 +36,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
-mod kept;
+mod inflate_cache;
 mod stats;
 mod work;
 mod store;
@@ -306,6 +306,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Monotonic generation ID for the bounded in-RAM zlib inflate cache.
+    generation: u64,
 }
 
 impl File {
@@ -317,6 +319,7 @@ impl File {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
             id,
+            generation: inflate_cache::next_file_generation(),
         }
     }
 
@@ -1480,12 +1483,28 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Ok(Served::Stored);
         }
     }
+    let inflate_key = inflate_cache::build_key(request, file_generation(request));
+    if let Some(key) = inflate_key
+        && let Some(cached) = inflate_cache::lookup(&key)
+    {
+        let n = cached.len().min(size);
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&cached[..n]);
+                Ok(n)
+            })
+        })?;
+        return Ok(Served::Decoded);
+    }
     let mut kept = None;
     let mut to_keep = None;
     unpacked_source(request, bc, |source| {
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 let n = unpack(request, bc, tables, source, out)?;
+                if let Some(key) = inflate_key {
+                    inflate_cache::insert(key, &out[..n]);
+                }
                 if let Some(wanted) = &wanted {
                     kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
                 }
@@ -1522,6 +1541,15 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .state
         .id
         .as_ref()
+}
+
+fn file_generation(request: &Request) -> u64 {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return 0;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.generation
 }
 
 /// A compressed request's source as the last stage takes it: read, and
@@ -1924,6 +1952,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            generation: 1,
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
         let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
@@ -2042,6 +2071,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            generation: 2,
         };
         assert!(state.reader().is_none());
         assert!(state.no_readers.load(Ordering::Relaxed));

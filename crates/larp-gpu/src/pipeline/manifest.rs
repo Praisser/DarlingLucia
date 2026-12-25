@@ -260,6 +260,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_EXPOSURE_WAIT",
     // Room for ray-tracing structures: no program
     "LARP_RT_ROOM",
+    // v2.5.7 Korok CPU ports (Cache: NONE)
+    "LARP_JOB_FUTEX",
+    "LARP_CAS_TO_LOCK_ADD",
+    "LARP_DIV4_PATCH",
+    "LARP_FAST_TANF",
+    "LARP_PSO_CACHE",
+    "LARP_NATIVE_JOBS_EXT",
+    "LARP_BARRIER_COALESCE",
+    "LARP_HEAP_WATCH_INDEX",
+    "LARP_SHADOW_RADIX",
+    "LARP_DSTORAGE_INFLATE_CACHE_MB",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

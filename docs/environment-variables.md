@@ -273,6 +273,16 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_OPT_FENCE_WAIT` | `0`/`off` to disable (takes effect on restart) | on | Detours the title's busy-wait fence wait (`+0x4FB0AD0` on the supported build) to a 64-iteration spin followed by `WaitOnAddress` (1 ms timeout), woken by `WakeByAddressAll` in `fence::set`. Falls back to the original wait on null `obj`/`desc`, non-zero descriptor `context`, custom comparator, null or unaligned fence address, or `u64::MAX`; skipped on other builds. |
 | `LARP_LAUNCHER_SYNC` | `0`, `1` (`on`/`true`/`yes`) | `1` via `DarlingLucia play`, `0` via direct `run` | Enables two-way Launcher ↔ `F1`/`F10` settings sync: launcher-passed `LARP_*` env vars and CLI flags seed the initial values shown in `F10` instead of locking those rows read-only, live-safe settings apply immediately, restart-only settings save safely for next launch, and edited keys are written atomically to `f10-sync.json` for the launcher to absorb. Set `0` to restore locked env-var behavior. |
 | `LARP_F10_SYNC_PATH` | `<file path>` | `<data_dir>\f10-sync.json` | Explicit output path for the atomic `f10-sync.json` delta file written when `LARP_LAUNCHER_SYNC=1` and settings are edited in `F1`/`F10`. |
+| `LARP_JOB_FUTEX` | `0`, `1` | `1` | Detours the title's `SysDependency` job busy-wait/signal path to Windows `WaitOnAddress` / `WakeByAddressSingle` (`0` disables). |
+| `LARP_CAS_TO_LOCK_ADD` | `0`, `1` | `1` | Rewrites verified `[gfxContext+0x12198]` CAS increment loops to single `LOCK ADD` / `LOCK XADD` instructions (`0` disables). |
+| `LARP_DIV4_PATCH` | `0`, `1` | `1` | Rewrites verified unsigned division-by-4 sites to `SHR EAX, 2` (`0` disables). |
+| `LARP_FAST_TANF` | `0`, `1` | `1` | Patches the title's `tanf` IAT slot with a `< 0.5` ULP Padé `[7/6]` approximation (`0` disables). |
+| `LARP_PSO_CACHE` | `0`, `1` | `1` | Enables the lock-free 128×2 TLS guest PSO lookup cache (`0` disables). |
+| `LARP_NATIVE_JOBS_EXT` | `0`, `1` | `1` | Enables native `SysDependency` release/add/merge hooks, AVX2 visibility culling loops, and `UPDATE_LOOP` prefetch (`0` disables). |
+| `LARP_BARRIER_COALESCE` | `0`, `1` | `1` | Coalesces consecutive compatible D3D12 barriers and merges adjacent subresource transitions (`0` disables). |
+| `LARP_HEAP_WATCH_INDEX` | `0`, `1` | `1` | Uses a page-bucketed `WatchIndex` in `HeapPass` instead of cloning/scanning every watched slot (`0` disables). |
+| `LARP_SHADOW_RADIX` | `0`, `1` | `1` | Enables the lock-free 2-level 64 KiB granule radix tree for `shadow::found()` lookups (`0` falls back to `RwLock` table lookups). |
+| `LARP_DSTORAGE_INFLATE_CACHE_MB` | `<MiB>`, `0` | `128` (16–19 GiB RAM), `256` (20–31 GiB), `512` (32+ GiB), `0` (< 16 GiB) | Caps the bounded in-RAM DirectStorage zlib inflate cache (zero SSD writes, auto-flushes under RAM pressure; `0` disables). |
 
 ### Streaming pressure and sign captures
 
