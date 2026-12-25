@@ -499,6 +499,28 @@ fn coalesce_held_runs_with(
     if !coalesce || all {
         return 0;
     }
+    let mut extra_lists = 0usize;
+    let mut extra_order = 0usize;
+    let mut any_run = false;
+    for item in held.iter() {
+        match item {
+            Held::Wait(..) | Held::Value(..) => match check(item) {
+                WaitCheck::Met(_) => {}
+                WaitCheck::Unmet | WaitCheck::NotWait => break,
+            },
+            Held::Run(next_lists, next_order, _) => {
+                any_run = true;
+                extra_lists += next_lists.len();
+                extra_order += next_order.len();
+            }
+            Held::Signal(..) => break,
+        }
+    }
+    if !any_run {
+        return 0;
+    }
+    lists.reserve(extra_lists);
+    order.reserve(extra_order);
     let mut merged = 0usize;
     loop {
         let mut prefix_len = 0usize;

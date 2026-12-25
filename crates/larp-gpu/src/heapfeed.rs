@@ -599,9 +599,39 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
 static STAGING: Mutex<Staging> = Mutex::new(Staging::new("upload memory of the fed graphics heap", uploads_made));
 static STAGING_WRITING: AtomicU64 = AtomicU64::new(0);
 
+const SMALL_BUF_POOL_MAX: usize = 24;
+const SMALL_BUF_MAX_WRITES: usize = 128;
+const SMALL_BUF_MAX_BYTES: usize = 128 << 10;
+
+static SMALL_BUF_POOL: Mutex<Vec<(Vec<SmallWrite>, Vec<u8>)>> = Mutex::new(Vec::new());
+
+fn take_small_buf() -> (Vec<SmallWrite>, Vec<u8>) {
+    SMALL_BUF_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_else(|| (Vec::with_capacity(TLS_BATCH_MAX_WRITES), Vec::with_capacity(TLS_BATCH_MAX_BYTES)))
+}
+
+fn return_small_buf(mut writes: Vec<SmallWrite>, mut bytes: Vec<u8>) {
+    writes.clear();
+    bytes.clear();
+    if writes.capacity() > SMALL_BUF_MAX_WRITES {
+        writes.shrink_to(SMALL_BUF_MAX_WRITES);
+    }
+    if bytes.capacity() > SMALL_BUF_MAX_BYTES {
+        bytes.shrink_to(SMALL_BUF_MAX_BYTES);
+    }
+    let mut pool = SMALL_BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < SMALL_BUF_POOL_MAX {
+        pool.push((writes, bytes));
+    }
+}
+
 struct ThreadSmallBuf {
     writes: Vec<SmallWrite>,
     bytes: Vec<u8>,
+    spare: Option<(Vec<SmallWrite>, Vec<u8>)>,
 }
 
 struct ThreadSmallSlot {
@@ -623,6 +653,8 @@ impl Drop for TlsBatchHandle {
         if !writes.is_empty() {
             let mut guard = feed();
             append_small_filtered(&mut guard, &writes, &bytes);
+            drop(guard);
+            return_small_buf(writes, bytes);
         }
     }
 }
@@ -636,6 +668,7 @@ thread_local! {
             inner: Mutex::new(ThreadSmallBuf {
                 writes: Vec::with_capacity(TLS_BATCH_MAX_WRITES),
                 bytes: Vec::with_capacity(TLS_BATCH_MAX_BYTES),
+                spare: None,
             }),
         });
         let mut reg = THREAD_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
@@ -724,15 +757,17 @@ fn flush_all_tls_into(feed: &mut Feed) {
             continue;
         }
         let (writes, bytes) = {
+            let (rw, rb) = take_small_buf();
             let mut buf = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let writes = std::mem::take(&mut buf.writes);
-            let bytes = std::mem::take(&mut buf.bytes);
+            let writes = std::mem::replace(&mut buf.writes, rw);
+            let bytes = std::mem::replace(&mut buf.bytes, rb);
             slot.has_data.store(false, Ordering::SeqCst);
             (writes, bytes)
         };
         if !writes.is_empty() {
             append_small_filtered(feed, &writes, &bytes);
         }
+        return_small_buf(writes, bytes);
     }
 }
 
@@ -1264,8 +1299,9 @@ pub fn written(address: usize, len: usize, event: Event) {
                 seq,
             });
             if buf.bytes.len() >= TLS_BATCH_MAX_BYTES || buf.writes.len() >= TLS_BATCH_MAX_WRITES {
-                let writes = std::mem::take(&mut buf.writes);
-                let bytes = std::mem::take(&mut buf.bytes);
+                let (rw, rb) = buf.spare.take().unwrap_or_default();
+                let writes = std::mem::replace(&mut buf.writes, rw);
+                let bytes = std::mem::replace(&mut buf.bytes, rb);
                 handle.0.has_data.store(false, Ordering::SeqCst);
                 Some((writes, bytes))
             } else {
@@ -1276,9 +1312,24 @@ pub fn written(address: usize, len: usize, event: Event) {
         });
         count(2 * event as usize, 1);
         count(2 * event as usize + 1, len as u64);
-        if let Some((writes, bytes)) = flush_pair {
+        if let Some((mut writes, mut bytes)) = flush_pair {
             let mut guard = feed();
             append_small_filtered(&mut guard, &writes, &bytes);
+            drop(guard);
+            writes.clear();
+            bytes.clear();
+            let leftover = TLS_SMALL_BATCH.with(|handle| {
+                let mut buf = handle.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if buf.spare.is_none() {
+                    buf.spare = Some((writes, bytes));
+                    None
+                } else {
+                    Some((writes, bytes))
+                }
+            });
+            if let Some((w, b)) = leftover {
+                return_small_buf(w, b);
+            }
         }
         return;
     }
@@ -2687,6 +2738,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                     }
                     if recycled_small.len() < 4 {
                         recycled_small.push((writes, scratch));
+                    } else {
+                        return_small_buf(writes, scratch);
                     }
                 }
             }
@@ -3259,7 +3312,7 @@ mod coalesce_tests {
         // 3. Thread exit Drop flushes TLS slot when has_data is true and skips lock when false.
         let clean_slot = Arc::new(ThreadSmallSlot {
             has_data: AtomicBool::new(false),
-            inner: Mutex::new(ThreadSmallBuf { writes: Vec::new(), bytes: Vec::new() }),
+            inner: Mutex::new(ThreadSmallBuf { writes: Vec::new(), bytes: Vec::new(), spare: None }),
         });
         // Hold inner lock on clean_slot to verify has_data == false check skips locking cleanly.
         let held = clean_slot.inner.lock().unwrap();
@@ -3271,6 +3324,7 @@ mod coalesce_tests {
             inner: Mutex::new(ThreadSmallBuf {
                 writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 4, seq: 99 }],
                 bytes: vec![1, 2, 3, 4],
+                spare: None,
             }),
         });
         let h = TlsBatchHandle(dirty_slot.clone());
