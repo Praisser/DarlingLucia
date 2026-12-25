@@ -3944,26 +3944,142 @@ struct Entry {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+    radix: crate::shadow_radix::RadixHandle,
+}
+
+type Buffers = BTreeMap<(u64, usize), Entry>;
+
+struct BufferTable {
+    map: Buffers,
+    writer: crate::shadow_radix::RadixWriter,
+}
+
+impl BufferTable {
+    const fn new() -> Self {
+        Self { map: BTreeMap::new(), writer: crate::shadow_radix::RadixWriter::new() }
+    }
+
+    fn insert(&mut self, key: (u64, usize), mut entry: Entry) -> (Option<Entry>, Option<Arc<Shadow>>) {
+        let old = self.map.remove(&key);
+        let old_radix = old.as_ref().and_then(|prev| self.writer.remove(&RADIX, prev.radix));
+        entry.radix = if crate::shadow_radix::shadow_radix_on() {
+            let fed_kept = entry.object.is_none() && entry.shadow.as_ref().is_some_and(|s| s.fed);
+            self.writer.insert(
+                &RADIX,
+                key.0,
+                entry.end,
+                key.1,
+                entry.object.is_some(),
+                entry.shadow.clone(),
+                fed_kept,
+            )
+        } else {
+            crate::shadow_radix::RadixHandle::Unindexed
+        };
+        self.map.insert(key, entry);
+        (old, old_radix)
+    }
+
+    fn remove(&mut self, key: (u64, usize)) -> (Option<Entry>, Option<Arc<Shadow>>) {
+        let Some(entry) = self.map.remove(&key) else {
+            return (None, None);
+        };
+        let old_radix = self.writer.remove(&RADIX, entry.radix);
+        (Some(entry), old_radix)
+    }
+
+    fn set_shadow(&mut self, key: (u64, usize), copy: Arc<Shadow>) -> (Option<Arc<Shadow>>, Option<Arc<Shadow>>) {
+        let Some(entry) = self.map.get_mut(&key) else {
+            return (None, None);
+        };
+        let fed_kept = entry.object.is_none() && copy.fed;
+        let old_radix = if crate::shadow_radix::shadow_radix_on() {
+            self.writer.set_shadow(&RADIX, &mut entry.radix, copy.clone(), fed_kept)
+        } else {
+            None
+        };
+        let old_entry = entry.shadow.replace(copy);
+        (old_entry, old_radix)
+    }
+
+    fn clear_upload(&mut self, key: &(u64, usize)) {
+        if let Some(entry) = self.map.get_mut(key) {
+            entry.upload = false;
+        }
+    }
+
+    fn mark_taken_upload(&mut self, start: u64, require_readback: bool) -> Option<Option<Arc<Shadow>>> {
+        let entry = self.map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
+        let ready = match &entry.shadow {
+            Some(shadow) if require_readback && shadow.readback.is_some() => Some(shadow.clone()),
+            Some(shadow) if !require_readback && shadow.taken => Some(shadow.clone()),
+            _ => None,
+        };
+        if let Some(shadow) = ready {
+            Some(Some(shadow))
+        } else {
+            entry.upload = true;
+            Some(None)
+        }
+    }
+}
+
+static RADIX: crate::shadow_radix::BufferRadix<Shadow> = crate::shadow_radix::BufferRadix::new();
+
+thread_local! {
+    static RADIX_TLS: std::cell::RefCell<crate::shadow_radix::TlsCache<Shadow>> =
+        const { std::cell::RefCell::new(crate::shadow_radix::TlsCache::new()) };
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
+static BUFFERS: RwLock<BufferTable> = RwLock::new(BufferTable::new());
 
-type Buffers = BTreeMap<(u64, usize), Entry>;
+struct BuffersReadGuard(std::sync::RwLockReadGuard<'static, BufferTable>);
 
-fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+impl std::ops::Deref for BuffersReadGuard {
+    type Target = Buffers;
+
+    #[inline]
+    fn deref(&self) -> &Buffers {
+        &self.0.map
+    }
 }
 
-fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+struct BuffersWriteGuard(std::sync::RwLockWriteGuard<'static, BufferTable>);
+
+impl std::ops::Deref for BuffersWriteGuard {
+    type Target = Buffers;
+
+    #[inline]
+    fn deref(&self) -> &Buffers {
+        &self.0.map
+    }
+}
+
+impl Drop for BuffersWriteGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            RADIX.mark_poisoned();
+        }
+        RADIX.end_write();
+    }
+}
+
+fn buffers() -> BuffersReadGuard {
+    BuffersReadGuard(BUFFERS.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn buffers_mut() -> BuffersWriteGuard {
+    let table = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    RADIX.begin_write();
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
-    map
+    BuffersWriteGuard(table)
 }
 
 /// How often the table of title buffers was opened for a change
@@ -4162,7 +4278,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 .map(|(k, _)| *k)
                 .collect();
             for key in over {
-                let gone = map.remove(&key);
+                let (gone, old_radix) = map.0.remove(key);
                 if let Some(entry) = &gone {
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
@@ -4171,6 +4287,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                     crate::wcheap::stale_entry(gone.is_some());
                 }
                 stale.extend(gone);
+                stale.extend(old_radix);
             }
         }
         let (taken, upload, object) = match class {
@@ -4179,10 +4296,22 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
         // (a copy the replaced entry held is retired outside the lock, below; larp #5470)
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
+        let (old, old_radix) = map.0.insert(
+            (start, resource),
+            Entry {
+                end,
+                shadow: None,
+                taken,
+                upload,
+                object,
+                radix: crate::shadow_radix::RadixHandle::Unindexed,
+            },
+        );
+        if let Some(old) = old {
             told = told.max(old.end);
             stale.extend(old.shadow);
         }
+        stale.extend(old_radix);
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
@@ -4216,11 +4345,13 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .map(|(k, _)| *k)
             .collect();
         keys.into_iter()
-            .filter_map(|k| map.remove(&k))
-            .filter_map(|e| {
+            .filter_map(|k| {
+                let (e, old_radix) = map.0.remove(k);
+                let e = e?;
                 crate::descriptor::stage::changed(start, e.end);
-                e.shadow
+                Some(e.shadow.into_iter().chain(old_radix))
             })
+            .flatten()
             .collect()
     };
     for shadow in gone {
@@ -4268,13 +4399,9 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
     }
     let shadow = {
         let mut map = buffers_mut();
-        let entry = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
-        match &entry.shadow {
-            Some(shadow) if shadow.taken => shadow.clone(),
-            _ => {
-                entry.upload = true;
-                return Some(false);
-            }
+        match map.0.mark_taken_upload(start, false)? {
+            Some(shadow) => shadow,
+            None => return Some(false),
         }
     };
     owned_upload(&shadow, Upload::Written);
@@ -4288,15 +4415,12 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
 pub(crate) fn readback_written(start: u64) -> bool {
     let shadow = {
         let mut map = buffers_mut();
-        let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
+        let Some(res) = map.0.mark_taken_upload(start, true) else {
             return false;
         };
-        match &entry.shadow {
-            Some(shadow) if shadow.readback.is_some() => shadow.clone(),
-            _ => {
-                entry.upload = true;
-                return false;
-            }
+        match res {
+            Some(shadow) => shadow,
+            None => return false,
         }
     };
     owned_upload(&shadow, Upload::Readback);
@@ -4307,20 +4431,22 @@ pub(crate) fn readback_written(start: u64) -> bool {
 /// table with its copy, which the lists that hold it keep alive. Returns
 /// whether one was there.
 pub(crate) fn let_go_taken(start: u64) -> bool {
-    let gone: Vec<Option<Arc<Shadow>>> = {
+    let gone: Vec<Arc<Shadow>> = {
         let mut map = buffers_mut();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
         keys.into_iter()
-            .filter_map(|k| map.remove(&k))
-            .map(|e| {
+            .filter_map(|k| {
+                let (e, old_radix) = map.0.remove(k);
+                let e = e?;
                 crate::descriptor::stage::changed(start, e.end);
-                e.shadow
+                Some(e.shadow.into_iter().chain(old_radix))
             })
+            .flatten()
             .collect()
     };
     let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
+    for shadow in gone {
         crate::host::retire(shadow);
     }
     any
@@ -4620,16 +4746,21 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
 /// a copy still in the table is retired outside the table's write lock
 /// (larp #5470: its last drop no longer stalls every lookup).
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let gone = {
+    let (gone, old_radix) = {
         let mut map = buffers_mut();
         // Another buffer or a window answers for its range from now on (told
         // under the lock).
-        map.remove(&(start, resource)).and_then(|entry| {
+        let (entry, old_radix) = map.0.remove((start, resource));
+        let gone = entry.and_then(|entry| {
             crate::descriptor::stage::changed(start, entry.end);
             entry.shadow
-        })
+        });
+        (gone, old_radix)
     };
     if let Some(shadow) = gone {
+        crate::host::retire(shadow);
+    }
+    if let Some(shadow) = old_radix {
         crate::host::retire(shadow);
     }
 }
@@ -4689,6 +4820,26 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(Found::Kept(copy));
+    }
+    if crate::shadow_radix::shadow_radix_on() {
+        let opened = RADIX.epoch();
+        match RADIX_TLS.with_borrow_mut(|tls| RADIX.lookup_with_tls(tls, opened, address, end)) {
+            crate::shadow_radix::FastLookup::Hit { copy, has_object } => {
+                let stale_obj =
+                    has_object && copy.uploaded.as_ref().is_some_and(|object| !object.in_class());
+                if !stale_obj {
+                    note_small(&copy);
+                    return Some(Found::Shared(copy));
+                }
+            }
+            crate::shadow_radix::FastLookup::Kept(copy) => {
+                #[cfg(feature = "diagnostics")]
+                KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+                return Some(Found::Kept(copy));
+            }
+            crate::shadow_radix::FastLookup::Miss { .. }
+            | crate::shadow_radix::FastLookup::SlowPath => {}
+        }
     }
     // Not answered: the answers the table's change has ended go, with
     // their copies, whatever this ask finds.
@@ -5245,7 +5396,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         loop {
             let mut map = buffers_mut();
             let entry = match holding(&map, address, end) {
-                Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
+                Some(k) if k == key => map.get(&key).filter(|e| seen.holds(e)),
                 _ => None,
             };
             let Some(entry) = entry else {
@@ -5269,6 +5420,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            let entry_end = entry.end;
             let sends = if first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
@@ -5293,13 +5445,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 rb.copy_made(&copy);
             }
             if first && copy.uploaded.is_none() {
-                entry.upload = false;
+                map.0.clear_upload(&key);
             }
-            let old = if stale { entry.shadow.take() } else { None };
+            let (old_entry, old_radix) = map.0.set_shadow(key, copy.clone());
+            let (old, retire_extra) = if stale { (old_entry, None) } else { (None, old_entry) };
             if old.is_some() {
-                crate::descriptor::stage::changed(key.0, entry.end);
+                crate::descriptor::stage::changed(key.0, entry_end);
             }
-            entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
@@ -5308,6 +5460,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             if let Some(old) = old {
                 crate::host::retire(old);
+            }
+            if let Some(old_radix) = old_radix {
+                crate::host::retire(old_radix);
+            }
+            if let Some(old_entry) = retire_extra {
+                crate::host::retire(old_entry);
             }
             if copy.card.is_some() {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
@@ -5665,19 +5823,23 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         old
     } else {
         let mut map = buffers_mut();
-        let Some(entry) = map
-            .range_mut((start, 0)..=(start, usize::MAX))
-            .map(|(_, entry)| entry)
-            .find(|entry| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, copy)))
+        let Some((key, entry_end)) = map
+            .range((start, 0)..=(start, usize::MAX))
+            .find(|(_, entry)| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, copy)))
+            .map(|(k, e)| (*k, e.end))
         else {
             return false;
         };
         if !copy.place.recent(frame) {
             return false;
         }
-        let old = entry.shadow.replace(replacement.clone()).expect("matched the old shadow");
-        crate::descriptor::stage::changed(start, entry.end);
+        let (old, old_radix) = map.0.set_shadow(key, replacement.clone());
+        let old = old.expect("matched the old shadow");
+        crate::descriptor::stage::changed(start, entry_end);
         drop(map);
+        if let Some(old_radix) = old_radix {
+            crate::host::retire(old_radix);
+        }
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&replacement));
         old
     };
