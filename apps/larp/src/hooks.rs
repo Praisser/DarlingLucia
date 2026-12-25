@@ -2247,6 +2247,79 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's rule for fast driving, its offsets taken to addresses.
+static SPEED_RULE: std::sync::OnceLock<larp_game::hooks::SpeedRule> = std::sync::OnceLock::new();
+
+/// In place of `tex_stream_band_motion_demote_q(new, old, entity)`: the band a
+/// streamed texture is asked for, given the one its distance chose and the one it
+/// has (`larp_game::hooks` `SpeedRule` has the title's rule).
+///
+/// From 28 m/s in a road vehicle the title lets no small thing's texture, nor the
+/// ground's, become any finer: what comes into view stays at its coarsest until the
+/// player slows down. Here it keeps detail (`larp_hle::cardmem::speed_band`), but
+/// where that is off the title's rule holds.
+extern "system" fn band_at_speed(new: u8, old: u8, entity: *const u8) -> u32 {
+    if new <= old {
+        return u32::from(new);
+    }
+    let Some(rule) = SPEED_RULE.get() else { return u32::from(new) };
+    // SAFETY: the title's globals, which it writes on its update thread and
+    // reads here without a lock itself.
+    let (driving, speed, least) = unsafe {
+        (
+            (rule.driving as *const u8).read_volatile(),
+            (rule.speed as *const f32).read_volatile(),
+            (rule.least as *const f32).read_volatile(),
+        )
+    };
+    let fast = speed >= least;
+    if driving != 1 || !fast {
+        return u32::from(new);
+    }
+    if larp_hle::cardmem::speed_textures() {
+        return u32::from(larp_hle::cardmem::speed_band(new, speed, least));
+    }
+    // SAFETY: the title's entity, alive through its call, of which its
+    // own function reads the same field.
+    let small = entity.is_null() || unsafe { entity.add(rule.radius_at).cast::<f32>().read_unaligned() } < 7.0;
+    if small {
+        0
+    // SAFETY: as the globals above.
+    } else if unsafe { (rule.aside as *const u8).read_volatile() } != 0 {
+        1
+    } else {
+        u32::from(new.min(2))
+    }
+}
+
+/// Replaces the title's rule for streamed textures at speed in the image at
+/// `base` ([`band_at_speed`]), if it is a build we have it for. Call before
+/// the title runs.
+pub fn speed_rule(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "textures stay coarse while the player drives fast, as in the title";
+    if std::env::var("LARP_SPEED_TEXTURES").as_deref() == Ok("0") {
+        return;
+    }
+    let Some(rule) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.speed_rule) else {
+        tracing::warn!("hook: none for this build (tex_stream_band_motion_demote_q): {WITHOUT}");
+        return;
+    };
+    let f = rule.band;
+    let _ = SPEED_RULE.set(larp_game::hooks::SpeedRule {
+        speed: base + rule.speed,
+        least: base + rule.least,
+        driving: base + rule.driving,
+        aside: base + rule.aside,
+        ..rule
+    });
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
+    // the call; the replacement has the function's signature and no title code runs yet.
+    match unsafe { larp_loader::replace(base + f.rva, f.entry, band_at_speed as *const () as usize) } {
+        Ok(()) => tracing::info!("hook: tex_stream_band_motion_demote_q at title+{:#x} replaced (textures at speed)", f.rva),
+        Err(e) => tracing::warn!("hook: tex_stream_band_motion_demote_q at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),
+    }
+}
+
 /// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.
 static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "diagnostics")]

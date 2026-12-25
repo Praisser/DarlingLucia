@@ -874,6 +874,8 @@ struct Pipeline {
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
     quad: OnceLock<Arc<make::Pending>>,
+    /// Whether its program is [`HALF_SHADOWS`]: [`FULL_SHADOWS`] runs in its place.
+    half: bool,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
     /// Precomputed once at creation: contains `RT_OFF_FOG` shader.
@@ -920,6 +922,24 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// The title's sun shadow program that computes one pixel in two, a checkerboard, and
+/// gives its neighbour the same value (`CS_ShadowRenderTiledCascadesCB`). The noise that
+/// softens the edges then comes in pairs, which the upscaler keeps as a weave.
+/// [`FULL_SHADOWS`] runs in its place: the title creates both, and they read the same
+/// tables under the same root signature and take the same tile lists.
+const HALF_SHADOWS: &str = "be6ce5d849d51127";
+/// The same with every pixel computed (`CS_ShadowRenderTiledCascades`).
+const FULL_SHADOWS: &str = "191ecaed66eea3b1";
+
+/// What [`FULL_SHADOWS`]' host pipeline is made from, once the title has created it.
+static FULL: OnceLock<Arc<make::Pending>> = OnceLock::new();
+
+/// NVIDIA cards, unless `LARP_FULL_SHADOWS=0`.
+fn full_shadows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::nvidia_fix("LARP_FULL_SHADOWS"))
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
@@ -927,7 +947,15 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    if p.half
+        && full_shadows()
+        && let Some(full) = FULL.get()
+        && let Some(made) = make::ready(full)
+    {
+        return Some(made);
+    }
+    make::ready(&p.host)
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
@@ -1254,6 +1282,11 @@ fn hand_out(
         created::note(host.key(), &record, &shaders);
         make::created(host)
     };
+    // (Made as ever: it runs until the other is there.)
+    let half = shaders.iter().any(|s| s.hash == HALF_SHADOWS);
+    if shaders.iter().any(|s| s.hash == FULL_SHADOWS) {
+        let _ = FULL.set(host.clone());
+    }
     let quad = OnceLock::new();
     let has_rt_off_fog = shaders.iter().any(|s| s.hash == RT_OFF_FOG);
     let skipped_by_env = skipped_by_env(&shaders).is_some();
@@ -1262,6 +1295,7 @@ fn hand_out(
         packet: [0; 8],
         host,
         quad,
+        half,
         builder,
         shaders,
         bound: std::sync::atomic::AtomicU8::new(0),

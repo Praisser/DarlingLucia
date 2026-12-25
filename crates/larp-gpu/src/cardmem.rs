@@ -595,14 +595,33 @@ pub(crate) struct Sample {
     pub(crate) refused: u64,
     pub(crate) pool_milli: u64,
     pub(crate) card_over: bool,
+    /// Whether detail comes back soon after the refusals end ([`quick_recovery`]).
+    pub(crate) quick: bool,
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
+/// With [`Sample::quick`]: the calm frames before a level comes back.
+const QUICK_LOWER_FRAMES: u32 = 150;
+/// With [`Sample::quick`]: the level refusals alone reach soon, the one they
+/// reach at all (the nearest textures keep a level more than at the last), and
+/// the pressed frames that takes.
+const QUICK_SOON: u32 = 2;
+const QUICK_REFUSED_MOST: u32 = 3;
+const QUICK_RAISE_FRAMES: u32 = 120;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
+
+/// Textures lowered under pressure come back soon after it ends: a full stream
+/// pool that refuses nothing no longer holds them down, and refusals alone do not
+/// take the nearest textures' last level. NVIDIA cards; `LARP_TEXTURE_RECOVERY=0`
+/// keeps the slower rule.
+fn quick_recovery() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::nvidia_fix("LARP_TEXTURE_RECOVERY"))
+}
 
 impl Default for Pressure {
     fn default() -> Self {
@@ -631,7 +650,10 @@ impl Pressure {
         if pressed {
             self.calm = 0;
             self.hot = self.hot.saturating_add(1);
-            if self.hot >= RAISE_FRAMES && self.level < limit {
+            let over_soon = s.quick && !s.card_over && self.level >= QUICK_SOON;
+            let frames = if over_soon { QUICK_RAISE_FRAMES } else { RAISE_FRAMES };
+            let limit = if over_soon { limit.min(QUICK_REFUSED_MOST) } else { limit };
+            if self.hot >= frames && self.level < limit {
                 self.hot = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
@@ -642,12 +664,13 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
+        if (s.pool_milli >= 900 && !s.quick) || (s.card_over && self.level <= CARD_OVER_MOST) {
             self.calm = 0;
             return None;
         }
         self.calm = self.calm.saturating_add(1);
-        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
+        let lower_frames = if s.quick { QUICK_LOWER_FRAMES } else { LOWER_FRAMES };
+        if self.level > 0 && self.calm >= lower_frames << self.bounces {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
@@ -693,7 +716,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             "streaming pressure"
         );
     }
-    if let Some(level) = p.step_to(Sample { refused, pool_milli, card_over }, limit) {
+    if let Some(level) = p.step_to(Sample { refused, pool_milli, card_over, quick: quick_recovery() }, limit) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -728,6 +751,33 @@ pub fn dynamic_stage() -> u32 {
 /// currently requested by the 4-stage VRAM pressure governor.
 pub fn auto_max_tex_dim() -> u32 {
     AUTO_MAX_TEX_DIM.load(Relaxed)
+}
+
+/// Whether streamed textures keep detail at speed ([`speed_band`]): NVIDIA
+/// cards, unless `LARP_SPEED_TEXTURES=0`.
+pub fn speed_textures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::nvidia_fix("LARP_SPEED_TEXTURES"))
+}
+
+/// Cards with less budget than this ask at speed for a band below the finest.
+const SPEED_ROOM: u64 = 10 << 30;
+
+/// The band of a texture asked for finer (`new`) while the player drives at
+/// `speed`, the title's `least` or more. The title holds what comes into view at
+/// its coarsest until the player slows down. Here it is its distance's band; at
+/// most the one below the finest, a quarter of its bytes, past twice `least` or
+/// on a card with little room, as what must be read grows with the speed.
+pub fn speed_band(new: u8, speed: f32, least: f32) -> u8 {
+    static ROOM: OnceLock<bool> = OnceLock::new();
+    let room = ROOM.get().copied().unwrap_or_else(|| {
+        figures().is_some_and(|f| *ROOM.get_or_init(|| f.budget >= SPEED_ROOM))
+    });
+    band_for_speed(new, speed, least, room)
+}
+
+fn band_for_speed(new: u8, speed: f32, least: f32, room: bool) -> u8 {
+    if room && speed < least * 2.0 { new } else { new.min(2) }
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -1102,9 +1152,9 @@ mod tests {
         assert_eq!((0..=3).map(|b| adaptive_drop(2, b)).collect::<Vec<_>>(), [1, 1, 1, 0]);
         assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
 
-        let pressed = Sample { refused: 1000, pool_milli: 1000, card_over: false };
-        let calm = Sample { refused: 0, pool_milli: 700, card_over: false };
-        let over = Sample { refused: 0, pool_milli: 500, card_over: true };
+        let pressed = Sample { refused: 1000, pool_milli: 1000, card_over: false, quick: false };
+        let calm = Sample { refused: 0, pool_milli: 700, card_over: false, quick: false };
+        let over = Sample { refused: 0, pool_milli: 500, card_over: true, quick: false };
         let run = |p: &mut Pressure, s: Sample, frames: u32| -> Vec<u32> {
             (0..frames).filter_map(|_| p.step(s)).collect()
         };
@@ -1117,6 +1167,31 @@ mod tests {
         assert_eq!(run(&mut p, pressed, RAISE_FRAMES), [4]);
         assert_eq!(p.bounces, 1);
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn quick_recovery_ignores_a_full_pool_and_spares_the_nearest_textures() {
+        use super::{Pressure, QUICK_LOWER_FRAMES, QUICK_RAISE_FRAMES, RAISE_FRAMES, Sample};
+        let pressed = Sample { refused: 1000, pool_milli: 1000, card_over: false, quick: true };
+        let full = Sample { refused: 0, pool_milli: 1000, card_over: false, quick: true };
+        let run = |p: &mut Pressure, s: Sample, frames: u32| -> Vec<u32> {
+            (0..frames).filter_map(|_| p.step(s)).collect()
+        };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, pressed, RAISE_FRAMES * 4), [1, 2]);
+        assert_eq!(run(&mut p, pressed, QUICK_RAISE_FRAMES), [3]);
+        assert!(run(&mut p, pressed, QUICK_RAISE_FRAMES * 4).is_empty());
+        assert_eq!(run(&mut p, full, QUICK_LOWER_FRAMES * 3), [2, 1, 0]);
+        let over = Sample { card_over: true, ..pressed };
+        assert_eq!(run(&mut p, over, RAISE_FRAMES * 4), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn textures_at_speed_keep_the_band_the_card_has_room_for() {
+        use super::band_for_speed;
+        assert_eq!([30.0, 60.0].map(|v| band_for_speed(3, v, 28.0, true)), [3, 2]);
+        assert_eq!([30.0, 60.0].map(|v| band_for_speed(3, v, 28.0, false)), [2, 2]);
+        assert_eq!(band_for_speed(1, 60.0, 28.0, false), 1);
     }
 
     #[test]

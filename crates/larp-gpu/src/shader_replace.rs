@@ -364,8 +364,24 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// Replacements made for the picture on NVIDIA cards; elsewhere the translation runs:
+/// the small levels of the sun's shadow map (dark squares in its light), and the width of
+/// the haze's blur where the picture is drawn small.
+const NVIDIA_ONLY: [&str; 2] = ["52a86f2c41d1882b", "68029c67dca01425"];
+
+/// Whether `hash` is in `LARP_SHADER_REPLACE_SKIP`, program hashes with commas between:
+/// their translation runs instead of the replacement.
+fn skipped(hash: &str) -> bool {
+    static SKIP: OnceLock<String> = OnceLock::new();
+    let list = SKIP.get_or_init(|| std::env::var("LARP_SHADER_REPLACE_SKIP").unwrap_or_default());
+    !list.is_empty() && list.split(',').any(|h| h.trim().eq_ignore_ascii_case(hash))
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    if skipped(hash) || (NVIDIA_ONLY.contains(&hash) && !larp_shader::emit::host_nvidia()) {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage))

@@ -241,6 +241,12 @@ pub use watch::{
 };
 
 /// A switch that is on by default unless disabled (`0`, `off`, `false`, or `no`).
+/// Whether a picture fix made for NVIDIA cards is on: the host's card is one, and
+/// its switch `name` is not off. Ask once the host is made.
+pub(crate) fn nvidia_fix(name: &str) -> bool {
+    larp_shader::emit::host_nvidia() && switch_on(name)
+}
+
 pub(crate) fn switch_on(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| {
         !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")

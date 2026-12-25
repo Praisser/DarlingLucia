@@ -409,6 +409,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let small_apart = crate::nvidia_fix("LARP_SMALL_TEXTURES_APART");
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
@@ -439,6 +440,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
+        // A small texture keeps memory of its own: in the shared heap a neighbour's
+        // discard clears it while the title still reads it.
+        if small_apart && m.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && size <= PAGE as u64 {
+            by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
+            continue;
+        }
         ones.push(One {
             address,
             desc: m.desc,

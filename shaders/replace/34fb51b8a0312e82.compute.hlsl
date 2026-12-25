@@ -438,7 +438,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
             specHistFactor = specHistScale * roughMod4;
             effHistCount = min((int)max(1.0f, 16.0f * conf * specHistFactor), histCount);
             int clampedHist = min(select(isMat1Or2, maxHistB, maxHistA), effHistCount);
-            blendFactor = 1.0f - (1.0f / (float)clampedHist);
+            // The rays' pattern repeats every 32 frames, longer than the 16 frames of history:
+            // the past weighs as more frames once the count is past 7, so the pattern does not
+            // show on a still view. The stored count stays as it is.
+            int weightHist = max(clampedHist, (clampedHist - 7) << 3);
+            blendFactor = 1.0f - (1.0f / (float)weightHist);
 
             // Perceptually compressed HDR temporal blend for diffuse GI.
             float3 prevComp = select(prevDiff > 1.0f, sqrt(prevDiff), prevDiff);

@@ -38,6 +38,10 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
+    /// The depth bias as the title gave it, and whether its depth has 16 bits
+    /// where the host's has 24 ([`Self::scale_bias`]).
+    title_bias: i32,
+    narrow_depth: bool,
 }
 
 // SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
@@ -98,9 +102,14 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            title_bias: 0,
+            narrow_depth: false,
         }
     }
 }
+
+/// The title's `D16_UNORM_S8_UINT`, which the host has as `D24_UNORM_S8_UINT`.
+const D16_S8: u32 = 118;
 
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
@@ -162,6 +171,14 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// The depth bias counts the depth format's smallest steps: one of 16 bits is
+    /// 256 of the host's 24. Off with `LARP_D16_BIAS=0`.
+    fn scale_bias(&mut self) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let scaled = self.narrow_depth && *ON.get_or_init(|| crate::switch_on("LARP_D16_BIAS"));
+        self.rasterizer.DepthBias = if scaled { self.title_bias.saturating_mul(256) } else { self.title_bias };
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -174,7 +191,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.scale_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -237,6 +258,8 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.narrow_depth = f == D16_S8;
+                    self.scale_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,

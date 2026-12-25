@@ -864,6 +864,40 @@ fn free(m: &mut Mips, handle: u64) {
     crate::texevents::handle_released(handle);
 }
 
+/// The levels a landed read of `len` bytes brings the change `c`: its new ones, or
+/// every level where the read holds the whole texture in place and the levels kept
+/// from before are not all there, which a failed or queued change leaves so.
+/// `LARP_TEXTURE_REPAIR=0`: always its new ones.
+fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -> (u32, u32) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let layout = shape.layout();
+    if *ON.get_or_init(|| crate::switch_on("LARP_TEXTURE_REPAIR"))
+        && offset == 0
+        && len as u64 >= layout.size
+        && r.range.kind == Kind::InPlace
+        && !r.range.shifted
+        && !c.found
+        && c.new.0 < c.new.1
+        && c.new.1 < layout.desc.mips
+        && layout.desc.dimension == larp_formats::texture::Dimension::Tex2d
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > c.new.1)
+            || r.changes.front().is_some_and(|front| front.id != c.id))
+    {
+        return (c.first, layout.desc.mips);
+    }
+    c.new
+}
+
+/// Marks the pieces a read of the levels `new` brought; the change brings all of
+/// `new` once every piece of them is there ([`read_levels`]).
+fn record_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: impl IntoIterator<Item = (u32, u32)>) {
+    mark_pieces(&mut c.done, pieces);
+    if new.1 > c.new.1 && missing_in_range(&c.done, new, slices) == 0 {
+        c.new = new;
+    }
+}
+
 fn set_levels_in(m: &mut Mips, handle: u64, requested: u32, max_dim: u32) {
     if let Err(kind) = mip_record(m, handle).map(|_| ()) {
         return premise(kind, || format!("set_levels({handle:#x}, {requested})"));
@@ -1263,15 +1297,17 @@ pub fn landed(into: Destination, ok: bool) {
         let id = b.change?;
         let cpu = r.range.cpu_read;
         let origin = (r.range.kind, r.range.shifted);
-        let c = r.changes.iter_mut().find(|c| c.id == id)?;
+        let i = r.changes.iter().position(|c| c.id == id)?;
+        let c = &r.changes[i];
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed)
             && c.new.0 < c.new.1
         {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, capped: c.capped, image, origin }));
+            let new = read_levels(r, c, &shape, b.offset, b.memory.len);
+            return Some((b, Work::Change { id, shape, hosted, new, cpu, capped: c.capped, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
-        c.open -= 1;
+        r.changes[i].open -= 1;
         advance(&mut m.store, handle, r);
         None
     });
@@ -1344,7 +1380,9 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        mark_pieces(&mut c.done, d.done);
+        let layout = shape.layout();
+        let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+        record_pieces(c, new, slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
