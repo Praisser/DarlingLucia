@@ -35,6 +35,7 @@ use larp_gpu::mips::Destination;
 
 mod destinations;
 mod stats;
+mod work;
 mod store;
 
 use stats::{Phase, Served, Stamp};
@@ -768,6 +769,7 @@ fn work(scheduler: &'static Scheduler) {
         #[cfg(windows)]
         sync_worker_priority(&mut cur_prio, larp_gpu::frame::current() >= 120, job.class);
         stats::started(job.queued);
+        let started = work::started();
         let result = execute(&job.request, job.into.as_ref());
         // Once execute() returns, staging bytes are no longer needed; release
         // them before detile/copy work in mips::landed() so queued lanes can proceed.
@@ -787,7 +789,9 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(into) = job.into.take() {
             larp_gpu::mips::landed(into, result.is_ok());
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        let served = *result.as_ref().unwrap_or(&Served::Failed);
+        stats::finished(&job.request, served);
+        work::finished(&job.request, served, started);
         // The file goes before the scheduler's lock is taken and before
         // `Lanes::finish` publishes the status (larp #5461).
         job.request.release_file();

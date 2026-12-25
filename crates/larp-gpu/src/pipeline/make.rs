@@ -1078,9 +1078,10 @@ fn bounded_skip(p: &Pending, lasting: bool, cull: bool, screen_pass: bool, in_wo
 }
 
 /// How long one title frame may stand still for known scene pipelines.
-/// Above most single pipelines, far below a chain of them (measured: up to
-/// 1.4 s each, 41 in one frame of 15.8 s).
-const FREEZE_BUDGET: Duration = Duration::from_millis(250);
+/// Above most single pipelines (about 10 ms from a blob), below those the
+/// driver compiles again although their blob is taken (0.1 to 3 s): these
+/// outlast any wait that is not itself a freeze, so three frames are enough.
+const FREEZE_BUDGET: Duration = Duration::from_millis(100);
 
 /// `LARP_PIPELINE_FREEZE_MS`: the guard's budget, or `None` where it is off.
 /// By default on, unless another switch already says how draws wait (`other`).

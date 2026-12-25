@@ -12,6 +12,9 @@
 //! - `LARP_DRIVER_CACHE_PRESSURE_MB`: available physical RAM threshold in MiB
 //!   below which previously trimmed views are trimmed again (`0` disables,
 //!   default [`DEFAULT_LOW_MB`] = 3072).
+//! - `LARP_DRIVER_CACHE_WARM`: `0` leaves the cache file to be mapped at the
+//!   driver's first need of it, which can come minutes into play and then
+//!   holds one pipeline for seconds ([`warm_at_startup`]).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -227,9 +230,12 @@ fn find() -> Vec<(usize, usize)> {
 }
 
 fn warm_enabled() -> bool {
-    std::env::var("LARP_DRIVER_CACHE_WARM")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    warm_word(std::env::var("LARP_DRIVER_CACHE_WARM").ok().as_deref())
+}
+
+/// On unless the switch says off.
+fn warm_word(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 fn needs_probe(views: &[(usize, usize)]) -> bool {
@@ -286,7 +292,7 @@ pub(crate) fn warm_at_startup() {
                 elapsed_ms = started.elapsed().as_millis(),
                 "driver shader cache: startup probe warm-mapped DXCache"
             ),
-            Err(err) => tracing::debug!("driver shader cache: startup probe skipped: {err}"),
+            Err(err) => tracing::info!("driver shader cache: startup probe skipped: {err}"),
         }
         trim_now();
     });
@@ -369,6 +375,14 @@ mod tests {
         let began = std::time::Instant::now();
         wait_for_cycle(&mut seen, Duration::from_secs(10));
         assert!(began.elapsed() < Duration::from_secs(2), "trim_now did not wake waiter immediately");
+    }
+
+    #[test]
+    fn the_cache_is_mapped_at_startup_unless_switched_off() {
+        assert!(warm_word(None) && warm_word(Some("")) && warm_word(Some("1")));
+        for off in ["0", " Off ", "false", "no"] {
+            assert!(!warm_word(Some(off)), "{off}");
+        }
     }
 
     #[test]

@@ -336,8 +336,11 @@ pub(crate) fn open(dir: PathBuf) {
             }
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
-                Ok(files) => {
+                Ok(mut files) => {
                     let mode = write_mode();
+                    if mode == WriteMode::GrowOnly {
+                        grow_from_the_end(&mut files);
+                    }
                     if mode == WriteMode::Off
                         || (mode == WriteMode::GrowOnly
                             && files.data_len >= store.cap.saturating_mul(98) / 100)
@@ -572,6 +575,19 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     Ok(files)
 }
 
+/// Where a store that only grows writes next: past all its entries. The last
+/// record is not always the furthest one: a store that wrapped before, or
+/// whose cap was raised since, would be written over from the middle.
+fn grow_from_the_end(files: &mut Files) {
+    files.head = files.data_len;
+    files.cleared_until = 0;
+}
+
+/// Entries, MB of data, and whether more is stored.
+pub(super) fn size() -> (u64, u64, bool) {
+    (ENTRIES.load(Relaxed), DATA_END.load(Relaxed) >> 20, STATE.load(Relaxed) == READY && WRITING.load(Relaxed))
+}
+
 /// Writes `index.bin` anew with live entries: aside to `index.tmp`, then
 /// renamed over `index.bin` so older runs never see an unbounded index file.
 fn rewrite_index(store: &Store, files: &mut Files) -> std::io::Result<()> {
@@ -754,6 +770,11 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    /// A number for its path ([`super::work`]).
+    pub(super) fn path_number(&self) -> u64 {
+        self.path_hash
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
@@ -1407,6 +1428,39 @@ mod tests {
         assert_eq!(state.load(Acquire), FAILED);
         assert!(!writing.load(Acquire));
         assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_wrapped_store_with_a_higher_cap_grows_without_evicting() {
+        let dir = test_dir("raised-cap");
+        let n = 4096usize;
+        let f = test_file();
+        let record = Loc {
+            key: Key::of(&f, &test_request(0, n as u32)),
+            offset: 0,
+            path_len: f.path.len() as u32,
+            len: n as u32,
+            crc: 0,
+        }
+        .record_len();
+        let bytes: Vec<Vec<u8>> = (1..=4).map(|i| test_bytes(i, n)).collect();
+        // Room for two: the third is written over the first.
+        let (store, mut files) = reopen(&dir, HEADER + 2 * record);
+        for (i, d) in bytes[..3].iter().enumerate() {
+            put_entry(&store, &mut files, &f, i as u64 * 4096, d);
+        }
+        assert_eq!(get_entry(&store, &f, 0, n as u32), None);
+        drop((store, files));
+
+        let (store, mut files) = reopen(&dir, HEADER + 4 * record);
+        assert!(files.head < files.data_len, "the last record is not the furthest");
+        grow_from_the_end(&mut files);
+        put_entry(&store, &mut files, &f, 3 * 4096, &bytes[3]);
+        for i in 1..4 {
+            assert_eq!(get_entry(&store, &f, i as u64 * 4096, n as u32).as_deref(), Some(bytes[i].as_slice()));
+        }
+        drop((store, files));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
