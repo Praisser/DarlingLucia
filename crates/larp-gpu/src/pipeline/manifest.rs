@@ -232,6 +232,13 @@ const RUNTIME_ONLY: &[&str] = &[
     // Clean perf/v2.5.0-clean (W19 selective + defaults)
     "LARP_DSTORAGE_STORE_WRITES",
     "LARP_HEAP_AHEAD",
+    // Consolidated v2.6 CPU Wave (Cache: NONE)
+    "LARP_QUEUE_COALESCE",
+    "LARP_HEAP_TLS_BATCH",
+    "LARP_PICKS_INCREMENTAL",
+    "LARP_MIRROR_BATCH",
+    "LARP_GLOBAL_TABLE_SPIN",
+    "LARP_APU_DECODER_POOL",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

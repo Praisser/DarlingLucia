@@ -1821,6 +1821,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
                 unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
             }
         }
+        let mirror_batch = host::mirror_batch_on();
         let hoisted = if count > 1
             && let Some((heap, base_index)) = shader_slot(dst)
             && let Some(end_handle) = dst.checked_add(u64::from(count - 1) * step)
@@ -1829,8 +1830,12 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             && end_index == base_index + (count - 1)
             && let Some(Some(host)) = heap.host.get()
         {
-            for i in 0..count {
-                let _ = host.mirror_by(base_index + i, dst + u64::from(i) * step, host::By::Write);
+            if mirror_batch {
+                host.mirror_range_by(base_index, count, dst, step, host::By::Write);
+            } else {
+                for i in 0..count {
+                    let _ = host.mirror_by(base_index + i, dst + u64::from(i) * step, host::By::Write);
+                }
             }
             true
         } else {

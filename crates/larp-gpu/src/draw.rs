@@ -100,42 +100,6 @@ impl std::ops::Deref for RootConst {
     }
 }
 
-/// Inline storage for `TableListsCache::made` (zero heap alloc for <= 8 entries).
-struct MadeInline {
-    len: u8,
-    inline: [(u8, u32); 8],
-    spill: Vec<(u8, u32)>,
-}
-
-impl MadeInline {
-    fn from_slice(src: &[(u8, u32)]) -> Self {
-        let mut out = Self { len: 0, inline: [(0, 0); 8], spill: Vec::new() };
-        out.set(src);
-        out
-    }
-
-    fn set(&mut self, src: &[(u8, u32)]) {
-        if inline_table_cache_on() && src.len() <= 8 {
-            self.inline[..src.len()].copy_from_slice(src);
-            self.len = src.len() as u8;
-            self.spill.clear();
-        } else {
-            self.len = u8::MAX;
-            self.spill.clear();
-            self.spill.extend_from_slice(src);
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[(u8, u32)] {
-        if self.len == u8::MAX {
-            &self.spill
-        } else {
-            &self.inline[..self.len as usize]
-        }
-    }
-}
-
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -631,9 +595,7 @@ pub(crate) struct State {
     resolved_pipeline: Option<CachedPipeline>,
     /// Fast-skip snapshot for consecutive identical `State::bind` calls (`[graphics, compute]`).
     last_bind: [Option<LastBind>; 2],
-    /// Per-`State` cache for [`State::table_lists`], including persistent tables.
-    table_lists_cache: Vec<TableListsCache>,
-    /// Per-root-table-slot epoch (`[graphics, compute][0..64]`) for fine-grained `TableListsCache` hits.
+    /// Per-root-table-slot epoch (`[graphics, compute][0..64]`).
     root_table_epoch: RootTableEpochs,
     /// Frame stamp (`frame::current() + 1`) cached once per `stage_lists` call.
     stage_now: u64,
@@ -684,62 +646,14 @@ fn bind_fast_skip_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_BIND_FAST_SKIP").as_deref() != Ok("0"))
 }
 
-/// Cached [`State::table_lists`] output for a `(compute, plan_ptr)` pair.
-struct TableListsCache {
-    compute: bool,
-    plan_ptr: usize,
-    list_id: u64,
-    part: u64,
-    live_serial: u64,
-    heap: usize,
-    table_epoch: u64,
-    const_epoch: u64,
-    has_indexed: bool,
-    slot_epochs_len: u8,
-    slot_epochs: [(u8, u64); 8],
-    counts: Counts,
-    persistent_len: u8,
-    persistent: [(u32, u64); 4],
-    handle: D3D12_GPU_DESCRIPTOR_HANDLE,
-    made: MadeInline,
-}
-
-impl TableListsCache {
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn matches(
-        &self,
-        compute: bool,
-        plan_ptr: usize,
-        list_id: u64,
-        part: u64,
-        live_serial: u64,
-        heap: usize,
-        table_epoch: u64,
-        root_table_epochs: &[u64; 64],
-        const_epoch: u64,
-        counts: Counts,
-    ) -> bool {
-        let epoch_ok = if self.slot_epochs_len != u8::MAX {
-            self.slot_epochs[..self.slot_epochs_len as usize]
-                .iter()
-                .all(|&(s, ep)| root_table_epochs[usize::from(s)] == ep)
-        } else {
-            self.table_epoch == table_epoch
-        };
-        self.compute == compute
-            && self.plan_ptr == plan_ptr
-            && self.list_id == list_id
-            && self.part == part
-            && self.live_serial == live_serial
-            && self.heap == heap
-            && epoch_ok
-            && (!self.has_indexed || self.const_epoch == const_epoch)
-            && self.counts == counts
-            && self.persistent[..self.persistent_len as usize]
-                .iter()
-                .all(|&(id, w)| crate::tablefill::writes(id) == w)
-    }
+#[inline]
+fn picks_incremental_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PICKS_INCREMENTAL")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 /// Cached GPU-expanded indirect argument buffer for zero-GS `TOPO(19)` draws.
@@ -1139,7 +1053,6 @@ impl State {
         self.input_has_uploaded = false;
         self.resolved_pipeline = None;
         self.last_bind = [None; 2];
-        self.table_lists_cache.clear();
         self.table_const_raw_srv.clear();
         self.table_const_raw_epoch = ((0, 0), 0);
         if self.tables_gone && self.dynamic.is_empty() {
@@ -2764,6 +2677,7 @@ struct Span {
     from_heap: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
     to_counts: crate::host::FastMap<u64, u32>,
     to_heap: std::collections::BinaryHeap<u64>,
+    cache_idx: Option<usize>,
 }
 
 impl Span {
@@ -3037,6 +2951,21 @@ mod stale_taken_slot_tests {
     }
 }
 
+fn picks_cache_remove<T>(
+    cache: &mut Vec<(T, u64, u64)>,
+    bytes: &mut u64,
+    idx: usize,
+    key_of: impl Fn(&T) -> usize,
+    set_idx: impl FnOnce(usize, usize),
+) {
+    let (_, old_from, old_to) = cache.swap_remove(idx);
+    *bytes -= old_to - old_from;
+    if idx < cache.len() {
+        let moved_key = key_of(&cache[idx].0);
+        set_idx(moved_key, idx);
+    }
+}
+
 impl Picks {
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
@@ -3050,6 +2979,26 @@ impl Picks {
                 Span::dec_to(&mut span.to_counts, &mut span.to_heap, *to);
                 if span.from_counts.is_empty() {
                     if let Some(mut old) = self.spans.remove(&key) {
+                        if picks_incremental_on()
+                            && !self.spans_dirty
+                            && let Some(idx) = old.cache_idx.take()
+                        {
+                            let (cache, bytes, spans) = (&mut self.spans_cache, &mut self.spans_bytes, &mut self.spans);
+                            picks_cache_remove(
+                                cache,
+                                bytes,
+                                idx,
+                                |s| std::sync::Arc::as_ptr(s) as usize,
+                                |moved_key, new_idx| {
+                                    if let Some(moved) = spans.get_mut(&moved_key) {
+                                        moved.cache_idx = Some(new_idx);
+                                    }
+                                },
+                            );
+                        } else if !picks_incremental_on() {
+                            self.spans_dirty = true;
+                            self.spans_cache.clear();
+                        }
                         old.from_counts.clear();
                         old.from_heap.clear();
                         old.to_counts.clear();
@@ -3058,10 +3007,23 @@ impl Picks {
                             self.spare_span_maps.push(((old.from_counts, old.from_heap), (old.to_counts, old.to_heap)));
                         }
                     }
+                } else if picks_incremental_on() && !self.spans_dirty {
+                    if let Some(idx) = span.cache_idx
+                        && let (Some(new_from), Some(new_to)) = (span.min_from(), span.max_to())
+                    {
+                        let old_len = self.spans_cache[idx].2 - self.spans_cache[idx].1;
+                        self.spans_bytes = self.spans_bytes - old_len + (new_to - new_from);
+                        self.spans_cache[idx].1 = new_from;
+                        self.spans_cache[idx].2 = new_to;
+                    } else {
+                        self.spans_dirty = true;
+                        self.spans_cache.clear();
+                    }
+                } else {
+                    self.spans_dirty = true;
+                    self.spans_cache.clear();
                 }
                 self.views -= 1;
-                self.spans_dirty = true;
-                self.spans_cache.clear();
             }
         }
         if let Some(at) = self.by_watch.get_mut(&was.watch) {
@@ -3092,13 +3054,30 @@ impl Picks {
                     from_heap,
                     to_counts,
                     to_heap,
+                    cache_idx: None,
                 }
             });
             Span::inc_from(&mut span.from_counts, &mut span.from_heap, *from);
             Span::inc_to(&mut span.to_counts, &mut span.to_heap, *to);
             self.views += 1;
-            self.spans_dirty = true;
-            self.spans_cache.clear();
+            if picks_incremental_on() && !self.spans_dirty {
+                if let Some(idx) = span.cache_idx {
+                    if let (Some(new_from), Some(new_to)) = (span.min_from(), span.max_to()) {
+                        let old_len = self.spans_cache[idx].2 - self.spans_cache[idx].1;
+                        self.spans_bytes = self.spans_bytes - old_len + (new_to - new_from);
+                        self.spans_cache[idx].1 = new_from;
+                        self.spans_cache[idx].2 = new_to;
+                    }
+                } else if let (Some(new_from), Some(new_to)) = (span.min_from(), span.max_to()) {
+                    let idx = self.spans_cache.len();
+                    span.cache_idx = Some(idx);
+                    self.spans_bytes += new_to - new_from;
+                    self.spans_cache.push((span.shadow.clone(), new_from, new_to));
+                }
+            } else {
+                self.spans_dirty = true;
+                self.spans_cache.clear();
+            }
         }
         let spare_sets = &mut self.spare_watch_sets;
         self.by_watch
@@ -3114,8 +3093,12 @@ impl Picks {
             let mut bytes = 0u64;
             for span in self.spans.values_mut() {
                 if let (Some(from), Some(to)) = (span.min_from(), span.max_to()) {
+                    let idx = self.spans_cache.len();
+                    span.cache_idx = Some(idx);
                     bytes += to - from;
                     self.spans_cache.push((span.shadow.clone(), from, to));
+                } else {
+                    span.cache_idx = None;
                 }
             }
             self.spans_bytes = bytes;
@@ -3639,7 +3622,6 @@ impl State {
             dirty_roots,
             resolved_pipeline,
             last_bind,
-            table_lists_cache,
             root_table_epoch,
             stage_now: _,
         } = self;
@@ -3731,7 +3713,6 @@ impl State {
         *dirty_roots = [u64::MAX; 2];
         *resolved_pipeline = None;
         *last_bind = [None; 2];
-        table_lists_cache.clear();
         for arr in &mut root_table_epoch.0 {
             for ep in arr.iter_mut() {
                 *ep = ep.wrapping_add(1);
@@ -5664,14 +5645,13 @@ impl State {
         self.heap_tables[0] = asked;
         // The sweep is once per list, but every bound table must live until
         // execution, including a second heap bound after the first sweep.
-        if let Some(buffer) = host.strides_buffer() {
+        if let Some(buffer) = host.strides_buffer()
+            && list.first_use(buffer.as_raw() as usize)
+        {
             list.keep(buffer);
         }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
-            return Some(gpu);
-        }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame.
@@ -5680,6 +5660,12 @@ impl State {
         static CLAIMED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
+        if picks_incremental_on() && CLAIMED.load(Ordering::Acquire) >= frame.saturating_add(1) {
+            return Some(gpu);
+        }
+        if !list.first_use(ONCE) {
+            return Some(gpu);
+        }
         let Some(pass) = HeapPass::begin(&CLAIMED, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
@@ -8010,11 +7996,7 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
-        #[cfg(not(feature = "diagnostics"))]
-        let (c, plan_ptr, list_id, part, view_heap, live_serial) = (
-            usize::from(compute), std::ptr::from_ref(plan) as usize, list.id(),
-            self.part, self.heaps[0], self.live.serial(),
-        );
+        let view_heap = self.heaps[0];
         let now_counts = {
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
@@ -8027,28 +8009,6 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
-        #[cfg(not(feature = "diagnostics"))]
-        if !self.tables_gone
-            && view_heap != 0
-            && live_serial != 0
-            && let Some(cached) = self.table_lists_cache.iter().find(|e| {
-                e.matches(
-                    compute,
-                    plan_ptr,
-                    list_id,
-                    part,
-                    live_serial,
-                    view_heap,
-                    self.table_epoch[c],
-                    &self.root_table_epoch.0[c],
-                    self.const_epoch[c],
-                    now_counts,
-                )
-            })
-        {
-            made.extend_from_slice(cached.made.as_slice());
-            return (Some(cached.handle), true, cached.persistent, cached.persistent_len);
-        }
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
@@ -8060,8 +8020,6 @@ impl State {
         starts.clear();
         own_pending.clear();
         let lists = (&mut words, &mut starts, &mut selected, &mut twins, &mut viewed, &mut kinds, &mut own_pending);
-        #[cfg(not(feature = "diagnostics"))]
-        let made_start = made.len();
         let mut cache_safe = true;
         let handle = self.stage_lists(list, t, plan, compute, made, lists, now_counts, &mut cache_safe);
         self.scratch.words = words;
@@ -8076,79 +8034,23 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let (mut persist, mut persist_len) = ([(0u32, 0u64); 4], 0u8);
         #[cfg(not(feature = "diagnostics"))]
-        if let Some(h) = handle
+        if handle.is_some()
             && cache_safe
             && !self.tables_gone
             && view_heap != 0
-            && let Some((p_arr, p_len, has_indexed)) = self.table_lists_cache_meta(plan, compute, view_heap)
+            && let Some((p_arr, p_len, _)) = self.table_lists_cache_meta(plan, compute, view_heap)
         {
             persist = p_arr;
             persist_len = p_len;
-            let live_now = self.live.serial();
+            // Safe for `LastBind` only while nothing was made or emptied
+            // meanwhile, and only with every persistent table told of.
             let post_counts = Counts {
                 moved: crate::descriptor::stage::moved(),
                 buffers: self.seen.buffers_emptied,
                 textures: self.seen.textures_emptied,
                 objects: self.seen.objects_emptied,
             };
-            if post_counts == now_counts {
-                let mut slot_epochs = [(0u8, 0u64); 8];
-                let slot_epochs_len = if !has_indexed
-                    && plan.tables.len() <= 8
-                    && plan.tables.iter().all(|tp| tp.slot < 64)
-                {
-                    for (idx, tp) in plan.tables.iter().enumerate() {
-                        slot_epochs[idx] = (tp.slot, self.root_table_epoch.0[c][usize::from(tp.slot)]);
-                    }
-                    plan.tables.len() as u8
-                } else {
-                    u8::MAX
-                };
-                if let Some(slot) = self
-                    .table_lists_cache
-                    .iter_mut()
-                    .find(|e| e.compute == compute && e.plan_ptr == plan_ptr)
-                {
-                    slot.list_id = list_id;
-                    slot.part = part;
-                    slot.live_serial = live_now;
-                    slot.heap = view_heap;
-                    slot.table_epoch = self.table_epoch[c];
-                    slot.const_epoch = self.const_epoch[c];
-                    slot.has_indexed = has_indexed;
-                    slot.slot_epochs_len = slot_epochs_len;
-                    slot.slot_epochs = slot_epochs;
-                    slot.counts = post_counts;
-                    slot.persistent = p_arr;
-                    slot.persistent_len = p_len;
-                    slot.handle = h;
-                    slot.made.set(&made[made_start..]);
-                } else {
-                    if self.table_lists_cache.len() >= 16 {
-                        self.table_lists_cache.remove(0);
-                    }
-                    self.table_lists_cache.push(TableListsCache {
-                        compute,
-                        plan_ptr,
-                        list_id,
-                        part,
-                        live_serial: live_now,
-                        heap: view_heap,
-                        table_epoch: self.table_epoch[c],
-                        const_epoch: self.const_epoch[c],
-                        has_indexed,
-                        slot_epochs_len,
-                        slot_epochs,
-                        counts: post_counts,
-                        persistent: p_arr,
-                        persistent_len: p_len,
-                        handle: h,
-                        made: MadeInline::from_slice(&made[made_start..]),
-                    });
-                }
-            } else {
-                cache_safe = false;
-            }
+            cache_safe = post_counts == now_counts;
         } else {
             cache_safe = false;
         }
@@ -8377,6 +8279,12 @@ impl State {
                 table_plan.slot_bits.iter().any(|&w| w != 0)
             };
             let standing_info = self.built_ref_opt(compute, at).and_then(|built| {
+                let words_len = built.words.len();
+                let all_done = built.owed == 0
+                    || (built.found.is_empty()
+                        && (0..built.owing.len().min(table_plan.named_bits.len()))
+                            .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
+                        && picks.iter().all(|&k| !built.owes(k)));
                 let stands = built.made
                     && built.part == part
                     && built.list == list_id
@@ -8385,19 +8293,15 @@ impl State {
                     && built.writes == writes
                     && (built.counts == now || built.lasts_mask & built.counts.dirty_mask(now) == 0)
                     && table_plan.half_dwords.is_empty()
-                    && reach as usize <= built.words.len()
-                    && (built.owed == 0
-                        || (built.found.is_empty()
-                            && (0..built.owing.len().min(table_plan.named_bits.len()))
-                                .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
-                            && picks.iter().all(|&k| !built.owes(k))));
+                    && reach as usize <= words_len
+                    && all_done;
                 if !stands {
                     if w9::options().profile {
                         w9::note(if !built.made { 2 }
                             else if built.part != part || built.list != list_id || built.live != live_serial || built.heap != heap_key { 3 }
                             else if built.writes != writes { 4 }
                             else if built.lasts_mask & built.counts.dirty_mask(now) != 0 { 5 }
-                            else if !table_plan.half_dwords.is_empty() || reach as usize > built.words.len() { 6 }
+                            else if !table_plan.half_dwords.is_empty() || reach as usize > words_len { 6 }
                             else { 7 });
                     }
                     return None;
@@ -8408,7 +8312,14 @@ impl State {
                         let slot_bit = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
                         (table_plan.every_slot || slot_bit) && reads.has(u32::from(k))
                     });
-                Some((built.chunk, built.offset, built.words.len(), built.owed, needs_byte_views, built.counts == now && built.found.is_empty()))
+                Some((
+                    built.chunk,
+                    built.offset,
+                    words_len,
+                    built.owed,
+                    needs_byte_views,
+                    built.counts == now && built.found.is_empty(),
+                ))
             });
             let fast_hit = if let Some((b_chunk, b_offset, b_len, b_owed, needs_byte_views, clean)) = standing_info {
                 let cached_own = if needs_byte_views && (single_table_stage || multi_own) {
@@ -8420,7 +8331,9 @@ impl State {
                 if !needs_byte_views && clean && w9::options().reuse {
                     w9::note(0);
                     crate::tablefill::add(crate::tablefill::N::Found, 1);
-                    if b_owed == 0 { crate::tablefill::add(crate::tablefill::N::Skipped, 1); }
+                    if b_owed == 0 {
+                        crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                    }
                     starts.push(Placed { slot, source: Source::Table(at), len: b_len, chunk: b_chunk, offset: b_offset });
                     true
                 } else if !needs_byte_views {
@@ -8471,8 +8384,6 @@ impl State {
             if standing_info.is_none() { w6::event(2); }
             let _build = (!fast_hit).then(|| w6::span(3));
             if !fast_hit {
-            // Only lock the persistent table's rewrite guard when we actually
-            // fall through to `stand()` / `view_entry()` and read table memory.
             let _table = match described {
                 Described::Persistent(i) => crate::list::table_reading(i),
                 _ => None,
@@ -8489,12 +8400,11 @@ impl State {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords, twins);
             }
             let built = self.built_ref(compute, at);
-            if !twins.is_empty()
-                || (built.owed != 0
-                    && ((0..built.owing.len().min(table_plan.named_bits.len()))
-                        .any(|i| built.owing[i] & table_plan.named_bits[i] != 0)
-                        || picks.iter().any(|&k| built.owes(k))))
-            {
+            let still_owed = built.owed != 0
+                && ((0..built.owing.len().min(table_plan.named_bits.len()))
+                    .any(|i| built.owing[i] & table_plan.named_bits[i] != 0)
+                    || picks.iter().any(|&k| built.owes(k)));
+            if !twins.is_empty() || still_owed {
                 *cache_safe = false;
             }
             let len = built.words.len();
@@ -8539,7 +8449,8 @@ impl State {
                 if !twins.is_empty() {
                     kinds.clear();
                     kinds.extend(twins.iter().map(|(k, ..)| {
-                        built.at
+                        built
+                            .at
                             .get(*k as usize)
                             .and_then(|&pos| pos.checked_sub(1))
                             .and_then(|i| built.entries.get(usize::from(i)))
@@ -8650,7 +8561,7 @@ impl State {
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
                 if !batch {
                     let from: &[u32] = match p.source {
-                        Source::Table(table) => &self.built_ref(compute, table).words,
+                        Source::Table(table) => self.built_ref(compute, table).words.as_slice(),
                         Source::Own(start) => &words[start..start + p.len],
                     };
                     // SAFETY: room for `away` words at `to`, of the list's
@@ -8674,7 +8585,7 @@ impl State {
         if crate::shows::stale_any() {
             for p in starts.iter() {
                 let list_words: &[u32] = match p.source {
-                    Source::Table(table) => &self.built_ref(compute, table).words,
+                    Source::Table(table) => self.built_ref(compute, table).words.as_slice(),
                     Source::Own(start) => &words[start..start + p.len],
                 };
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
@@ -12046,77 +11957,97 @@ mod view_cut_and_root_zero_tests {
     }
 
     #[test]
-    fn table_lists_cache_invalidates_on_epoch_counts_and_heap() {
-        let base = Counts { moved: 1, buffers: 2, textures: 3, objects: 4 };
-        let root_epochs = [0u64; 64];
-        let entry = TableListsCache {
-            compute: false,
-            plan_ptr: 0x1000,
-            list_id: 7,
-            part: 0,
-            live_serial: 1,
-            heap: 0x2000,
-            table_epoch: 10,
-            const_epoch: 5,
-            has_indexed: false,
-            slot_epochs_len: u8::MAX,
-            slot_epochs: [(0, 0); 8],
-            counts: base,
-            persistent_len: 0,
-            persistent: [(0, 0); 4],
-            handle: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0xABCD },
-            made: MadeInline::from_slice(&[(0, 64)]),
-        };
-        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 5, base));
-        // With `has_indexed == false`, `const_epoch` changes do not invalidate.
-        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 99, base));
-        assert!(!entry.matches(true, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 5, base));
-        assert!(!entry.matches(false, 0x1008, 7, 0, 1, 0x2000, 10, &root_epochs, 5, base));
-        assert!(!entry.matches(false, 0x1000, 8, 0, 1, 0x2000, 10, &root_epochs, 5, base));
-        assert!(!entry.matches(false, 0x1000, 7, 1, 1, 0x2000, 10, &root_epochs, 5, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0, 2, 0x2000, 10, &root_epochs, 5, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2008, 10, &root_epochs, 5, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 11, &root_epochs, 5, base));
-        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 5, Counts { moved: 2, ..base }));
+    fn picks_incremental_matches_full_rebuild_across_ops() {
+        struct Entry {
+            from_counts: crate::host::FastMap<u64, u32>,
+            from_heap: std::collections::BinaryHeap<std::cmp::Reverse<u64>>,
+            to_counts: crate::host::FastMap<u64, u32>,
+            to_heap: std::collections::BinaryHeap<u64>,
+            cache_idx: Option<usize>,
+        }
+        let mut entries: crate::host::FastMap<usize, Entry> = Default::default();
+        let mut cache: Vec<(usize, u64, u64)> = Vec::new();
+        let mut bytes = 0u64;
+        let mut ref_slots: std::collections::BTreeMap<u32, (usize, u64, u64)> = Default::default();
 
-        let indexed = TableListsCache { has_indexed: true, ..entry };
-        assert!(indexed.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 5, base));
-        assert!(!indexed.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 6, base));
-    }
-
-    #[test]
-    fn table_lists_cache_per_slot_ignores_unrelated_root_table_bind() {
-        let base = Counts { moved: 1, buffers: 2, textures: 3, objects: 4 };
-        let mut root_epochs = [0u64; 64];
-        root_epochs[3] = 7;
-        root_epochs[9] = 12;
-        let mut slot_epochs = [(0u8, 0u64); 8];
-        slot_epochs[0] = (3, 7);
-        let entry = TableListsCache {
-            compute: false,
-            plan_ptr: 0x1000,
-            list_id: 7,
-            part: 0,
-            live_serial: 1,
-            heap: 0x2000,
-            table_epoch: 10,
-            const_epoch: 5,
-            has_indexed: false,
-            slot_epochs_len: 1,
-            slot_epochs,
-            counts: base,
-            persistent_len: 0,
-            persistent: [(0, 0); 4],
-            handle: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0xABCD },
-            made: MadeInline::from_slice(&[(0, 64)]),
-        };
-        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 10, &root_epochs, 5, base));
-        // Binding an unrelated slot s2=9 bumps coarse table_epoch and root_epochs[9]: must still HIT.
-        root_epochs[9] = 13;
-        assert!(entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 11, &root_epochs, 5, base));
-        // Binding slot s1=3 bumps root_epochs[3]: must INVALIDATE.
-        root_epochs[3] = 8;
-        assert!(!entry.matches(false, 0x1000, 7, 0, 1, 0x2000, 12, &root_epochs, 5, base));
+        for step in 0..120u32 {
+            let slot = step % 17;
+            if let Some((old_k, old_f, old_t)) = ref_slots.remove(&slot) {
+                let e = entries.get_mut(&old_k).unwrap();
+                Span::dec_from(&mut e.from_counts, &mut e.from_heap, old_f);
+                Span::dec_to(&mut e.to_counts, &mut e.to_heap, old_t);
+                if e.from_counts.is_empty() {
+                    let old = entries.remove(&old_k).unwrap();
+                    if let Some(idx) = old.cache_idx {
+                        picks_cache_remove(&mut cache, &mut bytes, idx, |k| *k, |mk, ni| {
+                            entries.get_mut(&mk).unwrap().cache_idx = Some(ni);
+                        });
+                    }
+                } else if let Some(idx) = e.cache_idx {
+                    let mut min_f = None;
+                    while let Some(&std::cmp::Reverse(a)) = e.from_heap.peek() {
+                        if e.from_counts.contains_key(&a) { min_f = Some(a); break; }
+                        e.from_heap.pop();
+                    }
+                    let mut max_t = None;
+                    while let Some(&a) = e.to_heap.peek() {
+                        if e.to_counts.contains_key(&a) { max_t = Some(a); break; }
+                        e.to_heap.pop();
+                    }
+                    let (nf, nt) = (min_f.unwrap(), max_t.unwrap());
+                    bytes = bytes - (cache[idx].2 - cache[idx].1) + (nt - nf);
+                    cache[idx].1 = nf;
+                    cache[idx].2 = nt;
+                }
+            }
+            if step % 3 != 2 {
+                let key = ((step * 3) % 7 + 1) as usize;
+                let from = u64::from(step * 17 % 200);
+                let to = from + u64::from((step * 13 % 90) + 16);
+                ref_slots.insert(slot, (key, from, to));
+                let e = entries.entry(key).or_insert_with(|| Entry {
+                    from_counts: Default::default(),
+                    from_heap: Default::default(),
+                    to_counts: Default::default(),
+                    to_heap: Default::default(),
+                    cache_idx: None,
+                });
+                Span::inc_from(&mut e.from_counts, &mut e.from_heap, from);
+                Span::inc_to(&mut e.to_counts, &mut e.to_heap, to);
+                let mut min_f = None;
+                while let Some(&std::cmp::Reverse(a)) = e.from_heap.peek() {
+                    if e.from_counts.contains_key(&a) { min_f = Some(a); break; }
+                    e.from_heap.pop();
+                }
+                let mut max_t = None;
+                while let Some(&a) = e.to_heap.peek() {
+                    if e.to_counts.contains_key(&a) { max_t = Some(a); break; }
+                    e.to_heap.pop();
+                }
+                let (nf, nt) = (min_f.unwrap(), max_t.unwrap());
+                if let Some(idx) = e.cache_idx {
+                    bytes = bytes - (cache[idx].2 - cache[idx].1) + (nt - nf);
+                    cache[idx].1 = nf;
+                    cache[idx].2 = nt;
+                } else {
+                    let idx = cache.len();
+                    e.cache_idx = Some(idx);
+                    bytes += nt - nf;
+                    cache.push((key, nf, nt));
+                }
+            }
+            // Compare incremental `cache`/`bytes` against a full rebuild from `ref_slots`.
+            let mut full_map: std::collections::BTreeMap<usize, (u64, u64)> = Default::default();
+            for &(k, f, t) in ref_slots.values() {
+                full_map.entry(k).and_modify(|(af, at)| { *af = (*af).min(f); *at = (*at).max(t); }).or_insert((f, t));
+            }
+            let full_bytes: u64 = full_map.values().map(|(f, t)| t - f).sum();
+            let mut sorted_inc = cache.clone();
+            sorted_inc.sort_unstable_by_key(|x| x.0);
+            let sorted_full: Vec<(usize, u64, u64)> = full_map.into_iter().map(|(k, (f, t))| (k, f, t)).collect();
+            assert_eq!(bytes, full_bytes, "step {step} byte total mismatch");
+            assert_eq!(sorted_inc, sorted_full, "step {step} span cache mismatch");
+        }
     }
 
     #[test]
@@ -12198,12 +12129,6 @@ fn env_on_by_default(name: &str) -> bool {
 fn stand_single_read_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| env_on_by_default("LARP_STAND_SINGLE_READ"))
-}
-
-#[inline]
-fn inline_table_cache_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_on_by_default("LARP_INLINE_TABLE_CACHE"))
 }
 
 #[inline]

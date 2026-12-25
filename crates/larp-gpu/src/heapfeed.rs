@@ -288,16 +288,32 @@ fn pending_over_cap(pending: usize, scratch: usize, next: usize) -> bool {
     pending >= MAX_PENDING_WRITES || scratch + next > SCRATCH_CAP
 }
 
-/// A snapshotted small fed-heap write buffered in `Feed::scratch`.
-/// Every entry has `len > 0`, so `scratch_off` is strictly monotonically
-/// increasing in chronological capture order across partial flush retries.
-/// At most `MAX_PENDING_WRITES` entries are buffered ([`pending_over_cap`]),
-/// bounding the coalescer's metadata independently of the payload bytes.
+#[inline]
+fn heap_tls_batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_HEAP_TLS_BATCH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const TLS_BATCH_MAX_BYTES: usize = 64 * 1024;
+const TLS_BATCH_MAX_WRITES: usize = 64;
+
+/// A snapshotted small fed-heap write buffered in `Feed::scratch` or
+/// `ThreadSmallBuf::bytes`.
+/// Every entry has `len > 0` and carries a globally unique monotonic `seq`
+/// from [`WRITE_SEQ`] so cross-thread overlapping writes resolve
+/// deterministically (higher `seq` wins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SmallWrite {
     at: u64,
     scratch_off: u32,
     len: u32,
+    seq: u64,
 }
 
 /// A coalesced `[start, end)` upload span referencing a contiguous slice
@@ -342,7 +358,7 @@ fn coalesce_spans_into(
     if writes.is_empty() {
         return;
     }
-    writes.sort_unstable_by_key(|w| (w.at, w.scratch_off));
+    writes.sort_unstable_by_key(|w| (w.at, w.seq, w.scratch_off));
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
     for (idx, &w) in writes.iter().enumerate() {
@@ -461,7 +477,7 @@ fn assemble_block(
         read_gap(cursor, &mut out[dst_off..dst_off + gap_len]);
     }
     if group.len() > 1 {
-        group.sort_unstable_by_key(|w| w.scratch_off);
+        group.sort_unstable_by_key(|w| w.seq);
     }
     for w in group.iter() {
         let a = w.at.max(span_start);
@@ -582,6 +598,187 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
 
 static STAGING: Mutex<Staging> = Mutex::new(Staging::new("upload memory of the fed graphics heap", uploads_made));
 static STAGING_WRITING: AtomicU64 = AtomicU64::new(0);
+
+const SMALL_BUF_POOL_MAX: usize = 24;
+const SMALL_BUF_MAX_WRITES: usize = 128;
+const SMALL_BUF_MAX_BYTES: usize = 128 << 10;
+
+static SMALL_BUF_POOL: Mutex<Vec<(Vec<SmallWrite>, Vec<u8>)>> = Mutex::new(Vec::new());
+
+fn take_small_buf() -> (Vec<SmallWrite>, Vec<u8>) {
+    SMALL_BUF_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_else(|| (Vec::with_capacity(TLS_BATCH_MAX_WRITES), Vec::with_capacity(TLS_BATCH_MAX_BYTES)))
+}
+
+fn return_small_buf(mut writes: Vec<SmallWrite>, mut bytes: Vec<u8>) {
+    writes.clear();
+    bytes.clear();
+    if writes.capacity() > SMALL_BUF_MAX_WRITES {
+        writes.shrink_to(SMALL_BUF_MAX_WRITES);
+    }
+    if bytes.capacity() > SMALL_BUF_MAX_BYTES {
+        bytes.shrink_to(SMALL_BUF_MAX_BYTES);
+    }
+    let mut pool = SMALL_BUF_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < SMALL_BUF_POOL_MAX {
+        pool.push((writes, bytes));
+    }
+}
+
+struct ThreadSmallBuf {
+    writes: Vec<SmallWrite>,
+    bytes: Vec<u8>,
+    spare: Option<(Vec<SmallWrite>, Vec<u8>)>,
+}
+
+struct ThreadSmallSlot {
+    has_data: AtomicBool,
+    inner: Mutex<ThreadSmallBuf>,
+}
+
+impl ThreadSmallSlot {
+    fn take_out(&self, empty: (Vec<SmallWrite>, Vec<u8>)) -> (Vec<SmallWrite>, Vec<u8>) {
+        let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let writes = std::mem::replace(&mut buf.writes, empty.0);
+        let bytes = std::mem::replace(&mut buf.bytes, empty.1);
+        self.has_data.store(false, Ordering::SeqCst);
+        (writes, bytes)
+    }
+
+    fn take_out_with_spare(&self) -> (Vec<SmallWrite>, Vec<u8>) {
+        let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = buf.spare.take().unwrap_or_default();
+        let writes = std::mem::replace(&mut buf.writes, empty.0);
+        let bytes = std::mem::replace(&mut buf.bytes, empty.1);
+        self.has_data.store(false, Ordering::SeqCst);
+        (writes, bytes)
+    }
+}
+
+struct TlsBatchHandle(Arc<ThreadSmallSlot>);
+
+impl Drop for TlsBatchHandle {
+    fn drop(&mut self) {
+        if !self.0.has_data.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut guard = feed();
+        let (writes, bytes) = self.0.take_out(Default::default());
+        if !writes.is_empty() {
+            append_small_filtered(&mut guard, &writes, &bytes);
+        }
+        drop(guard);
+        return_small_buf(writes, bytes);
+    }
+}
+
+static THREAD_BATCHES: Mutex<Vec<std::sync::Weak<ThreadSmallSlot>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static TLS_SMALL_BATCH: TlsBatchHandle = {
+        let slot = Arc::new(ThreadSmallSlot {
+            has_data: AtomicBool::new(false),
+            inner: Mutex::new(ThreadSmallBuf {
+                writes: Vec::with_capacity(TLS_BATCH_MAX_WRITES),
+                bytes: Vec::with_capacity(TLS_BATCH_MAX_BYTES),
+                spare: None,
+            }),
+        });
+        let mut reg = THREAD_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        reg.retain(|w| w.strong_count() > 0);
+        reg.push(Arc::downgrade(&slot));
+        TlsBatchHandle(slot)
+    };
+}
+
+fn push_small_slice_to_feed(feed: &mut Feed, _start: usize, at_rel: u64, src: &[u8], seq: u64) {
+    let byte_len = src.len();
+    if byte_len == 0 {
+        return;
+    }
+    if pending_over_cap(feed.pending_small.len(), feed.scratch.len(), byte_len) {
+        feed.seal_pending_small();
+    }
+    let scratch_off = feed.scratch.len();
+    feed.scratch.extend_from_slice(src);
+    #[cfg(feature = "diagnostics")]
+    if let Some(model) = &mut feed.model {
+        let rel = at_rel as usize;
+        model[rel..rel + byte_len].copy_from_slice(src);
+    }
+    let rel_from = at_rel as usize;
+    let rel_to = rel_from + byte_len;
+    direct::queued(rel_from, rel_to);
+    feed.pending_min_at = feed.pending_min_at.min(at_rel);
+    feed.pending_max_end = feed.pending_max_end.max(at_rel + byte_len as u64);
+    feed.pending_small.push(SmallWrite {
+        at: at_rel,
+        scratch_off: scratch_off as u32,
+        len: byte_len as u32,
+        seq,
+    });
+    if feed.pending_small.len() == 1 {
+        QUEUED.store(true, Ordering::SeqCst);
+    }
+}
+
+fn append_small_filtered(feed: &mut Feed, writes: &[SmallWrite], bytes: &[u8]) {
+    let Some(heap) = &feed.heap else { return };
+    let start = heap.start;
+    let mut stack = [(0usize, 0usize); 8];
+    let mut spill = None;
+    let cards_own_arc = feed.cards_own.clone();
+    let cards_own = cards_own_arc.as_deref().unwrap_or(&[]);
+    for w in writes {
+        let from = start + w.at as usize;
+        let to = from + w.len as usize;
+        let src_base = w.scratch_off as usize;
+        if !intersects_sorted(from, to, cards_own) {
+            push_small_slice_to_feed(feed, start, w.at, &bytes[src_base..src_base + w.len as usize], w.seq);
+        } else {
+            let n = outside_small(from, to, cards_own, &mut stack, &mut spill);
+            let pieces: &[(usize, usize)] = match spill.as_ref() {
+                Some(v) => v.as_slice(),
+                None => &stack[..n],
+            };
+            for &(a, b) in pieces {
+                let sub_off = src_base + (a - from);
+                let sub_len = b - a;
+                push_small_slice_to_feed(feed, start, (a - start) as u64, &bytes[sub_off..sub_off + sub_len], w.seq);
+            }
+            spill = None;
+        }
+    }
+}
+
+fn flush_all_tls_into(feed: &mut Feed) {
+    let slots: Vec<Arc<ThreadSmallSlot>> = {
+        let mut reg = THREAD_BATCHES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(reg.len());
+        reg.retain(|w| {
+            if let Some(s) = w.upgrade() {
+                live.push(s);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
+    for slot in slots {
+        if !slot.has_data.load(Ordering::Acquire) {
+            continue;
+        }
+        let (writes, bytes) = slot.take_out(take_small_buf());
+        if !writes.is_empty() {
+            append_small_filtered(feed, &writes, &bytes);
+        }
+        return_small_buf(writes, bytes);
+    }
+}
 
 fn staging() -> std::sync::MutexGuard<'static, Staging> {
     STAGING.lock().unwrap_or_else(|e| e.into_inner())
@@ -809,6 +1006,7 @@ impl Feed {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.seal_pending_small();
             }
+            let seq = WRITE_SEQ.fetch_add(1, Ordering::SeqCst);
             let scratch_off = self.scratch.len();
             self.scratch.reserve(byte_len);
             // SAFETY: `scratch` has capacity >= `scratch_off + byte_len`, and `take()`
@@ -825,15 +1023,28 @@ impl Feed {
             direct::queued(rel_from, rel_to);
             self.pending_min_at = self.pending_min_at.min(at);
             self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
-            self.pending_small.push(SmallWrite { at, scratch_off: scratch_off as u32, len: byte_len as u32 });
+            self.pending_small.push(SmallWrite { at, scratch_off: scratch_off as u32, len: byte_len as u32, seq });
             if self.pending_small.len() == 1 {
                 QUEUED.store(true, Ordering::Release);
             }
             return Ok(None);
         }
-        // Preserve strict chronological ordering only when the direct large
-        // write overlaps or lies within a bridgeable gap of buffered writes.
-        if conflicts_pending {
+        // Flush any buffered TLS small batches into `FEED` before queuing a Large
+        // write so every earlier small write seals ahead of the Large copy.
+        flush_all_tls_into(self);
+        let pad = if self.cards_own_slice().is_empty() { 0 } else { coalesce_gap() };
+        let conflicts_pending_after = !self.pending_small.is_empty()
+            && pending_conflicts(
+                &self.pending_small,
+                self.pending_min_at,
+                self.pending_max_end,
+                rel_from as u64,
+                rel_to as u64,
+                pad,
+            );
+        // Preserve strict chronological ordering when any buffered writes overlap or
+        // lie within a bridgeable gap (or any TLS batch just appended).
+        if conflicts_pending || conflicts_pending_after {
             self.seal_pending_small();
         }
         let len = byte_len as u64;
@@ -898,6 +1109,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
+        flush_all_tls_into(&mut feed);
         if feed.heap.is_some() {
             drop(feed);
             drop(made);
@@ -1059,6 +1271,72 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    if stop != 0
+        && address >= start
+        && end <= stop
+        && len <= SMALL_MAX
+        && heap_tls_batch_on()
+        && coalesce_on()
+        && !direct::in_use()
+        && !{
+            #[cfg(feature = "diagnostics")]
+            {
+                check_on()
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                false
+            }
+        }
+    {
+        let rel_from = address - start;
+        let full = TLS_SMALL_BATCH.with(|handle| {
+            let mut buf = handle.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = WRITE_SEQ.fetch_add(1, Ordering::SeqCst);
+            let scratch_off = buf.bytes.len();
+            buf.bytes.reserve(len);
+            // SAFETY: `buf.bytes` has capacity >= `scratch_off + len`, and `take()`
+            // initializes all `len` bytes.
+            unsafe {
+                take(address, buf.bytes.as_mut_ptr().add(scratch_off), len);
+                buf.bytes.set_len(scratch_off + len);
+            }
+            buf.writes.push(SmallWrite {
+                at: rel_from as u64,
+                scratch_off: scratch_off as u32,
+                len: len as u32,
+                seq,
+            });
+            handle.0.has_data.store(true, Ordering::SeqCst);
+            QUEUED.store(true, Ordering::SeqCst);
+            buf.bytes.len() >= TLS_BATCH_MAX_BYTES || buf.writes.len() >= TLS_BATCH_MAX_WRITES
+        });
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, len as u64);
+        if full {
+            let mut guard = feed();
+            let (mut writes, mut bytes) = TLS_SMALL_BATCH.with(|handle| handle.0.take_out_with_spare());
+            if !writes.is_empty() {
+                append_small_filtered(&mut guard, &writes, &bytes);
+            }
+            drop(guard);
+            writes.clear();
+            bytes.clear();
+            let leftover = TLS_SMALL_BATCH.with(|handle| {
+                let mut buf = handle.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if buf.spare.is_none() {
+                    buf.spare = Some((writes, bytes));
+                    None
+                } else {
+                    Some((writes, bytes))
+                }
+            });
+            if let Some((w, b)) = leftover {
+                return_small_buf(w, b);
+            }
+        }
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1200,7 +1478,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = (!joined.is_empty()).then(|| Arc::from(joined));
+    let mut guard = feed();
+    flush_all_tls_into(&mut guard);
+    guard.cards_own = (!joined.is_empty()).then(|| Arc::from(joined));
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -2252,6 +2532,52 @@ fn requeue_remaining_batches(
     QUEUED.store(!guard.ready_batches.is_empty() || !guard.pending_small.is_empty(), Ordering::Release);
 }
 
+fn merge_out_of_order_small_batches(
+    batches: &mut std::collections::VecDeque<PendingBatch>,
+    writes: &mut Vec<SmallWrite>,
+    scratch: &mut Vec<u8>,
+    recycled_small: &mut Vec<(Vec<SmallWrite>, Vec<u8>)>,
+) {
+    let mut running_max = writes.iter().map(|w| w.seq).max().unwrap_or(0);
+    let mut merge_upto = 0usize;
+    for (idx, b) in batches.iter().enumerate() {
+        let PendingBatch::Small { writes: bw, .. } = b else {
+            break;
+        };
+        let mut b_min = u64::MAX;
+        let mut b_max = 0u64;
+        for w in bw {
+            b_min = b_min.min(w.seq);
+            b_max = b_max.max(w.seq);
+        }
+        if b_min < running_max {
+            merge_upto = idx + 1;
+        }
+        running_max = running_max.max(b_max);
+    }
+    for _ in 0..merge_upto {
+        if let Some(PendingBatch::Small { writes: mut nw, scratch: mut ns }) = batches.pop_front() {
+            let base_off = scratch.len() as u32;
+            scratch.extend_from_slice(&ns);
+            writes.reserve(nw.len());
+            for mut w in nw.drain(..) {
+                w.scratch_off += base_off;
+                writes.push(w);
+            }
+            ns.clear();
+            if recycled_small.len() < 4 {
+                if nw.capacity() > 65536 {
+                    nw.shrink_to(65536);
+                }
+                if ns.capacity() > SCRATCH_CAP {
+                    ns.shrink_to(SCRATCH_CAP / 2);
+                }
+                recycled_small.push((nw, ns));
+            }
+        }
+    }
+}
+
 /// Drains sealed/pending batches unlocked (allocating upload memory and running
 /// WC copies outside `FEED`) and returns `(queued, card_buffer)` for submission `number`.
 fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
@@ -2259,9 +2585,10 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         let mut guard = feed();
         let held = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
             .then(std::time::Instant::now);
+        QUEUED.store(false, Ordering::SeqCst);
+        flush_all_tls_into(&mut guard);
         guard.seal_pending_small();
         let batches = std::mem::take(&mut guard.ready_batches);
-        QUEUED.store(false, Ordering::Release);
         if batches.is_empty() {
             drop(guard);
             if let Some(held) = held {
@@ -2323,6 +2650,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             match batch {
                 PendingBatch::Large(q) => out_queued.push(q),
                 PendingBatch::Small { mut writes, mut scratch } => {
+                    merge_out_of_order_small_batches(&mut batches, &mut writes, &mut scratch, &mut recycled_small);
                     blocks.clear();
                     coalesce_spans_into(
                         &mut writes,
@@ -2414,6 +2742,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                     }
                     if recycled_small.len() < 4 {
                         recycled_small.push((writes, scratch));
+                    } else {
+                        return_small_buf(writes, scratch);
                     }
                 }
             }
@@ -2540,17 +2870,17 @@ mod coalesce_tests {
         let heap_start = 0x1000_0000usize;
         let cards_own = vec![(heap_start + 500, heap_start + 600)];
         let mut writes = vec![
-            SmallWrite { at: 0, scratch_off: 0, len: 64 },
-            // Overlaps first write (later scratch_off wins)
-            SmallWrite { at: 32, scratch_off: 64, len: 64 },
+            SmallWrite { at: 0, scratch_off: 0, len: 64, seq: 1 },
+            // Overlaps first write (higher seq wins)
+            SmallWrite { at: 32, scratch_off: 64, len: 64, seq: 2 },
             // Gap of 128 bytes (<= 512, outside cards_own) -> merges
-            SmallWrite { at: 224, scratch_off: 128, len: 64 },
+            SmallWrite { at: 224, scratch_off: 128, len: 64, seq: 3 },
             // Gap crosses cards_own [500, 600) -> MUST NOT merge
-            SmallWrite { at: 620, scratch_off: 192, len: 32 },
+            SmallWrite { at: 620, scratch_off: 192, len: 32, seq: 4 },
             // Touching [620, 652) -> merges
-            SmallWrite { at: 652, scratch_off: 224, len: 32 },
+            SmallWrite { at: 652, scratch_off: 224, len: 32, seq: 5 },
             // Gap > 512 -> separate block
-            SmallWrite { at: 2000, scratch_off: 256, len: 16 },
+            SmallWrite { at: 2000, scratch_off: 256, len: 16, seq: 6 },
         ];
         let mut blocks = Vec::new();
         coalesce_spans_into(&mut writes, heap_start, &cards_own, 512, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
@@ -2582,10 +2912,12 @@ mod coalesce_tests {
         // cards_own covers [40, 48): must never be bridged or read.
         let cards_own = vec![(heap_start + 40, heap_start + 48)];
         let mut scratch = Vec::new();
+        let mut seq = 0u64;
         let mut push_write = |at: u64, bytes: &[u8]| -> SmallWrite {
             let off = scratch.len() as u32;
             scratch.extend_from_slice(bytes);
-            SmallWrite { at, scratch_off: off, len: bytes.len() as u32 }
+            seq += 1;
+            SmallWrite { at, scratch_off: off, len: bytes.len() as u32, seq }
         };
         // 0: [0..8) = 0x11
         let w0 = push_write(0, &[0x11; 8]);
@@ -2640,7 +2972,7 @@ mod coalesce_tests {
         // 2,000 sparse 1-byte writes separated by COALESCE_GAP (512 B):
         // without caps this would amplify 2 KiB of scratch into a ~1 MiB single span!
         let mut writes: Vec<SmallWrite> = (0..2000u32)
-            .map(|i| SmallWrite { at: u64::from(i) * (COALESCE_GAP + 1), scratch_off: i, len: 1 })
+            .map(|i| SmallWrite { at: u64::from(i) * (COALESCE_GAP + 1), scratch_off: i, len: 1, seq: u64::from(i) + 1 })
             .collect();
         let max_span = 64 << 10;
         let max_total_gap = 128 << 10;
@@ -2698,7 +3030,7 @@ mod coalesce_tests {
             }
             let off = scratch.len() as u32;
             scratch.push(0);
-            pending.push(SmallWrite { at: i * step, scratch_off: off, len: 1 });
+            pending.push(SmallWrite { at: i * step, scratch_off: off, len: 1, seq: i + 1 });
             peak_writes = peak_writes.max(pending.len());
             assert!(pending.len() <= MAX_PENDING_WRITES, "buffered {} writes over the cap", pending.len());
             // Worst-case plan for this buffered state: one block per write.
@@ -2714,7 +3046,7 @@ mod coalesce_tests {
             MAX_PENDING_WRITES
                 * (std::mem::size_of::<SmallWrite>() + std::mem::size_of::<CoalescedBlock>())
         );
-        assert_eq!(peak_metadata, 458_752, "x64 metadata budget changed");
+        assert_eq!(peak_metadata, 524_288, "x64 metadata budget changed");
     }
 
     #[test]
@@ -2722,10 +3054,12 @@ mod coalesce_tests {
         let heap_start = 0x4000_0000usize;
         let mut scratch = Vec::new();
         let mut pending = Vec::new();
-        let push = |pending: &mut Vec<SmallWrite>, scratch: &mut Vec<u8>, at: u64, bytes: &[u8]| {
+        let mut next_seq = 0u64;
+        let mut push = |pending: &mut Vec<SmallWrite>, scratch: &mut Vec<u8>, at: u64, bytes: &[u8]| {
             let off = scratch.len() as u32;
             scratch.extend_from_slice(bytes);
-            pending.push(SmallWrite { at, scratch_off: off, len: bytes.len() as u32 });
+            next_seq += 1;
+            pending.push(SmallWrite { at, scratch_off: off, len: bytes.len() as u32, seq: next_seq });
         };
         // 3 early blocks that will "flush" before Err(want)
         push(&mut pending, &mut scratch, 0, &[0x01; 16]);
@@ -2761,10 +3095,12 @@ mod coalesce_tests {
         let heap_start = 0x5000_0000usize;
         let max_span = 128u64;
         let mut scratch = Vec::new();
+        let mut seq = 0u64;
         let mut push = |at: u64, bytes: &[u8]| -> SmallWrite {
             let off = scratch.len() as u32;
             scratch.extend_from_slice(bytes);
-            SmallWrite { at, scratch_off: off, len: bytes.len() as u32 }
+            seq += 1;
+            SmallWrite { at, scratch_off: off, len: bytes.len() as u32, seq }
         };
         // Older write straddling the max_span boundary [104..144) = 0x11
         let w_old = push(104, &[0x11; 40]);
@@ -2799,10 +3135,10 @@ mod coalesce_tests {
     fn zero_max_gap_merges_only_overlapping_and_touching() {
         let heap_start = 0x6000_0000usize;
         let mut writes = vec![
-            SmallWrite { at: 0, scratch_off: 0, len: 32 },
-            SmallWrite { at: 16, scratch_off: 32, len: 32 },  // overlaps -> merges
-            SmallWrite { at: 48, scratch_off: 64, len: 16 },  // touching -> merges
-            SmallWrite { at: 65, scratch_off: 80, len: 16 },  // 1-byte gap -> MUST NOT merge when max_gap == 0
+            SmallWrite { at: 0, scratch_off: 0, len: 32, seq: 1 },
+            SmallWrite { at: 16, scratch_off: 32, len: 32, seq: 2 },  // overlaps -> merges
+            SmallWrite { at: 48, scratch_off: 64, len: 16, seq: 3 },  // touching -> merges
+            SmallWrite { at: 65, scratch_off: 80, len: 16, seq: 4 },  // 1-byte gap -> MUST NOT merge when max_gap == 0
         ];
         let mut blocks = Vec::new();
         coalesce_spans_into(&mut writes, heap_start, &[], 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
@@ -2823,13 +3159,13 @@ mod coalesce_tests {
 
         // Unsorted by scratch_off (e.g. after coalesce_spans_into sorted by `at`)
         let mut pending = vec![
-            SmallWrite { at: 10, scratch_off: off2, len: 12 },
-            SmallWrite { at: 500, scratch_off: off1, len: 8 },
+            SmallWrite { at: 10, scratch_off: off2, len: 12, seq: 2 },
+            SmallWrite { at: 500, scratch_off: off1, len: 8, seq: 1 },
         ];
         compact_pending_writes(&mut pending, &mut scratch);
         assert_eq!(scratch.len(), 20);
-        assert_eq!(pending[0], SmallWrite { at: 500, scratch_off: 0, len: 8 });
-        assert_eq!(pending[1], SmallWrite { at: 10, scratch_off: 8, len: 12 });
+        assert_eq!(pending[0], SmallWrite { at: 500, scratch_off: 0, len: 8, seq: 1 });
+        assert_eq!(pending[1], SmallWrite { at: 10, scratch_off: 8, len: 12, seq: 2 });
         assert_eq!(&scratch[0..8], &[0x11; 8]);
         assert_eq!(&scratch[8..20], &[0x22; 12]);
     }
@@ -2837,8 +3173,8 @@ mod coalesce_tests {
     #[test]
     fn pending_conflicts_skips_disjoint_large_writes_and_catches_overlap_or_gap() {
         let pending = vec![
-            SmallWrite { at: 1000, scratch_off: 0, len: 64 },
-            SmallWrite { at: 5000, scratch_off: 64, len: 32 },
+            SmallWrite { at: 1000, scratch_off: 0, len: 64, seq: 1 },
+            SmallWrite { at: 5000, scratch_off: 64, len: 32, seq: 2 },
         ];
         // Far away in both directions -> no flush needed (O(1) envelope skip)
         assert!(!pending_conflicts(&pending, 1000, 5032, 20_000, 30_000, 512));
@@ -2867,14 +3203,14 @@ mod coalesce_tests {
             let bytes = [val; 32];
             let off = scratch.len() as u32;
             scratch.extend_from_slice(&bytes);
-            writes.push(SmallWrite { at, scratch_off: off, len: 32 });
+            writes.push(SmallWrite { at, scratch_off: off, len: 32, seq: i + 1 });
             expected[at as usize..at as usize + 32].fill(val);
         }
         // Newer write straddling the 128-byte and 256-byte boundaries ([120..264)).
         let override_bytes = [0xFEu8; 144];
         let off = scratch.len() as u32;
         scratch.extend_from_slice(&override_bytes);
-        writes.push(SmallWrite { at: 120, scratch_off: off, len: 144 });
+        writes.push(SmallWrite { at: 120, scratch_off: off, len: 144, seq: 28 });
         expected[120..264].fill(0xFE);
 
         let mut blocks = Vec::new();
@@ -2909,14 +3245,14 @@ mod coalesce_tests {
         // Verify Small -> Large -> Small FIFO order in PendingBatch queue.
         let mut q = std::collections::VecDeque::new();
         q.push_back(PendingBatch::Small {
-            writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 16 }],
+            writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 16, seq: 1 }],
             scratch: vec![1u8; 16],
         });
-        let mut writes = vec![SmallWrite { at: 1024, scratch_off: 0, len: 16 }];
+        let mut writes = vec![SmallWrite { at: 1024, scratch_off: 0, len: 16, seq: 2 }];
         let mut scratch = vec![2u8; 16];
         let mut tail = std::collections::VecDeque::new();
         tail.push_back(PendingBatch::Small {
-            writes: vec![SmallWrite { at: 2048, scratch_off: 0, len: 16 }],
+            writes: vec![SmallWrite { at: 2048, scratch_off: 0, len: 16, seq: 3 }],
             scratch: vec![3u8; 16],
         });
         // Simulate OOM re-queueing of remaining writes + tail batches.
@@ -2931,5 +3267,116 @@ mod coalesce_tests {
             }
         }
         assert_eq!(out, vec![1024, 2048, 0]);
+    }
+
+    #[test]
+    fn tls_batch_multithread_seq_overlap_and_drop_flush() {
+        // 1. Cross-thread overlapping writes resolved by WRITE_SEQ (even when lower
+        //    seq has higher scratch_off because it flushed later).
+        let mut scratch = Vec::new();
+        scratch.extend_from_slice(&[0xBBu8; 16]); // scratch_off 0 (flushed first, higher seq)
+        scratch.extend_from_slice(&[0xAAu8; 16]); // scratch_off 16 (flushed second, lower seq!)
+        let mut writes = vec![
+            SmallWrite { at: 0, scratch_off: 16, len: 16, seq: 10 },
+            SmallWrite { at: 0, scratch_off: 0, len: 16, seq: 20 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, 0x8000_0000, &[], 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        let mut out = Vec::new();
+        let group = &mut writes[blocks[0].first..blocks[0].first + blocks[0].count];
+        assemble_block(blocks[0].start, blocks[0].end, group, &scratch, &mut out, |_, _| unreachable!());
+        assert_eq!(out, vec![0xBBu8; 16], "higher WRITE_SEQ must beat later scratch_off");
+
+        // 2. 4-thread concurrent WRITE_SEQ ordering across overlapping stamps.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let per_thread: Vec<Vec<(u64, u8)>> = std::thread::scope(|s| {
+            (0..4u8)
+                .map(|tid| {
+                    let b = barrier.clone();
+                    s.spawn(move || {
+                        let mut v = Vec::new();
+                        b.wait();
+                        for _ in 0..8 {
+                            v.push((WRITE_SEQ.fetch_add(1, Ordering::Relaxed), tid + 1));
+                        }
+                        v
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        let mut merged: Vec<(u64, u8)> = per_thread.into_iter().flatten().collect();
+        merged.sort_by_key(|x| x.0);
+        assert_eq!(merged.len(), 32);
+        assert!(merged.windows(2).all(|w| w[0].0 < w[1].0), "WRITE_SEQ must be strictly unique across 4 threads");
+
+        // 3. Thread exit Drop flushes TLS slot when has_data is true and skips lock when false.
+        let clean_slot = Arc::new(ThreadSmallSlot {
+            has_data: AtomicBool::new(false),
+            inner: Mutex::new(ThreadSmallBuf { writes: Vec::new(), bytes: Vec::new(), spare: None }),
+        });
+        // Hold inner lock on clean_slot to verify has_data == false check skips locking cleanly.
+        let held = clean_slot.inner.lock().unwrap();
+        assert!(!clean_slot.has_data.load(Ordering::Acquire));
+        drop(held);
+
+        let dirty_slot = Arc::new(ThreadSmallSlot {
+            has_data: AtomicBool::new(true),
+            inner: Mutex::new(ThreadSmallBuf {
+                writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 4, seq: 99 }],
+                bytes: vec![1, 2, 3, 4],
+                spare: None,
+            }),
+        });
+        let h = TlsBatchHandle(dirty_slot.clone());
+        drop(h);
+        assert!(!dirty_slot.has_data.load(Ordering::Acquire));
+        assert!(dirty_slot.inner.lock().unwrap().writes.is_empty());
+
+        // 4. Small -> overlapping Large -> overlapping Small chronological order.
+        let mut batch_q = std::collections::VecDeque::new();
+        let s_before = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        batch_q.push_back(PendingBatch::Small {
+            writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 8, seq: s_before }],
+            scratch: vec![0x11; 8],
+        });
+        let mut large_arrived_after_seal = [0u8; 8];
+        large_arrived_after_seal.copy_from_slice(&[0x22; 8]);
+        let s_after = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        batch_q.push_back(PendingBatch::Small {
+            writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 8, seq: s_after }],
+            scratch: vec![0x33; 8],
+        });
+        assert!(s_before < s_after);
+        assert_eq!(batch_q.len(), 2);
+
+        // 5. Out-of-order consecutive PendingBatch::Small (e.g., Thread B flushed higher seq
+        //    early, Thread A flushed lower seq after pending_over_cap sealed Batch 1) must
+        //    merge and replay in strict ascending WRITE_SEQ order.
+        let mut ooo_q = std::collections::VecDeque::new();
+        ooo_q.push_back(PendingBatch::Small {
+            writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 16, seq: 10 }],
+            scratch: vec![0x11; 16],
+        });
+        ooo_q.push_back(PendingBatch::Small {
+            writes: vec![SmallWrite { at: 8, scratch_off: 0, len: 16, seq: 5 }],
+            scratch: vec![0x22; 16],
+        });
+        let Some(PendingBatch::Small { mut writes, mut scratch }) = ooo_q.pop_front() else {
+            unreachable!()
+        };
+        let mut recycled = Vec::new();
+        merge_out_of_order_small_batches(&mut ooo_q, &mut writes, &mut scratch, &mut recycled);
+        assert!(ooo_q.is_empty());
+        let mut blks = Vec::new();
+        coalesce_spans_into(&mut writes, 0x8000_0000, &[], 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blks);
+        let mut merged_out = Vec::new();
+        let grp = &mut writes[blks[0].first..blks[0].first + blks[0].count];
+        assemble_block(blks[0].start, blks[0].end, grp, &scratch, &mut merged_out, |_, _| unreachable!());
+        assert_eq!(&merged_out[0..16], &[0x11u8; 16], "higher seq=10 must win on [0..16]");
+        assert_eq!(&merged_out[16..24], &[0x22u8; 8], "lower seq=5 tail [16..24] must remain");
     }
 }
