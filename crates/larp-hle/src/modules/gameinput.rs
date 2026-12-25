@@ -28,6 +28,7 @@ mod band;
 mod feedback;
 mod feel;
 mod haptics;
+mod motors;
 pub mod mouse;
 mod taps;
 mod playstation;
@@ -61,6 +62,7 @@ pub fn shutdown() {
     {
         haptics::stop();
         playstation::stop_rumble();
+        motors::stop();
         host::stop_xinput_rumble();
     }
 }

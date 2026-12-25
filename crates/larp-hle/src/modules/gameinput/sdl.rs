@@ -8,6 +8,7 @@
 //! One thread owns SDL. It starts it, then every [`TICK`] updates the pads,
 //! opens those that came and closes those that went, writes each slot's
 //! state into a snapshot, and applies the motor speeds the title asked for.
+//! Those of a pad it reads through XInput it hands on (`super::motors`).
 //! [`Sdl::pad`] reads the snapshot and never calls SDL. Pads take the lowest
 //! free slot in the order SDL lists them (the order they connected); a slot
 //! is free again when its pad goes. A pad beyond the slots gets one when
@@ -36,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadKind, PadState,
-    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, motors,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -259,6 +260,7 @@ api! {
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
     ; opt
+    get_gamepad_path: c"SDL_GetGamepadPath" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
 }
 
@@ -466,6 +468,8 @@ struct Pad {
     gamepad: Gamepad,
     name: String,
     kind: PadKind,
+    /// SDL reads it through XInput, see [`motors`].
+    xinput: bool,
     raw: Raw,
     /// The speeds being held `(low, high, left_trigger, right_trigger)`, and when they were last sent.
     rumble: Option<((u16, u16, u16, u16), Instant)>,
@@ -588,6 +592,23 @@ impl Thread<'_> {
         let Some(listed) = self.api.gamepads() else {
             return;
         };
+        let before = self.xinput();
+        self.replug(listed);
+        let now = self.xinput();
+        if now != before {
+            match now[..] {
+                [_] => motors::connected(),
+                _ => motors::gone(),
+            }
+        }
+    }
+
+    /// SDL's ids of the open pads it reads through XInput.
+    fn xinput(&self) -> Vec<u32> {
+        self.pads.iter().flatten().filter(|p| p.xinput).map(|p| p.id).collect()
+    }
+
+    fn replug(&mut self, listed: Vec<u32>) {
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
@@ -625,12 +646,18 @@ impl Thread<'_> {
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             let kind = classify_sdl_pad(&self.api, gamepad, &name);
             tracing::info!(slot, ?kind, "host pads: connected: {name}");
+            // SAFETY: an open gamepad; its path or null.
+            let xinput = self
+                .api
+                .get_gamepad_path
+                .is_some_and(|path| unsafe { text(path(gamepad)) }.starts_with("XInput#"));
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 kind,
+                xinput,
                 raw,
                 rumble: None,
             });
@@ -681,6 +708,13 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
+            if pad.xinput && motors::takes() {
+                if let Some((low, high, ..)) = asked[slot] {
+                    motors::set(low, high);
+                }
+                pad.rumble = None;
+                continue;
+            }
             let held = pad
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
