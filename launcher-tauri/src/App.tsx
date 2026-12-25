@@ -1329,10 +1329,16 @@ export default function App() {
         systemRamGb={hardware.systemRamGb}
         onCloseNvHeapModal={() => setNvHeapModalOpen(false)}
         onApplyNvHeap={async (mb, onStepLog) => {
-          const updatedHw = await applyNvShaderHeap(mb, onStepLog)
-          setHardware(updatedHw)
-          await refreshAllDiagnostics(settings, f10Values)
-          pushToast('success', `NVIDIA Shader Cache set to ${mb} MiB`)
+          try {
+            const updatedHw = await applyNvShaderHeap(mb, onStepLog)
+            setHardware(updatedHw)
+            await refreshAllDiagnostics(settings, f10Values)
+            pushToast('success', `NVIDIA Shader Cache set to ${mb} MiB`)
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err)
+            pushToast('error', 'Shader Heap Update Failed', msg)
+            throw err
+          }
         }}
         confirmUninstallSdk={confirmUninstallSdk}
         onCloseUninstallSdk={() => setConfirmUninstallSdk(null)}

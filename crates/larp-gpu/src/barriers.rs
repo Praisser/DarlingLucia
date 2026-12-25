@@ -613,6 +613,57 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
     ]
 }
 
+const SYNC_SPLIT_BIT: u32 = 0x8000_0000;
+
+/// The sync bits (other than ALL) D3D12 takes with one access bit
+/// (Microsoft's D3D12EnhancedBarriers.md, "Access bits compatibility with
+/// sync bits"). An access bit not listed is given every sync.
+fn access_stages(access_bit: u32) -> u32 {
+    const DRAW: u32 = 0x2;
+    const INDEX_INPUT: u32 = 0x4;
+    const VERTEX_SHADING: u32 = 0x8;
+    const PIXEL_SHADING: u32 = 0x10;
+    const RENDER_TARGET: u32 = 0x40;
+    const RAYTRACING: u32 = 0x100;
+    const RESOLVE: u32 = 0x400;
+    const NON_PIXEL_SHADING: u32 = 0x2000;
+    const EMIT_RTAS_POSTBUILD_INFO: u32 = 0x4000;
+    const CLEAR_UAV: u32 = 0x8000;
+    const BUILD_RTAS: u32 = 0x80_0000;
+    const COPY_RTAS: u32 = 0x100_0000;
+    const SHADING: u32 = VERTEX_SHADING
+        | PIXEL_SHADING
+        | SYNC_COMPUTE_SHADING
+        | RAYTRACING
+        | SYNC_ALL_SHADING
+        | NON_PIXEL_SHADING
+        | DRAW;
+    match access_bit {
+        // VERTEX_BUFFER, STREAM_OUTPUT
+        0x1 | 0x100 => VERTEX_SHADING | DRAW | SYNC_ALL_SHADING | NON_PIXEL_SHADING,
+        // CONSTANT_BUFFER, SHADER_RESOURCE
+        0x2 | ACCESS_SHADER_RESOURCE => SHADING,
+        // INDEX_BUFFER
+        0x4 => INDEX_INPUT | DRAW,
+        // RENDER_TARGET
+        0x8 => RENDER_TARGET | DRAW,
+        ACCESS_UNORDERED_ACCESS => SHADING | CLEAR_UAV,
+        // DEPTH_STENCIL_WRITE, DEPTH_STENCIL_READ
+        ACCESS_DEPTH_STENCIL_WRITE | 0x40 => SYNC_DEPTH_STENCIL | DRAW,
+        ACCESS_INDIRECT_ARGUMENT => SYNC_EXECUTE_INDIRECT | DRAW,
+        ACCESS_COPY_DEST | ACCESS_COPY_SOURCE => SYNC_COPY,
+        // RESOLVE_DEST, RESOLVE_SOURCE
+        0x1000 | 0x2000 => RESOLVE,
+        // RTAS_READ, RTAS_WRITE
+        0x4000 | 0x8000 => {
+            SYNC_COMPUTE_SHADING | RAYTRACING | SYNC_ALL_SHADING | BUILD_RTAS | COPY_RTAS | EMIT_RTAS_POSTBUILD_INFO
+        }
+        // SHADING_RATE_SOURCE
+        0x1_0000 => PIXEL_SHADING | SYNC_ALL_SHADING,
+        _ => u32::MAX,
+    }
+}
+
 /// A global barrier: sync before and after, access before and after
 /// (`D3D12_GLOBAL_BARRIER`'s layout).
 #[repr(C)]
@@ -657,6 +708,35 @@ impl Global {
         }
         let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
         LAYOUTS.iter().any(|layout| textures & !layout == 0)
+    }
+
+    /// Whether D3D12 takes each side's sync with that side's access: every
+    /// sync bit must order a stage one of the access bits is used in, and
+    /// every access bit must have such a stage among the sync bits (the
+    /// debug layer's "SyncAfter bits ... are incompatible with AccessAfter
+    /// bits ...", and the list does not close). A depth texture's entry
+    /// masked to its twin's accesses can lose the DEPTH_STENCIL access its
+    /// DEPTH_STENCIL sync went with. COMMON, NO_ACCESS and sync ALL or NONE
+    /// are left to the other checks.
+    fn sync_fits(&self) -> bool {
+        (0..2).all(|i| {
+            let (sync, access) = (self.sync[i] & !SYNC_SPLIT_BIT, self.access[i]);
+            if access == ACCESS_COMMON || access == ACCESS_NO_ACCESS || sync == SYNC_NONE || sync & SYNC_ALL != 0 {
+                return true;
+            }
+            let mut allowed = 0;
+            let mut bits = access;
+            while bits != 0 {
+                let bit = bits & bits.wrapping_neg();
+                bits &= !bit;
+                let stages = access_stages(bit);
+                if stages & sync == 0 {
+                    return false;
+                }
+                allowed |= stages;
+            }
+            sync & !allowed == 0
+        })
     }
 
     /// Whether its values are in the image of the title's mappings.
@@ -961,7 +1041,7 @@ impl Read {
     /// after.
     fn host_access(&mut self) {
         for g in &mut self.kept {
-            if !g.global_takes() {
+            if !g.global_takes() || !g.sync_fits() {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
                 self.any_access += 1;
             }
@@ -4045,6 +4125,34 @@ mod dedup_tests {
             ],
         };
         assert!(masked.global_takes());
+    }
+
+    #[test]
+    fn depth_twin_global_barrier_with_depth_sync_names_any_access() {
+        // A depth texture's entry masked to its twin's accesses: the
+        // DEPTH_STENCIL sync is left without a depth access to go with.
+        let masked = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(masked.global_takes());
+        assert!(!masked.sync_fits());
+        let mut r = Read { kept: vec![masked], ..Default::default() };
+        r.host_access();
+        assert_eq!(r.kept[0].sync, masked.sync);
+        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+
+        // Pairs D3D12 takes are left as they are.
+        let fine = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(fine.sync_fits());
+        let depth = Global {
+            sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
+            access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
+        };
+        assert!(depth.sync_fits());
     }
 
     #[test]

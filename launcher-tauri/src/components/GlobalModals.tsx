@@ -96,6 +96,9 @@ export default function GlobalModals({
       await onApplyNvHeap(selectedHeapMib, (line) => {
         setHeapLogs((prev) => [...prev, line])
       })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      setHeapLogs((prev) => [...prev, `Error: ${msg}`])
     } finally {
       setHeapRunning(false)
     }
@@ -392,7 +395,14 @@ export default function GlobalModals({
                       Ready to invoke: DarlingLucia.exe nv-profile --mb {selectedHeapMib}
                     </span>
                   ) : (
-                    heapLogs.map((line, idx) => <div key={idx}>{line}</div>)
+                    heapLogs.map((line, idx) => (
+                      <div
+                        key={idx}
+                        className={line.startsWith('Error:') ? 'text-rose-400' : undefined}
+                      >
+                        {line}
+                      </div>
+                    ))
                   )}
                 </div>
               </div>
