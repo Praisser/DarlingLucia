@@ -12027,7 +12027,7 @@ mod view_cut_and_root_zero_tests {
             }
             // Compare incremental `cache`/`bytes` against a full rebuild from `ref_slots`.
             let mut full_map: std::collections::BTreeMap<usize, (u64, u64)> = Default::default();
-            for (_, &(k, f, t)) in &ref_slots {
+            for &(k, f, t) in ref_slots.values() {
                 full_map.entry(k).and_modify(|(af, at)| { *af = (*af).min(f); *at = (*at).max(t); }).or_insert((f, t));
             }
             let full_bytes: u64 = full_map.values().map(|(f, t)| t - f).sum();
