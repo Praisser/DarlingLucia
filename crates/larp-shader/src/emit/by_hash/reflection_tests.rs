@@ -37,7 +37,7 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
     }
     for (fnv, count, allocation) in [
         (OPAQUE, 10, Some(4608)),
-        (ALPHA, 15, Some(4608)),
+        (ALPHA, 16, Some(4608)),
         (STD, 10, None),
         (FULL, 10, None),
     ] {
@@ -112,7 +112,7 @@ fn the_cache_has_sixteen_entries_a_column() {
             ALPHA,
             &[
                 0x2d0, 0x39c, 0x470, 0x8c8, 0xa48, 0xab0, 0xb6c, 0xbd0, 0xc98, 0xd00, 0xdd8,
-                0x1008, 0x1020, 0x12b8, 0x12d0,
+                0x1008, 0x1020, 0x12b8, 0x12d0, 0x140c,
             ][..],
         ),
     ] {
@@ -142,9 +142,13 @@ fn the_cache_has_sixteen_entries_a_column() {
             "ds_read_b32 v42, v42 offset:3332",
         ]
     );
-    // 34992f2b65a789a5: the same, with its nine `<< 3` of an x.
+    // 34992f2b65a789a5: the same, with its nine `<< 3` of an x (the 15 cache rules before 0x140c).
+    let alpha_cache_words: Vec<u32> = code_rules_for(length(ALPHA), ALPHA)
+        .filter(|r| r.from < 0x140c)
+        .flat_map(|r| r.words.iter().copied())
+        .collect();
     assert_eq!(
-        text(&resolve_words(ALPHA)),
+        text(&alpha_cache_words),
         [
             "v_and_b32 v14, 15, v6",
             "v_lshrrev_b32 v15, 4, v6",
@@ -166,6 +170,13 @@ fn the_cache_has_sixteen_entries_a_column() {
             "ds_read_b32 v27, v27 offset:3332",
         ]
     );
+    // The 16th rule at 0x140c..0x1460 sets the dark-glass variance floor (-0.9375 = 0xBF70_0000).
+    let glass_rule = code_rules_for(length(ALPHA), ALPHA)
+        .find(|r| r.from == 0x140c)
+        .expect("glass reflection variance rule at 0x140c");
+    assert_eq!(glass_rule.to, 0x1460);
+    assert_eq!(glass_rule.words.len(), 21);
+    assert_eq!(glass_rule.words[1], 0xBF70_0000);
 }
 
 /// The positions start behind the colours of entries 0..255 (three dwords each from
