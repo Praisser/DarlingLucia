@@ -639,23 +639,39 @@ struct ThreadSmallSlot {
     inner: Mutex<ThreadSmallBuf>,
 }
 
+impl ThreadSmallSlot {
+    fn take_out(&self, empty: (Vec<SmallWrite>, Vec<u8>)) -> (Vec<SmallWrite>, Vec<u8>) {
+        let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let writes = std::mem::replace(&mut buf.writes, empty.0);
+        let bytes = std::mem::replace(&mut buf.bytes, empty.1);
+        self.has_data.store(false, Ordering::SeqCst);
+        (writes, bytes)
+    }
+
+    fn take_out_with_spare(&self) -> (Vec<SmallWrite>, Vec<u8>) {
+        let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = buf.spare.take().unwrap_or_default();
+        let writes = std::mem::replace(&mut buf.writes, empty.0);
+        let bytes = std::mem::replace(&mut buf.bytes, empty.1);
+        self.has_data.store(false, Ordering::SeqCst);
+        (writes, bytes)
+    }
+}
+
 struct TlsBatchHandle(Arc<ThreadSmallSlot>);
 
 impl Drop for TlsBatchHandle {
     fn drop(&mut self) {
-        let (writes, bytes) = {
-            let mut buf = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let writes = std::mem::take(&mut buf.writes);
-            let bytes = std::mem::take(&mut buf.bytes);
-            self.0.has_data.store(false, Ordering::SeqCst);
-            (writes, bytes)
-        };
-        if !writes.is_empty() {
-            let mut guard = feed();
-            append_small_filtered(&mut guard, &writes, &bytes);
-            drop(guard);
-            return_small_buf(writes, bytes);
+        if !self.0.has_data.load(Ordering::SeqCst) {
+            return;
         }
+        let mut guard = feed();
+        let (writes, bytes) = self.0.take_out(Default::default());
+        if !writes.is_empty() {
+            append_small_filtered(&mut guard, &writes, &bytes);
+        }
+        drop(guard);
+        return_small_buf(writes, bytes);
     }
 }
 
@@ -756,14 +772,7 @@ fn flush_all_tls_into(feed: &mut Feed) {
         if !slot.has_data.load(Ordering::Acquire) {
             continue;
         }
-        let (writes, bytes) = {
-            let (rw, rb) = take_small_buf();
-            let mut buf = slot.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let writes = std::mem::replace(&mut buf.writes, rw);
-            let bytes = std::mem::replace(&mut buf.bytes, rb);
-            slot.has_data.store(false, Ordering::SeqCst);
-            (writes, bytes)
-        };
+        let (writes, bytes) = slot.take_out(take_small_buf());
         if !writes.is_empty() {
             append_small_filtered(feed, &writes, &bytes);
         }
@@ -997,6 +1006,7 @@ impl Feed {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.seal_pending_small();
             }
+            let seq = WRITE_SEQ.fetch_add(1, Ordering::SeqCst);
             let scratch_off = self.scratch.len();
             self.scratch.reserve(byte_len);
             // SAFETY: `scratch` has capacity >= `scratch_off + byte_len`, and `take()`
@@ -1010,7 +1020,6 @@ impl Feed {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
             }
             let at = (from - start) as u64;
-            let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
             direct::queued(rel_from, rel_to);
             self.pending_min_at = self.pending_min_at.min(at);
             self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
@@ -1281,8 +1290,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
     {
         let rel_from = address - start;
-        let flush_pair = TLS_SMALL_BATCH.with(|handle| {
+        let full = TLS_SMALL_BATCH.with(|handle| {
             let mut buf = handle.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = WRITE_SEQ.fetch_add(1, Ordering::SeqCst);
             let scratch_off = buf.bytes.len();
             buf.bytes.reserve(len);
             // SAFETY: `buf.bytes` has capacity >= `scratch_off + len`, and `take()`
@@ -1291,30 +1301,24 @@ pub fn written(address: usize, len: usize, event: Event) {
                 take(address, buf.bytes.as_mut_ptr().add(scratch_off), len);
                 buf.bytes.set_len(scratch_off + len);
             }
-            let seq = WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
             buf.writes.push(SmallWrite {
                 at: rel_from as u64,
                 scratch_off: scratch_off as u32,
                 len: len as u32,
                 seq,
             });
-            if buf.bytes.len() >= TLS_BATCH_MAX_BYTES || buf.writes.len() >= TLS_BATCH_MAX_WRITES {
-                let (rw, rb) = buf.spare.take().unwrap_or_default();
-                let writes = std::mem::replace(&mut buf.writes, rw);
-                let bytes = std::mem::replace(&mut buf.bytes, rb);
-                handle.0.has_data.store(false, Ordering::SeqCst);
-                Some((writes, bytes))
-            } else {
-                handle.0.has_data.store(true, Ordering::SeqCst);
-                QUEUED.store(true, Ordering::SeqCst);
-                None
-            }
+            handle.0.has_data.store(true, Ordering::SeqCst);
+            QUEUED.store(true, Ordering::SeqCst);
+            buf.bytes.len() >= TLS_BATCH_MAX_BYTES || buf.writes.len() >= TLS_BATCH_MAX_WRITES
         });
         count(2 * event as usize, 1);
         count(2 * event as usize + 1, len as u64);
-        if let Some((mut writes, mut bytes)) = flush_pair {
+        if full {
             let mut guard = feed();
-            append_small_filtered(&mut guard, &writes, &bytes);
+            let (mut writes, mut bytes) = TLS_SMALL_BATCH.with(|handle| handle.0.take_out_with_spare());
+            if !writes.is_empty() {
+                append_small_filtered(&mut guard, &writes, &bytes);
+            }
             drop(guard);
             writes.clear();
             bytes.clear();

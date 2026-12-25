@@ -1821,14 +1821,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
                 unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
             }
         }
-        let mirror_batch = {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| {
-                !std::env::var("LARP_MIRROR_BATCH")
-                    .ok()
-                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-            })
-        };
+        let mirror_batch = host::mirror_batch_on();
         let hoisted = if count > 1
             && let Some((heap, base_index)) = shader_slot(dst)
             && let Some(end_handle) = dst.checked_add(u64::from(count - 1) * step)

@@ -8042,6 +8042,17 @@ impl State {
         {
             persist = p_arr;
             persist_len = p_len;
+            // Safe for `LastBind` only while nothing was made or emptied
+            // meanwhile, and only with every persistent table told of.
+            let post_counts = Counts {
+                moved: crate::descriptor::stage::moved(),
+                buffers: self.seen.buffers_emptied,
+                textures: self.seen.textures_emptied,
+                objects: self.seen.objects_emptied,
+            };
+            cache_safe = post_counts == now_counts;
+        } else {
+            cache_safe = false;
         }
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {

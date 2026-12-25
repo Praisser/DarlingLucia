@@ -27,6 +27,25 @@ const MADE_STRIPES: usize = 64;
 const MADE_BLOCK_SHIFT: usize = if MADE_STRIPES >= 128 { 5 } else { 4 };
 const KEPT_STRIPES: usize = 64;
 
+#[inline]
+pub(crate) fn mirror_batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_MIRROR_BATCH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline(always)]
+fn made_stripe_index(index: u32, batch: bool) -> usize {
+    if batch {
+        ((index as usize) >> MADE_BLOCK_SHIFT) & (MADE_STRIPES - 1)
+    } else {
+        (index as usize) & (MADE_STRIPES - 1)
+    }
+}
+
 fn for_each_made_block(
     base_index: u32,
     count: u32,
@@ -1518,7 +1537,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     #[inline(always)]
     fn made_lock(&self, index: u32) -> &Mutex<()> {
-        &self.made_locks[((index as usize) >> MADE_BLOCK_SHIFT) & (MADE_STRIPES - 1)].0
+        &self.made_locks[made_stripe_index(index, mirror_batch_on())].0
     }
 
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
@@ -5129,5 +5148,17 @@ mod tests {
         let mut edge = Vec::new();
         for_each_made_block(u32::MAX - 3, 10, 0x2000, 16, |start, len, _| edge.push((start, len)));
         assert_eq!(edge, vec![(u32::MAX - 3, 3)]);
+    }
+
+    #[test]
+    fn made_stripe_index_respects_mirror_batch_toggle() {
+        for idx in 0..256u32 {
+            let batched = made_stripe_index(idx, true);
+            let single = made_stripe_index(idx, false);
+            assert!(batched < MADE_STRIPES);
+            assert!(single < MADE_STRIPES);
+            assert_eq!(batched, ((idx as usize) >> MADE_BLOCK_SHIFT) & (MADE_STRIPES - 1));
+            assert_eq!(single, (idx as usize) & (MADE_STRIPES - 1));
+        }
     }
 }
