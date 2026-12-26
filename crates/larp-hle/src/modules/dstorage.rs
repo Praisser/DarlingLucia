@@ -738,7 +738,7 @@ struct Job {
 unsafe impl Send for Job {}
 
 #[cfg(windows)]
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -749,7 +749,7 @@ fn total_ram_gib() -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     None
 }
 

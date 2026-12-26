@@ -1175,11 +1175,6 @@ fn fnv(bytes: &[u8]) -> u64 {
 pub(super) struct Key([u8; KEY]);
 
 impl Key {
-    #[cfg(test)]
-    pub(super) fn for_test(n: u8) -> Key {
-        Key([n; KEY])
-    }
-
     pub(super) fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
