@@ -6296,6 +6296,9 @@ impl State {
             return;
         }
         self.observe_rr_dispatch(p);
+        if self.try_intercept_denoise(list, p) {
+            return;
+        }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -6514,7 +6517,7 @@ impl State {
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if !crate::rr::ready() {
+        if !crate::rr::ready() && !crate::rr::any_external_denoiser() {
             return;
         }
         if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
@@ -6528,6 +6531,95 @@ impl State {
         {
             crate::rr::note_hit_distance(resource);
         }
+    }
+
+    fn try_intercept_denoise(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        let mode = crate::denoise::mode();
+        if mode == crate::denoise::RayDenoiserMode::Off {
+            return false;
+        }
+        let Some(stage) = p.stages.first() else {
+            return false;
+        };
+        let Some(pass) = crate::denoise::classify_title_pass(&stage.shader.hash, &p.name) else {
+            return false;
+        };
+        if pass == crate::denoise::TitlePass::GiTemporal {
+            crate::denoise::note_gi_seen();
+            return false;
+        }
+        // Conservative frame-stat guard for Aggressive mode: detect extra UAVs beyond 1 color target.
+        let mut color_srvs = Vec::new();
+        let mut color_uavs = Vec::new();
+        let mut shadow_srvs = Vec::new();
+        let mut shadow_uavs = Vec::new();
+        let mut extra_uavs = 0usize;
+        let hit_known = crate::rr::latest_hit_resource();
+        for u in &stage.plan.table_used {
+            if !matches!(u.kind, ResourceType::Srv | ResourceType::Uav) {
+                continue;
+            }
+            let Some(res) = self.resolve_table_resource(true, u.slot, u.table_offset_dwords) else {
+                continue;
+            };
+            if res == 0 || crate::resource::buffer_bytes(res as This).is_some() {
+                if u.kind == ResourceType::Uav {
+                    extra_uavs += 1;
+                }
+                continue;
+            }
+            let Some(copy) = crate::resource::host_copy(res as This) else {
+                continue;
+            };
+            // SAFETY: live D3D12 resource held by Arc.
+            let desc = unsafe { copy.texture.GetDesc() };
+            let fmt = desc.Format.0;
+            if crate::denoise::is_color_reflection_format(fmt) {
+                if u.kind == ResourceType::Srv {
+                    color_srvs.push(res);
+                } else {
+                    color_uavs.push(res);
+                }
+            } else if crate::denoise::is_float_shadow_format(fmt) {
+                if u.kind == ResourceType::Srv {
+                    shadow_srvs.push(res);
+                } else {
+                    shadow_uavs.push(res);
+                }
+            } else if u.kind == ResourceType::Uav {
+                extra_uavs += 1;
+            }
+        }
+        let has_frame_stat_uav = extra_uavs > 0 || color_uavs.len() > 1;
+        let action = crate::denoise::bypass_decision(
+            pass,
+            mode,
+            crate::denoise::bypass_mode(),
+            has_frame_stat_uav,
+        );
+        let replaced = match action {
+            crate::denoise::BypassAction::KeepTitle => false,
+            crate::denoise::BypassAction::SkipTitleAfterViewExtract => {
+                crate::denoise::try_run_reflection(list, action, 0, 0, None)
+            }
+            crate::denoise::BypassAction::TapOnly
+            | crate::denoise::BypassAction::ReplaceWithReblur
+            | crate::denoise::BypassAction::ReplaceWithFfxRefl => {
+                let Some(&noisy) = color_srvs.first() else { return false };
+                let Some(&target) = color_uavs.first() else { return false };
+                crate::denoise::try_run_reflection(list, action, noisy, target, hit_known)
+            }
+            crate::denoise::BypassAction::ReplaceWithFfxShadow => {
+                let Some(&noisy) = shadow_srvs.first() else { return false };
+                let Some(&target) = shadow_uavs.first() else { return false };
+                crate::denoise::try_run_shadow(list, noisy, target)
+            }
+        };
+        if replaced {
+            self.after_foreign(list);
+            self.host_compute_lost();
+        }
+        replaced
     }
 
     fn sky_gather_zero(&mut self, list: &HostList, p: &HostPipeline) -> bool {
@@ -10401,6 +10493,16 @@ impl State {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
         let n3 = if crate::neon::active() { Some(self.neon_before(list,p,kind==DISPATCH)) } else { None };
+        // Always extract camera matrices and hitT BEFORE any bypass/skip decision.
+        if kind == DISPATCH {
+            self.observe_rr_dispatch(p);
+            if self.try_intercept_denoise(list, p) {
+                if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
+                #[cfg(feature = "diagnostics")]
+                crate::passrec::after(list, recorded);
+                return true;
+            }
+        }
         list.shadow_invalidate();
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.

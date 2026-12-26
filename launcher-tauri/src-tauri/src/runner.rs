@@ -394,7 +394,32 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
         cmd.env("LARP_CVV", "1");
     }
     cmd.env("LARP_HW_RT", if g.ray_tracing { "1" } else { "0" });
-    cmd.env("LARP_DLSS_RR", resolve_dlss_rr_env(g, ov, upscaler));
+    let is_dlss_upscaler = ov
+        .get("upscaler")
+        .map(|s| s.trim().eq_ignore_ascii_case("dlss"))
+        .unwrap_or_else(|| upscaler == "dlss");
+    let ray_denoiser_val = match ov.get("ray_denoiser").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("beer_rr") => {
+            if g.ray_tracing && is_dlss_upscaler { "beer_rr" } else { "off" }
+        }
+        Some("nrd_reblur") => "nrd_reblur",
+        Some("ffx") => "ffx",
+        Some("off") => "off",
+        _ if resolve_dlss_rr_env(g, ov, upscaler) == "1" => "beer_rr",
+        _ => "off",
+    };
+    cmd.env("LARP_DLSS_RR", if ray_denoiser_val == "beer_rr" { "1" } else { "0" });
+    cmd.env("LARP_RAY_DENOISER", ray_denoiser_val);
+    if let Some(scope) = ov.get("beer_rr_scope").map(|s| s.trim().to_ascii_lowercase())
+        && matches!(scope.as_str(), "reflections" | "reflections_gi" | "full")
+    {
+        cmd.env("LARP_BEER_RR_SCOPE", scope);
+    }
+    if let Some(skip) = ov.get("denoise_skip_title").map(|s| s.trim().to_ascii_lowercase())
+        && matches!(skip.as_str(), "spatial" | "off" | "aggressive")
+    {
+        cmd.env("LARP_DENOISE_SKIP_TITLE", skip);
+    }
     let bin_dir = Path::new(cmd.get_program()).parent().unwrap_or_else(|| Path::new("."));
     let mfg_trust = cmd
         .get_envs()

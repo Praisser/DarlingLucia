@@ -236,6 +236,9 @@ fn draw_standard_hud(
         card_h += row_h;
     }
     card_h += row_h; // Pipelines
+    if scene.denoise_row.is_some() {
+        card_h += row_h;
+    }
     if scene.compiling_text.is_some() {
         card_h += row_h;
     }
@@ -412,6 +415,12 @@ fn draw_standard_hud(
     draw.text_right(FontFace::Mono, f_row, x_right, cy, &scene.pipelines_text, col_main, true);
     cy += row_h;
 
+    if let Some(denoise) = &scene.denoise_row {
+        draw.text(FontFace::Sans, f_row, x_in, cy, "Denoise", col_stone, false);
+        draw.text_right(FontFace::Mono, f_row, x_right, cy, denoise, col_main, true);
+        cy += row_h;
+    }
+
     if let Some(comp) = &scene.compiling_text {
         draw.text(FontFace::Sans, f_row, x_in, cy, &scene.lbl_compiling, pack_rgba(PALETTE_BRASS, 255), false);
         draw.text_right(FontFace::Mono, f_row, x_right, cy, comp, pack_rgba(PALETTE_BRASS, 255), true);
@@ -453,6 +462,9 @@ fn draw_expert_card(
     card_h += dp(18.0) + dp(32.0) + dp(12.0); // Streaming I/O
     card_h += dp(20.0) + core_grid_h + dp(12.0); // Per-core CPU grid
     card_h += dp(20.0) + dp(21.0) + row_h * 6.0 + dp(12.0); // Breakdown section (title + Primary Limit + 6 rows)
+    if scene.denoise_row.is_some() {
+        card_h += row_h;
+    }
     card_h += dp(28.0); // Opt-in log footer bar
     card_h = card_h.min(vh - y0 - dp(12.0)).round();
 
@@ -574,6 +586,10 @@ fn draw_expert_card(
         draw.text(FontFace::Sans, f_row, x_in, cy, k, col_stone, false);
         draw.text_right(FontFace::Mono, f_row, x_right, cy, v, col_main, true);
         cy += row_h;
+    }
+    if let Some(denoise) = &scene.denoise_row {
+        draw.text(FontFace::Sans, f_row, x_in, cy, "Denoise", col_stone, false);
+        draw.text_right(FontFace::Mono, f_row, x_right, cy, denoise, col_main, true);
     }
 
     // Opt-in logging footer bar

@@ -24,6 +24,7 @@ pub(crate) struct Bound {
     pub frame: u64,
     pub slots: Vec<usize>,
     pub size: [u32; 2],
+    pub depth: usize,
 }
 
 const MAX_CACHED_SIZES: usize = 8;
@@ -89,7 +90,8 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
 /// The probe observes all passes. Normal tracking needs a depth view and
 /// exactly the configured number of color slots, including null slots.
 pub(crate) fn active(targets: usize, has_depth: bool) -> bool {
-    probe_frames().is_some() || tracking_map(targets, has_depth && super::ready(), super::map).is_some()
+    probe_frames().is_some()
+        || tracking_map(targets, has_depth && (super::ready() || super::any_external_denoiser()), super::map).is_some()
 }
 
 // Only the parsed layout is fixed for the run. Recheck readiness at each
@@ -258,7 +260,7 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32, complete: bool) {
-    let eligible = complete && depth_resource != 0 && super::ready();
+    let eligible = complete && depth_resource != 0 && (super::ready() || super::any_external_denoiser());
     let map = tracking_map(slots.len(), eligible, super::map).filter(|map| {
         slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
             if resource == 0 { expected == 0 } else { expected != 0 && (format == 0 || format == expected) }
@@ -310,6 +312,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             frame,
             slots: resolved.iter().map(|s| s.resource).collect(),
             size,
+            depth: depth_resource,
         });
     }
     if let (Some(frames), Some(key)) = (want_probe, &key) {
@@ -406,8 +409,8 @@ mod tests {
         let mut cache = SizeCache::default();
         let main = [1920, 1080];
         let aux = [1280, 720];
-        cache.record(Bound { frame: 12, slots: vec![1], size: main });
-        cache.record(Bound { frame: 13, slots: vec![2], size: aux });
+        cache.record(Bound { frame: 12, slots: vec![1], size: main, depth: 0 });
+        cache.record(Bound { frame: 13, slots: vec![2], size: aux, depth: 0 });
         cache.reset(Some(13));
         assert!(cache.latest_for(main).is_none());
         assert_eq!(cache.latest_for(aux).unwrap().frame, 13);
@@ -418,8 +421,8 @@ mod tests {
     #[test]
     fn auxiliary_pass_does_not_overwrite_main_render_size() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: vec![1, 2, 3], size: [2560, 1440] });
-        cache.record(Bound { frame: 100, slots: vec![9, 8, 7], size: [1024, 1024] });
+        cache.record(Bound { frame: 100, slots: vec![1, 2, 3], size: [2560, 1440], depth: 0 });
+        cache.record(Bound { frame: 100, slots: vec![9, 8, 7], size: [1024, 1024], depth: 0 });
         let main = cache.latest_for([2560, 1440]).expect("main render size must stay cached");
         assert_eq!(main.slots.as_slice(), &[1, 2, 3]);
         assert_eq!(main.frame, 100);
@@ -428,7 +431,7 @@ mod tests {
     #[test]
     fn latest_for_returns_none_when_only_other_size_exists() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 100, slots: vec![9, 8, 7], size: [1024, 1024] });
+        cache.record(Bound { frame: 100, slots: vec![9, 8, 7], size: [1024, 1024], depth: 0 });
         assert!(cache.latest_for([2560, 1440]).is_none());
         assert_eq!(cache.latest().map(|b| b.size), Some([1024, 1024]));
     }
@@ -436,14 +439,14 @@ mod tests {
     #[test]
     fn same_size_new_frame_overwrites_old_frame_and_evicts_oldest_over_cap() {
         let mut cache = SizeCache::default();
-        cache.record(Bound { frame: 10, slots: vec![1], size: [2560, 1440] });
-        cache.record(Bound { frame: 11, slots: vec![2], size: [2560, 1440] });
+        cache.record(Bound { frame: 10, slots: vec![1], size: [2560, 1440], depth: 0 });
+        cache.record(Bound { frame: 11, slots: vec![2], size: [2560, 1440], depth: 0 });
         let updated = cache.latest_for([2560, 1440]).unwrap();
         assert_eq!(updated.frame, 11);
         assert_eq!(updated.slots.as_slice(), &[2]);
 
         for i in 1..=MAX_CACHED_SIZES {
-            cache.record(Bound { frame: 20 + i as u64, slots: vec![i], size: [640 + i as u32, 480] });
+            cache.record(Bound { frame: 20 + i as u64, slots: vec![i], size: [640 + i as u32, 480], depth: 0 });
         }
         assert!(cache.latest_for([2560, 1440]).is_none(), "oldest size must be evicted when cap is exceeded");
     }

@@ -215,7 +215,11 @@ fn rr_init_env() {
 /// Asks for DLSS Ray Reconstruction (`LARP_DLSS_RR`, default OFF).
 pub fn ask_rr(on: bool) {
     RR_ASKED.store(on, Relaxed);
-    crate::rr::ask(Some(on));
+    crate::denoise::set_mode(if on {
+        crate::denoise::RayDenoiserMode::BeerRr
+    } else {
+        crate::denoise::RayDenoiserMode::Off
+    });
 }
 
 /// For the settings menu: current status of the DLSS Ray Reconstruction toggle.

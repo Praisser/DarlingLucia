@@ -285,6 +285,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_HOT_PROFILE",
     "LARP_DSTORAGE_HOT_HASH",
     "LARP_PERF_OVERLAY_COMPACT",
+    "LARP_RAY_DENOISER",
+    "LARP_BEER_RR_SCOPE",
+    "LARP_DENOISE_SKIP_TITLE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

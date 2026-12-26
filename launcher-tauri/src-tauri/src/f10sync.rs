@@ -202,7 +202,14 @@ pub fn apply_changes(g: &mut GraphicsConfig, changes: &BTreeMap<String, String>)
             }
             .map(|l| g.lod_scale = l.into()),
             "display_mode" => matches!(v, "windowed" | "borderless").then(|| g.window_mode = v.into()),
-            "dlss_rr" => on_off(v).or_else(|| is_default(v).then_some(false)).map(|on| g.dlss_ray_reconstruction = on),
+            "dlss_rr" => on_off(v).or_else(|| is_default(v).then_some(false)).map(|on| {
+                g.dlss_ray_reconstruction = on;
+            }),
+            "ray_denoiser" => match v {
+                "beer_rr" => { g.dlss_ray_reconstruction = true; Some(()) }
+                "off" | "nrd_reblur" | "ffx" => { g.dlss_ray_reconstruction = false; Some(()) }
+                _ => None,
+            },
             "nvapi_cvv" => on_off(v).or_else(|| is_default(v).then_some(false)).map(|on| g.nvapi_cvv = on),
             "hdr" => on_off(v).map(|on| g.hdr_output = on),
             "console" => matches!(v, "series-s" | "series-x").then(|| g.console_profile = v.into()),
@@ -699,7 +706,10 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     lever("frame_rate", "picture", "display", "Frame-Rate Cap", "Frames a second the title aims for and minimum game clock step.", &["30","40","60","90","120","144","1000"], "now", None, Some("LARP_FRAME_RATE"), Some("30"), Some("30-60 FPS cap stabilizes frame pacing on mid-range GPUs.")),
     lever("upscaler", "picture", "upscaling", "Upscaler", "Upscaling backend: NVIDIA DLSS, AMD FSR, DittoSR, Intel XeSS, or title's own (off).", &["off","dlss","fsr","dittosr","xess"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER"), Some("dlss"), Some("DLSS Preset K removes water/edge shimmer on NVIDIA GPUs.")),
     lever("upscaler_mode", "picture", "upscaling", "Upscaler Mode", "Internal render scale while DLSS, FSR, DittoSR or XeSS upscales.", &["native","ultra quality","quality","balanced","performance","ultra performance"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER_SCALE"), Some("performance"), Some("Performance (~50% render scale) saves ~30-35% GPU fragment time.")),
-    item("dlss_rr", "picture", "upscaling", "DLSS Ray Reconstruction", "Off by default. Replaces RT denoisers with DLSS-RR when supported; can cause heavy FPS loss on some RTX 20/30 cards unless paired with INT8 acceleration. Requires RT ON + DLSS.", SW, "now", Some("LARP_DLSS_RR")),
+    item("ray_denoiser", "picture", "upscaling", "Ray Denoiser", "Unified ray denoiser backend (Off, Beer RR / DLSS-RR, embedded NRD ReBLUR, embedded AMD FidelityFX 1.3). Only Beer RR requires RT ON + DLSS + nvngx_dlssd.dll.", &["off","beer_rr","nrd_reblur","ffx"], "now", Some("LARP_RAY_DENOISER")),
+    item("beer_rr_scope", "picture", "upscaling", "Beer RR Scope", "Scope for Beer RR (DLSS-RR) denoising. Reflections Only avoids static-surface GI flicker.", &["reflections","reflections_gi","full"], "now", Some("LARP_BEER_RR_SCOPE")),
+    item("denoise_skip_title", "picture", "upscaling", "Skip Title Denoiser", "Bypasses redundant title spatial filters when an external denoiser is active. Auto keeps TemporalResolve2 active for camera matrices.", &["spatial","off","aggressive"], "now", Some("LARP_DENOISE_SKIP_TITLE")),
+    item("dlss_rr", "picture", "upscaling", "DLSS Ray Reconstruction (Legacy)", "Legacy alias mapped to Ray Denoiser = Beer RR when Ray Denoiser is unset.", SW, "now", Some("LARP_DLSS_RR")),
     item("upscaler_sharpening", "picture", "upscaling", "Upscaler Sharpening", "Sharpening of the upscaled picture (FSR or NVIDIA Image Scaling).", &["off","0.1","0.2","0.3","0.4","0.5","0.6","0.7","0.8","0.9","1"], "now", Some("LARP_SHARPENING")),
     item("exposure", "picture", "lighting", "Exposure (EV)", "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV).", &["-2.0","-1.5","-1.0","-0.75","-0.5","-0.25","0.0","+0.25","+0.5","+0.75","+1.0","+1.5","+2.0"], "now", Some("LARP_EXPOSURE")),
     item("frame_generation", "picture", "upscaling", "Frame Generation", "Generated frames inserted between title frames (2x to 4x).", &["off","2x","3x","4x"], "now", Some("LARP_FRAME_GENERATION")),

@@ -981,6 +981,17 @@ mod sampler {
                 "—".to_owned()
             };
 
+            let (d_mode, d_ms) = crate::denoise::telemetry();
+            let denoise_row = if d_mode == crate::denoise::RayDenoiserMode::Off {
+                None
+            } else {
+                let lbl = d_mode.short_label();
+                Some(match d_ms {
+                    Some(ms) => format!("{lbl} · {ms:.2} ms"),
+                    None => format!("{lbl} · —"),
+                })
+            };
+
             PerfScene {
                 tier: cur_tier,
                 layout: expert_layout(),
@@ -1043,6 +1054,7 @@ mod sampler {
                 diag_ds_hit,
                 diag_ds_workers,
                 diag_pipelines: pipelines_text,
+                denoise_row,
                 logging_active,
                 logging_elapsed_secs,
                 log_path_text: crate::overlay::scene::telemetry_logging_path(),

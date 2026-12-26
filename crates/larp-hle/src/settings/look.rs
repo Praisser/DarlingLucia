@@ -145,7 +145,19 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "+fsr_version", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            (
+                "look.section.upscaler",
+                &[
+                    "upscaler",
+                    "+fsr_version",
+                    "scaling_mode",
+                    "upscaler_mode",
+                    "upscaler_sharpening",
+                    "+ray_denoiser",
+                    "+beer_rr_scope",
+                    "+denoise_skip_title",
+                ],
+            ),
             ("look.section.detail", &["taa", "texture_detail", "draw_scale", "crowd_density", "traffic_density"]),
         ],
     ),
@@ -2048,7 +2060,25 @@ fn describe_item_effect(
         ),
         Item::Start(idx) => {
             let o = &super::extra::STARTS[idx];
-            if super::extra::live_now(o) {
+            if o.key == "ray_denoiser" {
+                let m = larp_gpu::denoise::mode();
+                let (pill, timing) = if m == larp_gpu::denoise::RayDenoiserMode::BeerRr {
+                    ("RESETS".to_owned(), MenuTiming::NowResets)
+                } else {
+                    ("NOW".to_owned(), MenuTiming::Now)
+                };
+                (Some((pill, timing)), Some(larp_gpu::denoise::hover_status()))
+            } else if o.key == "beer_rr_scope" {
+                (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some("Applies immediately — Reflections Only avoids indirect lighting flicker.".to_owned()),
+                )
+            } else if o.key == "denoise_skip_title" {
+                (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some("Applies immediately — Auto keeps TemporalResolve2 active for safe camera/stat extraction.".to_owned()),
+                )
+            } else if super::extra::live_now(o) {
                 (
                     Some(("NOW".to_owned(), MenuTiming::Now)),
                     Some("Applies immediately.".to_owned()),

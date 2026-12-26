@@ -73,15 +73,59 @@ pub fn asked() -> bool {
     match ASKED_OVERRIDE.load(Relaxed) {
         1 => false,
         2 => true,
-        _ => {
-            static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| {
-                env_flag("LARP_DLSS_RR")
-                    .or_else(|| env_flag("LARP_RR"))
-                    .unwrap_or(false)
-            })
-        }
+        _ => crate::denoise::legacy_rr_env_on(),
     }
+}
+
+pub(crate) fn any_external_denoiser() -> bool {
+    crate::denoise::mode() != crate::denoise::RayDenoiserMode::Off
+}
+
+/// Reuses `rr::gbuffer` + `rr::convert` to supply linearized `Normals+Roughness`,
+/// optional matching `Depth`, and latest `View` matrices for `NRD ReBLUR` / `FidelityFX 1.3`.
+pub(crate) fn latest_denoise_guides(
+    list: &HostList,
+    want_size: [u32; 2],
+) -> Option<(ID3D12Resource, Option<std::sync::Arc<crate::resource::HostTexture>>, Option<View>)> {
+    let map = map()?.ok()?;
+    let now = crate::queue::presented() + 1;
+    let bound = gbuffer::latest_for(want_size).or_else(gbuffer::latest)?;
+    let limit = fresh_frames();
+    let fresh = now.saturating_sub(limit)..=now;
+    if !fresh.contains(&bound.frame) {
+        return None;
+    }
+    let mut held = Vec::new();
+    let get_slot = |slot: usize, name: &str, held: &mut Vec<crate::resource::Held>| -> Option<ID3D12Resource> {
+        let &addr = bound.slots.get(slot)?;
+        prepared_texture(list, addr, name, held, [1, 1]).ok()
+    };
+    let albedo_in = get_slot(map.albedo, "albedo", &mut held)?;
+    let normals_in = get_slot(map.normals, "normals", &mut held)?;
+    let rough_in = get_slot(map.roughness_slot(), "roughness", &mut held)?;
+    let specular_in = get_slot(map.specular, "specular", &mut held)?;
+    let inputs = [
+        convert::Input { texture: &albedo_in, view_format: map.pass[map.albedo] },
+        convert::Input { texture: &normals_in, view_format: map.pass[map.normals] },
+        convert::Input { texture: &rough_in, view_format: map.pass[map.roughness_slot()] },
+        convert::Input { texture: &specular_in, view_format: map.pass[map.specular] },
+    ];
+    if map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32).is_some() {
+        return None;
+    }
+    let view = view(&fresh);
+    let made = convert::record(list, bound.size, convert::Kinds::of(map), &inputs, None, None, view).ok()?;
+    let depth_copy = (bound.depth != 0)
+        .then(|| crate::resource::host_copy(bound.depth as crate::object::This))
+        .flatten();
+    Some((made.normals, depth_copy, view))
+}
+
+pub(crate) fn latest_hit_resource() -> Option<usize> {
+    let now = crate::queue::presented() + 1;
+    let fresh = now.saturating_sub(fresh_frames())..=now;
+    let &(res, frame) = HIT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?;
+    fresh.contains(&frame).then_some(res)
 }
 
 pub(crate) fn ready() -> bool {

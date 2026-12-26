@@ -778,7 +778,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 21] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 25] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -846,6 +846,30 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("reflex_sleep", "LARP_REFLEX_SLEEP", |v| (v == "0").then_some("0")),
+        ("ray_denoiser", "LARP_RAY_DENOISER", |v| match v {
+            "off" => Some("off"),
+            "beer_rr" => Some("beer_rr"),
+            "nrd_reblur" => Some("nrd_reblur"),
+            "ffx" => Some("ffx"),
+            _ => None,
+        }),
+        ("beer_rr_scope", "LARP_BEER_RR_SCOPE", |v| match v {
+            "reflections" => Some("reflections"),
+            "reflections_gi" => Some("reflections_gi"),
+            "full" => Some("full"),
+            _ => None,
+        }),
+        ("denoise_skip_title", "LARP_DENOISE_SKIP_TITLE", |v| match v {
+            "spatial" => Some("spatial"),
+            "off" => Some("off"),
+            "aggressive" => Some("aggressive"),
+            _ => None,
+        }),
+        ("dlss_rr", "LARP_DLSS_RR", |v| match v {
+            "on" | "1" | "true" => Some("1"),
+            "off" | "0" | "false" => Some("0"),
+            _ => None,
+        }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
         ("perf_overlay_compact", "LARP_PERF_OVERLAY_COMPACT", |v| (v == "1").then_some("1")),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),

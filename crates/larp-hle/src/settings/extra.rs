@@ -219,6 +219,37 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "reflex_sleep", store: Store::Menu, values: ON_OFF, first: Some("LARP_REFLEX_SLEEP") },
     Start {
+        key: "ray_denoiser",
+        store: Store::Menu,
+        values: &[
+            ("off", "Off (Title)"),
+            ("beer_rr", "Beer RR (DLSS-RR)"),
+            ("nrd_reblur", "NRD ReBLUR"),
+            ("ffx", "FidelityFX 1.3"),
+        ],
+        first: Some("LARP_RAY_DENOISER"),
+    },
+    Start {
+        key: "beer_rr_scope",
+        store: Store::Menu,
+        values: &[
+            ("reflections", "Reflections Only"),
+            ("reflections_gi", "Reflections + GI"),
+            ("full", "Full"),
+        ],
+        first: Some("LARP_BEER_RR_SCOPE"),
+    },
+    Start {
+        key: "denoise_skip_title",
+        store: Store::Menu,
+        values: &[
+            ("spatial", "Auto (Spatial Only)"),
+            ("off", "Off (Keep Title)"),
+            ("aggressive", "Aggressive (Spatial + Temporal)"),
+        ],
+        first: Some("LARP_DENOISE_SKIP_TITLE"),
+    },
+    Start {
         key: "perf_overlay",
         store: Store::Menu,
         values: &[("0", "menu.choice.off"), ("bar", "Bar"), ("2", "Standard"), ("3", "Expert")],
@@ -464,7 +495,16 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::MouseCamera => false,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "pad_vibration" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "reflex_sleep" | "perf_overlay"
+            "display_mode"
+                | "pad_vibration"
+                | "ds_trigger_strength"
+                | "ds_lightbar"
+                | "haptics_gain"
+                | "reflex_sleep"
+                | "perf_overlay"
+                | "ray_denoiser"
+                | "beer_rr_scope"
+                | "denoise_skip_title"
         ) || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             || (o.key == "prompts" && crate::modules::gameinput::prompt_style_mode_live()),
     }
@@ -609,6 +649,9 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         Store::Menu => match o.key {
             "reflex_sleep" => usize::from(!larp_gpu::reflex::sleep_enabled()),
             "perf_overlay" => larp_gpu::overlay::perf::tier() as usize,
+            "ray_denoiser" => larp_gpu::denoise::mode() as usize,
+            "beer_rr_scope" => larp_gpu::denoise::beer_rr_scope() as usize,
+            "denoise_skip_title" => larp_gpu::denoise::bypass_mode() as usize,
             "prompts" if crate::modules::gameinput::prompt_style_mode_live() => {
                 let live = crate::modules::gameinput::prompt_style_mode_value();
                 o.values.iter().position(|(v, _)| *v == live).unwrap_or(0)
@@ -718,6 +761,26 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "perf_overlay" {
         if let Some(t) = larp_gpu::overlay::scene::PerfTier::from_setting(Some(value)) {
             larp_gpu::overlay::perf::set_tier(t);
+        }
+        return;
+    }
+    if o.key == "ray_denoiser" {
+        if let Some(m) = larp_gpu::denoise::RayDenoiserMode::from_setting(Some(value)) {
+            larp_gpu::denoise::set_mode(m);
+            // Keep legacy dlss_rr key in sync so older tools see the change cleanly.
+            menu::set_value(s, "dlss_rr", Some(if m == larp_gpu::denoise::RayDenoiserMode::BeerRr { "on" } else { "off" }));
+        }
+        return;
+    }
+    if o.key == "beer_rr_scope" {
+        if let Some(sc) = larp_gpu::denoise::BeerRrScope::from_setting(Some(value)) {
+            larp_gpu::denoise::set_beer_rr_scope(sc);
+        }
+        return;
+    }
+    if o.key == "denoise_skip_title" {
+        if let Some(bp) = larp_gpu::denoise::TitleDenoiserBypass::from_setting(Some(value)) {
+            larp_gpu::denoise::set_bypass_mode(bp);
         }
         return;
     }

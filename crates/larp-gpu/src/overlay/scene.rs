@@ -267,6 +267,7 @@ pub struct PerfScene {
     pub diag_ds_hit: String,
     pub diag_ds_workers: String,
     pub diag_pipelines: String,
+    pub denoise_row: Option<String>,
     pub logging_active: bool,
     pub logging_elapsed_secs: u64,
     pub log_path_text: Option<String>,

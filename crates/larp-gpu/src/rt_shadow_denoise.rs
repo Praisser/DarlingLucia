@@ -67,6 +67,14 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| parse_flag(std::env::var_os("LARP_RT_SHADOW_FIX").as_deref()))
 }
 
+pub(crate) fn is_poisson_shadow_name(name: &str) -> bool {
+    name.contains("CS_DenoiseShadowMaskPoissonDisc") && !name.contains("Packed")
+}
+
+pub(crate) fn is_poisson_packed_name(name: &str) -> bool {
+    name.contains("CS_DenoiseShadowMaskPoissonDiscPacked")
+}
+
 fn parse_flag(value: Option<&std::ffi::OsStr>) -> bool {
     let Some(raw) = value.and_then(|v| v.to_str()) else {
         return true;

@@ -65,6 +65,7 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+pub mod denoise;
 pub mod dlss;
 pub(crate) mod rr;
 pub mod dlssfg;

@@ -1476,17 +1476,40 @@ function AdvancedF10Row({
         )}
 
         {item.kind === 'select' && item.options && (
-          <select
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            className="h-8 min-w-[172px] px-2.5 rounded-lg bg-[#0c0c0c] border border-[#262626] text-[12px] text-white cursor-pointer"
-          >
-            {item.options.map((o) => (
-              <option key={o.value} value={o.value} className="bg-[#141414]">
-                {o.label}
-              </option>
-            ))}
-          </select>
+          <div className="flex items-center gap-2">
+            {lockedByDlssRr && item.key === 'ray_denoiser' && (
+              <span
+                title="Only Beer RR (DLSS-RR) requires NVIDIA RTX + DLSS + nvngx_dlssd.dll. NRD ReBLUR and FidelityFX 1.3 work on all GPUs and upscalers."
+                className="inline-flex items-center gap-1 text-[11px] text-amber-300"
+              >
+                <Lock className="w-3 h-3" /> Beer RR locked
+              </span>
+            )}
+            <select
+              value={value}
+              onChange={(e) => {
+                if (lockedByDlssRr && item.key === 'ray_denoiser' && e.target.value === 'beer_rr') {
+                  return
+                }
+                onChange(e.target.value)
+              }}
+              className="h-8 min-w-[172px] px-2.5 rounded-lg bg-[#0c0c0c] border border-[#262626] text-[12px] text-white cursor-pointer"
+            >
+              {item.options.map((o) => {
+                const disableBeerRr = lockedByDlssRr && item.key === 'ray_denoiser' && o.value === 'beer_rr'
+                return (
+                  <option
+                    key={o.value}
+                    value={o.value}
+                    disabled={disableBeerRr}
+                    className="bg-[#141414]"
+                  >
+                    {disableBeerRr ? `${o.label} (RT+DLSS required)` : o.label}
+                  </option>
+                )
+              })}
+            </select>
+          </div>
         )}
 
         {item.kind === 'slider' && (
