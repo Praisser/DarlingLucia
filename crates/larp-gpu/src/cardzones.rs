@@ -178,6 +178,21 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// Lightweight `LARP_GPU_PASS_TIMING` accumulators per queue: `[ticks, lists]`.
 static LIGHT_BUSY: [[AtomicU64; 2]; 2] =
     [[const { AtomicU64::new(0) }; 2], [const { AtomicU64::new(0) }; 2]];
+static LAST_PASS_MS: [std::sync::atomic::AtomicU32; 2] = [
+    std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()),
+    std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()),
+];
+
+/// Returns the latest per-frame `(graphics_ms, compute_ms)` when `LARP_GPU_PASS_TIMING=1`
+/// is active; `None` when lightweight pass timing is disabled.
+pub(crate) fn pass_timing_ms() -> Option<(f32, f32)> {
+    if !pass_timing() {
+        return None;
+    }
+    let g = f32::from_bits(LAST_PASS_MS[0].load(Ordering::Relaxed));
+    let c = f32::from_bits(LAST_PASS_MS[1].load(Ordering::Relaxed));
+    (g.is_finite() && c.is_finite()).then_some((g, c))
+}
 
 /// At each frame presented.
 #[inline(always)]
@@ -916,6 +931,8 @@ pub(crate) fn report() {
                     ms[q] = ticks as f64 * 1e3 / hz as f64 / frames;
                 }
             }
+            LAST_PASS_MS[0].store((ms[0] as f32).to_bits(), Ordering::Relaxed);
+            LAST_PASS_MS[1].store((ms[1] as f32).to_bits(), Ordering::Relaxed);
             tracing::info!(
                 "gpu busy (LARP_GPU_PASS_TIMING), per frame over {frames:.0} frames: graphics {:.2} ms ({:.1} lists), compute {:.2} ms ({:.1} lists)",
                 ms[0], lists[0], ms[1], lists[1],

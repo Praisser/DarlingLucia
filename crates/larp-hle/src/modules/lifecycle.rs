@@ -429,8 +429,9 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
-    // Release any stiff DualSense triggers and stop pad rumble before terminating.
+    // Release any stiff DualSense triggers, stop pad rumble, and flush any hot-hash profile.
     super::gameinput::shutdown();
+    super::dstorage::flush_hot_profile();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::pipeline::blobs::flush_and_join(std::time::Duration::from_secs(3));

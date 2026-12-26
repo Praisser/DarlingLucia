@@ -4280,7 +4280,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             for key in over {
                 let (gone, old_radix) = map.0.remove(key);
                 if let Some(entry) = &gone {
-                    crate::descriptor::stage::changed(key.0, entry.end);
+                    crate::descriptor::stage::changed_buffer(key.0, entry.end);
                 }
                 let gone = gone.and_then(|e| e.shadow);
                 if take.is_some() {
@@ -4315,7 +4315,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
-        crate::descriptor::stage::changed(start, told);
+        crate::descriptor::stage::changed_buffer(start, told);
     }
     for shadow in stale {
         crate::host::retire(shadow);
@@ -4348,7 +4348,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .filter_map(|k| {
                 let (e, old_radix) = map.0.remove(k);
                 let e = e?;
-                crate::descriptor::stage::changed(start, e.end);
+                crate::descriptor::stage::changed_buffer(start, e.end);
                 Some(e.shadow.into_iter().chain(old_radix))
             })
             .flatten()
@@ -4439,7 +4439,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
             .filter_map(|k| {
                 let (e, old_radix) = map.0.remove(k);
                 let e = e?;
-                crate::descriptor::stage::changed(start, e.end);
+                crate::descriptor::stage::changed_buffer(start, e.end);
                 Some(e.shadow.into_iter().chain(old_radix))
             })
             .flatten()
@@ -4752,7 +4752,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         // under the lock).
         let (entry, old_radix) = map.0.remove((start, resource));
         let gone = entry.and_then(|entry| {
-            crate::descriptor::stage::changed(start, entry.end);
+            crate::descriptor::stage::changed_buffer(start, entry.end);
             entry.shadow
         });
         (gone, old_radix)
@@ -5450,7 +5450,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             let (old_entry, old_radix) = map.0.set_shadow(key, copy.clone());
             let (old, retire_extra) = if stale { (old_entry, None) } else { (None, old_entry) };
             if old.is_some() {
-                crate::descriptor::stage::changed(key.0, entry_end);
+                crate::descriptor::stage::changed_buffer(key.0, entry_end);
             }
             drop(map);
             match sends {
@@ -5721,7 +5721,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
         note(&shadow);
         map.insert((start, len), shadow.clone());
-        crate::descriptor::stage::changed(start, start + len);
+        crate::descriptor::stage::changed_buffer(start, start + len);
         return Some(shadow);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
@@ -5776,7 +5776,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let shadow = Arc::new(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
-    crate::descriptor::stage::changed(start, start + len);
+    crate::descriptor::stage::changed_buffer(start, start + len);
     drop(map);
     crate::cardmem::placeline::note(&shadow);
     Some(shadow)
@@ -5819,7 +5819,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
             return false;
         }
         let old = std::mem::replace(entry, replacement);
-        crate::descriptor::stage::changed(start, start + len);
+        crate::descriptor::stage::changed_buffer(start, start + len);
         old
     } else {
         let mut map = buffers_mut();
@@ -5835,7 +5835,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         }
         let (old, old_radix) = map.0.set_shadow(key, replacement.clone());
         let old = old.expect("matched the old shadow");
-        crate::descriptor::stage::changed(start, entry_end);
+        crate::descriptor::stage::changed_buffer(start, entry_end);
         drop(map);
         if let Some(old_radix) = old_radix {
             crate::host::retire(old_radix);

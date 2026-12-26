@@ -32,10 +32,10 @@ pub(super) enum Served {
     Plain,
     /// Inflated and/or unpacked.
     Decoded,
+    /// Served directly from the in-RAM zlib inflate cache.
+    InflateCacheHit,
     /// Its decoded bytes came from the store.
     Stored,
-    /// Its decoded bytes were still in memory ([`super::kept`]).
-    Kept,
     Failed,
 }
 
@@ -238,8 +238,8 @@ mod on {
         SOURCES[usize::from(options & MEMORY_SOURCE != 0)].fetch_add(1, Relaxed);
         let served = match served {
             Served::Plain => 0,
-            Served::Decoded => 1,
-            Served::Stored | Served::Kept => 2,
+            Served::Decoded | Served::InflateCacheHit => 1,
+            Served::Stored => 2,
             Served::Failed => {
                 FAILED.fetch_add(1, Relaxed);
                 return;

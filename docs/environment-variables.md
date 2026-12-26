@@ -282,7 +282,16 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_BARRIER_COALESCE` | `0`, `1` | `1` | Coalesces consecutive compatible D3D12 barriers and merges adjacent subresource transitions (`0` disables). |
 | `LARP_HEAP_WATCH_INDEX` | `0`, `1` | `1` | Uses a page-bucketed `WatchIndex` in `HeapPass` instead of cloning/scanning every watched slot (`0` disables). |
 | `LARP_SHADOW_RADIX` | `0`, `1` | `1` | Enables the lock-free 2-level 64 KiB granule radix tree for `shadow::found()` lookups (`0` falls back to `RwLock` table lookups). |
-| `LARP_DSTORAGE_INFLATE_CACHE_MB` | `<MiB>`, `0` | `128` (16–19 GiB RAM), `256` (20–31 GiB), `512` (32+ GiB), `0` (< 16 GiB) | Caps the bounded in-RAM DirectStorage zlib inflate cache (zero SSD writes, auto-flushes under RAM pressure; `0` disables). |
+| `LARP_DSTORAGE_INFLATE_CACHE_MB` | `<MiB>`, `0` | `256` (< 20 GiB RAM), `512` (>= 20 GiB RAM) | Caps the bounded in-RAM DirectStorage zlib inflate cache (zero SSD writes, auto-flushes with hysteresis on `< 1 GiB` free RAM or `< 2 GiB` pagefile headroom; `0` disables). |
+| `LARP_BUFFER_SEQ_ISOLATE` | `0`, `1` | `1` | Isolates `buffer_seq()` from texture-only `stage::changed` events so `Memo::find` and `input_buffers` caches keep buffer copies across texture transitions (`0` disables). |
+| `LARP_ENTRY_BUSY_DIRECT` | `0`, `1` | `1` | Falls back directly to a transient view slot after 96 spins when another worker is building a staged entry (`0` blocks until the maker finishes). |
+| `LARP_HOLD_ONCE` | `0`, `1` | `1` | Caches the last kept resource pointer and per-list seen set in thread-local storage keyed by list ID so repeated `keep()` calls skip `HostList` mutex acquisition (`0` disables). |
+| `LARP_SRV_REMAKE_BATCH` | `0`, `1` | `1` | Batches `CreateShaderResourceView` calls across `mirror_batch` / `remake_batch` via a per-thread scratch heap and `CopyDescriptorsSimple` (`0` disables). |
+| `LARP_FEED_REPLAY_SPLIT` | `0`, `1` | `1` | Splits fed-heap `Small` batch replay across up to 4 worker threads when total replayed bytes reach 1 MiB (`0` disables). |
+| `LARP_DSTORAGE_INFLATE_CACHE_DYNAMIC` | `0`, `1` | `1` | Enables elastic `128..=1024 MiB` DirectStorage inflate cache sizing with `64 MiB` hysteresis and `10–15%` gradual shard trim when `LARP_DSTORAGE_INFLATE_CACHE_MB` is unset (`0` uses static budget). |
+| `LARP_DSTORAGE_HOT_PROFILE` | `0`, `1` | `0` | Capture Mode: disables DirectStorage disk store reads and writes (`0` SSD store I/O), keeps RAM `inflate_cache` active, ranks repeated `BCPack` and `ZLIB >= 16 KiB` assets by cycle density per byte, and atomically writes `hot_hashes.bin` + `hot_hashes_report.txt` every `60 s` and on exit (`1` enables). |
+| `LARP_DSTORAGE_HOT_HASH` | `0`, `1` | `1` when `hot_hashes.bin` exists | Controls the fixed-8 GiB one-time hot-hash DirectStorage disk cache (`hot_hashes.bin`); populates only manifest keys once, auto-locks permanently read-only when full/complete, and resets stale legacy stores once on manifest change (`0` forces Off with `0` SSD store I/O; also toggleable live under `F1/F10 -> Memory`). |
+| `LARP_DSTORAGE_BURST` | `0`, `1` | `1` | Pre-spawns a parked burst DirectStorage decompression worker (`2` steady -> `3` max on 6C/12T tail SMT siblings `7, 9, 11`) that wakes on `> 48` reqs or `> 6 MiB` and re-parks after `500 ms` below `16` reqs / `2 MiB` (`0` disables). |
 
 ### Streaming pressure and sign captures
 

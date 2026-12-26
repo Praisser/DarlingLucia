@@ -34,8 +34,9 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CLEAR_KEYS, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, NEXT_SECTION, PREV_PAGE, PREV_SECTION, REMOVE_KEY, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open, is_rebind_active,
+    BACK, CLEAR_KEYS, CONFIRM, DOWN, FAST_DOWN, FAST_UP, FIRST_PERSON, LEFT, NEXT_PAGE,
+    NEXT_SECTION, PREV_PAGE, PREV_SECTION, REMOVE_KEY, RESET, RESET_ALL, RIGHT, SEARCH, TOGGLE,
+    UP, from_pad, input_with_state, is_open, is_rebind_active, set_preview_peek,
 };
 /// Every option, as of a file that sets none.
 #[cfg(test)]
@@ -751,6 +752,31 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let saved_menu = menu_values(&path);
+    if let Some(v) = saved_menu.get("interface_blur") {
+        larp_gpu::overlay::scene::set_interface_blur(v != "0");
+    }
+    if let Some(v) = saved_menu.get("expert_layout") {
+        larp_gpu::overlay::scene::set_expert_layout(
+            larp_gpu::overlay::scene::ExpertLayout::from_setting(Some(v)),
+        );
+    }
+    if let Some(v) = saved_menu.get("controller_overlay_shortcuts") {
+        set_controller_shortcuts(v != "0");
+    }
+    if std::env::var_os("LARP_PERF_OVERLAY").is_none_or(|v| v.is_empty())
+        && let Some(t) = saved_menu
+            .get("perf_overlay")
+            .and_then(|v| larp_gpu::overlay::scene::PerfTier::from_setting(Some(v)))
+    {
+        larp_gpu::overlay::perf::set_tier(t);
+    }
+    crate::modules::dstorage::init_disk_cache_from_settings(
+        saved_menu.get("dstorage_disk_cache").map(String::as_str),
+    );
+    // Telemetry logging never persists across restarts.
+    larp_gpu::overlay::scene::set_telemetry_logging_state(false, 0);
+
     let sync = sync::SyncLog::new(&path, sync_on);
     *state() = Some(State {
         path,
@@ -768,6 +794,25 @@ pub fn load(path: PathBuf) {
             crate::modules::gameinput::mouse::handle_window_message,
         ));
     }
+}
+
+/// Persists the F3 overlay tier to `menu_style.ini` when toggled in play.
+pub fn persist_perf_tier(tier: larp_gpu::overlay::scene::PerfTier) {
+    if let Some(mut guard) = state().as_mut() {
+        let val = (tier != larp_gpu::overlay::scene::PerfTier::Off).then_some(tier.as_setting());
+        menu::set_value(&mut guard, "perf_overlay", val);
+    }
+}
+
+static CONTROLLER_SHORTCUTS_ON: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn controller_shortcuts_on() -> bool {
+    CONTROLLER_SHORTCUTS_ON.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_controller_shortcuts(on: bool) {
+    CONTROLLER_SHORTCUTS_ON.store(on, std::sync::atomic::Ordering::Release);
 }
 
 /// The title's settings manager is hooked: its apply always, its update's

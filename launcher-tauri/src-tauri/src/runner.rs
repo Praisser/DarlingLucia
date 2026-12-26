@@ -445,11 +445,18 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if ov.get("LARP_STREAM_POOL_RAISE").is_some_and(|v| v.trim() == "1") {
         cmd.env("LARP_STREAM_POOL_RAISE", "1");
     }
-    if ov.get("perf_overlay").is_some_and(|v| v.trim() == "1") {
-        cmd.env("LARP_PERF_OVERLAY", "1");
+    if let Some(v) = ov.get("perf_overlay").map(|s| s.trim()).filter(|s| matches!(*s, "bar" | "1" | "2" | "3")) {
+        cmd.env("LARP_PERF_OVERLAY", v);
     }
     if ov.get("perf_overlay_compact").is_some_and(|v| v.trim() == "1") {
         cmd.env("LARP_PERF_OVERLAY_COMPACT", "1");
+    }
+    if let Some(v) = ov.get("dstorage_disk_cache").map(|s| s.trim()) {
+        if v == "off" {
+            cmd.env("LARP_DSTORAGE_HOT_HASH", "0");
+        } else if v == "hot_hash" {
+            cmd.env("LARP_DSTORAGE_HOT_HASH", "1");
+        }
     }
     if ov.get("advisor").is_some_and(|v| v.trim() == "0") {
         cmd.env("LARP_NO_ADVISOR", "1");

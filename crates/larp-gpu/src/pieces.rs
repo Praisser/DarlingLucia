@@ -407,7 +407,7 @@ impl State {
         }
         // Views staged there answer no more.
         let start = slot_address(slot);
-        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+        crate::descriptor::stage::changed_buffer(start, start + u64::from(b.slots) * LARGE);
         Some(SettledDrop::Buffer(b))
     }
 
@@ -517,7 +517,7 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
-            crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+            crate::descriptor::stage::changed_buffer(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse, empty_at: None });

@@ -237,8 +237,12 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
+    mirror_in(handle, by, None);
+}
+
+fn mirror_in(handle: u64, by: host::By, batch: Option<&mut host::RemakeBatch>) {
     with_host_or_pending(handle, |host, index| {
-        let _ = host.mirror_by(index, handle, by);
+        let _ = host.mirror_in(index, handle, by, batch);
     });
 }
 
@@ -306,6 +310,27 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
+}
+
+#[allow(dead_code)]
+pub(crate) fn mirror_batch(handles: &[u64]) {
+    let mut batch = host::RemakeBatch::new(handles.len());
+    for &handle in handles {
+        mirror_in(handle, host::By::Drain, Some(&mut batch));
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn remake_batch(handles: &[u64], by: host::By) {
+    let mut batch = host::RemakeBatch::new(handles.len());
+    for &handle in handles {
+        let Some((heap, index)) = shader_slot(handle) else {
+            continue;
+        };
+        if let Some(Some(host)) = heap.host.get() {
+            host.remake_in(index, handle, by, Some(&mut batch));
+        }
+    }
 }
 
 /// The title address of the top level that the structure view at `handle`

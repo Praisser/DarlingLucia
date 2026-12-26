@@ -53,12 +53,28 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "SIL OFL 1.1 open-source Poppins font embedded by launcher-wpf/Build.ps1",
     ),
     (
+        "crates/larp-gpu/assets/fonts/Inter-Regular.ttf",
+        "SIL OFL 1.1 Inter Regular subset (51.8 KB) for native D3D12 overlay",
+    ),
+    (
+        "crates/larp-gpu/assets/fonts/Inter-SemiBold.ttf",
+        "SIL OFL 1.1 Inter SemiBold subset (51.9 KB) for native D3D12 overlay",
+    ),
+    (
+        "crates/larp-gpu/assets/fonts/JetBrainsMono-Regular.ttf",
+        "SIL OFL 1.1 JetBrains Mono Regular subset (63.7 KB) for tabular D3D12 overlay numerals",
+    ),
+    (
         "launcher-tauri/public/backdrops/vice-twilight.jpg",
         "Original Figma launcher backdrop artwork compressed to JPEG (<=256 KiB)",
     ),
     (
         "launcher-tauri/public/backdrops/coastal-night.jpg",
         "Original Figma launcher backdrop artwork compressed to JPEG (<=256 KiB)",
+    ),
+    (
+        "crates/larp-hle/assets/hot_hashes.bin",
+        "Verified 128-bit BLAKE3 DirectStorage hot-hash manifest (948 KB) embedded via include_bytes!",
     ),
 ];
 

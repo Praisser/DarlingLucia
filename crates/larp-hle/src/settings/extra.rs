@@ -218,8 +218,12 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_FSR_FG_VERSION"),
     },
     Start { key: "reflex_sleep", store: Store::Menu, values: ON_OFF, first: Some("LARP_REFLEX_SLEEP") },
-    Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
-    Start { key: "perf_overlay_compact", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY_COMPACT") },
+    Start {
+        key: "perf_overlay",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("bar", "Bar"), ("2", "Standard"), ("3", "Expert")],
+        first: Some("LARP_PERF_OVERLAY"),
+    },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "display_mode",
@@ -460,7 +464,7 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::MouseCamera => false,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "pad_vibration" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "reflex_sleep" | "perf_overlay_compact"
+            "display_mode" | "pad_vibration" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "reflex_sleep" | "perf_overlay"
         ) || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             || (o.key == "prompts" && crate::modules::gameinput::prompt_style_mode_live()),
     }
@@ -604,6 +608,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         Store::MouseCamera => usize::from(!mouse::mouse_camera_direct()),
         Store::Menu => match o.key {
             "reflex_sleep" => usize::from(!larp_gpu::reflex::sleep_enabled()),
+            "perf_overlay" => larp_gpu::overlay::perf::tier() as usize,
             "prompts" if crate::modules::gameinput::prompt_style_mode_live() => {
                 let live = crate::modules::gameinput::prompt_style_mode_value();
                 o.values.iter().position(|(v, _)| *v == live).unwrap_or(0)
@@ -710,6 +715,12 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     s.menu.edited_starts.insert(o.key);
     menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value));
     s.sync.record(o.key, value);
+    if o.key == "perf_overlay" {
+        if let Some(t) = larp_gpu::overlay::scene::PerfTier::from_setting(Some(value)) {
+            larp_gpu::overlay::perf::set_tier(t);
+        }
+        return;
+    }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
@@ -759,11 +770,6 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "reflex_sleep" {
         larp_gpu::reflex::set_sleep_enabled(value != "0");
         println!("settings       menu: reflex_sleep -> {}", name(o.values[to].1));
-        return;
-    }
-    if o.key == "perf_overlay_compact" {
-        larp_gpu::overlay::perf::set_compact(value == "1");
-        println!("settings       menu: perf_overlay_compact -> {}", name(o.values[to].1));
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));

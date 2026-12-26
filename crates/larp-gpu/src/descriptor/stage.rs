@@ -637,20 +637,52 @@ impl Drop for Live {
 /// Changes of the host copies buffer views find by address: a count, and
 /// the last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
+static BUFFER_SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
+fn buffer_seq_isolated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_BUFFER_SEQ_ISOLATE")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "descriptors: texture changes {} the buffer copies kept by draws (LARP_BUFFER_SEQ_ISOLATE)",
+            if on { "leave alone" } else { "also drop" }
+        );
+        on
+    })
+}
+
+/// The count of buffer-copy changes (`changed_buffer`), ignoring texture-only
+/// events when `LARP_BUFFER_SEQ_ISOLATE` is active.
+#[inline]
+pub(crate) fn buffer_seq() -> u64 {
+    if buffer_seq_isolated() { BUFFER_SEQ.load(Acquire) } else { seq() }
+}
+
 /// The host copy that answers for addresses in `[start, end)` may be
-/// another from now on (`crate::shadow`): the staged buffer views there
-/// answer no more and are made again at their next use, and the answers
-/// the draw states keep (`crate::draw`'s `Memo`) are dropped. Called with
-/// the copies' table locked: it takes no lock a making holds while it
-/// finds a copy.
+/// another from now on (texture/object changes).
 pub(crate) fn changed(start: u64, end: u64) {
+    changed_inner(start, end, false);
+}
+
+/// Buffer-copy or buffer-object range invalidation (`shadow`, `bufobj`, `pieces`):
+/// increments `BUFFER_SEQ` in addition to `SEQ`.
+pub(crate) fn changed_buffer(start: u64, end: u64) {
+    changed_inner(start, end, true);
+}
+
+fn changed_inner(start: u64, end: u64, is_buffer: bool) {
     if end <= start {
         return;
     }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if is_buffer {
+            BUFFER_SEQ.fetch_add(1, SeqCst);
+        }
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
@@ -1578,6 +1610,65 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
     old
 }
 
+const ENTRY_SPINS: usize = 96;
+
+enum EntryTurn<'a> {
+    Held(std::sync::MutexGuard<'a, Option<Arc<Kept>>>),
+    Answered(*const Kept),
+    Busy,
+}
+
+fn entry_busy_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ENTRY_BUSY_DIRECT").is_none_or(|v| v != "0");
+        tracing::info!(
+            on,
+            "staged views: a list that finds a table entry's view being made by another list makes it at a slot of \
+             its own instead of waiting (LARP_ENTRY_BUSY_DIRECT=0: it waits for the maker)"
+        );
+        on
+    })
+}
+
+fn entry_turn(e: &Entry, generation: u32, words: Option<u64>) -> EntryTurn<'_> {
+    if !entry_busy_direct() {
+        return EntryTurn::Held(e.kept.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+    for spin in 0..ENTRY_SPINS {
+        match e.kept.try_lock() {
+            Ok(g) => return EntryTurn::Held(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return EntryTurn::Held(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, words) {
+            return EntryTurn::Answered(kept);
+        }
+        if spin == ENTRY_SPINS / 2 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    EntryTurn::Busy
+}
+
+fn table_answer(e: &Entry, kept: *const Kept, now: u64) -> Got {
+    touch(&e.used, now);
+    Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+}
+
+fn busy_entry(view: Option<View>) -> Got {
+    match view {
+        Some(view) if is_other(&view) => Got::Other(view),
+        Some(view) => {
+            count(N::Direct);
+            Got::Direct(view)
+        }
+        None => Got::Gone,
+    }
+}
+
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32, now: u64) -> Got {
     let Some(e) = entry(i) else {
@@ -1592,17 +1683,21 @@ fn take_kept(i: u32, generation: u32, now: u64) -> Got {
         };
     };
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
-        touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return table_answer(e, kept, now);
     }
+    let view = view_at(i, generation);
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, None) {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept, now),
+        EntryTurn::Busy => return busy_entry(view),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now);
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
-    let Some(view) = view_at(i, generation) else {
+    let Some(view) = view else {
         count(N::Gone);
         return Got::Gone;
     };
@@ -1665,11 +1760,15 @@ fn take_entry(r: &Record, make: bool, now: u64) -> Got {
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
-        touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return table_answer(e, kept, now);
     }
+    let view = make.then(|| view_at(r.i, r.generation)).flatten();
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, Some(words)) {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept, now),
+        EntryTurn::Busy => return busy_entry(view),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
@@ -1685,7 +1784,7 @@ fn take_entry(r: &Record, make: bool, now: u64) -> Got {
     if !make {
         return Got::Gone;
     }
-    let Some(view) = view_at(r.i, r.generation) else {
+    let Some(view) = view else {
         count(N::Gone);
         return Got::Gone;
     };
@@ -2919,5 +3018,23 @@ mod tests {
         assert_eq!(order.oldest(), None);
         assert_eq!(order.live_count, 0);
         assert!(order.live_active.is_empty());
+    }
+
+    #[test]
+    fn buffer_seq_isolates_texture_changes_and_entry_turn_returns_busy_when_locked() {
+        let s0 = seq();
+        let b0 = buffer_seq();
+        changed(0x1000_0000, 0x1000_1000);
+        assert!(seq() > s0, "texture/object changed() must advance global seq");
+        assert_eq!(buffer_seq(), b0, "texture/object changed() must not advance buffer_seq");
+
+        changed_buffer(0x2000_0000, 0x2000_1000);
+        assert!(buffer_seq() > b0, "changed_buffer() must advance buffer_seq");
+
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        init_page(&table, 0);
+        let e = table.entry(0).expect("entry 0");
+        let _guard = e.kept.lock().unwrap();
+        assert!(matches!(entry_turn(e, 1, None), EntryTurn::Busy));
     }
 }

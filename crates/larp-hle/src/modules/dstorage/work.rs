@@ -2,21 +2,20 @@
 //! requests run (`larp_loading_v1`): by how each was served, how many, their
 //! destination bytes, the time from start to end and the processor time of
 //! it. Two calls into the system a request. `again` says how many of the
-//! zlib ones (`inflated` and `kept`) were met before in this run, and in the
-//! last minute; `again_within_mb` how many KB of them came back before that
-//! many MB of others had been asked for, which is about what a memory of that
-//! size would hold at least.
+//! inflated ones were inflated before in this run, and in the last minute.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use super::stats::Served;
-use super::{BCPACK, Request, ZLIB, kept, store};
+use super::{BCPACK, Request, ZLIB, store};
 
-const KINDS: [&str; 6] = ["plain", "inflated", "unpacked", "stored", "failed", "kept"];
+const KINDS: [&str; 6] = ["plain", "inflated", "unpacked", "stored", "ic_hit", "failed"];
 /// Requests, destination bytes, elapsed us and processor cycles by kind.
 static SUMS: [[AtomicU64; 4]; KINDS.len()] = [const { [const { AtomicU64::new(0) }; 4] }; KINDS.len()];
+static HUD_BYTES: AtomicU64 = AtomicU64::new(0);
+static HUD_AT: AtomicU64 = AtomicU64::new(0);
 /// When the last line was printed, in ms since the first request.
 static SAID: AtomicU64 = AtomicU64::new(0);
 const EVERY_MS: u64 = 5_000;
@@ -28,12 +27,6 @@ static MET: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// Of the inflated ones: requests and bytes met before, and of those the
 /// ones met in the last minute.
 static AGAIN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// MB of zlib requests met so far in all, and when each slot's was met last.
-static VOLUME: AtomicU64 = AtomicU64::new(0);
-static MET_AT: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
-/// Sizes of memory in MB, and the bytes that came back within each.
-const WITHIN: [u64; 4] = [64, 192, 384, 768];
-static WITHIN_BYTES: [AtomicU64; WITHIN.len()] = [const { AtomicU64::new(0) }; WITHIN.len()];
 /// Bits of a slot that hold the second.
 const SECOND_BITS: u32 = 16;
 const SECOND: u64 = (1 << SECOND_BITS) - 1;
@@ -59,17 +52,9 @@ fn met(slot: &AtomicU64, n: u64, now: u64) -> Option<u64> {
 fn note_again(request: &Request, now_ms: u64) {
     let Some(file) = super::file_id(request) else { return };
     let n = number(file.path_number(), request.offset);
-    let bytes = u64::from(request.destination_size);
-    let volume = VOLUME.fetch_add(bytes, Relaxed) >> 20;
     // The slot's place comes from the low bits, which the slot leaves out.
-    let slot = n as usize & (SLOTS - 1);
-    let before = u64::from(MET_AT[slot].swap(volume as u32, Relaxed));
-    let Some(ago) = met(&MET[slot], n, now_ms / 1000) else { return };
-    for (mb, sum) in WITHIN.iter().zip(&WITHIN_BYTES) {
-        if volume.saturating_sub(before) < *mb {
-            sum.fetch_add(bytes, Relaxed);
-        }
-    }
+    let Some(ago) = met(&MET[n as usize & (SLOTS - 1)], n, now_ms / 1000) else { return };
+    let bytes = u64::from(request.destination_size);
     AGAIN[0].fetch_add(1, Relaxed);
     AGAIN[1].fetch_add(bytes, Relaxed);
     if ago <= 60 {
@@ -85,7 +70,7 @@ pub(super) struct Started {
 }
 
 /// Cycles this thread has run for, at the clock's fixed rate.
-fn cycles() -> u64 {
+pub(super) fn cycles() -> u64 {
     use windows_sys::Win32::System::Threading::GetCurrentThread;
     use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
     let mut now = 0u64;
@@ -101,9 +86,9 @@ pub(super) fn started() -> Started {
 /// The place in [`KINDS`] of a request with `options`, `served` so.
 fn kind(options: u64, served: Served) -> usize {
     match served {
-        Served::Failed => 4,
+        Served::Failed => 5,
+        Served::InflateCacheHit => 4,
         Served::Stored => 3,
-        Served::Kept => 5,
         _ if options & BCPACK != 0 => 2,
         _ if options & ZLIB != 0 => 1,
         _ => 0,
@@ -120,7 +105,24 @@ pub(super) fn finished(request: &Request, served: Served, started: Started) {
         sum.fetch_add(n, Relaxed);
     }
     let now = FIRST.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    if kind == 1 || kind == 5 {
+    if larp_gpu::overlay::perf::visible() {
+        HUD_BYTES.fetch_add(u64::from(request.destination_size), Relaxed);
+        let prev_hud = HUD_AT.load(Relaxed);
+        let dt_ms = now.saturating_sub(prev_hud);
+        if dt_ms >= 250 && HUD_AT.compare_exchange(prev_hud, now, Relaxed, Relaxed).is_ok() {
+            let bytes = HUD_BYTES.swap(0, Relaxed);
+            let mbs = if dt_ms > 0 {
+                (bytes as f64 / (1024.0 * 1024.0)) / (dt_ms as f64 * 0.001)
+            } else {
+                0.0
+            } as f32;
+            let hit_pct = super::inflate_cache::cumulative_hit_rate().unwrap_or(f32::NAN);
+            let cache_mb = super::inflate_cache::target_mb();
+            let (dw_active, dw_max, _) = super::burst_telemetry();
+            larp_gpu::overlay::perf::publish_dstorage(mbs, hit_pct, cache_mb, dw_active, dw_max);
+        }
+    }
+    if kind == 1 {
         note_again(request, now);
     }
     let said = SAID.load(Relaxed);
@@ -133,17 +135,22 @@ pub(super) fn finished(request: &Request, served: Served, started: Started) {
         line += &format!(" {name}={n},{},{},{}", bytes >> 10, us / 1000, cycles / 1_000_000);
     }
     let [again, again_bytes, soon, soon_bytes] = AGAIN.each_ref().map(|s| s.swap(0, Relaxed));
-    let mut within = String::new();
-    for (mb, sum) in WITHIN.iter().zip(&WITHIN_BYTES) {
-        within += &format!("{}{mb}:{}", if within.is_empty() { "" } else { "," }, sum.swap(0, Relaxed) >> 10);
-    }
-    let (kept_mb, kept_limit_mb) = kept::size_mb();
+    let [ic_hits, ic_misses, ic_evictions, ic_flushes, ic_reused_bytes] = super::inflate_cache::take_stats();
+    let ic_mb = super::inflate_cache::target_mb();
+    let (dw_active, dw_max, burst_wakes) = super::burst_telemetry();
     let (entries, mb, writing) = store::size();
+    let snap = store::telemetry();
+    let mode_str = snap.mode.as_str();
+    let hot_field = match snap.hot_progress {
+        Some((stored, total)) => format!(" store_hot={stored}/{total}"),
+        None => String::new(),
+    };
     tracing::info!(
-        "larp_loading_v1 span_ms={} (requests, KB, ms, Mcycles){line} again={again},{} again_in_a_minute={soon},{} store_entries={entries} store_mb={mb} store_grows={writing} again_within_mb={within} kept_mb={kept_mb} kept_limit_mb={kept_limit_mb}",
+        "larp_loading_v1 span_ms={} (requests, KB, ms, Mcycles){line} again={again},{} again_in_a_minute={soon},{} ic={ic_hits},{ic_misses},{ic_evictions},{ic_flushes},{} ic_mb={ic_mb} dw={dw_active}/{dw_max} burst_wakes={burst_wakes} store_entries={entries} store_mb={mb} store_grows={writing} store_mode={mode_str}{hot_field} ram_first=true",
         now - said,
         again_bytes >> 10,
         soon_bytes >> 10,
+        ic_reused_bytes >> 10,
     );
 }
 
@@ -157,8 +164,8 @@ mod tests {
         assert_eq!(kind(ZLIB, Served::Decoded), 1);
         assert_eq!(kind(ZLIB | (7 << 1), Served::Decoded), 2);
         assert_eq!(kind(ZLIB | (7 << 1), Served::Stored), 3);
-        assert_eq!(kind(ZLIB, Served::Failed), 4);
-        assert_eq!(kind(ZLIB, Served::Kept), 5);
+        assert_eq!(kind(ZLIB, Served::InflateCacheHit), 4);
+        assert_eq!(kind(ZLIB, Served::Failed), 5);
     }
 
     #[test]
