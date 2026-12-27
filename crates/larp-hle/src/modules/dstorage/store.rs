@@ -946,8 +946,57 @@ fn rewrite_index(store: &Store, files: &mut Files) -> std::io::Result<()> {
 
 /// The writer: drains queued entries in small batches and yields during hot
 /// gameplay frames once the ring buffer is full so disk writes never stall reads.
+struct HotFillStormThrottle {
+    win_start: Instant,
+    win_bytes: u64,
+    sec_start: Instant,
+    sec_entries: u32,
+    sec_bytes: u64,
+}
+
+impl HotFillStormThrottle {
+    const STORM_5S_THRESHOLD: u64 = 300 * (1 << 20);
+    const MAX_ENTRIES_PER_SEC: u32 = 16;
+    const MAX_BYTES_PER_SEC: u64 = 4 * (1 << 20);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            win_start: now,
+            win_bytes: 0,
+            sec_start: now,
+            sec_entries: 0,
+            sec_bytes: 0,
+        }
+    }
+
+    fn allow_write(&mut self, now: Instant, bytes: u64) -> bool {
+        if now.duration_since(self.win_start) >= Duration::from_secs(5) {
+            self.win_start = now;
+            self.win_bytes = 0;
+        }
+        self.win_bytes = self.win_bytes.saturating_add(bytes);
+        if self.win_bytes <= Self::STORM_5S_THRESHOLD {
+            return true;
+        }
+        if now.duration_since(self.sec_start) >= Duration::from_secs(1) {
+            self.sec_start = now;
+            self.sec_entries = 0;
+            self.sec_bytes = 0;
+        }
+        if self.sec_entries >= Self::MAX_ENTRIES_PER_SEC
+            || self.sec_bytes.saturating_add(bytes) > Self::MAX_BYTES_PER_SEC
+        {
+            return false;
+        }
+        self.sec_entries += 1;
+        self.sec_bytes = self.sec_bytes.saturating_add(bytes);
+        true
+    }
+}
+
 fn write(store: &Store, mut files: Files) {
     let mut batch: Vec<Entry> = Vec::with_capacity(16);
+    let mut storm = HotFillStormThrottle::new(Instant::now());
     loop {
         batch.clear();
         {
@@ -972,12 +1021,16 @@ fn write(store: &Store, mut files: Files) {
         {
             std::thread::sleep(Duration::from_millis(2));
         }
-        let mode = if HOT_MANIFEST.get().is_some() {
+        let is_hot_fill = HOT_MANIFEST.get().is_some();
+        let mode = if is_hot_fill {
             WriteMode::GrowOnly
         } else {
             write_mode()
         };
         for entry in &batch {
+            if is_hot_fill && !storm.allow_write(Instant::now(), entry.bytes.0.len() as u64) {
+                continue;
+            }
             if let Err(error) = write_one_with(store, &mut files, entry, mode) {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
                 stop_writing_with(store, &WRITING);
@@ -1965,5 +2018,28 @@ mod tests {
         assert_eq!(get_entry(&store, &f, 4096, n as u32).as_deref(), Some(d1.as_slice()));
         drop((store, files));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hot_fill_storm_throttle_caps_writes_above_300_mib() {
+        let t0 = Instant::now();
+        let mut storm = HotFillStormThrottle::new(t0);
+        // Under 300 MiB in 5s: writes allowed freely.
+        assert!(storm.allow_write(t0, 250 * (1 << 20)));
+        assert!(storm.allow_write(t0, 1 << 20));
+        // Push over 300 MiB in 5s: enters storm mode and rejects > 4 MiB/s burst.
+        assert!(!storm.allow_write(t0, 60 * (1 << 20)));
+        // 60 MiB already exceeded 4 MiB/s? Note allow_write checked win_bytes > 300 MiB AFTER adding,
+        // so it entered storm mode and counted 60 MiB > 4 MiB, returning false.
+        // Next 1s window allows up to 16 entries / 4 MiB:
+        let t1 = t0 + Duration::from_secs(1);
+        for _ in 0..16 {
+            assert!(storm.allow_write(t1, 64 * 1024));
+        }
+        assert!(!storm.allow_write(t1, 64 * 1024), "17th entry in 1s must be throttled");
+        // Next 1s window resets per-second cap, and > 4 MiB single-second burst is rejected:
+        let t2 = t1 + Duration::from_secs(1);
+        assert!(storm.allow_write(t2, 3 * (1 << 20)));
+        assert!(!storm.allow_write(t2, 2 * (1 << 20)), "exceeding 4 MiB/s must be throttled");
     }
 }

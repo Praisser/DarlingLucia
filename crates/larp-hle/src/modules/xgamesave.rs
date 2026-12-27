@@ -187,10 +187,10 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// Backoff schedule (~290 ms total) for transient Windows sharing/AV-scan errors
+/// Backoff schedule (1,000 ms total, 50 ms step) for transient Windows sharing/AV-scan errors
 /// (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`)
 /// during save version staging, commit renames, and reads.
-const TRANSIENT_FS_BACKOFFS_MS: [u64; 8] = [10, 20, 30, 40, 50, 50, 50, 50];
+const TRANSIENT_FS_BACKOFFS_MS: [u64; 20] = [50; 20];
 
 fn is_transient_fs_error(e: &std::io::Error) -> bool {
     const ERROR_ACCESS_DENIED: i32 = 5;
@@ -1236,9 +1236,9 @@ mod retry_tests {
         assert_eq!(
             sleeps,
             vec![
-                Duration::from_millis(10),
-                Duration::from_millis(20),
-                Duration::from_millis(30),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
             ]
         );
 

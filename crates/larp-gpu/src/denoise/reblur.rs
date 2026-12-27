@@ -11,9 +11,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::{
-    DescriptorRing, FLAG_DEPTH_INV, FLAG_HAS_CAMERA, FLAG_HAS_DEPTH, FLAG_HAS_HIT, FLAG_HAS_MV,
-    FLAG_IN_PLACE, FLAG_RESET, PassInputs, Pipeline, can_uav_color_target, copy_resource_into,
-    create_rw_texture, null_srv_desc, safe_color_srv_format, srv_2d_desc, uav_2d_desc,
+    ALL_SUBRESOURCES, DescriptorRing, FLAG_DEPTH_INV, FLAG_HAS_CAMERA, FLAG_HAS_DEPTH,
+    FLAG_HAS_HIT, FLAG_HAS_MV, FLAG_IN_PLACE, FLAG_RESET, PassInputs, Pipeline,
+    can_uav_color_target, copy_resource_into, create_rw_texture, null_srv_desc,
+    safe_color_srv_format, srv_2d_desc, uav_2d_desc,
 };
 use crate::barriers::{
     ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, around, record_textures, srv_to_uav_around,
@@ -83,8 +84,9 @@ pub(super) fn is_released() -> bool {
 }
 
 pub(crate) fn release() {
-    let old = STATE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    drop(old);
+    if let Some(old) = STATE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::host::retire_release(64 << 20, old);
+    }
 }
 
 fn ensure_history<'a>(
@@ -248,25 +250,25 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
     // Transition external resources into SRV/UAV as needed.
     let mut restore_ext = Vec::new();
     if !in_place {
-        let [enter, leave] = around(inputs.noisy, [0; 6], inputs.noisy_layout, ACCESS_SHADER_RESOURCE);
+        let [enter, leave] = around(inputs.noisy, ALL_SUBRESOURCES, inputs.noisy_layout, ACCESS_SHADER_RESOURCE);
         record_textures(&raw, &[enter]);
         restore_ext.push(leave);
     }
-    let [tgt_enter, tgt_leave] = around(inputs.target, [0; 6], inputs.target_layout, ACCESS_UNORDERED_ACCESS);
+    let [tgt_enter, tgt_leave] = around(inputs.target, ALL_SUBRESOURCES, inputs.target_layout, ACCESS_UNORDERED_ACCESS);
     record_textures(&raw, &[tgt_enter]);
     restore_ext.push(tgt_leave);
     if let (Some(d), Some(layout)) = (inputs.depth, inputs.depth_layout) {
-        let [e, l] = around(d, [0; 6], layout, ACCESS_SHADER_RESOURCE);
+        let [e, l] = around(d, ALL_SUBRESOURCES, layout, ACCESS_SHADER_RESOURCE);
         record_textures(&raw, &[e]);
         restore_ext.push(l);
     }
     if let (Some(ht), Some(layout)) = (inputs.hit, inputs.hit_layout) {
-        let [e, l] = around(ht, [0; 6], layout, ACCESS_SHADER_RESOURCE);
+        let [e, l] = around(ht, ALL_SUBRESOURCES, layout, ACCESS_SHADER_RESOURCE);
         record_textures(&raw, &[e]);
         restore_ext.push(l);
     }
     if let (Some(mv), Some(layout)) = (inputs.mv, inputs.mv_layout) {
-        let [e, l] = around(mv, [0; 6], layout, ACCESS_SHADER_RESOURCE);
+        let [e, l] = around(mv, ALL_SUBRESOURCES, layout, ACCESS_SHADER_RESOURCE);
         record_textures(&raw, &[e]);
         restore_ext.push(l);
     }
@@ -351,8 +353,8 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
     record_textures(&raw, &[prev_to_srv]);
 
     // Copy current normals+history length into prev slot for next frame.
-    let [dst_c_enter, dst_c_leave] = around(&hist.hist_norm_prev, [0; 6], crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_DEST);
-    let [src_c_enter, src_c_leave] = around(&hist.hist_norm_curr, [0; 6], crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_SOURCE);
+    let [dst_c_enter, dst_c_leave] = around(&hist.hist_norm_prev, ALL_SUBRESOURCES, crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_DEST);
+    let [src_c_enter, src_c_leave] = around(&hist.hist_norm_curr, ALL_SUBRESOURCES, crate::barriers::LAYOUT_SHADER_RESOURCE, crate::barriers::ACCESS_COPY_SOURCE);
     record_textures(&raw, &[dst_c_enter, src_c_enter]);
     unsafe { raw.CopyResource(&hist.hist_norm_prev, &hist.hist_norm_curr); }
     record_textures(&raw, &[dst_c_leave, src_c_leave]);

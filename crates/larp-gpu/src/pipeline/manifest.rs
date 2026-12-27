@@ -289,6 +289,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RR_PRESET",
     "LARP_BEER_RR_SCOPE",
     "LARP_DENOISE_SKIP_TITLE",
+    "LARP_VIEW_TABLE_CAP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

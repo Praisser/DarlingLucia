@@ -34,7 +34,6 @@ const LEAVE_COMMIT_BYTES: u64 = 3 * GIB;
 const LOW_RAM_POLL_MS: u64 = 250;
 
 const DYNAMIC_MIN_BYTES: usize = 128 * MIB;
-const DYNAMIC_MAX_BYTES: usize = 1024 * MIB;
 const DYNAMIC_HYSTERESIS_BYTES: usize = 64 * MIB;
 const DYNAMIC_PHYS_RESERVE: u64 = 3 * GIB;
 const DYNAMIC_COMMIT_RESERVE: u64 = 4 * GIB;
@@ -313,19 +312,38 @@ fn ensure_target_initialized() -> usize {
 }
 
 #[inline]
-pub(super) fn compute_dynamic_target(avail_phys: u64, avail_pagefile: u64) -> usize {
+pub(super) fn ram_tier_bounds(total_ram_gib: Option<u64>) -> (usize, usize) {
+    match total_ram_gib {
+        Some(g) if g > 28 => (384 * MIB, 1024 * MIB),
+        Some(g) if g >= 17 => (256 * MIB, 640 * MIB),
+        _ => (64 * MIB, 256 * MIB),
+    }
+}
+
+#[inline]
+pub(super) fn compute_dynamic_target_for_ram(
+    total_ram_gib: Option<u64>,
+    avail_phys: u64,
+    avail_pagefile: u64,
+) -> usize {
+    let (min_b, max_b) = ram_tier_bounds(total_ram_gib);
     // Moderate commit band (1024..3072 MiB commit headroom while >= 3072 MiB physical RAM free):
-    // smoothly clamp to 384..512 MiB instead of collapsing to 128 MiB.
+    // smoothly clamp to 384..512 MiB (within tier bounds) instead of collapsing to 128 MiB.
     if avail_phys >= 3 * GIB && avail_pagefile >= GIB && avail_pagefile < 3 * GIB {
         let span = 2 * GIB;
         let frac_num = avail_pagefile.saturating_sub(GIB);
         let extra = ((128 * MIB) as u64 * frac_num / span) as usize;
-        return (384 * MIB + extra).clamp(384 * MIB, 512 * MIB);
+        return (384 * MIB + extra).clamp(min_b, max_b.min(512 * MIB));
     }
     let phys_headroom = avail_phys.saturating_sub(DYNAMIC_PHYS_RESERVE);
     let commit_headroom = avail_pagefile.saturating_sub(DYNAMIC_COMMIT_RESERVE);
     let raw = (phys_headroom.min(commit_headroom) / 4) as usize;
-    raw.clamp(DYNAMIC_MIN_BYTES, DYNAMIC_MAX_BYTES)
+    raw.clamp(min_b, max_b)
+}
+
+#[inline]
+pub(super) fn compute_dynamic_target(avail_phys: u64, avail_pagefile: u64) -> usize {
+    compute_dynamic_target_for_ram(physical_gib(), avail_phys, avail_pagefile)
 }
 
 #[inline]
@@ -618,11 +636,30 @@ mod tests {
             !eval_low_ram(false, avail_phys, avail_commit),
             "moderate commit headroom (2599 MiB) with 7511 MiB free RAM must not trigger emergency flush"
         );
-        let target = compute_dynamic_target(avail_phys, avail_commit);
+        let target = compute_dynamic_target_for_ram(Some(24), avail_phys, avail_commit);
         assert!(
             target >= 384 * MIB && target <= 512 * MIB,
             "moderate commit target must stay in 384..512 MiB, got {} MiB",
             target >> 20
+        );
+    }
+
+    #[test]
+    fn test_inflate_cache_ram_tiered_bands_16_24_32_gb() {
+        assert_eq!(ram_tier_bounds(Some(16)), (64 * MIB, 256 * MIB));
+        assert_eq!(ram_tier_bounds(Some(24)), (256 * MIB, 640 * MIB));
+        assert_eq!(ram_tier_bounds(Some(32)), (384 * MIB, 1024 * MIB));
+        assert_eq!(
+            compute_dynamic_target_for_ram(Some(16), 12 * GIB, 12 * GIB),
+            256 * MIB
+        );
+        assert_eq!(
+            compute_dynamic_target_for_ram(Some(24), 16 * GIB, 16 * GIB),
+            640 * MIB
+        );
+        assert_eq!(
+            compute_dynamic_target_for_ram(Some(32), 24 * GIB, 24 * GIB),
+            1024 * MIB
         );
     }
 
@@ -673,10 +710,10 @@ mod tests {
 
     #[test]
     fn dynamic_target_and_64mib_hysteresis_prevent_oscillation() {
-        assert_eq!(compute_dynamic_target(0, 0), 128 * MIB);
-        assert_eq!(compute_dynamic_target(16 * GIB, 16 * GIB), 1024 * MIB);
+        assert_eq!(compute_dynamic_target_for_ram(Some(24), 0, 0), 256 * MIB);
+        assert_eq!(compute_dynamic_target_for_ram(Some(32), 16 * GIB, 16 * GIB), 1024 * MIB);
         // 5 GiB avail phys -> 2 GiB headroom / 4 = 512 MiB
-        assert_eq!(compute_dynamic_target(5 * GIB, 10 * GIB), 512 * MIB);
+        assert_eq!(compute_dynamic_target_for_ram(Some(24), 5 * GIB, 10 * GIB), 512 * MIB);
         // Small delta (< 64 MiB) holds current target.
         assert_eq!(apply_budget_hysteresis(512 * MIB, 512 * MIB + 32 * MIB), 512 * MIB);
         assert_eq!(apply_budget_hysteresis(512 * MIB, 512 * MIB - 63 * MIB), 512 * MIB);

@@ -28,6 +28,8 @@ pub(crate) const FLAG_HAS_CAMERA: u32 = 1 << 4;
 pub(crate) const FLAG_DEPTH_INV: u32 = 1 << 5;
 pub(crate) const FLAG_IN_PLACE: u32 = 1 << 6;
 
+pub(crate) const ALL_SUBRESOURCES: [u32; 6] = [u32::MAX, 0, 0, 0, 0, 0];
+
 const CAMERA_CUT_DISTANCE_SQ: f32 = 25.0; // > 5.0 m jump triggers history reset
 const DEFAULT_RING_SLOTS: usize = 4;
 const MAX_RING_SLOTS: usize = 32;
@@ -422,6 +424,9 @@ pub(crate) fn bypass_decision(
             }
         }
         TitlePass::SpatialFilterStd | TitlePass::SpatialFilter => {
+            if mode == RayDenoiserMode::Raw {
+                return BypassAction::PassThroughRaw;
+            }
             if bypass == TitleDenoiserBypass::Off {
                 return if mode == RayDenoiserMode::BeerRr {
                     BypassAction::TapOnly
@@ -447,12 +452,12 @@ pub(crate) fn bypass_decision(
             }
         }
         TitlePass::ShadowPoisson => {
-            if bypass == TitleDenoiserBypass::Off {
+            if mode == RayDenoiserMode::Raw {
+                BypassAction::PassThroughRaw
+            } else if bypass == TitleDenoiserBypass::Off {
                 BypassAction::KeepTitle
             } else if mode == RayDenoiserMode::FfxDenoiser {
                 BypassAction::ReplaceWithFfxShadow
-            } else if mode == RayDenoiserMode::Raw {
-                BypassAction::PassThroughRaw
             } else {
                 BypassAction::KeepTitle
             }
@@ -771,7 +776,7 @@ pub(crate) fn srv_2d_desc(format: DXGI_FORMAT) -> D3D12_SHADER_RESOURCE_VIEW_DES
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: 0, ..Default::default() },
         },
     }
 }
@@ -790,9 +795,10 @@ pub(crate) fn uav_2d_desc(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DE
 
 pub(crate) fn safe_depth_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
     match fmt.0 {
-        39 | 40 => DXGI_FORMAT_R32_FLOAT,
-        19 | 20 => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
-        53 | 55 => DXGI_FORMAT_R16_UNORM,
+        39..=41 => DXGI_FORMAT_R32_FLOAT,
+        19..=21 => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        44..=46 => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        53 | 55 | 56 => DXGI_FORMAT_R16_UNORM,
         _ => fmt,
     }
 }
@@ -840,8 +846,8 @@ pub(crate) fn can_uav_shadow_target(tex: &ID3D12Resource) -> Option<DXGI_FORMAT>
 }
 
 pub(crate) fn copy_resource_into(raw: &ID3D12GraphicsCommandList, src: &ID3D12Resource, src_layout: u32, dst: &ID3D12Resource) {
-    let [se, sl] = around(src, [0; 6], src_layout, ACCESS_COPY_SOURCE);
-    let [de, dl] = around(dst, [0; 6], LAYOUT_SHADER_RESOURCE, ACCESS_COPY_DEST);
+    let [se, sl] = around(src, ALL_SUBRESOURCES, src_layout, ACCESS_COPY_SOURCE);
+    let [de, dl] = around(dst, ALL_SUBRESOURCES, LAYOUT_SHADER_RESOURCE, ACCESS_COPY_DEST);
     record_textures(raw, &[se, de]);
     unsafe { raw.CopyResource(dst, src); }
     record_textures(raw, &[sl, dl]);
@@ -903,8 +909,9 @@ unsafe impl Send for GpuTimer {}
 static TIMER: Mutex<Option<GpuTimer>> = Mutex::new(None);
 
 fn timer_release() {
-    let old = TIMER.lock().unwrap_or_else(|e| e.into_inner()).take();
-    drop(old);
+    if let Some(old) = TIMER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::host::retire_release(4096, old);
+    }
 }
 
 fn timer_ensure(device: &ID3D12Device, host: &crate::host::Host) -> Option<GpuTimer> {
@@ -1007,6 +1014,8 @@ pub(crate) fn with_gpu_timer<R>(list: &HostList, mode: RayDenoiserMode, body: im
     let Some((heap, readback, idx)) = slot_opt else {
         return body();
     };
+    list.keep(&heap);
+    list.keep(&readback);
     let q0 = (idx * 2) as u32;
     let raw = list.raw();
     unsafe { raw.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, q0); }
@@ -1104,6 +1113,8 @@ pub(crate) fn try_run_reflection(
         ) else {
             return false;
         };
+        let nd = unsafe { noisy_copy.texture.GetDesc() };
+        let size = [nd.Width as u32, nd.Height];
         let run = || raw::record_passthrough(list, &noisy_copy.texture, noisy_layout, &target_copy.texture, target_layout);
         let res = if mode == RayDenoiserMode::Raw {
             with_gpu_timer(list, mode, run)
@@ -1113,7 +1124,7 @@ pub(crate) fn try_run_reflection(
         return match res {
             Ok(()) => {
                 if !SAID_SKIP.swap(true, Relaxed) {
-                    tracing::info!(?mode, "denoiser: bypassed title SpatialFilter with raw pass-through");
+                    tracing::info!(?mode, ?size, "denoiser: replaced title SpatialFilter pass cleanly");
                 }
                 SKIPPED_TITLE_PASSES.fetch_add(1, Relaxed);
                 true
@@ -1166,6 +1177,20 @@ pub(crate) fn try_run_reflection(
     let hit_copy = hit_title.and_then(|r| crate::resource::host_copy(r as crate::object::This));
     let hit_layout = hit_copy.as_ref().and_then(|c| list.layout_of_now(c, 0));
     let depth_layout = depth_opt.as_ref().and_then(|c| list.layout_of_now(c, 0));
+    // Frame-0 / missing-guide guard: require depth and specular hitT to be bound and tracked
+    // before replacing the title SpatialFilter pass.
+    if depth_opt.is_none() || depth_layout.is_none() || hit_copy.is_none() || hit_layout.is_none() {
+        static SAID_MISSING_GUIDES: AtomicBool = AtomicBool::new(false);
+        if !SAID_MISSING_GUIDES.swap(true, Relaxed) {
+            tracing::debug!(
+                ?mode,
+                has_depth = depth_opt.is_some() && depth_layout.is_some(),
+                has_hit = hit_copy.is_some() && hit_layout.is_some(),
+                "denoiser: waiting for depth + hitT guides before replacing SpatialFilter"
+            );
+        }
+        return false;
+    }
     let upscale = *UPSCALE_FRAME.lock().unwrap_or_else(|e| e.into_inner());
     let fresh_upscale = upscale.filter(|u| now.saturating_sub(u.frame) <= 4);
     let mv_copy = fresh_upscale
@@ -1333,9 +1358,29 @@ mod tests {
             bypass_decision(TitlePass::ShadowPoisson, RayDenoiserMode::Raw, TitleDenoiserBypass::AutoSpatial, false),
             BypassAction::PassThroughRaw
         );
+        // Unconditional Raw bypass even when Skip title denoiser == Off.
+        assert_eq!(
+            bypass_decision(TitlePass::SpatialFilterStd, RayDenoiserMode::Raw, TitleDenoiserBypass::Off, false),
+            BypassAction::PassThroughRaw
+        );
+        assert_eq!(
+            bypass_decision(TitlePass::ShadowPoisson, RayDenoiserMode::Raw, TitleDenoiserBypass::Off, false),
+            BypassAction::PassThroughRaw
+        );
         release_all_histories();
         assert!(reblur::is_released());
         assert!(ffx::is_released());
+    }
+
+    #[test]
+    fn test_depth_format_to_srv_mapping() {
+        assert_eq!(safe_depth_srv_format(DXGI_FORMAT(39)), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(safe_depth_srv_format(DXGI_FORMAT(40)), DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(safe_depth_srv_format(DXGI_FORMAT(19)), DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
+        assert_eq!(safe_depth_srv_format(DXGI_FORMAT(20)), DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
+        assert_eq!(safe_depth_srv_format(DXGI_FORMAT(44)), DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
+        assert_eq!(safe_depth_srv_format(DXGI_FORMAT(45)), DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
+        assert_eq!(safe_depth_srv_format(DXGI_FORMAT(55)), DXGI_FORMAT_R16_UNORM);
     }
 
     #[test]

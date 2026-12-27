@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::{
-    DescriptorRing, FLAG_DEPTH_INV, FLAG_HAS_DEPTH, FLAG_HAS_HIT, FLAG_HAS_MV, FLAG_HAS_NORMALS,
-    FLAG_IN_PLACE, PassInputs, Pipeline, ShadowInputs, can_uav_color_target,
+    ALL_SUBRESOURCES, DescriptorRing, FLAG_DEPTH_INV, FLAG_HAS_DEPTH, FLAG_HAS_HIT, FLAG_HAS_MV,
+    FLAG_HAS_NORMALS, FLAG_IN_PLACE, PassInputs, Pipeline, ShadowInputs, can_uav_color_target,
     can_uav_shadow_target, copy_resource_into, create_rw_texture, null_srv_desc,
     safe_color_srv_format, srv_2d_desc, uav_2d_desc,
 };
@@ -120,8 +120,9 @@ pub(super) fn is_released() -> bool {
 }
 
 pub(crate) fn release() {
-    let old = STATE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    drop(old);
+    if let Some(old) = STATE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::host::retire_release(64 << 20, old);
+    }
 }
 
 fn ensure_refl_history<'a>(
@@ -271,25 +272,25 @@ pub(crate) fn record_reflection(list: &HostList, inputs: &PassInputs<'_>) -> Res
 
     let mut restore_ext = Vec::new();
     if !in_place {
-        let [e, l] = around(inputs.noisy, [0; 6], inputs.noisy_layout, ACCESS_SHADER_RESOURCE);
+        let [e, l] = around(inputs.noisy, ALL_SUBRESOURCES, inputs.noisy_layout, ACCESS_SHADER_RESOURCE);
         record_textures(&raw, &[e]);
         restore_ext.push(l);
     }
-    let [tgt_e, tgt_l] = around(inputs.target, [0; 6], inputs.target_layout, ACCESS_UNORDERED_ACCESS);
+    let [tgt_e, tgt_l] = around(inputs.target, ALL_SUBRESOURCES, inputs.target_layout, ACCESS_UNORDERED_ACCESS);
     record_textures(&raw, &[tgt_e]);
     restore_ext.push(tgt_l);
     if let (Some(d), Some(layout)) = (inputs.depth, inputs.depth_layout) {
-        let [e, l] = around(d, [0; 6], layout, ACCESS_SHADER_RESOURCE);
+        let [e, l] = around(d, ALL_SUBRESOURCES, layout, ACCESS_SHADER_RESOURCE);
         record_textures(&raw, &[e]);
         restore_ext.push(l);
     }
     if let (Some(ht), Some(layout)) = (inputs.hit, inputs.hit_layout) {
-        let [e, l] = around(ht, [0; 6], layout, ACCESS_SHADER_RESOURCE);
+        let [e, l] = around(ht, ALL_SUBRESOURCES, layout, ACCESS_SHADER_RESOURCE);
         record_textures(&raw, &[e]);
         restore_ext.push(l);
     }
     if let (Some(mv), Some(layout)) = (inputs.mv, inputs.mv_layout) {
-        let [e, l] = around(mv, [0; 6], layout, ACCESS_SHADER_RESOURCE);
+        let [e, l] = around(mv, ALL_SUBRESOURCES, layout, ACCESS_SHADER_RESOURCE);
         record_textures(&raw, &[e]);
         restore_ext.push(l);
     }
@@ -367,8 +368,8 @@ pub(crate) fn record_reflection(list: &HostList, inputs: &PassInputs<'_>) -> Res
     record_textures(&raw, &[hc_srv]);
 
     // Copy history for next frame.
-    let [de, dl] = around(&hist.hist_prev, [0; 6], LAYOUT_SHADER_RESOURCE, ACCESS_COPY_DEST);
-    let [se, sl] = around(&hist.hist_curr, [0; 6], LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE);
+    let [de, dl] = around(&hist.hist_prev, ALL_SUBRESOURCES, LAYOUT_SHADER_RESOURCE, ACCESS_COPY_DEST);
+    let [se, sl] = around(&hist.hist_curr, ALL_SUBRESOURCES, LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE);
     record_textures(&raw, &[de, se]);
     unsafe { raw.CopyResource(&hist.hist_prev, &hist.hist_curr); }
     record_textures(&raw, &[dl, sl]);
@@ -455,15 +456,15 @@ pub(crate) fn record_shadow(list: &HostList, inputs: &ShadowInputs<'_>) -> Resul
     }
     let mut restore_ext = Vec::new();
     if !in_place {
-        let [e, l] = around(inputs.noisy, [0; 6], inputs.noisy_layout, ACCESS_SHADER_RESOURCE);
+        let [e, l] = around(inputs.noisy, ALL_SUBRESOURCES, inputs.noisy_layout, ACCESS_SHADER_RESOURCE);
         record_textures(&raw, &[e]);
         restore_ext.push(l);
     }
-    let [te, tl] = around(inputs.target, [0; 6], inputs.target_layout, ACCESS_UNORDERED_ACCESS);
+    let [te, tl] = around(inputs.target, ALL_SUBRESOURCES, inputs.target_layout, ACCESS_UNORDERED_ACCESS);
     record_textures(&raw, &[te]);
     restore_ext.push(tl);
     if let (Some(d), Some(layout)) = (inputs.depth, inputs.depth_layout) {
-        let [e, l] = around(d, [0; 6], layout, ACCESS_SHADER_RESOURCE);
+        let [e, l] = around(d, ALL_SUBRESOURCES, layout, ACCESS_SHADER_RESOURCE);
         record_textures(&raw, &[e]);
         restore_ext.push(l);
     }
@@ -490,8 +491,8 @@ pub(crate) fn record_shadow(list: &HostList, inputs: &ShadowInputs<'_>) -> Resul
     }
     record_textures(&raw, &[cs]);
 
-    let [de, dl] = around(&sh.prev, [0; 6], LAYOUT_SHADER_RESOURCE, ACCESS_COPY_DEST);
-    let [se, sl] = around(&sh.curr, [0; 6], LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE);
+    let [de, dl] = around(&sh.prev, ALL_SUBRESOURCES, LAYOUT_SHADER_RESOURCE, ACCESS_COPY_DEST);
+    let [se, sl] = around(&sh.curr, ALL_SUBRESOURCES, LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE);
     record_textures(&raw, &[de, se]);
     unsafe { raw.CopyResource(&sh.prev, &sh.curr); }
     record_textures(&raw, &[dl, sl]);

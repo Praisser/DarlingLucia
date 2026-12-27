@@ -592,6 +592,7 @@ struct Views {
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
+    evict_cursor: usize,
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
@@ -600,7 +601,39 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: 0,
+    evict_cursor: 0,
 });
+
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
+}
+
+pub(crate) fn view_table_cap_for_ram(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(g) if g > 28 => 524_288,
+        Some(g) if g >= 17 => 262_144,
+        _ => 131_072,
+    }
+}
+
+fn view_table_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let ram = total_ram_gib();
+        let cap = std::env::var("LARP_VIEW_TABLE_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 4096)
+            .unwrap_or_else(|| view_table_cap_for_ram(ram));
+        tracing::info!(cap, ram_gib = ?ram, "descriptor: view-table cap resolved (LARP_VIEW_TABLE_CAP)");
+        cap
+    })
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -912,6 +945,25 @@ impl Views {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
+                if self.free.is_empty() && self.index.len() >= view_table_cap() && !self.list.is_empty() {
+                    let len = self.list.len();
+                    let scan = len.min(64);
+                    for _ in 0..scan {
+                        let idx = self.evict_cursor % len;
+                        self.evict_cursor = (idx + 1) % len;
+                        let (candidate, generation) = self.list[idx].clone();
+                        if matches!(candidate, View::Sampler(..)) {
+                            continue;
+                        }
+                        if self.index.get(&candidate) == Some(&(idx as u32)) {
+                            self.index.remove(&candidate);
+                            self.list[idx].1 = ((generation + 1) & GENERATIONS).max(1);
+                            stage::forgot(idx as u32, generation);
+                            self.free.push(idx as u32);
+                            break;
+                        }
+                    }
+                }
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
@@ -2159,5 +2211,13 @@ mod tests {
         s1.0 = true;
         assert_ne!(super::shape_hash(&s1), super::shape_hash(&s2));
         super::copy_simple(std::ptr::null(), 0, 0, 0, super::VIEWS_KIND);
+    }
+
+    #[test]
+    fn test_view_table_cap_for_ram_tiers() {
+        assert_eq!(super::view_table_cap_for_ram(Some(16)), 131_072);
+        assert_eq!(super::view_table_cap_for_ram(Some(24)), 262_144);
+        assert_eq!(super::view_table_cap_for_ram(Some(32)), 524_288);
+        assert_eq!(super::view_table_cap_for_ram(None), 131_072);
     }
 }

@@ -430,11 +430,13 @@ unsafe impl Send for HeldTargets {}
 static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
 
 pub(super) fn release_targets() {
-    let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-    drop(targets);
-    // Lists that still name the ring's heap keep it.
-    let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-    drop(ring);
+    if let Some(targets) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take() {
+        crate::host::retire_release(64 << 20, targets);
+    }
+    // Lists that still name the ring's heap keep it; retire the ring itself behind GPU fence.
+    if let Some(ring) = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take() {
+        crate::host::retire_release(4096, ring);
+    }
 }
 
 const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {

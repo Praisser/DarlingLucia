@@ -3,10 +3,17 @@
 //! the title spatial filter in-place) with valid D3D12 Enhanced Barriers.
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
+use super::ALL_SUBRESOURCES;
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, around, record_textures};
 use crate::host::HostList;
+
+fn same_copy_family(a: DXGI_FORMAT, b: DXGI_FORMAT) -> bool {
+    a == b
+        || matches!((a.0, b.0), (9, 10) | (10, 9) | (1, 2) | (2, 1) | (23, 24) | (24, 23) | (27, 28) | (28, 27))
+}
 
 pub(crate) fn record_passthrough(
     list: &HostList,
@@ -27,7 +34,7 @@ pub(crate) fn record_passthrough(
         || nd.Height != td.Height
         || nd.SampleDesc.Count != 1
         || td.SampleDesc.Count != 1
-        || nd.Format != td.Format
+        || !same_copy_family(nd.Format, td.Format)
     {
         return Err(format!(
             "raw passthrough: incompatible noisy ({:?} {}x{}) vs target ({:?} {}x{})",
@@ -39,8 +46,8 @@ pub(crate) fn record_passthrough(
     list.keep(target);
 
     let raw = list.raw();
-    let [se, sl] = around(noisy, [0; 6], noisy_layout, ACCESS_COPY_SOURCE);
-    let [de, dl] = around(target, [0; 6], target_layout, ACCESS_COPY_DEST);
+    let [se, sl] = around(noisy, ALL_SUBRESOURCES, noisy_layout, ACCESS_COPY_SOURCE);
+    let [de, dl] = around(target, ALL_SUBRESOURCES, target_layout, ACCESS_COPY_DEST);
     record_textures(&raw, &[se, de]);
     // SAFETY: compatible 2D textures transitioned into COPY_SOURCE / COPY_DEST.
     unsafe { raw.CopyResource(target, noisy); }
