@@ -6,12 +6,16 @@
 mod advisor;
 mod agility;
 mod census;
+#[cfg(windows)]
+mod clock;
 mod copyback;
 mod deps;
 mod heap_events;
 mod hooks;
 mod host_name;
 mod inspect;
+#[cfg(windows)]
+mod job_packets;
 mod job_waits;
 mod lighting_split;
 mod mips;

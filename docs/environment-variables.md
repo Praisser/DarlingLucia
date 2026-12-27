@@ -314,6 +314,25 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_RECOMP_OCCLUSION` | `0`, `1` | `1` | Enables the AVX-512F / AVX2+FMA `CPreScanGraph` software occlusion rasterizer & triangle binner detours (`+0x4de9760`, `+0x4de98b0`, `+0x52836e0`, `+0x5283bf0`; runtime-dispatched to AVX2+FMA when AVX-512F is absent, `0` disables). |
 | `LARP_WORLD_LOADER_PRIORITY` | `-1`, `0`, `1`, `2`, `late` | `late` on `< 16T` CPUs, `-1` otherwise | Raises the world-loader thread priority to `NORMAL` (`0`) when a round exceeds 33 ms and restores it on rest (`-1` leaves title default). |
 | `LARP_RT_COLLECTOR_PREFETCH` | `0`, `1` | `1` | Inserts a lookahead `prefetcht0` stub ahead of each record load in the RT collector loop at `0x0326_2703` (`0` disables). |
+| `LARP_PTLAS` | `0`, `1` | `1` | Enables persistent top-level acceleration structure (PTLAS) updates instead of full rebuilds (`0` disables). |
+| `LARP_PTLAS_REBUILD_EVERY` | `<frames>` | `auto` | Sets the periodic full TLAS rebuild cadence when `LARP_PTLAS=1`. |
+| `LARP_RT_TRACE_PREF` | `auto`, `0`, `1` | `auto` | Controls ray-tracing trace preference / fast-trace flags (`0` disables). |
+| `LARP_RT_TRANSIENT_POOL` | `0`, `1` | `1` | Enables pooled transient RT scratch/instance allocations (`0` disables). |
+| `LARP_RT_BUILD_OVERLAP` | `0`, `1` | `1` | Allows overlapping RT BLAS/TLAS builds across independent command lists (`0` disables). |
+| `LARP_RT_COMPACTION` | `0`, `1` | `1` | Enables RT acceleration structure compaction (`0` disables). |
+| `LARP_RT_RECORD_SCRATCH` | `0`, `1` | `1` | Enables per-recorder RT scratch suballocation (`0` disables). |
+| `LARP_PIECES_READ_APART` | `0`, `1` | `1` | Tracks read and written marks separately per 64 KiB streamed piece (`0` disables). |
+| `LARP_PIPELINE_READY_FAST` | `0`, `1` | `1` | Uses the lock-free `OnceLock` fast path in `pipeline::make::ready()` once settled (`0` disables). |
+| `LARP_SUBRENDER_LPT` | `dynamic`, `all`, `top4`, `top6`, `off` | `dynamic` | Controls subrender worker-queue Longest-Processing-Time-First scheduling (`off` / `0` uses title FIFO). |
+| `LARP_RECOMP_TABLES` | `0`, `1` | `1` | Enables native Rust descriptor-table filler detours (`+0x4d9efd0`, `+0x4eec8e0`, `+0x4fd2b50`, `+0x4fd2bf0`, `+0x4fd2c60`; `0` disables). |
+| `LARP_RECOMP_RING` | `0`, `1` | `1` | Enables native Rust constant-ring allocator detours (`0` disables). |
+| `LARP_RECOMP_RENDER` | `0`, `1` | `1` | Enables native Rust render-thread binding and indirect-draw detours (`0` disables). |
+| `LARP_RECOMP_JOBS` | `0`, `1` | `1` | Enables native Rust job-dependency ring and lock-free enqueue detours (`+0x55ae4b0`, `+0x0054d50`; `0` disables). |
+| `LARP_RECOMP_MEM` | `0`, `1` | `1` | Enables native Rust Heap 0/2 resource allocator detours (`+0x2474690`, `+0x1086b0`; `0` disables). |
+| `LARP_RECOMP_STREAM_GC` | `0`, `1` | `1` | Enables native Rust streaming slot lookup and script GC handle release/flush detours (`+0x165d4b0`, `+0x0c18c80`, `+0x095df10`; `0` disables). |
+| `LARP_RECOMP_CORE_RT` | `0`, `1` | `1` | Enables native Rust core runtime helper detours (`LARP_RECOMP_CORE_RT=0` disables). |
+| `LARP_RECOMP_CLOCK` | `0`, `1` | `1` | Enables title clock millisecond carry, step-floor following, and script-rate hooks (`0` disables). |
+| `LARP_RECOMP_JOB_PACKETS` | `0`, `1` | `1` | Enables batched 16-job priority ring publishing (`+0x04da4110`, `+0x052718e0`; `0` disables). |
 
 ### Streaming pressure and sign captures
 

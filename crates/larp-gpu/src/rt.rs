@@ -165,6 +165,8 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    /// Layer-owned inert stand-in BLAS (one NaN-x inactive triangle) for PTLAS.
+    inert_blas: Option<(ID3D12Resource, u64)>,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -186,6 +188,8 @@ struct Copies {
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
     instances: Pass,
+    /// [`ptlas::INSTANCES_PTLAS`], used when persistent TLAS is active.
+    instances_ptlas: Option<Pass>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
@@ -401,8 +405,20 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
+    let inert_blas = if ptlas::enabled() {
+        let built = ptlas::build_inert_blas(host, &device);
+        if built.is_none() {
+            tracing::warn!(
+                "host ray tracing: PTLAS inert stand-in BLAS could not be built; persistent TLAS disabled"
+            );
+        }
+        built
+    } else {
+        None
+    };
+    let ptlas_active = ptlas::can_activate(ptlas::enabled(), inert_blas.as_ref().map(|b| b.1));
     let size = pool_bytes();
-    let Some(copies) = make_copies(&host.device, size) else {
+    let Some(copies) = make_copies(&host.device, size, ptlas_active) else {
         tracing::warn!(
             mb = size >> 20,
             "host ray tracing: the positions' pool or passes could not be made (its size: LARP_RT_POSITIONS_MB)"
@@ -437,6 +453,7 @@ fn make_ready() -> Option<Ready> {
         positions,
         empty,
         empty_gpu,
+        inert_blas,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -451,10 +468,13 @@ fn make_ready() -> Option<Ready> {
 /// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
-fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
+fn make_copies(device: &ID3D12Device, size: u64, ptlas_active: bool) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let instances_ptlas = ptlas_active
+        .then(|| pass(device, "instances (ptlas)", ptlas::INSTANCES_PTLAS, &INSTANCES_PTLAS_ROOT))
+        .flatten();
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
@@ -471,7 +491,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { pool, gpu, triangles, copy, instances })
+    Some(Copies { pool, gpu, triangles, copy, instances, instances_ptlas })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -1361,6 +1381,9 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     if old.as_ref().is_some_and(|s| !s.top) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
+    if old.as_ref().is_some_and(|s| s.top) {
+        ptlas::note(at, None);
+    }
     old
 }
 
@@ -1372,6 +1395,8 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
 struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
+    index: Vec<u32>,
+    group_mask: u32,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
 }
@@ -1444,9 +1469,14 @@ fn live() -> Arc<Live> {
     let buffers: Vec<ID3D12Resource> = raw_ptrs.into_iter().map(|(_, idx)| live[idx].2.clone()).collect();
     let leases = live.iter().filter_map(|e| e.4.clone()).collect();
     let spans = live.iter().filter_map(|e| e.5.clone()).collect();
+    let table: Vec<u64> = live.iter().flat_map(|e| [e.0, e.1]).collect();
+    let index = instance_index::build(&table);
+    let group_mask = instance_index::group_mask(&index);
     let live = Arc::new(Live {
-        table: live.iter().flat_map(|e| [e.0, e.1]).collect(),
+        table,
         offsets: live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect(),
+        index,
+        group_mask,
         ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
@@ -2775,7 +2805,11 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
-            job.flags = effective_build_flags(job.top, job.flags & !PERFORM_UPDATE);
+            job.flags = compaction::rehydrate_flags(
+                effective_build_flags(job.top, job.flags),
+                job.top,
+                compaction::on(),
+            );
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -3077,7 +3111,16 @@ fn job_isolated(dest: u64, inputs: u64) -> Option<(Job, Vec<(Arc<crate::shadow::
     Some((job, copies))
 }
 
+mod build_overlap;
+mod compaction;
+mod instance_index;
 mod prebuild;
+mod ptlas;
+mod scratch;
+mod trace_preference;
+mod transient_pool;
+
+pub(crate) use ptlas::invalidate_shadow_upload as ptlas_invalidate_shadow_upload;
 
 /// Whether TLAS/BLAS prebuild memoization is enabled (`LARP_RT_PREBUILD_MEMO`, default ON; `0` disables).
 fn prebuild_memo_on() -> bool {
@@ -3114,7 +3157,12 @@ fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
     if job.top {
         let instances = if job.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(true, job.flags & !0x20, job.count, &[], instances);
+        let flags = if ptlas::enabled() {
+            (job.flags & !0x20) | ptlas::ALLOW_UPDATE
+        } else {
+            job.flags & !0x20
+        };
+        let inputs = host_inputs(true, flags, job.count, &[], instances);
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         job.info = unsafe { prebuild::prebuild_info(&ready.device, &inputs) };
         return;
@@ -3346,7 +3394,12 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let sized = header(inputs).and_then(|h| {
         if h.top {
             let instances = if h.count > 0 { stand_in } else { 0 };
-            let inputs = host_inputs(true, h.flags & !0x20, h.count, &[], instances);
+            let flags = if ptlas::enabled() {
+                (h.flags & !0x20) | ptlas::ALLOW_UPDATE
+            } else {
+                h.flags & !0x20
+            };
+            let inputs = host_inputs(true, flags, h.count, &[], instances);
             // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
             let info = unsafe { prebuild::prebuild_info(&ready.device, &inputs) };
             return Ok((true, Some(h.count), info));
@@ -3375,7 +3428,15 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // D3D12 may need none for a structure it builds: the title is told 256 bytes (the
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
-            let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
+            let scratch = if result > 0 {
+                if top_count.is_some() && ptlas::enabled() {
+                    info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes).max(256)
+                } else {
+                    info.ScratchDataSizeInBytes.max(256)
+                }
+            } else {
+                info.ScratchDataSizeInBytes
+            };
             Some([result, scratch, info.UpdateScratchDataSizeInBytes])
         }
         Err(r) => {
@@ -3656,9 +3717,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             indices + j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)).sum::<u64>()
         })
         .sum();
-    let out = (decoded > 0).then(|| buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")).flatten();
+    let out = (decoded > 0)
+        .then(|| transient_pool::take(l, decoded, false, "ray tracing decoded inputs"))
+        .flatten();
     let mut passes = false;
-    let mut written: Vec<ID3D12Resource> = Vec::new();
+    let mut rec = scratch::take();
+    let scratch::Lists { written, tables, barriers, descs, scratch_at, writes, tops, before } = &mut rec.0;
     if decoded > 0 && out.is_none() {
         // No buffer: the structures with indices or quantised positions to decode in it get none.
         jobs.retain(|j| {
@@ -3737,7 +3801,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     written.extend(out.into_iter().chain(kept_out));
     // Top levels: hoist `live()` upload, pipeline bind, and targeted UAV barriers once per batch.
-    let mut tables: Vec<Option<(ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)>> = vec![None; jobs.len()];
+    tables.resize_with(jobs.len(), || None);
     let mut tlas_barrier_done = false;
     let mut tlas_bound = false;
     let mut seen_arrays: Vec<u64> = Vec::new();
@@ -3745,19 +3809,36 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let live = live();
         let bytes_t = (live.table.len() as u64 * 8).max(16);
         let bytes_o = (live.offsets.len() as u64 * 4).max(16);
+        let index_gpu = if !live.index.is_empty() {
+            let bytes_i = (live.index.len() as u64 * 4).max(16);
+            l.scratch(bytes_i).map(|(gpu, data_i)| {
+                // SAFETY: `bytes_i` of upload memory the list holds.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(live.index.as_ptr().cast::<u8>(), data_i, live.index.len() * 4);
+                }
+                gpu
+            })
+        } else {
+            None
+        };
         if let (Some((table_gpu, data_t)), Some((offsets_gpu, data_o))) = (l.scratch(bytes_t), l.scratch(bytes_o)) {
             // SAFETY: `bytes_t` and `bytes_o` of upload memory the list holds.
             unsafe {
                 std::ptr::copy_nonoverlapping(live.table.as_ptr().cast::<u8>(), data_t, live.table.len() * 8);
                 std::ptr::copy_nonoverlapping(live.offsets.as_ptr().cast::<u8>(), data_o, live.offsets.len() * 4);
             }
-            Some((live, table_gpu, offsets_gpu))
+            let index_gpu = index_gpu.unwrap_or(table_gpu);
+            let group_mask = if index_gpu != table_gpu { live.group_mask } else { 0 };
+            Some((live, table_gpu, offsets_gpu, index_gpu, group_mask))
         } else {
             None
         }
     } else {
         None
     };
+    let inert_gpu = ready.inert_blas.as_ref().map(|b| b.1);
+    let ptlas_active = ptlas::can_activate(ptlas::enabled(), inert_gpu);
+    let use_ptlas_pass = ptlas_active && ready.copies.instances_ptlas.is_some();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3769,15 +3850,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some((ref live, table_gpu, offsets_gpu)) = uploaded_live else { continue };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
+        let Some((ref live, table_gpu, offsets_gpu, index_gpu, group_mask)) = uploaded_live else { continue };
+        let Some(out) = transient_pool::take(l, u64::from(job.count) * 64, true, "ray tracing instances")
         else {
             continue;
         };
         let (table, holds) = (&live.table, live.holds.clone());
         let ranges = live.ranges.clone();
         if !tlas_bound {
-            ready.copies.instances.bind(l);
+            if let Some(ptlas_pass) = ready.copies.instances_ptlas.as_ref().filter(|_| use_ptlas_pass) {
+                ptlas_pass.bind(l);
+            } else {
+                ready.copies.instances.bind(l);
+            }
             tlas_bound = true;
         }
         l.hold(Box::new(array.clone()));
@@ -3786,17 +3871,24 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
-            l.raw().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            if use_ptlas_pass {
+                let inert = inert_gpu.unwrap_or(0);
+                let constants = [job.count, (table.len() / 2) as u32, bias, group_mask, inert as u32, (inert >> 32) as u32];
+                l.raw().SetComputeRoot32BitConstants(0, ptlas::INSTANCES_PTLAS_CONSTANTS, constants.as_ptr().cast(), 0);
+            } else {
+                let constants = [job.count, (table.len() / 2) as u32, bias, group_mask];
+                l.raw().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            }
             l.raw().SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.raw().SetComputeRootShaderResourceView(2, table_gpu);
             l.raw().SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.raw().SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            l.raw().SetComputeRootShaderResourceView(4, index_gpu);
+            l.raw().SetComputeRootUnorderedAccessView(5, out.GetGPUVirtualAddress());
             l.raw().SetComputeRootUnorderedAccessView(
-                5,
+                6,
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
-            l.raw().SetComputeRootUnorderedAccessView(6, array_gpu);
+            l.raw().SetComputeRootUnorderedAccessView(7, array_gpu);
             // Emit targeted UAV barriers once before the first TLAS dispatch, or again only if
             // two TLAS jobs alias the same `array.at`.
             if !tlas_barrier_done || seen_arrays.contains(&array.at) {
@@ -3813,26 +3905,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
+        barriers.reserve(written.len() + 2);
         barriers.push(uav_barrier_for(&ready.copies.pool));
         barriers.push(uav_barrier_for(&ready.counts));
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
         // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.raw().ResourceBarrier(&barriers) };
-        for w in &written {
+        unsafe { l.raw().ResourceBarrier(barriers) };
+        for w in written.iter() {
             l.keep(w);
         }
     }
     // The builds.
-    let mut descs = Vec::new();
-    // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<(Result<u64, u64>, u64)> = Vec::new();
     let mut scratch_len = 0u64;
-    // The bottom levels' copies to write (job, range).
-    let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure given its compacted size
     // ([`takes_size`]; one taken by a structure skipped below stays unused).
     let sized = {
@@ -3855,8 +3941,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut own_used = 0u64;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
-    #[allow(clippy::type_complexity)]
-    let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
     let rt_dedup = std::env::var("LARP_RT_BLAS_DEDUP").as_deref() == Ok("1");
     let mut seen_batch_builds: std::collections::HashSet<(u64, bool, u32, u64)> =
         std::collections::HashSet::new();
@@ -3911,8 +3995,51 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
+            let mut info = job.info;
+            let mut ptlas_updates: Option<u32> = None;
+            if job.top && ptlas_active {
+                let dest_size = job.block.as_ref().map(|_| {
+                    let span = job.span.as_ref().map(|s| s.1);
+                    span.map_or(job.dest_bytes, |s| job.dest_bytes.min(s))
+                });
+                let resident = mapped.as_ref().map(|s| ptlas::Resident {
+                    top: s.0,
+                    updatable: s.1,
+                    gpu: s.4,
+                    ready: true,
+                });
+                let sizes = ptlas::SizeBudget {
+                    dest_size,
+                    scratch_size: job.scratch.map(|(_, range)| range),
+                    result_bytes: info.ResultDataMaxSizeInBytes,
+                    build_scratch_bytes: info.ScratchDataSizeInBytes,
+                    update_scratch_bytes: info.UpdateScratchDataSizeInBytes,
+                };
+                match ptlas::decide(
+                    ptlas::get(job.dest),
+                    resident,
+                    job.count,
+                    flags,
+                    sizes,
+                    ptlas::rebuild_every(),
+                ) {
+                    ptlas::Decision::PerformUpdate { next_updates } => {
+                        flags = (flags & !0x20) | ptlas::ALLOW_UPDATE | ptlas::PERFORM_UPDATE;
+                        ptlas_updates = Some(next_updates);
+                    }
+                    ptlas::Decision::FullAllowUpdate(reason) => {
+                        flags = (flags & !0x20) | ptlas::ALLOW_UPDATE;
+                        ptlas_updates = Some(ptlas::initial_updates_since_rebuild(reason, ptlas::rebuild_every()));
+                    }
+                    ptlas::Decision::FallbackNormalFull => {
+                        flags &= !(ptlas::ALLOW_UPDATE | ptlas::PERFORM_UPDATE);
+                        let raw_inputs = host_inputs(true, flags, job.count, &[], instance_descs);
+                        // SAFETY: `raw_inputs` has no host pointers read by prebuild.
+                        info = unsafe { prebuild::prebuild_info(&ready.device, &raw_inputs) };
+                    }
+                }
+            }
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
-            let info = job.info;
             let updating = flags & 0x20 != 0;
             // An update leaves its structure as compactable as it was: a compacted one is not
             // compacted again ([`copied`]).
@@ -4083,6 +4210,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             );
             drop(m_guard);
             drop(old);
+            if job.top {
+                let slot = ptlas_updates.map(|updates_since_rebuild| ptlas::Slot {
+                    num_descs: job.count,
+                    base_flags: flags & !ptlas::PERFORM_UPDATE,
+                    gpu,
+                    dest_bytes: size,
+                    updates_since_rebuild,
+                    record_id: 0,
+                });
+                ptlas::note(job.dest, slot);
+            }
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -4151,7 +4289,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
-            for (_, k, _) in &descs {
+            for (_, k, _) in descs.iter() {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
             return passes;
@@ -4163,16 +4301,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    before.push(uav_barrier());
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
     // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    unsafe { l4.ResourceBarrier(before) };
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
-        write_copies(&ready.copies, l, &jobs, &writes);
+        write_copies(&ready.copies, l, &jobs, writes);
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
@@ -4181,21 +4319,27 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        let mut active_scratch: Vec<(u64, u64)> = Vec::new();
-        for ((desc, _, slot), &(at, need)) in descs.iter_mut().zip(&scratch_at) {
+        let mut tracker = build_overlap::HazardTracker::default();
+        let overlap = build_overlap::enabled();
+        let max_batch = build_overlap::max_batch();
+        for ((desc, k, slot), &(at, need)) in descs.iter_mut().zip(scratch_at.iter()) {
             let cur_start = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
-            let cur_end = cur_start.saturating_add(need.max(1));
-            if active_scratch
-                .iter()
-                .any(|&(s, e)| s == cur_start || (s < cur_end && cur_start < e))
-            {
+            let top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            let dest_bytes = jobs[*k].info.ResultDataMaxSizeInBytes.max(1);
+            if tracker.needs_barrier(
+                overlap,
+                max_batch,
+                top,
+                desc.DestAccelerationStructureData,
+                dest_bytes,
+                cur_start,
+                need.max(1),
+            ) {
                 l4.ResourceBarrier(&[uav_barrier()]);
-                active_scratch.clear();
             }
-            active_scratch.push((cur_start, cur_end));
             desc.ScratchAccelerationStructureData = cur_start;
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -4228,7 +4372,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
             }
         };
-        for (_, k, _) in &descs {
+        for (_, k, _) in descs.iter() {
             if let Some(block) = jobs[*k].block.as_ref() {
                 push_uav(block);
             }
@@ -4245,10 +4389,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l4.ResourceBarrier(&post_uavs);
         }
     }
-    for (dest, resource, gpu, span, holds) in &tops {
+    for (dest, resource, gpu, span, holds) in tops.iter() {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
-    give_sizes(l, post.as_ref(), &jobs, &descs);
+    give_sizes(l, post.as_ref(), &jobs, descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);
     }
@@ -4507,15 +4651,8 @@ fn rt_minimize_memory() -> bool {
 /// `rehydrated()`) and after stripping `PERFORM_UPDATE` in `rehydrated()`, so
 /// prebuild sizes and actual builds always agree.
 fn effective_build_flags(top: bool, flags: u32) -> u32 {
-    let mut f = flags & 0x3F;
-    if !top && (f & (ALLOW_UPDATE | PERFORM_UPDATE)) == 0 {
-        f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
-        if rt_minimize_memory() {
-            f |= MINIMIZE_MEMORY;
-        }
-        debug_assert!(f & (PREFER_FAST_TRACE | PREFER_FAST_BUILD) == PREFER_FAST_TRACE);
-    }
-    f
+    let f = trace_preference::host_flags(top, flags & 0x3F, trace_preference::Preference::get());
+    trace_preference::with_memory(top, f, rt_minimize_memory())
 }
 
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
@@ -4864,8 +5001,13 @@ struct RootShape {
 
 const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
-/// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
-const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+/// [`INSTANCES`]: the copies' offsets beside the table (t2), optional hash index (t3), the instance array (u2).
+const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 4, uavs: 3 };
+const INSTANCES_PTLAS_ROOT: RootShape = RootShape {
+    constants: ptlas::INSTANCES_PTLAS_CONSTANTS,
+    srvs: 4,
+    uavs: 3,
+};
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -4919,6 +5061,38 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             None
         }
     }
+}
+
+#[cfg(test)]
+fn compile_compute_blob(what: &str, source: &str) -> Option<ID3DBlob> {
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: `source` and entry/target strings live through `D3DCompile`.
+    let compiled = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if compiled.is_err() {
+        let text = errors.map(|e| {
+            // SAFETY: the blob's own bytes.
+            let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+            String::from_utf8_lossy(b).into_owned()
+        });
+        tracing::warn!(what, errors = text.unwrap_or_default(), "test compute compile failed");
+        return None;
+    }
+    code
 }
 
 /// The bytes [`DECODE`] writes for `triangles` triangles, on 256 bytes: 12 a pair.
@@ -5045,14 +5219,21 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint group_mask; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
+ByteAddressBuffer copies : register(t2);
+ByteAddressBuffer index_buf : register(t3);
 RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
-ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+uint hash_name(uint2 name) {
+    uint h = name.x ^ (name.y * 0x9e3779b9u);
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    return h ^ (h >> 15);
+}
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
@@ -5067,20 +5248,57 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
-        uint lo = 0u;
-        uint hi = entries;
-        while (lo < hi) {
-            uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
-        }
         bool found = false;
-        if (lo < entries) {
-            uint2 k = table.Load2(16u * lo);
-            found = k.x == blas.x && k.y == blas.y;
+        uint2 found_gpu = uint2(0u, 0u);
+        uint found_row = 0u;
+        bool decided_miss = false;
+        if (group_mask != 0u) {
+            uint h = hash_name(blas);
+            uint tag_mask = 0xFFF00000u;
+            uint row_mask = 0x000FFFFFu;
+            [unroll]
+            for (uint step = 0u; step < 4u; step++) {
+                uint4 grp = index_buf.Load4(16u * ((h + step) & group_mask));
+                uint arr[4] = { grp.x, grp.y, grp.z, grp.w };
+                bool matched_slot = false;
+                for (uint j = 0u; j < 4u; j++) {
+                    uint s = arr[j];
+                    if (s != 0u && ((s ^ h) & tag_mask) == 0u) {
+                        uint row = (s & row_mask) - 1u;
+                        uint4 entry = table.Load4(16u * row);
+                        if (entry.x == blas.x && entry.y == blas.y) {
+                            found = true;
+                            found_gpu = entry.zw;
+                            found_row = row;
+                        }
+                        matched_slot = true;
+                        break;
+                    }
+                }
+                if (matched_slot) break;
+                if (grp.w == 0u) {
+                    decided_miss = true;
+                    break;
+                }
+            }
+        }
+        if (!found && !decided_miss) {
+            uint lo = 0u;
+            uint hi = entries;
+            while (lo < hi) {
+                uint mid = (lo + hi) / 2u;
+                if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
+            }
+            if (lo < entries) {
+                uint4 entry = table.Load4(16u * lo);
+                found = entry.x == blas.x && entry.y == blas.y;
+                found_gpu = entry.zw;
+                found_row = lo;
+            }
         }
         if (found) {
-            d3.zw = table.Load2(16u * lo + 8u);
-            copy = copies.Load(4u * lo);
+            d3.zw = found_gpu;
+            copy = copies.Load(4u * found_row);
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -6400,13 +6618,14 @@ mod triangles_tests {
             effective_build_flags(false, ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_BUILD),
             ALLOW_UPDATE | PERFORM_UPDATE | PREFER_FAST_BUILD
         );
-        // TLASes (rebuilt every frame) stay untouched (still masked to 0x3F).
+        // TLASes use `PREFER_FAST_BUILD` under default `FastBuildTops` (still masked to 0x3F).
         assert_eq!(effective_build_flags(true, PREFER_FAST_BUILD), PREFER_FAST_BUILD);
-        assert_eq!(effective_build_flags(true, 0), 0);
+        assert_eq!(effective_build_flags(true, 0), PREFER_FAST_BUILD);
         assert_eq!(
             effective_build_flags(true, 0xFF00 | PREFER_FAST_BUILD),
             PREFER_FAST_BUILD
         );
+        assert!(super::compile_compute_blob("instances", super::INSTANCES).is_some());
     }
 }
 

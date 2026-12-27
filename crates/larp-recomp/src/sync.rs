@@ -21,6 +21,7 @@ pub const MARK_STREAMING_RAW_RVA: usize = 0x4d9_edf0;
 
 const INIT_TLS_TID_RVA: usize = 0x10d_65a0;
 const CRIT_SECTION_WAIT_RVA: usize = 0x0a7_c330;
+const CRIT_SECTION_WAKE_RVA: usize = 0x001_9c50;
 const STREAMING_MGR_PTR_RVA: usize = 0x764_b240;
 const MPMC_DRAIN_ITEM_RVA: usize = 0x000_4330;
 
@@ -503,6 +504,41 @@ pub extern "win64" fn recomp_mpmc_drain_queue(q: *mut u8) {
     unsafe {
         let handle_item: DrainItemFn = std::mem::transmute(base + MPMC_DRAIN_ITEM_RVA);
         mpmc_drain_queue_inner(q, handle_item);
+    }
+}
+
+#[inline]
+pub(crate) unsafe fn title_critical_section_lock(base: usize, lock: *mut u8) {
+    let acquire: unsafe extern "win64" fn(*mut u8) = unsafe { std::mem::transmute(base + CRIT_SECTION_LOCK_RVA) };
+    unsafe { acquire(lock) }
+}
+
+pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    type CritSectionWakeFn = unsafe extern "win64" fn(*mut u8);
+    unsafe {
+        let depth_ptr = lock.add(0x10) as *mut u32;
+        let next_depth = depth_ptr.read().wrapping_sub(1);
+        depth_ptr.write(next_depth);
+        if next_depth != 0 {
+            return;
+        }
+        let state_atomic = &*(lock as *const AtomicU64);
+        let mut state = state_atomic.load(Relaxed);
+        loop {
+            let desired = UNLOCKED_STATE | u64::from((state as u32).wrapping_sub(1));
+            match state_atomic.compare_exchange_weak(state, desired, Release, Relaxed) {
+                Ok(_) => break,
+                Err(actual) => {
+                    state = actual;
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        if (state as u32) & 0xffff_fffe != 0 {
+            let wake: CritSectionWakeFn = std::mem::transmute(base + CRIT_SECTION_WAKE_RVA);
+            wake(lock);
+        }
     }
 }
 

@@ -3632,6 +3632,17 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
+        if from < to {
+            let (gpu_from, gpu_to) = if self.gpu != 0 {
+                (
+                    self.gpu.saturating_add((from - start) as u64),
+                    self.gpu.saturating_add((to - start) as u64),
+                )
+            } else {
+                (0, 0)
+            };
+            crate::rt::ptlas_invalidate_shadow_upload(from as u64, to as u64, gpu_from, gpu_to);
+        }
         to - from
     }
 

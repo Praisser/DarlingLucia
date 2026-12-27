@@ -13,15 +13,27 @@ pub mod alloc;
 pub mod clear_map;
 pub mod clear_slots;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod core_rt;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod jobs;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lod;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lookup;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod mem;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod occlusion;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod render;
+pub mod ring;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod stream_gc;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod sync;
+pub mod tables;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -464,7 +476,14 @@ pub fn enabled_from_env() -> bool {
     }
 }
 
-/// Installs the prologue-verified 5-function (`7` RVA) native Rust/SIMD detours
+pub(crate) fn env_default_on(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Err(_) => true,
+    }
+}
+
+/// Installs the prologue-verified native Rust/SIMD detours
 /// strictly for Xbox Series master build `b99f876b...` after `subrender::recording_threads`.
 ///
 /// # Safety
@@ -505,6 +524,27 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> usize {
         installed += unsafe { spatial::apply(base, size, &mut pool) };
         let (occ_installed, occ_isa) = unsafe { occlusion::apply(base, size, &mut pool) };
         installed += occ_installed;
+        if env_default_on("LARP_RECOMP_TABLES") {
+            installed += unsafe { tables::apply(base, size, &mut pool) };
+        }
+        if env_default_on("LARP_RECOMP_RING") {
+            installed += unsafe { ring::apply(base, size, 1, &mut pool) };
+        }
+        if env_default_on("LARP_RECOMP_RENDER") {
+            installed += unsafe { render::apply(base, size, &mut pool) };
+        }
+        if env_default_on("LARP_RECOMP_JOBS") {
+            installed += unsafe { jobs::apply(base, size, &mut pool) };
+        }
+        if env_default_on("LARP_RECOMP_MEM") {
+            installed += unsafe { mem::apply(base, size, &mut pool) };
+        }
+        if env_default_on("LARP_RECOMP_STREAM_GC") {
+            installed += unsafe { stream_gc::apply(base, size, &mut pool) };
+        }
+        if env_default_on("LARP_RECOMP_CORE_RT") {
+            installed += unsafe { core_rt::apply(base, size, &mut pool) };
+        }
         tracing::debug!(occ_installed, occ_isa, "larp-recomp: occlusion pass complete");
         pool.flush_all();
         tracing::info!(installed, total, simd = simd.as_str(), "larp-recomp: installed={installed}/{total} simd={simd}");
