@@ -2157,6 +2157,23 @@ extern "system" fn bvh_freed(memory: u64) -> u64 {
     original(memory)
 }
 
+/// The title's choice of its ray-tracing sizes as it was, and the address of the arena's.
+static BVH_ROOM: AtomicUsize = AtomicUsize::new(0);
+static BVH_ROOM_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's choice of its ray-tracing sizes: the choice as it was, then the
+/// arena's size as `larp_gpu::bvh::arena_size` has it.
+extern "system" fn bvh_room(quality: u32) {
+    // SAFETY: the function as it was, which takes the quality level and returns nothing; the
+    // size is an aligned qword of the title's image that it stores on this thread.
+    unsafe {
+        let original: extern "system" fn(u32) = std::mem::transmute(BVH_ROOM.load(Ordering::Acquire));
+        original(quality);
+        let size = BVH_ROOM_SIZE.load(Ordering::Acquire) as *mut u64;
+        size.write(larp_hle::bvh::arena_size(size.read()));
+    }
+}
+
 /// Detours `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` in the image at `base`, both or
 /// neither (both entries compared first), and gives `larp_gpu::bvh` the structure arena's
 /// global and the allocation-failure counts. True when both are in place: only then may the
@@ -2194,6 +2211,16 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
                 tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
                 return false;
             }
+        }
+    }
+    // The arena's size too; without it the title's own size stands.
+    if let Some(room) = hooks.and_then(|h| h.bvh_room) {
+        BVH_ROOM_SIZE.store(base + room.size, Ordering::Release);
+        let f = room.choose;
+        // SAFETY: as above; the detour compares the entry itself before it writes.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, bvh_room as *const () as usize, &BVH_ROOM) } {
+            Ok(()) => tracing::debug!("hook: the ray-tracing sizes at title+{:#x} (host ray tracing)", f.rva),
+            Err(e) => tracing::warn!("hook: the ray-tracing sizes at title+{:#x} not placed: {e}", f.rva),
         }
     }
     true

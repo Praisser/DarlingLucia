@@ -10,6 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod loops;
 pub mod opt;
+mod even;
 mod pairs;
 mod weave;
 
@@ -305,6 +306,9 @@ pub(crate) struct Module {
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
     strict_outputs: Vec<u32>,
+    /// The product a `0 x anything = 0` guard chooses stays strictly IEEE-exact: marked `fast`,
+    /// a compiler may take it to be finite and drop the guard (`by_hash::SOUND_MULS`).
+    exact_guarded_muls: bool,
     /// Allows contracting single-use same-block non-strict `fmul + fadd` into
     /// `dx.op.tertiary.f32(FMad)` during optimisation (enabled by `Shader::finish`).
     allow_fmad_contract: bool,
@@ -525,6 +529,11 @@ impl Module {
         self.strict_outputs = ids;
     }
 
+    /// See the field.
+    pub(crate) fn set_exact_guarded_muls(&mut self, on: bool) {
+        self.exact_guarded_muls = on;
+    }
+
     /// Enables safe non-strict `fmul + fadd -> FMad` contraction in
     /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
     pub fn set_allow_fmad_contract(&mut self, on: bool) {
@@ -669,6 +678,20 @@ impl Module {
             for_each_operand(&self.insts[i as usize].op, |v| {
                 mark(v, &mut strict, &mut work);
             });
+        }
+        // (after the walk, which stops at what is marked already)
+        if self.exact_guarded_muls {
+            for &i in self.blocks.iter().flat_map(|b| &b.body) {
+                let Op::Select(_, t, f) = self.insts[i as usize].op else { continue };
+                for (zero, product) in [(t, f), (f, t)] {
+                    if self.f32_value(zero) == Some(0.0)
+                        && let V::Inst(m) = product
+                        && matches!(self.insts[m as usize].op, Op::Bin(Bin::Mul, _, _))
+                    {
+                        strict[m as usize] = true;
+                    }
+                }
+            }
         }
         strict
     }

@@ -16,6 +16,17 @@ pub struct Function {
     pub rip_relative: &'static [usize],
 }
 
+/// Where the title chooses the size of its ray-tracing structure arena.
+#[derive(Clone, Copy, Debug)]
+pub struct BvhRoom {
+    /// The function that stores its ray-tracing sizes for a quality level (`ecx`, 0..3) and
+    /// returns nothing. Called once, before the arena is made.
+    pub choose: Function,
+    /// Offset in the image of the arena's size in bytes, a qword that function stores and only
+    /// the arena's making reads.
+    pub size: usize,
+}
+
 /// Streamed buffers on the card as pieces of the layer's buffers
 /// (`larp_gpu` `pieces`, `apps/larp` `pieces.rs`): the title functions
 /// that give a buffer object its GPU address or read one, replaced whole
@@ -1346,6 +1357,8 @@ pub struct Hooks {
     /// Offset in the image of `g_mem_bvh_alloc_fail_count_q`: two qwords counting the title's
     /// failed allocations of structure memory (read by diagnostics builds).
     pub bvh_alloc_fail: Option<usize>,
+    /// The room the title gives its ray-tracing structures.
+    pub bvh_room: Option<BvhRoom>,
     /// `desc_view_pool_free(slot)`: gives a slot of the view heap's pool of
     /// single views back by storing the free list's link into the first
     /// dword of the slot's 32-byte record; no device call. The only writer
@@ -1838,6 +1851,11 @@ const HOOKS: &[Hooks] = &[Hooks {
     bvh_free: Some(Function { rva: 0xBF_AFB0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     bvh_arena: Some(0x842_0808),
     bvh_alloc_fail: Some(0x840_DB20),
+    bvh_room: Some(BvhRoom {
+        // sub rsp, 28h; cmp ecx, 3.
+        choose: Function { rva: 0x325_E740, entry: &[0x48, 0x83, 0xEC, 0x28, 0x83, 0xF9, 0x03], rip_relative: &[] },
+        size: 0x842_07E0,
+    }),
     // mov rax, rcx; sub rax, [the pool's base], RIP-relative.
     view_pool_free: Some(Function {
         rva: 0x4FB_0580,

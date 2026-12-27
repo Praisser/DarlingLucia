@@ -180,6 +180,16 @@ pub fn set_neon_variants(water: [&'static [u8]; 15], gi: [&'static [u8]; 3]) {
     let _ = GI_VARIANTS.set(gi);
 }
 
+/// The light's blend over time without the frames it keeps at least (`LIGHT_HOLD` in both files):
+/// of the usual file, and of the faster one.
+static LIGHT_PLAIN: OnceLock<[&'static [u8]; 2]> = OnceLock::new();
+
+/// Registers the builds `LARP_LIGHT_HOLD=0` picks. Called at process startup before [`open`].
+/// Later calls are ignored.
+pub fn set_light_plain(entries: [&'static [u8]; 2]) {
+    let _ = LIGHT_PLAIN.set(entries);
+}
+
 pub(crate) fn neon() -> [bool; 10] {
     static FLAGS: OnceLock<[bool; 10]> = OnceLock::new();
     *FLAGS.get_or_init(|| ["WORLD","WATER","FOLIAGE","FINITE","DEPTH","SPEC","HISTORY","COMPOSITE","VALIDATE","CAPTURE"]
@@ -638,6 +648,11 @@ fn read_embedded(entries: &[(&'static str, &'static [u8])]) -> Result<HashMap<(R
                 let index = gi_index(neon());
                 if index > 0 {
                     bytes = GI_VARIANTS.get().expect("register GI variants before open")[index - 1];
+                } else if !crate::switch_on("LARP_LIGHT_HOLD")
+                    && let Some(plain) = LIGHT_PLAIN.get()
+                {
+                    let fast = FAST.get().is_some_and(|f| std::ptr::eq(*f, entries));
+                    bytes = plain[usize::from(fast)];
                 }
                 tracing::info!(index, "neon: GI variant");
             } else if let Some(&(_, leaf)) = leaves.iter().find(|l| l.0 == name) {

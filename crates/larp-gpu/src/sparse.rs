@@ -197,6 +197,11 @@ static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
+/// Whether the title's structure memory is reserved buffers on `device`.
+pub(crate) fn reserves_structures(device: &ID3D12Device) -> bool {
+    tier(device) >= Class::Structures.tier()
+}
+
 /// The device's tiled resources tier (0 where it is not known).
 fn tier(device: &ID3D12Device) -> i32 {
     let known = TIER.load(Ordering::Relaxed);

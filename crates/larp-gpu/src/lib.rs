@@ -77,6 +77,7 @@ pub mod xess;
 mod xefg;
 mod mvfg;
 mod neighbours;
+mod calm;
 pub mod capture;
 mod neon;
 pub mod console;

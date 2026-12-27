@@ -369,6 +369,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Compute: a wave of the group that jumps over waits gets as many (`Module::even_waits`).
+    pub even_waits: bool,
     /// Every UAV globally coherent (`lower::coherent_views_enabled`).
     pub coherent_views: bool,
     /// A compute shader with this thread-group size.
@@ -460,6 +462,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            even_waits: false,
             coherent_views: false,
             threads: None,
             wave_size: None,
@@ -1242,6 +1245,9 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if self.even_waits {
+            self.m.even_waits();
+        }
         self.m.single_latches();
         self.m.shape_loops();
         let bitcode = self.m.write();

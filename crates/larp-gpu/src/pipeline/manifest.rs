@@ -258,6 +258,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Distant windows: a barrier (Cache: NONE)
     "LARP_WINDOW_FENCE",
     "LARP_EXPOSURE_WAIT",
+    // Room for ray-tracing structures: no program
+    "LARP_RT_ROOM",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

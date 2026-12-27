@@ -438,6 +438,38 @@ fn cube_arrays_on() -> bool {
     *ON.get_or_init(|| on_unless_off("LARP_CUBE_ARRAYS"))
 }
 
+/// Compute programs whose groups are one wave and whose lanes hand each other values through
+/// group memory with no barrier: on the console the lanes go in step, so a write stands before
+/// the read behind it. The host's compiler may move such a read ahead of the write. `lower`
+/// (`inst`) puts a group memory fence before each access; no lane waits for another there, so
+/// it may stand under a branch.
+const GROUP_FENCES: &[u64] = include!("by_hash/group_fences.rs");
+
+/// `LARP_GROUP_FENCES=0` leaves [`GROUP_FENCES`] out, and the waits `lower` puts behind a branch
+/// that writes group memory (`one_wave_meetings`).
+pub(super) fn group_fences_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_GROUP_FENCES"))
+}
+
+/// `LARP_EVEN_WAITS=0`: a wave that jumps over waits of its group stays short of them
+/// (`Module::even_waits`).
+pub(super) fn even_waits_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_EVEN_WAITS"))
+}
+
+/// Programs whose `v_mul_legacy_f32` keeps `0 x anything = 0` for every factor. Elsewhere the
+/// product is a plain one unless a factor plainly may be infinite, which a texture's sample is
+/// not taken to be (`Module::may_be_non_finite`).
+const SOUND_MULS: &[u64] = include!("by_hash/sound_muls.rs");
+
+/// `LARP_SOUND_MULS=0` leaves [`SOUND_MULS`] out.
+fn sound_muls_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_SOUND_MULS"))
+}
+
 /// Whether `switch` is anything but a plain no.
 fn on_unless_off(switch: &str) -> bool {
     std::env::var(switch)
@@ -540,6 +572,10 @@ pub(super) struct Lowering {
     pub window_far: bool,
     /// [`WATER_RESOLVE`].
     pub water_ray_check: bool,
+    /// [`GROUP_FENCES`].
+    pub group_fences: bool,
+    /// [`SOUND_MULS`].
+    pub sound_muls: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -563,6 +599,8 @@ fn lowering_of(h: u64) -> Lowering {
         cube_arrays: CUBE_ARRAYS.contains(&h) && cube_arrays_on(),
         window_far: h == WINDOW_CULL && window_far_on(),
         water_ray_check: h == WATER_RESOLVE && water_ray_check_on(),
+        group_fences: GROUP_FENCES.contains(&h) && group_fences_on(),
+        sound_muls: SOUND_MULS.contains(&h) && sound_muls_on(),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
@@ -595,6 +633,8 @@ thread_local! {
             cube_arrays: false,
             window_far: false,
             water_ray_check: false,
+            group_fences: false,
+            sound_muls: false,
             uint_buffer: None,
         }) };
 }
@@ -772,7 +812,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, cube_arrays, window_far, water_ray_check, uint_buffer,
+            bounded_scalar_reads, cube_arrays, window_far, water_ray_check, group_fences, sound_muls, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -812,6 +852,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
                 f.u32(dword);
             }
             f.list(&WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+        }
+        if group_fences {
+            f.u64(16);
+        }
+        if sound_muls {
+            f.u64(17);
         }
         any = true;
     }
@@ -952,7 +998,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 17] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -968,6 +1014,8 @@ mod loops_open_tests {
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
             ("CUBE_ARRAYS", CUBE_ARRAYS.to_vec()),
+            ("GROUP_FENCES", GROUP_FENCES.to_vec()),
+            ("SOUND_MULS", SOUND_MULS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();

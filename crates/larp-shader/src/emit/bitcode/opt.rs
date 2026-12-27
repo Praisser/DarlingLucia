@@ -829,7 +829,7 @@ impl Module {
         }
     }
 
-    fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
+    pub(super) fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
         let Op::Call(f, args) = &self.insts[inst_idx as usize].op else {
             return None;
         };

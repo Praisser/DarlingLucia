@@ -56,6 +56,14 @@ static RWTexture2D<float4> distanceOut;
 SamplerState nearSamp : register(s0, space0);
 SamplerState softSamp : register(s1, space0);
 
+// Frames of the past kept wherever it is found on this very surface (0: the title's rule alone).
+// The rule drops to a frame or two where the bounced light is marked as changing or the open sky
+// above differs, and the next frame's few rays then show as a flash: a lamp-lit wall at night.
+// A real change of the light takes this many frames longer to show.
+#ifndef LIGHT_HOLD
+#define LIGHT_HOLD 8
+#endif
+
 #define NOTHING float4(0.0, 0.0, 0.0, 0.0)
 
 float4 Gather(uint row) { return gatherCb.Row(row); }
@@ -315,6 +323,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
         float shots = mad(part.y, seen.y, mad(part.x, seen.x, mad(part.z, seen.z, part.w * seen.w)));
         count = int(mad(shots, per, 0.5)) + 1;
         fade = 0.0 < whole ? (fade * per) * alike : 1.0;
+        int kept = min(count, int(float(LIGHT_HOLD) * saturate(fade)));
         share = part * per;
         float3 past = pastExposure * Blend(before, share);
 
@@ -341,7 +350,7 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
         if (lent && 0.0 < Gather(25).x)
             steady = mad(Gather(25).y, 1.0 - steady, steady);
         float pace = Gather(30).z;
-        count = min(int(max(1.0, pace * ((16.0 * fade) * steady))), count);
+        count = max(kept, min(int(max(1.0, pace * ((16.0 * fade) * steady))), count));
         // The rays' directions repeat after 32 frames. A mean of at most 16 never holds the whole
         // pattern, and what is left of it moves on screen as grain. Past 7 frames the past counts
         // for more: 8 for 8, 40 for 12, 72 for 16. The title's own cap (1 on a camera cut) comes first.

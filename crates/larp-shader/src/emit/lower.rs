@@ -1132,6 +1132,9 @@ struct Lower<'a> {
     /// With `split_lds`: the meetings left out where no LDS write can lie since the halves last
     /// met ([`lds_left_out`]).
     lds_left: LdsLeft,
+    /// Per IR block, whether the lanes of a group of one wave wait at its start
+    /// ([`one_wave_meetings`]).
+    wave_meet: Vec<bool>,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
@@ -2475,6 +2478,8 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
+/// `dx.op.barrier`: a group memory fence no lane waits at.
+const GROUP_FENCE_MODE: u32 = 8;
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
@@ -2597,6 +2602,91 @@ struct Meetings {
     exit: bool,
     /// One of the regions it enters writes LDS.
     exit_writes: bool,
+}
+
+/// Where the lanes of a group of one wave wait for each other, per IR block: at the start of a
+/// block every lane runs, where only some lanes may have written LDS on the way there and LDS is
+/// read (or added to) from there on. The console's wave takes a branch in step, so the write
+/// stands before every read behind the join; a host may run the lanes that skip the branch ahead,
+/// or move their read up, and has no order between the two without a wait. Empty where none is
+/// needed or the way through the program is not known; also with a ray query in it, whose loop
+/// each lane goes around on its own.
+fn one_wave_meetings(p: &Program, st: &Structured) -> Vec<bool> {
+    let (Some(all), Some(tests)) = (all_lane_blocks(st), own_loop_tests(st)) else {
+        return Vec::new();
+    };
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    if insts().any(|i| super::sites::Synthetic::of(&i.machine).is_some()) {
+        return Vec::new();
+    }
+    let n = p.blocks.len().min(st.exits.len()).min(all.len()).min(tests.len());
+    let once: Vec<bool> = (0..n).map(|b| all[b] && !tests[b]).collect();
+    let has = |b: usize, f: fn(&Inst) -> bool| p.blocks[b].insts.iter().any(f);
+    let writes: Vec<bool> = (0..n).map(|b| has(b, |i| lds_use(i) == LdsUse::Write)).collect();
+    let takes: Vec<bool> = (0..n)
+        .map(|b| has(b, |i| matches!(lds_use(i), LdsUse::Read | LdsUse::Write) && !i.name().starts_with("ds_write")))
+        .collect();
+    one_wave_meetings_of(&once, &writes, &takes, |b| match st.exits[b] {
+        LaneExit::Jump(t) => vec![t],
+        LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+        LaneExit::End | LaneExit::Indirect => Vec::new(),
+    })
+}
+
+/// [`one_wave_meetings`] by block: `once` every lane runs it as often, `writes` it writes LDS,
+/// `takes` it reads LDS or adds to it.
+fn one_wave_meetings_of(once: &[bool], writes: &[bool], takes: &[bool], succ: impl Fn(usize) -> Vec<usize>) -> Vec<bool> {
+    let n = once.len();
+    // LDS is read in the block or on a way from it
+    let mut later = takes.to_vec();
+    // a write only some lanes ran may lie between the last wait and the block
+    let mut open = vec![false; n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            if !later[b] && succ(b).iter().any(|&t| later[t]) {
+                later[b] = true;
+                changed = true;
+            }
+        }
+    }
+    changed = true;
+    while changed {
+        changed = false;
+        for b in 0..n {
+            let out = if once[b] { open[b] && !later[b] } else { open[b] || writes[b] };
+            for t in succ(b).into_iter().filter(|_| out) {
+                if !open[t] {
+                    open[t] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    (0..n).map(|b| once[b] && open[b] && later[b]).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn one_wave_waits_stand_behind_the_branch_that_writes() {
+    let run = |once: &[bool], writes: &[usize], takes: &[usize], ways: &[&[usize]]| {
+        let at = |list: &[usize]| (0..once.len()).map(|b| list.contains(&b)).collect::<Vec<_>>();
+        let meet = one_wave_meetings_of(once, &at(writes), &at(takes), |b| ways[b].to_vec());
+        (0..once.len()).filter(|&b| meet[b]).collect::<Vec<_>>()
+    };
+    // 0 branches to 1 (some lanes) or 2; 1 writes, 2 reads
+    let diamond: &[&[usize]] = &[&[1, 2], &[2], &[]];
+    assert_eq!(run(&[true, false, true], &[1], &[2], diamond), [2]);
+    // written by every lane, or read by none behind it
+    assert!(run(&[true, false, true], &[0], &[2], diamond).is_empty());
+    assert!(run(&[true, false, true], &[1], &[], diamond).is_empty());
+    // the join is not one every lane runs: the wait stands at the next that is
+    let nested: &[&[usize]] = &[&[1, 4], &[2, 3], &[3], &[4], &[5], &[]];
+    assert_eq!(run(&[true, false, false, false, true, true], &[2], &[5], nested), [4]);
+    // one wait answers for every read behind it
+    let chain: &[&[usize]] = &[&[1, 2], &[2], &[3], &[]];
+    assert_eq!(run(&[true, false, true, true], &[1], &[2, 3], chain), [2]);
 }
 
 /// The LDS meetings of a split program ([`Lower::split_lds`]) that are left out
@@ -3542,6 +3632,7 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH;
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
+        s.m.set_exact_guarded_muls(super::by_hash::current_lowering().sound_muls);
         if matches!(x.native.stage, HwStage::Cs) && coherent_views_enabled() {
             let insts = || p.blocks.iter().flat_map(|b| &b.insts);
             let memory = |i: &Inst| matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. });
@@ -3557,6 +3648,8 @@ impl<'a> Lower<'a> {
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
+        // a group of one wave: where its lanes wait for each other (`one_wave_meetings`)
+        let mut wave_meet: Vec<bool> = Vec::new();
         // with `split_lds`, LDS accesses in lane branches: the blocks every lane runs, and
         // where the host waves meet around those branches (`lds_meetings`)
         let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
@@ -3734,6 +3827,9 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            if group <= 32 && s.lds_dwords > 0 && !own_barriers && host_uses_wave32() && super::by_hash::group_fences_on() {
+                wave_meet = one_wave_meetings(p, x.st);
+            }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
@@ -3751,6 +3847,11 @@ impl<'a> Lower<'a> {
             if wave == 32 && x.native.wave64 && exchange.is_none() {
                 wave32_split = true;
             }
+            // several console waves, each two host waves whose trades wait, and waits of its own
+            s.even_waits = group > 64
+                && (exchange.is_some() || split_lds)
+                && insts().any(|i| i.name() == "s_barrier")
+                && super::by_hash::even_waits_on();
         }
         let mut no_barrier = HashSet::new();
         let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
@@ -3912,6 +4013,7 @@ impl<'a> Lower<'a> {
             split_lds,
             lds_meet,
             lds_left,
+            wave_meet,
             lds_counts: [0; 2],
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -4662,6 +4764,9 @@ impl<'a> Lower<'a> {
                 if !left {
                     self.lds_meeting();
                 }
+            }
+            if self.wave_meet.get(b).copied().unwrap_or(false) {
+                self.lds_meeting();
             }
             let mut i = 0;
             self.mode16 = self.round16[b];
@@ -6461,6 +6566,7 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
+            && !super::by_hash::current_lowering().sound_muls
             && !self.has_class_check
             && !self.s.m.may_be_non_finite(a, 3)
             && !self.s.m.may_be_non_finite(b, 3);
@@ -8560,6 +8666,18 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        // One wave of lanes in step ([`super::by_hash::GROUP_FENCES`]): what a lane wrote to
+        // group memory stands before what another reads behind it.
+        if !self.split_lds
+            && lds_use(inst) != LdsUse::None
+            && matches!(inst.fields, Fields::Ds { .. })
+            && super::by_hash::current_lowering().group_fences
+        {
+            self.close_span();
+            let mode = self.s.m.i32(GROUP_FENCE_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }

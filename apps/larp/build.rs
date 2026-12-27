@@ -242,6 +242,13 @@ fn replacements() {
             compile(&dxc(), &wrapper, &cargo_out.join(format!("{kind}{mask}.dxil")), "cs_6_6", None).expect("neon variant");
         }
     }
+    // The light's blend over time by the title's rule alone (`LARP_LIGHT_HOLD=0`), of both files.
+    for (name, folder) in [("light-plain", ""), ("light-plain-fast", "fast/")] {
+        let path = sources.join(format!("{folder}34fb51b8a0312e82.compute.hlsl")).to_string_lossy().replace('\\', "/");
+        let wrapper = cargo_out.join(format!("{name}.hlsl"));
+        std::fs::write(&wrapper, format!("#define LIGHT_HOLD 0\n#include \"{path}\"\n")).unwrap();
+        compile(&dxc(), &wrapper, &cargo_out.join(format!("{name}.dxil")), "cs_6_6", None).expect("plain light blend");
+    }
     let mut embedded_files: Vec<String> = Vec::new();
     let mut leaf_files: Vec<String> = Vec::new();
     let mut fast_files: Vec<String> = Vec::new();

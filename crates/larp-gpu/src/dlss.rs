@@ -2118,6 +2118,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if let Some(id) = capture {
                 if crate::shader_replace::neon()[9] || crate::neon::signs() { crate::neon::record(list, title_out, id, true, upscale); }
             }
+            crate::calm::record(
+                list,
+                state,
+                out,
+                &crate::calm::Vectors {
+                    texture: vectors,
+                    grid: if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render },
+                    scale: safe_scale,
+                    jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                },
+                ctx.flags & FFX_HDR != 0,
+                sr_reset,
+            );
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.

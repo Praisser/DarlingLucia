@@ -474,6 +474,10 @@ pub fn run_cli() -> Result<()> {
         include_bytes!(concat!(env!("OUT_DIR"), "/gi2.dxil")),
         include_bytes!(concat!(env!("OUT_DIR"), "/gi3.dxil")),
     ]);
+    larp_hle::modules::d3d12x::shader_replace::set_light_plain([
+        include_bytes!(concat!(env!("OUT_DIR"), "/light-plain.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/light-plain-fast.dxil")),
+    ]);
     larp_hle::modules::d3d12x::shader_replace::set_sun_leaf(embedded_shaders::EMBEDDED_SUN_LEAF);
     larp_hle::modules::d3d12x::shader_replace::set_fast(embedded_shaders::EMBEDDED_FAST);
     larp_hle::modules::d3d12x::shader_replace::set_embedded(

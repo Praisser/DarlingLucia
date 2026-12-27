@@ -264,6 +264,11 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Whether the host builds the title's structures ([`ready`]). Ask with a host device only.
+pub(crate) fn on() -> bool {
+    ready().is_some()
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)

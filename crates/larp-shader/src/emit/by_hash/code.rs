@@ -234,6 +234,98 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         every_host: false,
         words: &[0xBF8A_0000], // s_barrier
     },
+    // The same six programs, further on. The last group of a batch reads how many plants each of
+    // the batch's four lists holds (a lane in 16 for each list) and marks the places behind them
+    // empty, up to the next 16; then lanes 0 to 3 put the packed numbers in place of the counts. The
+    // first half could do so before the second had read its two counts: the marks then fell on up
+    // to 15 plants of a list, and those were not drawn for a frame. The halves meet between the
+    // two, in place of a wait for a constant that the translation drops.
+    // CS_Slod_BatchCull (1c4b3c0547e3e6fa).
+    Code {
+        len: 21376,
+        fnv: 0x0d55_91d8_3a5a_8bcb,
+        from: 0x51fc,
+        to: 0x5200,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ImposterOnly (651c3e09492461e5).
+    Code {
+        len: 11136,
+        fnv: 0x0454_e1ad_b35e_9aac,
+        from: 0x29e0,
+        to: 0x29e4,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCullReflect (038bdace6570bb21).
+    Code {
+        len: 8832,
+        fnv: 0x3038_4946_b5c4_c819,
+        from: 0x20d8,
+        to: 0x20dc,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchNoCull (508bd37c5156bbe2).
+    Code {
+        len: 8832,
+        fnv: 0x9b23_a084_7bc3_2624,
+        from: 0x20d8,
+        to: 0x20dc,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ValidateInst (a80875c42562d595).
+    Code {
+        len: 19584,
+        fnv: 0x3f88_2082_9385_7e16,
+        from: 0x4afc,
+        to: 0x4b00,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_Slod_BatchCull_ValidateInstInv (67988243e32ad516).
+    Code {
+        len: 19584,
+        fnv: 0xf37f_3f88_02d6_64ce,
+        from: 0x4af4,
+        to: 0x4af8,
+        every_host: false,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // Three programs that spread a picture over its least and greatest value: every lane stores
+    // its texels, then the first lane stores the two values. The group is one wave of the console,
+    // so its compiler left the group's wait out and kept the wait for the stores before it. The
+    // translation drops that wait, and nothing then says which stores come first. `s_barrier` in
+    // its place.
+    // CS_MinMax_Float_SinglePlane_Parallel (a2f1004f8d6d7aad).
+    Code {
+        len: 1024,
+        fnv: 0xf719_289c_bc3c_7e3d,
+        from: 0x300,
+        to: 0x304,
+        every_host: true,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_MinMax_Float_DualPlane_Parallel (9809b8d965b04935).
+    Code {
+        len: 1024,
+        fnv: 0xf326_7a51_6d75_3eae,
+        from: 0x320,
+        to: 0x324,
+        every_host: true,
+        words: &[0xBF8A_0000], // s_barrier
+    },
+    // CS_MinMax_Int_SinglePlane_Parallel (bdf438d5731d36cc).
+    Code {
+        len: 1088,
+        fnv: 0x300d_ea53_315e_47f8,
+        from: 0x300,
+        to: 0x304,
+        every_host: true,
+        words: &[0xBF8A_0000], // s_barrier
+    },
     // CS_GenerateMaterialMasks (f0c91b4d2578f5bf) picks, pixel by pixel, whether a surface
     // gets its reflection: it fades the reflection out with roughness by comparing the fade
     // with interleaved gradient noise. The noise moves with `frame & 7`, so a camera jitter
