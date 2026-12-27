@@ -8669,6 +8669,14 @@ impl<'a> Lower<'a> {
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
+        // Wave32 compute programs where the two host halves must meet at a
+        // specific instruction offset (`LARP_HALVES_MEET`).
+        if !LANE_PAIRS.get() && super::by_hash::current_lowering().halves_meet.contains(&offset) {
+            self.close_span();
+            let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
         // One wave of lanes in step ([`super::by_hash::GROUP_FENCES`]): what a lane wrote to
         // group memory stands before what another reads behind it.
         if !self.split_lds
@@ -15357,6 +15365,24 @@ impl<'a> Lower<'a> {
             off = self.s.m.bin(c, Bin::Add, element, off);
             index = None;
         }
+        // Four cull compute programs keep writes/atomics into view dword 1480
+        // at or above 16 MiB (`LARP_CULL_FLOOR`).
+        let guard = if (atomic.is_some() || (store && !typed))
+            && index.is_none()
+            && super::by_hash::current_lowering().cull_floor
+            && self
+                .table_place(src)
+                .is_some_and(|(_, dword)| dword == super::by_hash::CULL_VIEW_DWORD)
+        {
+            let floor = self.s.m.i32(super::by_hash::CULL_FLOOR);
+            let above = self.s.m.cmp(c, pred::IUGE, off, floor);
+            Some(match guard {
+                Some(g) => self.s.m.bin(c, Bin::And, g, above),
+                None => above,
+            })
+        } else {
+            guard
+        };
         // Every access through a raw handle (all but typed ones through a
         // format view) reads and writes at its byte plus the bytes the
         // host's raw view begins before the console's view

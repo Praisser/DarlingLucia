@@ -208,7 +208,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 gloss: crate::ambient::gloss::layout(&full.to_hex()[..16], bytes),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 cull: crate::cullfirst::of_container(stage, bytes)
-                    || crate::cullfirst::window_draw(&full.to_hex()[..16]),
+                    || crate::cullfirst::window_draw(&full.to_hex()[..16])
+                    || (crate::cullfirst::shadow_first() && crate::cullfirst::shadow_caster(bytes)),
             })
         })
         .clone()
