@@ -693,7 +693,9 @@ pub(crate) unsafe fn install(
     IMAGE_BASE.store(base, Release);
     MARKS_PTR.store(marks_addr as *mut Marks, Release);
     SKIP_SAME.store(skip_same, Release);
-    ACTIVE.store(true, Release);
+    // Keep ACTIVE=false so render.rs calls through base + GFX_TABLE_FILL_RVA / CMP_TABLE_FILL_RVA
+    // and triggers apps/larp/src/hooks.rs table_filled_gfx / table_filled_compute.
+    ACTIVE.store(false, Release);
 
     let persistent = [
         FunctionTarget {
