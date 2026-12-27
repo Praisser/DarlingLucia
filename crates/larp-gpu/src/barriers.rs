@@ -385,17 +385,26 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Returns the `(layout, sync)` pair required by D3D12 Enhanced Barriers for `access`.
+#[inline]
+pub(crate) const fn around_target_layout_and_sync(access: u32) -> (u32, u32) {
+    match access {
+        ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
+        ACCESS_COPY_SOURCE => (LAYOUT_COPY_SOURCE, SYNC_COPY),
+        ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
+        ACCESS_UNORDERED_ACCESS => (LAYOUT_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING),
+        ACCESS_COMMON => (LAYOUT_COMMON, SYNC_ALL),
+        _ => (LAYOUT_COMMON, SYNC_ALL),
+    }
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
-/// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+/// [`ACCESS_COPY_DEST`], [`ACCESS_SHADER_RESOURCE`], or
+/// [`ACCESS_UNORDERED_ACCESS`]) and back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     use windows::core::Interface;
-    let (to, used) = match access {
-        ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
-        ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
-        ACCESS_UNORDERED_ACCESS => (LAYOUT_UNORDERED_ACCESS, SYNC_ALL_SHADING),
-        _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
-    };
+    let (to, used) = around_target_layout_and_sync(access);
     let resource = texture.as_raw();
     // (UNDEFINED holds no access, and is left and entered with no sync.)
     let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
@@ -4329,6 +4338,26 @@ mod dedup_tests {
         r.kept = vec![cs_uav, cs_uav_to_srv, FULL, wider_cs];
         r.dedup_kept();
         assert_eq!(r.kept, vec![FULL]);
+    }
+
+    #[test]
+    fn test_barriers_around_uav_uses_compute_layout() {
+        assert_eq!(
+            around_target_layout_and_sync(ACCESS_UNORDERED_ACCESS),
+            (LAYOUT_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING)
+        );
+        assert_eq!(
+            around_target_layout_and_sync(ACCESS_SHADER_RESOURCE),
+            (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING)
+        );
+        assert_eq!(
+            around_target_layout_and_sync(ACCESS_COPY_SOURCE),
+            (LAYOUT_COPY_SOURCE, SYNC_COPY)
+        );
+        assert_eq!(
+            around_target_layout_and_sync(ACCESS_COPY_DEST),
+            (LAYOUT_COPY_DEST, SYNC_COPY)
+        );
     }
 
     #[test]

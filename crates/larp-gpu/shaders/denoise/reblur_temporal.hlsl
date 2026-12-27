@@ -6,7 +6,7 @@
 
 #define RS \
     "RootFlags(0), " \
-    "RootConstants(num32BitConstants=40, b0), " \
+    "RootConstants(num32BitConstants=44, b0), " \
     "DescriptorTable(SRV(t0, numDescriptors=7), UAV(u0, numDescriptors=2))"
 
 cbuffer Params : register(b0)
@@ -18,6 +18,9 @@ cbuffer Params : register(b0)
     row_major float4x4 prev_view_proj;
     row_major float4x4 inv_curr_view_proj;
     float4 cam_pos_hit_scale; // xyz = cam_pos, w = hit_reproj_scale
+    float2 mv_scale;
+    uint pad0;
+    uint pad1;
 };
 
 Texture2D<float4> noisy_in          : register(t0);
@@ -114,11 +117,14 @@ void main(uint3 id : SV_DispatchThreadID)
     m1 /= max(w_sum, 1e-4);
     m2 /= max(w_sum, 1e-4);
     float3 sigma = sqrt(max(m2 - m1 * m1, 0.0));
-    float  k_clamp = lerp(1.5, 2.75, rough);
+    float  k_clamp = lerp(1.15, 2.15, rough);
     float3 ycc_min = m1 - k_clamp * sigma;
     float3 ycc_max = m1 + k_clamp * sigma;
 
-    if ((flags & FLAG_RESET) != 0u || !valid_n)
+    bool sky_depth = (flags & FLAG_HAS_DEPTH) != 0u
+        && (((flags & FLAG_DEPTH_INV) != 0u) ? (curr_d <= 1e-6) : (curr_d >= 1.0 - 1e-6));
+
+    if ((flags & FLAG_RESET) != 0u || !valid_n || sky_depth)
     {
         curr_rad_var_out[px] = float4(curr_rgb, curr_l * curr_l);
         curr_hist_norm_out[px] = float4(n, 1.0);
@@ -129,7 +135,10 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 prev_uv = uv;
     if ((flags & FLAG_HAS_MV) != 0u)
     {
-        float2 mv = mv_in.Load(int3(px, 0));
+        uint2 mv_size;
+        mv_in.GetDimensions(mv_size.x, mv_size.y);
+        int2 mv_px = clamp(int2(uint2(px) * mv_size / uint2(width, height)), int2(0, 0), int2(mv_size) - 1);
+        float2 mv = mv_in.Load(int3(mv_px, 0)) * mv_scale;
         if (all(isfinite(mv)))
             prev_uv = uv + mv;
     }

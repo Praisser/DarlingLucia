@@ -93,10 +93,10 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
             s_n *= rsqrt(s_len2);
             float s_d = (flags & FLAG_HAS_DEPTH) != 0u ? depth_in.Load(int3(q, 0)) : c_d;
 
-            float g = exp(-float(dx * dx + dy * dy) / max(lerp(1.5, 4.5, c_rough), 0.5));
+            float g = exp(-float(dx * dx + dy * dy) / max(lerp(1.0, 3.25, c_rough), 0.4));
             float wn = pow(max(dot(c_n, s_n), 0.0), phi_normal);
             float wd = exp(-abs(c_d - s_d) * phi_depth);
-            float wl = exp(-abs(c_l - luma(s_rgb)) / max(phi_luma * c_sigma, 0.02));
+            float wl = exp(-abs(c_l - luma(s_rgb)) / max(phi_luma * c_sigma, 0.015));
             float w = g * wn * wd * wl;
             sum += s_rgb * w;
             wsum += w;

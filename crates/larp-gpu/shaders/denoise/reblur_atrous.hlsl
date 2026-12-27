@@ -73,13 +73,13 @@ void main(uint3 id : SV_DispatchThreadID)
     float hit_factor = (flags & FLAG_HAS_HIT) != 0u
         ? saturate(c_hit / max(hit_weight, 0.05))
         : 1.0;
-    float rough_factor = lerp(0.35, 1.0, sqrt(rough));
-    float step_scale = lerp(0.35, 1.0, hit_factor) * rough_factor;
+    float rough_factor = lerp(0.25, 1.0, sqrt(rough));
+    float step_scale = lerp(0.30, 1.0, hit_factor) * rough_factor;
     int eff_step = max(int(round(float(step_size) * step_scale)), 1);
 
     // Stronger luminance edge-stop once history stabilizes so fine reflection edges stay crisp.
-    float sigma_l = max(phi_color * sqrt(c_var + 1e-4) * lerp(1.6, 0.75, saturate(hist_len / 16.0)), 0.02);
-    float n_power = lerp(phi_normal * 1.5, phi_normal * 0.45, rough);
+    float sigma_l = max(phi_color * sqrt(c_var + 1e-4) * lerp(1.35, 0.65, saturate(hist_len / 16.0)), 0.015);
+    float n_power = lerp(phi_normal * 1.65, phi_normal * 0.55, rough);
 
     static const float K3[3] = { 0.25, 0.5, 0.25 };
 

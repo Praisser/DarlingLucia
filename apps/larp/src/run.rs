@@ -778,7 +778,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 25] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 26] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -848,9 +848,17 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("reflex_sleep", "LARP_REFLEX_SLEEP", |v| (v == "0").then_some("0")),
         ("ray_denoiser", "LARP_RAY_DENOISER", |v| match v {
             "off" => Some("off"),
+            "raw" => Some("raw"),
             "beer_rr" => Some("beer_rr"),
             "nrd_reblur" => Some("nrd_reblur"),
             "ffx" => Some("ffx"),
+            _ => None,
+        }),
+        ("rr_preset", "LARP_RR_PRESET", |v| match v {
+            "auto" => Some("auto"),
+            "d" => Some("d"),
+            "e" => Some("e"),
+            "f" => Some("f"),
             _ => None,
         }),
         ("beer_rr_scope", "LARP_BEER_RR_SCOPE", |v| match v {

@@ -222,6 +222,19 @@ pub fn ask_rr(on: bool) {
     });
 }
 
+/// Applies legacy `dlss_rr=on|off` from `settings.ini` ONLY when `ray_denoiser`
+/// / `LARP_RAY_DENOISER` was not explicitly chosen.
+pub fn ask_rr_from_legacy_setting(on: bool) {
+    RR_ASKED.store(on, Relaxed);
+    if !crate::denoise::has_explicit_mode() {
+        crate::denoise::set_mode(if on {
+            crate::denoise::RayDenoiserMode::BeerRr
+        } else {
+            crate::denoise::RayDenoiserMode::Off
+        });
+    }
+}
+
 /// For the settings menu: current status of the DLSS Ray Reconstruction toggle.
 pub fn rr_status() -> String {
     rr_init_env();
@@ -988,6 +1001,7 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    rr_preset: u32,
     last_evaluated: AtomicU64,
 }
 
@@ -1007,6 +1021,7 @@ struct FeatureRequest {
     output: [u32; 2],
     auto_exposure: bool,
     packed: Option<bool>,
+    rr_preset: u32,
 }
 
 struct FeatureSlot<T = Feature> {
@@ -1495,6 +1510,7 @@ fn ensure_feature(
             && render[0] <= f.render[0]
             && render[1] <= f.render[1]
             && (f.auto_exposure || !request.auto_exposure)
+            && f.rr_preset == request.rr_preset
     });
     if fits {
         return (slot.feature.clone(), false);
@@ -1629,7 +1645,7 @@ fn make_feature(
     list: *mut c_void,
     request: FeatureRequest,
 ) -> Option<Feature> {
-    let FeatureRequest { render, output, auto_exposure, packed } = request;
+    let FeatureRequest { render, output, auto_exposure, packed, rr_preset } = request;
     let started = Instant::now();
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1681,7 +1697,7 @@ fn make_feature(
                 c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
                 c"RayReconstruction.Hint.Render.Preset.UltraQuality",
             ],
-            crate::rr::preset(),
+            crate::rr::preset().max(rr_preset).min(rr_preset),
         )
     } else {
         (
@@ -1737,6 +1753,7 @@ fn make_feature(
         render,
         output,
         auto_exposure,
+        rr_preset,
         last_evaluated: AtomicU64::new(0),
     })
 }
@@ -1968,22 +1985,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let planes = [read::<f32>(desc, 0x19C), read::<f32>(desc, 0x1A0)];
         let fov = read::<f32>(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+        let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+        crate::denoise::note_upscale_frame(title_vectors as usize, vtc, safe_scale, depth_inverted);
+        let vectors_res = crate::resource::host_resource(title_vectors);
 
         if crate::rr::ready()
-            && let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref())
+            && let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), vectors_res)
         {
             let rr_request = FeatureRequest {
                 render: wanted_render,
                 output: upscale,
                 auto_exposure,
                 packed: Some(guides.packed),
+                rr_preset: crate::rr::preset(),
             };
             let (rr_feature, rr_made) = ensure_feature(ngx, ctx, &ctx.rr_feature, list, raw, render, rr_request);
             if let Some(rr_feature) = rr_feature {
                 let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                 let rr_reset = reset || crate::rr::switching(crate::rr::Denoiser::Rr);
                 let (result, rr_reset) = {
                     let _held = lock();
@@ -2014,7 +2034,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                     map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                     // SAFETY: open host list, live RR feature, guide textures and parameter map.
-                    let result = unsafe { (ngx.evaluate)(raw, rr_feature.handle as *const c_void, map.params, std::ptr::null()) };
+                    let result = crate::denoise::with_gpu_timer(list, crate::denoise::RayDenoiserMode::BeerRr, || unsafe {
+                        (ngx.evaluate)(raw, rr_feature.handle as *const c_void, map.params, std::ptr::null())
+                    });
                     rr_feature.evaluated(dispatch_id, result);
                     (result, rr_reset)
                 };
@@ -2062,7 +2084,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
-        let sr_request = FeatureRequest { render: wanted_render, output: upscale, auto_exposure, packed: None };
+        let sr_request = FeatureRequest { render: wanted_render, output: upscale, auto_exposure, packed: None, rr_preset: 0 };
         let (feature, made_here) = ensure_feature(ngx, ctx, &ctx.feature, list, raw, render, sr_request);
         let Some(feature) = feature else {
             if made_here {
@@ -2433,5 +2455,14 @@ mod tests {
         }
         assert_eq!(sr_override(""), None);
         assert_eq!(sr_override("auto"), None);
+    }
+
+    #[test]
+    fn test_ray_denoiser_beer_rr_overrides_legacy_dlss_rr_off() {
+        crate::denoise::set_mode(crate::denoise::RayDenoiserMode::BeerRr);
+        super::ask_rr_from_legacy_setting(false);
+        assert_eq!(crate::denoise::mode(), crate::denoise::RayDenoiserMode::BeerRr);
+        assert!(crate::rr::asked());
+        crate::denoise::set_mode(crate::denoise::RayDenoiserMode::Off);
     }
 }

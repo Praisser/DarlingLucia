@@ -11,9 +11,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::{
-    DescriptorRing, FLAG_HAS_CAMERA, FLAG_HAS_DEPTH, FLAG_HAS_HIT, FLAG_HAS_MV, FLAG_IN_PLACE,
-    FLAG_RESET, PassInputs, Pipeline, copy_resource_into, create_rw_texture, null_srv_desc,
-    srv_2d_desc, uav_2d_desc,
+    DescriptorRing, FLAG_DEPTH_INV, FLAG_HAS_CAMERA, FLAG_HAS_DEPTH, FLAG_HAS_HIT, FLAG_HAS_MV,
+    FLAG_IN_PLACE, FLAG_RESET, PassInputs, Pipeline, can_uav_color_target, copy_resource_into,
+    create_rw_texture, null_srv_desc, safe_color_srv_format, srv_2d_desc, uav_2d_desc,
 };
 use crate::barriers::{
     ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, around, record_textures, srv_to_uav_around,
@@ -130,10 +130,10 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
 
     let [w, h] = inputs.size;
     let in_place = inputs.noisy.as_raw() == inputs.target.as_raw();
+    let target_fmt = can_uav_color_target(inputs.target)
+        .ok_or_else(|| "ReBLUR: target lacks ALLOW_UNORDERED_ACCESS or uses unsupported sRGB format".to_owned())?;
     // SAFETY: live D3D12 resource.
-    let target_fmt = unsafe { inputs.target.GetDesc() }.Format;
-    // SAFETY: live D3D12 resource.
-    let noisy_fmt = unsafe { inputs.noisy.GetDesc() }.Format;
+    let noisy_fmt = safe_color_srv_format(unsafe { inputs.noisy.GetDesc() }.Format);
 
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(State::default);
@@ -174,6 +174,7 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
     if inputs.hit.is_some() { flags |= FLAG_HAS_HIT; }
     if inputs.mv.is_some() { flags |= FLAG_HAS_MV; }
     if inputs.has_camera { flags |= FLAG_HAS_CAMERA; }
+    if inputs.depth_inverted { flags |= FLAG_DEPTH_INV; }
     if in_place { flags |= FLAG_IN_PLACE; }
 
     // Fill descriptor tables safely before dispatch.
@@ -273,8 +274,8 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
     let gx = w.div_ceil(GROUP);
     let gy = h.div_ceil(GROUP);
 
-    // Pack Pass 1 constants (40 dwords <= 64 dword D3D12 limit).
-    let mut p1 = [0u32; 40];
+    // Pack Pass 1 constants (44 dwords <= 64 dword D3D12 limit).
+    let mut p1 = [0u32; 44];
     p1[0] = w;
     p1[1] = h;
     p1[2] = flags;
@@ -289,6 +290,10 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
     p1[37] = inputs.cam_pos[1].to_bits();
     p1[38] = inputs.cam_pos[2].to_bits();
     p1[39] = 1.0f32.to_bits();
+    p1[40] = inputs.mv_scale[0].to_bits();
+    p1[41] = inputs.mv_scale[1].to_bits();
+    p1[42] = 0;
+    p1[43] = 0;
 
     // Pass 1: Temporal
     let [rv_to_uav, rv_to_srv] = srv_to_uav_around(&hist.rad_var_curr);
@@ -298,7 +303,7 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
         raw.SetDescriptorHeaps(&[Some(heap.clone())]);
         raw.SetComputeRootSignature(&pipes.temporal.root);
         raw.SetPipelineState(&pipes.temporal.pso);
-        raw.SetComputeRoot32BitConstants(0, 40, p1.as_ptr().cast(), 0);
+        raw.SetComputeRoot32BitConstants(0, 44, p1.as_ptr().cast(), 0);
         raw.SetComputeRootDescriptorTable(1, gpu_at(TEMPORAL_BASE));
         raw.Dispatch(gx, gy, 1);
     }
@@ -319,9 +324,9 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
             h,
             step_size,
             flags,
-            1.6f32.to_bits(),  // phi_color
-            32.0f32.to_bits(), // phi_normal
-            64.0f32.to_bits(), // phi_depth
+            1.25f32.to_bits(), // phi_color (sharper reflection edge-stop)
+            48.0f32.to_bits(), // phi_normal
+            96.0f32.to_bits(), // phi_depth
             2.0f32.to_bits(),  // hit_weight (contact-hardening scale)
         ];
         unsafe {

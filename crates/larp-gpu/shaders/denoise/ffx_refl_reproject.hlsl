@@ -14,8 +14,8 @@ cbuffer Params : register(b0)
     uint  reset;
     float temporal_stability;
     float variance_clip_k;
-    uint  pad0;
-    uint  pad1;
+    float mv_scale_x;
+    float mv_scale_y;
 };
 
 Texture2D<float4> noisy_in         : register(t0);
@@ -66,7 +66,10 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
     float2 prev_uv = uv;
     if ((flags & FLAG_HAS_MV) != 0u)
     {
-        float2 mv = mv_in.Load(int3(px, 0));
+        uint2 mv_size;
+        mv_in.GetDimensions(mv_size.x, mv_size.y);
+        int2 mv_px = clamp(int2(uint2(px) * mv_size / uint2(width, height)), int2(0, 0), int2(mv_size) - 1);
+        float2 mv = mv_in.Load(int3(mv_px, 0)) * float2(mv_scale_x, mv_scale_y);
         if (all(isfinite(mv)))
             prev_uv = uv + mv;
     }

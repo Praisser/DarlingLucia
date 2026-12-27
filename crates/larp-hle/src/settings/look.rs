@@ -154,6 +154,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "upscaler_mode",
                     "upscaler_sharpening",
                     "+ray_denoiser",
+                    "+rr_preset",
                     "+beer_rr_scope",
                     "+denoise_skip_title",
                 ],
@@ -2068,6 +2069,16 @@ fn describe_item_effect(
                     ("NOW".to_owned(), MenuTiming::Now)
                 };
                 (Some((pill, timing)), Some(larp_gpu::denoise::hover_status()))
+            } else if o.key == "rr_preset" {
+                let status = if larp_gpu::dlss::rr_dll_present() {
+                    format!(
+                        "Active RR preset {} · nvngx_dlssd.dll detected (recreates NGX RR live).",
+                        larp_gpu::rr::preset_letter()
+                    )
+                } else {
+                    "nvngx_dlssd.dll missing in bin\\ or bin\\dlss\\ — Beer RR unavailable.".to_owned()
+                };
+                (Some(("RESETS".to_owned(), MenuTiming::NowResets)), Some(status))
             } else if o.key == "beer_rr_scope" {
                 (
                     Some(("NOW".to_owned(), MenuTiming::Now)),

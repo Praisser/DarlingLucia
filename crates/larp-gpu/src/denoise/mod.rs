@@ -6,6 +6,7 @@
 
 pub(crate) mod beer_rr;
 mod ffx;
+mod raw;
 mod reblur;
 pub(crate) mod shaders;
 
@@ -24,6 +25,7 @@ pub(crate) const FLAG_HAS_HIT: u32 = 1 << 2;
 pub(crate) const FLAG_HAS_MV: u32 = 1 << 3;
 pub(crate) const FLAG_HAS_NORMALS: u32 = 1 << 4;
 pub(crate) const FLAG_HAS_CAMERA: u32 = 1 << 4;
+pub(crate) const FLAG_DEPTH_INV: u32 = 1 << 5;
 pub(crate) const FLAG_IN_PLACE: u32 = 1 << 6;
 
 const CAMERA_CUT_DISTANCE_SQ: f32 = 25.0; // > 5.0 m jump triggers history reset
@@ -43,17 +45,19 @@ const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
 pub enum RayDenoiserMode {
     #[default]
     Off = 0,
-    BeerRr = 1,
-    NrdReblur = 2,
-    FfxDenoiser = 3,
+    Raw = 1,
+    BeerRr = 2,
+    NrdReblur = 3,
+    FfxDenoiser = 4,
 }
 
 impl RayDenoiserMode {
     pub fn from_u8(v: u8) -> Self {
         match v {
-            1 => Self::BeerRr,
-            2 => Self::NrdReblur,
-            3 => Self::FfxDenoiser,
+            1 => Self::Raw,
+            2 => Self::BeerRr,
+            3 => Self::NrdReblur,
+            4 => Self::FfxDenoiser,
             _ => Self::Off,
         }
     }
@@ -62,9 +66,10 @@ impl RayDenoiserMode {
         let s = raw?.trim().to_ascii_lowercase();
         match s.as_str() {
             "0" | "off" | "none" | "title" | "default" => Some(Self::Off),
-            "1" | "beer_rr" | "beer-rr" | "dlss_rr" | "dlss-rr" | "rr" => Some(Self::BeerRr),
-            "2" | "nrd_reblur" | "nrd-reblur" | "reblur" | "nrd" => Some(Self::NrdReblur),
-            "3" | "ffx" | "ffx_denoiser" | "fidelityfx" | "amd" => Some(Self::FfxDenoiser),
+            "raw" | "no_denoise" | "no-denoise" | "nodenoise" => Some(Self::Raw),
+            "beer_rr" | "beer-rr" | "dlss_rr" | "dlss-rr" | "rr" => Some(Self::BeerRr),
+            "nrd_reblur" | "nrd-reblur" | "reblur" | "nrd" => Some(Self::NrdReblur),
+            "ffx" | "ffx_denoiser" | "fidelityfx" | "amd" => Some(Self::FfxDenoiser),
             _ => None,
         }
     }
@@ -72,6 +77,7 @@ impl RayDenoiserMode {
     pub fn ini_value(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Raw => "raw",
             Self::BeerRr => "beer_rr",
             Self::NrdReblur => "nrd_reblur",
             Self::FfxDenoiser => "ffx",
@@ -81,6 +87,7 @@ impl RayDenoiserMode {
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Off => "Off",
+            Self::Raw => "Raw",
             Self::BeerRr => "Beer RR",
             Self::NrdReblur => "ReBLUR",
             Self::FfxDenoiser => "FFX 1.3",
@@ -164,15 +171,6 @@ impl TitleDenoiserBypass {
     }
 }
 
-fn env_bool(name: &str) -> Option<bool> {
-    let raw = std::env::var(name).ok()?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => None,
-    }
-}
-
 /// Resolves the initial `RayDenoiserMode` giving explicit `LARP_RAY_DENOISER`
 /// strict precedence over legacy `LARP_DLSS_RR` / `LARP_RR`.
 pub(crate) fn resolve_mode_from_env(
@@ -198,12 +196,18 @@ pub(crate) fn resolve_mode_from_env(
 
 const UNSET: u8 = u8::MAX;
 static MODE: AtomicU8 = AtomicU8::new(UNSET);
+static EXPLICIT_MODE: AtomicBool = AtomicBool::new(false);
 static SCOPE: AtomicU8 = AtomicU8::new(UNSET);
 static BYPASS: AtomicU8 = AtomicU8::new(UNSET);
 static DENOISE_GPU_MS_X100: AtomicU32 = AtomicU32::new(u32::MAX);
 static DENOISE_MODE_ID: AtomicU8 = AtomicU8::new(0);
 static SKIPPED_TITLE_PASSES: AtomicU32 = AtomicU32::new(0);
 static SAID_SKIP: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_explicit_mode() -> bool {
+    let _ = init_mode();
+    EXPLICIT_MODE.load(Acquire)
+}
 
 fn init_mode() -> u8 {
     let cur = MODE.load(Acquire);
@@ -212,8 +216,12 @@ fn init_mode() -> u8 {
     }
     static INIT: OnceLock<u8> = OnceLock::new();
     let val = *INIT.get_or_init(|| {
+        let raw_denoise = std::env::var("LARP_RAY_DENOISER").ok();
+        if RayDenoiserMode::from_setting(raw_denoise.as_deref()).is_some() {
+            EXPLICIT_MODE.store(true, Release);
+        }
         let m = resolve_mode_from_env(
-            std::env::var("LARP_RAY_DENOISER").ok().as_deref(),
+            raw_denoise.as_deref(),
             std::env::var("LARP_DLSS_RR").ok().as_deref(),
             std::env::var("LARP_RR").ok().as_deref(),
         );
@@ -229,11 +237,14 @@ pub fn mode() -> RayDenoiserMode {
 }
 
 pub fn set_mode(next: RayDenoiserMode) {
+    EXPLICIT_MODE.store(true, Release);
     let prev = RayDenoiserMode::from_u8(MODE.swap(next as u8, AcqRel));
     DENOISE_MODE_ID.store(next as u8, Relaxed);
     if prev != next {
-        if next == RayDenoiserMode::Off {
-            DENOISE_GPU_MS_X100.store(u32::MAX, Relaxed);
+        if next == RayDenoiserMode::Off || next == RayDenoiserMode::Raw {
+            if next == RayDenoiserMode::Off {
+                DENOISE_GPU_MS_X100.store(u32::MAX, Relaxed);
+            }
             release_all_histories();
             crate::rr::ask(Some(false));
         } else if next == RayDenoiserMode::BeerRr {
@@ -309,13 +320,17 @@ pub fn hover_status() -> String {
     let (m, ms) = telemetry();
     match m {
         RayDenoiserMode::Off => "Title built-in denoisers active (0.00 ms extra, 0 extra VRAM).".to_owned(),
+        RayDenoiserMode::Raw => match ms {
+            Some(v) => format!("Raw (No Denoise) active · {v:.2} ms (title spatial blur bypassed, 0 extra VRAM)."),
+            None => "Raw (No Denoise) active (title spatial blur bypassed, 0 extra VRAM).".to_owned(),
+        },
         RayDenoiserMode::BeerRr => {
             if let Some(reason) = beer_rr::unavailability_reason() {
                 reason
             } else if let Some(v) = ms {
-                format!("Beer RR (DLSS-RR) active · {v:.2} ms (resets NGX history on switch).")
+                format!("Beer RR (DLSS-RR) active · {v:.2} ms (preset {}, resets NGX history on switch).", crate::rr::preset_letter())
             } else {
-                "Beer RR (DLSS-RR) active · waiting for first RT frame.".to_owned()
+                format!("Beer RR (DLSS-RR) active · preset {} · waiting for first RT frame.", crate::rr::preset_letter())
             }
         }
         RayDenoiserMode::NrdReblur => match ms {
@@ -327,10 +342,6 @@ pub fn hover_status() -> String {
             None => "FidelityFX 1.3 active (embedded DXIL, reflections + shadows).".to_owned(),
         },
     }
-}
-
-pub(crate) fn legacy_rr_env_on() -> bool {
-    env_bool("LARP_DLSS_RR").or_else(|| env_bool("LARP_RR")).unwrap_or(false)
 }
 
 /// Releases every transient history texture, descriptor ring, and GPU timer immediately.
@@ -362,6 +373,7 @@ pub(crate) enum TitlePass {
 pub(crate) enum BypassAction {
     KeepTitle,
     TapOnly,
+    PassThroughRaw,
     ReplaceWithReblur,
     ReplaceWithFfxRefl,
     ReplaceWithFfxShadow,
@@ -411,25 +423,36 @@ pub(crate) fn bypass_decision(
         }
         TitlePass::SpatialFilterStd | TitlePass::SpatialFilter => {
             if bypass == TitleDenoiserBypass::Off {
-                return BypassAction::TapOnly;
+                return if mode == RayDenoiserMode::BeerRr {
+                    BypassAction::TapOnly
+                } else {
+                    BypassAction::KeepTitle
+                };
             }
             match mode {
                 RayDenoiserMode::Off => BypassAction::KeepTitle,
-                RayDenoiserMode::BeerRr => BypassAction::TapOnly,
+                RayDenoiserMode::Raw | RayDenoiserMode::BeerRr => BypassAction::PassThroughRaw,
                 RayDenoiserMode::NrdReblur => BypassAction::ReplaceWithReblur,
                 RayDenoiserMode::FfxDenoiser => BypassAction::ReplaceWithFfxRefl,
             }
         }
         TitlePass::TemporalResolve2 | TitlePass::TemporalResolve1Alpha => {
-            if bypass == TitleDenoiserBypass::Aggressive && !has_frame_stat_uav {
+            if bypass == TitleDenoiserBypass::Aggressive
+                && !has_frame_stat_uav
+                && (mode != RayDenoiserMode::BeerRr || beer_rr_scope() == BeerRrScope::Full)
+            {
                 BypassAction::SkipTitleAfterViewExtract
             } else {
                 BypassAction::KeepTitle
             }
         }
         TitlePass::ShadowPoisson => {
-            if mode == RayDenoiserMode::FfxDenoiser && bypass != TitleDenoiserBypass::Off {
+            if bypass == TitleDenoiserBypass::Off {
+                BypassAction::KeepTitle
+            } else if mode == RayDenoiserMode::FfxDenoiser {
                 BypassAction::ReplaceWithFfxShadow
+            } else if mode == RayDenoiserMode::Raw {
+                BypassAction::PassThroughRaw
             } else {
                 BypassAction::KeepTitle
             }
@@ -774,6 +797,48 @@ pub(crate) fn safe_depth_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
+pub(crate) fn safe_color_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    match fmt.0 {
+        9 => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        1 => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        23 => DXGI_FORMAT_R10G10B10A2_UNORM,
+        27 => DXGI_FORMAT_R8G8B8A8_UNORM,
+        _ => fmt,
+    }
+}
+
+pub(crate) fn can_uav_color_target(tex: &ID3D12Resource) -> Option<DXGI_FORMAT> {
+    // SAFETY: live D3D12 resource.
+    let desc = unsafe { tex.GetDesc() };
+    if (desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0 {
+        return None;
+    }
+    match desc.Format.0 {
+        29 | 91 => None, // sRGB formats cannot bind as UAV
+        9 => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        1 => Some(DXGI_FORMAT_R32G32B32A32_FLOAT),
+        23 => Some(DXGI_FORMAT_R10G10B10A2_UNORM),
+        27 => Some(DXGI_FORMAT_R8G8B8A8_UNORM),
+        2 | 10 | 24 | 26 | 28 => Some(desc.Format),
+        _ => None,
+    }
+}
+
+pub(crate) fn can_uav_shadow_target(tex: &ID3D12Resource) -> Option<DXGI_FORMAT> {
+    // SAFETY: live D3D12 resource.
+    let desc = unsafe { tex.GetDesc() };
+    if (desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0 {
+        return None;
+    }
+    match desc.Format.0 {
+        39 | 40 => Some(DXGI_FORMAT_R32_FLOAT),
+        53 | 55 => Some(DXGI_FORMAT_R16_FLOAT),
+        60 => Some(DXGI_FORMAT_R8_UNORM),
+        41 | 54 | 56 | 61 => Some(desc.Format),
+        _ => None,
+    }
+}
+
 pub(crate) fn copy_resource_into(raw: &ID3D12GraphicsCommandList, src: &ID3D12Resource, src_layout: u32, dst: &ID3D12Resource) {
     let [se, sl] = around(src, [0; 6], src_layout, ACCESS_COPY_SOURCE);
     let [de, dl] = around(dst, [0; 6], LAYOUT_SHADER_RESOURCE, ACCESS_COPY_DEST);
@@ -795,6 +860,8 @@ pub(crate) struct PassInputs<'a> {
     pub hit_layout: Option<u32>,
     pub mv: Option<&'a ID3D12Resource>,
     pub mv_layout: Option<u32>,
+    pub mv_scale: [f32; 2],
+    pub depth_inverted: bool,
     pub prev_view_proj: [[f32; 4]; 4],
     pub inv_curr_view_proj: [[f32; 4]; 4],
     pub cam_pos: [f32; 3],
@@ -897,7 +964,7 @@ fn timer_ensure(device: &ID3D12Device, host: &crate::host::Host) -> Option<GpuTi
     })
 }
 
-fn with_gpu_timer<R>(list: &HostList, mode: RayDenoiserMode, body: impl FnOnce() -> R) -> R {
+pub(crate) fn with_gpu_timer<R>(list: &HostList, mode: RayDenoiserMode, body: impl FnOnce() -> R) -> R {
     if mode == RayDenoiserMode::Off {
         return body();
     }
@@ -972,6 +1039,36 @@ pub(crate) fn skipped_title_passes() -> u32 {
     SKIPPED_TITLE_PASSES.load(Relaxed)
 }
 
+#[derive(Clone, Copy)]
+struct UpscaleFrame {
+    mv_res: usize,
+    view_to_clip: Option<[[f32; 4]; 4]>,
+    mv_scale: [f32; 2],
+    depth_inverted: bool,
+    frame: u64,
+}
+
+static UPSCALE_FRAME: Mutex<Option<UpscaleFrame>> = Mutex::new(None);
+
+pub(crate) fn note_upscale_frame(
+    mv_res: usize,
+    view_to_clip: Option<[[f32; 4]; 4]>,
+    mv_scale: [f32; 2],
+    depth_inverted: bool,
+) {
+    if !crate::rr::any_external_denoiser() {
+        return;
+    }
+    let now = crate::queue::presented() + 1;
+    *UPSCALE_FRAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(UpscaleFrame {
+        mv_res,
+        view_to_clip,
+        mv_scale,
+        depth_inverted,
+        frame: now,
+    });
+}
+
 pub(crate) fn try_run_reflection(
     list: &HostList,
     action: BypassAction,
@@ -990,6 +1087,42 @@ pub(crate) fn try_run_reflection(
     if matches!(action, BypassAction::SkipTitleAfterViewExtract) {
         SKIPPED_TITLE_PASSES.fetch_add(1, Relaxed);
         return true;
+    }
+    if matches!(action, BypassAction::PassThroughRaw) {
+        if mode == RayDenoiserMode::BeerRr {
+            beer_rr::note_raw_reflection(noisy_title, now);
+        }
+        let (Some(noisy_copy), Some(target_copy)) = (
+            crate::resource::host_copy(noisy_title as crate::object::This),
+            crate::resource::host_copy(target_title as crate::object::This),
+        ) else {
+            return false;
+        };
+        let (Some(noisy_layout), Some(target_layout)) = (
+            list.layout_of_now(&noisy_copy, 0),
+            list.layout_of_now(&target_copy, 0),
+        ) else {
+            return false;
+        };
+        let run = || raw::record_passthrough(list, &noisy_copy.texture, noisy_layout, &target_copy.texture, target_layout);
+        let res = if mode == RayDenoiserMode::Raw {
+            with_gpu_timer(list, mode, run)
+        } else {
+            run()
+        };
+        return match res {
+            Ok(()) => {
+                if !SAID_SKIP.swap(true, Relaxed) {
+                    tracing::info!(?mode, "denoiser: bypassed title SpatialFilter with raw pass-through");
+                }
+                SKIPPED_TITLE_PASSES.fetch_add(1, Relaxed);
+                true
+            }
+            Err(why) => {
+                tracing::debug!(?mode, "denoiser: raw passthrough fallback ({why})");
+                false
+            }
+        };
     }
     if !matches!(action, BypassAction::ReplaceWithReblur | BypassAction::ReplaceWithFfxRefl) {
         return false;
@@ -1017,6 +1150,7 @@ pub(crate) fn try_run_reflection(
         || td.SampleDesc.Count != 1
         || !is_color_reflection_format(nd.Format.0)
         || !is_color_reflection_format(td.Format.0)
+        || can_uav_color_target(&target_copy.texture).is_none()
     {
         return false;
     }
@@ -1032,8 +1166,18 @@ pub(crate) fn try_run_reflection(
     let hit_copy = hit_title.and_then(|r| crate::resource::host_copy(r as crate::object::This));
     let hit_layout = hit_copy.as_ref().and_then(|c| list.layout_of_now(c, 0));
     let depth_layout = depth_opt.as_ref().and_then(|c| list.layout_of_now(c, 0));
+    let upscale = *UPSCALE_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh_upscale = upscale.filter(|u| now.saturating_sub(u.frame) <= 4);
+    let mv_copy = fresh_upscale
+        .filter(|u| u.mv_res != 0)
+        .and_then(|u| crate::resource::host_copy(u.mv_res as crate::object::This));
+    let mv_layout = mv_copy.as_ref().and_then(|c| list.layout_of_now(c, 0));
+    let mv_scale = fresh_upscale.map_or([1.0, 1.0], |u| u.mv_scale);
+    let depth_inverted = fresh_upscale.is_some_and(|u| u.depth_inverted);
+    let vtc = fresh_upscale.and_then(|u| u.view_to_clip);
+
     let mut guard = CAMERA.lock().unwrap_or_else(|e| e.into_inner());
-    let cam = guard.advance(mode, size, now, view_opt, None);
+    let cam = guard.advance(mode, size, now, view_opt, vtc);
     drop(guard);
 
     let inputs = PassInputs {
@@ -1047,8 +1191,10 @@ pub(crate) fn try_run_reflection(
         depth_layout,
         hit: hit_copy.as_ref().filter(|_| hit_layout.is_some()).map(|c| &c.texture),
         hit_layout,
-        mv: None,
-        mv_layout: None,
+        mv: mv_copy.as_ref().filter(|_| mv_layout.is_some()).map(|c| &c.texture),
+        mv_layout,
+        mv_scale,
+        depth_inverted,
         prev_view_proj: cam.prev_view_proj,
         inv_curr_view_proj: cam.inv_curr_view_proj,
         cam_pos: cam.cam_pos,
@@ -1087,7 +1233,10 @@ pub(crate) fn try_run_shadow(
     noisy_title: usize,
     target_title: usize,
 ) -> bool {
-    if mode() != RayDenoiserMode::FfxDenoiser || bypass_mode() == TitleDenoiserBypass::Off {
+    let mode = mode();
+    if !matches!(mode, RayDenoiserMode::FfxDenoiser | RayDenoiserMode::Raw)
+        || bypass_mode() == TitleDenoiserBypass::Off
+    {
         return false;
     }
     let (Some(noisy_copy), Some(target_copy)) = (
@@ -1102,6 +1251,9 @@ pub(crate) fn try_run_shadow(
     ) else {
         return false;
     };
+    if mode == RayDenoiserMode::Raw {
+        return raw::record_passthrough(list, &noisy_copy.texture, noisy_layout, &target_copy.texture, target_layout).is_ok();
+    }
     let nd = unsafe { noisy_copy.texture.GetDesc() };
     let td = unsafe { target_copy.texture.GetDesc() };
     if nd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -1110,6 +1262,7 @@ pub(crate) fn try_run_shadow(
         || nd.Height != td.Height
         || !is_float_shadow_format(nd.Format.0)
         || !is_float_shadow_format(td.Format.0)
+        || can_uav_shadow_target(&target_copy.texture).is_none()
     {
         return false;
     }
@@ -1157,9 +1310,32 @@ mod tests {
             RayDenoiserMode::FfxDenoiser
         );
         assert_eq!(
+            resolve_mode_from_env(Some("raw"), Some("1"), None),
+            RayDenoiserMode::Raw
+        );
+        assert_eq!(
             resolve_mode_from_env(Some("off"), Some("1"), None),
             RayDenoiserMode::Off
         );
+    }
+
+    #[test]
+    fn test_raw_mode_bypasses_spatial_with_zero_history_alloc() {
+        assert_eq!(
+            bypass_decision(TitlePass::SpatialFilterStd, RayDenoiserMode::Raw, TitleDenoiserBypass::AutoSpatial, false),
+            BypassAction::PassThroughRaw
+        );
+        assert_eq!(
+            bypass_decision(TitlePass::SpatialFilter, RayDenoiserMode::BeerRr, TitleDenoiserBypass::AutoSpatial, false),
+            BypassAction::PassThroughRaw
+        );
+        assert_eq!(
+            bypass_decision(TitlePass::ShadowPoisson, RayDenoiserMode::Raw, TitleDenoiserBypass::AutoSpatial, false),
+            BypassAction::PassThroughRaw
+        );
+        release_all_histories();
+        assert!(reblur::is_released());
+        assert!(ffx::is_released());
     }
 
     #[test]

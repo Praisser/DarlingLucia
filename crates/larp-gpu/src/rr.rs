@@ -9,7 +9,7 @@
 mod convert;
 pub(crate) mod gbuffer;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -65,16 +65,14 @@ pub fn ask(on: Option<bool>) {
     };
     ASKED_OVERRIDE.store(code, Relaxed);
     if !asked() {
-        release_guides();
+        // Keep allocated 5-guide textures alive across quick Off <-> Beer RR toggles
+        // when resolution is unchanged; only reset per-frame resource pointers.
+        reset_guides(None);
     }
 }
 
 pub fn asked() -> bool {
-    match ASKED_OVERRIDE.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => crate::denoise::legacy_rr_env_on(),
-    }
+    crate::denoise::mode() == crate::denoise::RayDenoiserMode::BeerRr
 }
 
 pub(crate) fn any_external_denoiser() -> bool {
@@ -114,7 +112,7 @@ pub(crate) fn latest_denoise_guides(
         return None;
     }
     let view = view(&fresh);
-    let made = convert::record(list, bound.size, convert::Kinds::of(map), &inputs, None, None, view).ok()?;
+    let made = convert::record(list, bound.size, convert::Kinds::of(map), &inputs, None, None, None, view).ok()?;
     let depth_copy = (bound.depth != 0)
         .then(|| crate::resource::host_copy(bound.depth as crate::object::This))
         .flatten();
@@ -155,26 +153,67 @@ pub fn status() -> String {
     }
 }
 
+const RR_PRESET_UNSET: u32 = u32::MAX;
+static RR_PRESET: AtomicU32 = AtomicU32::new(RR_PRESET_UNSET);
+
+pub(crate) fn parse_rr_preset(raw: &str) -> u32 {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" => 0,
+        "d" | "4" => 4,
+        "e" | "5" => 5,
+        "f" | "6" | "auto" | "" => 6,
+        _ => 6,
+    }
+}
+
+pub fn preset_from_setting(raw: Option<&str>) -> Option<u32> {
+    let s = raw?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "auto" => Some(6),
+        "d" | "4" => Some(4),
+        "e" | "5" => Some(5),
+        "f" | "6" => Some(6),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+pub fn preset_ini_value(p: u32) -> &'static str {
+    match p {
+        4 => "d",
+        5 => "e",
+        6 => "f",
+        _ => "auto",
+    }
+}
+
+pub fn preset_letter() -> &'static str {
+    match preset() {
+        4 => "D",
+        5 => "E",
+        6 => "F",
+        _ => "Auto",
+    }
+}
+
+#[allow(dead_code)]
+pub fn set_preset(p: u32) {
+    let clamped = match p {
+        0 | 4 | 5 | 6 => p,
+        _ => 6,
+    };
+    RR_PRESET.store(clamped, Release);
+    tracing::info!(preset = preset_letter(), "Ray Reconstruction: preset updated");
+}
+
 pub(crate) fn preset() -> u32 {
-    static PRESET: OnceLock<u32> = OnceLock::new();
-    *PRESET.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "default" => 0,
-            "a" => 1,
-            "b" => 2,
-            "c" => 3,
-            "d" => 4,
-            "e" => 5,
-            "f" => 6,
-            "g" => 7,
-            "j" => 10,
-            "k" => 11,
-            "l" => 12,
-            "m" => 13,
-            _ => 6,
-        }
-    })
+    let cur = RR_PRESET.load(Acquire);
+    if cur != RR_PRESET_UNSET {
+        return cur;
+    }
+    let val = parse_rr_preset(&std::env::var("LARP_RR_PRESET").unwrap_or_default());
+    let _ = RR_PRESET.compare_exchange(RR_PRESET_UNSET, val, Release, Acquire);
+    RR_PRESET.load(Acquire)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -558,6 +597,7 @@ pub(crate) fn gather(
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
+    mv: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -642,7 +682,7 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, mv, view) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
@@ -766,6 +806,23 @@ mod tests {
     #[test]
     fn default_rr_preset_is_f() {
         assert_eq!(preset(), 6);
+    }
+
+    #[test]
+    fn test_rr_preset_parsing_d_e_f_and_auto() {
+        assert_eq!(parse_rr_preset("auto"), 6);
+        assert_eq!(parse_rr_preset("d"), 4);
+        assert_eq!(parse_rr_preset("D"), 4);
+        assert_eq!(parse_rr_preset("e"), 5);
+        assert_eq!(parse_rr_preset("f"), 6);
+        // Never allow SR presets J/K/L/M to leak into RR preset selection.
+        assert_eq!(parse_rr_preset("k"), 6);
+        assert_eq!(parse_rr_preset("m"), 6);
+        assert_eq!(preset_from_setting(Some("auto")), Some(6));
+        assert_eq!(preset_from_setting(Some("d")), Some(4));
+        assert_eq!(preset_from_setting(Some("e")), Some(5));
+        assert_eq!(preset_from_setting(Some("f")), Some(6));
+        assert_eq!(preset_from_setting(Some("k")), None);
     }
 
     #[test]

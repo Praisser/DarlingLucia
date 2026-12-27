@@ -67,7 +67,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod denoise;
 pub mod dlss;
-pub(crate) mod rr;
+pub mod rr;
 pub mod dlssfg;
 pub mod framewarp;
 pub mod mfgtrust;

@@ -15,9 +15,10 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::{
-    DescriptorRing, FLAG_HAS_DEPTH, FLAG_HAS_HIT, FLAG_HAS_MV, FLAG_HAS_NORMALS, FLAG_IN_PLACE,
-    PassInputs, Pipeline, ShadowInputs, copy_resource_into, create_rw_texture, null_srv_desc,
-    srv_2d_desc, uav_2d_desc,
+    DescriptorRing, FLAG_DEPTH_INV, FLAG_HAS_DEPTH, FLAG_HAS_HIT, FLAG_HAS_MV, FLAG_HAS_NORMALS,
+    FLAG_IN_PLACE, PassInputs, Pipeline, ShadowInputs, can_uav_color_target,
+    can_uav_shadow_target, copy_resource_into, create_rw_texture, null_srv_desc,
+    safe_color_srv_format, srv_2d_desc, uav_2d_desc,
 };
 use crate::barriers::{
     ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS,
@@ -168,8 +169,9 @@ pub(crate) fn record_reflection(list: &HostList, inputs: &PassInputs<'_>) -> Res
     let gx = w.div_ceil(GROUP);
     let gy = h.div_ceil(GROUP);
     let in_place = inputs.noisy.as_raw() == inputs.target.as_raw();
-    let target_fmt = unsafe { inputs.target.GetDesc() }.Format;
-    let noisy_fmt = unsafe { inputs.noisy.GetDesc() }.Format;
+    let target_fmt = can_uav_color_target(inputs.target)
+        .ok_or_else(|| "FFX 1.3: target lacks ALLOW_UNORDERED_ACCESS or uses unsupported sRGB format".to_owned())?;
+    let noisy_fmt = safe_color_srv_format(unsafe { inputs.noisy.GetDesc() }.Format);
 
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = guard.get_or_insert_with(State::default);
@@ -203,6 +205,7 @@ pub(crate) fn record_reflection(list: &HostList, inputs: &PassInputs<'_>) -> Res
     if inputs.depth.is_some() { flags |= FLAG_HAS_DEPTH; }
     if inputs.hit.is_some() { flags |= FLAG_HAS_HIT; }
     if inputs.mv.is_some() { flags |= FLAG_HAS_MV; }
+    if inputs.depth_inverted { flags |= FLAG_DEPTH_INV; }
     if in_place { flags |= FLAG_IN_PLACE; }
 
     unsafe {
@@ -314,10 +317,10 @@ pub(crate) fn record_reflection(list: &HostList, inputs: &PassInputs<'_>) -> Res
         h,
         flags,
         u32::from(inputs.reset),
-        0.92f32.to_bits(),
-        1.75f32.to_bits(),
-        0,
-        0,
+        0.88f32.to_bits(),
+        1.35f32.to_bits(),
+        inputs.mv_scale[0].to_bits(),
+        inputs.mv_scale[1].to_bits(),
     ];
     unsafe {
         raw.SetComputeRootSignature(&pipes.reproject.root);
@@ -335,9 +338,9 @@ pub(crate) fn record_reflection(list: &HostList, inputs: &PassInputs<'_>) -> Res
         w,
         h,
         flags,
-        24.0f32.to_bits(),
-        48.0f32.to_bits(),
-        1.5f32.to_bits(),
+        36.0f32.to_bits(),
+        72.0f32.to_bits(),
+        1.25f32.to_bits(),
         0,
         0,
     ];
@@ -383,7 +386,8 @@ pub(crate) fn record_shadow(list: &HostList, inputs: &ShadowInputs<'_>) -> Resul
 
     let [w, h] = inputs.size;
     let in_place = inputs.noisy.as_raw() == inputs.target.as_raw();
-    let target_fmt = unsafe { inputs.target.GetDesc() }.Format;
+    let target_fmt = can_uav_shadow_target(inputs.target)
+        .ok_or_else(|| "FFX 1.3 shadow: target lacks ALLOW_UNORDERED_ACCESS or uses unsupported format".to_owned())?;
     let noisy_fmt = unsafe { inputs.noisy.GetDesc() }.Format;
 
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());

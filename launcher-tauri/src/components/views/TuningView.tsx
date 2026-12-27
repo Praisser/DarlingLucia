@@ -1477,16 +1477,17 @@ function AdvancedF10Row({
 
         {item.kind === 'select' && item.options && (
           <div className="flex items-center gap-2">
-            {lockedByDlssRr && item.key === 'ray_denoiser' && (
+            {lockedByDlssRr && (item.key === 'ray_denoiser' || item.key === 'rr_preset') && (
               <span
-                title="Only Beer RR (DLSS-RR) requires NVIDIA RTX + DLSS + nvngx_dlssd.dll. NRD ReBLUR and FidelityFX 1.3 work on all GPUs and upscalers."
+                title="Only Beer RR (DLSS-RR) requires NVIDIA RTX + DLSS + nvngx_dlssd.dll. Raw, NRD ReBLUR, and FidelityFX 1.3 work on all GPUs and upscalers."
                 className="inline-flex items-center gap-1 text-[11px] text-amber-300"
               >
-                <Lock className="w-3 h-3" /> Beer RR locked
+                <Lock className="w-3 h-3" /> {item.key === 'rr_preset' ? 'RR locked' : 'Beer RR locked'}
               </span>
             )}
             <select
               value={value}
+              disabled={lockedByDlssRr && item.key === 'rr_preset'}
               onChange={(e) => {
                 if (lockedByDlssRr && item.key === 'ray_denoiser' && e.target.value === 'beer_rr') {
                   return

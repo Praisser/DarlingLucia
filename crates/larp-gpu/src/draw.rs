@@ -6602,6 +6602,17 @@ impl State {
             crate::denoise::BypassAction::SkipTitleAfterViewExtract => {
                 crate::denoise::try_run_reflection(list, action, 0, 0, None)
             }
+            crate::denoise::BypassAction::PassThroughRaw => {
+                if pass == crate::denoise::TitlePass::ShadowPoisson {
+                    let Some(&noisy) = shadow_srvs.first() else { return false };
+                    let Some(&target) = shadow_uavs.first() else { return false };
+                    crate::denoise::try_run_shadow(list, noisy, target)
+                } else {
+                    let Some(&noisy) = color_srvs.first() else { return false };
+                    let Some(&target) = color_uavs.first() else { return false };
+                    crate::denoise::try_run_reflection(list, action, noisy, target, hit_known)
+                }
+            }
             crate::denoise::BypassAction::TapOnly
             | crate::denoise::BypassAction::ReplaceWithReblur
             | crate::denoise::BypassAction::ReplaceWithFfxRefl => {

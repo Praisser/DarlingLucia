@@ -27,8 +27,8 @@ const MAX_ENTRIES_PER_SHARD: usize = 4096;
 const MAX_RECORD_BYTES: usize = 4 * MIB;
 const MIN_RECORD_BYTES: usize = 512;
 
-const ENTER_PHYS_BYTES: u64 = GIB;
-const ENTER_COMMIT_BYTES: u64 = 1536 * (MIB as u64);
+const ENTER_PHYS_BYTES: u64 = 1536 * (MIB as u64);
+const ENTER_COMMIT_BYTES: u64 = GIB;
 const LEAVE_PHYS_BYTES: u64 = 2 * GIB;
 const LEAVE_COMMIT_BYTES: u64 = 3 * GIB;
 const LOW_RAM_POLL_MS: u64 = 250;
@@ -314,6 +314,14 @@ fn ensure_target_initialized() -> usize {
 
 #[inline]
 pub(super) fn compute_dynamic_target(avail_phys: u64, avail_pagefile: u64) -> usize {
+    // Moderate commit band (1024..3072 MiB commit headroom while >= 3072 MiB physical RAM free):
+    // smoothly clamp to 384..512 MiB instead of collapsing to 128 MiB.
+    if avail_phys >= 3 * GIB && avail_pagefile >= GIB && avail_pagefile < 3 * GIB {
+        let span = 2 * GIB;
+        let frac_num = avail_pagefile.saturating_sub(GIB);
+        let extra = ((128 * MIB) as u64 * frac_num / span) as usize;
+        return (384 * MIB + extra).clamp(384 * MIB, 512 * MIB);
+    }
     let phys_headroom = avail_phys.saturating_sub(DYNAMIC_PHYS_RESERVE);
     let commit_headroom = avail_pagefile.saturating_sub(DYNAMIC_COMMIT_RESERVE);
     let raw = (phys_headroom.min(commit_headroom) / 4) as usize;
@@ -594,12 +602,28 @@ mod tests {
     #[test]
     fn low_ram_hysteresis_matches_phys_and_commit_thresholds() {
         assert!(!eval_low_ram(false, 3 * GIB, 2 * GIB));
-        assert!(eval_low_ram(false, GIB - 1, 4 * GIB));
-        assert!(eval_low_ram(false, 4 * GIB, (1536 * MIB as u64) - 1));
-        assert!(!eval_low_ram(false, 4 * GIB, 1536 * MIB as u64));
+        assert!(eval_low_ram(false, 1536 * (MIB as u64) - 1, 4 * GIB));
+        assert!(eval_low_ram(false, 4 * GIB, GIB - 1));
+        assert!(!eval_low_ram(false, 4 * GIB, GIB));
         assert!(eval_low_ram(true, 2 * GIB - 1, 4 * GIB));
         assert!(eval_low_ram(true, 4 * GIB, 3 * GIB - 1));
         assert!(!eval_low_ram(true, 2 * GIB, 3 * GIB));
+    }
+
+    #[test]
+    fn test_inflate_cache_moderate_commit_no_emergency_flush() {
+        let avail_phys = 7511 * (MIB as u64);
+        let avail_commit = 2599 * (MIB as u64);
+        assert!(
+            !eval_low_ram(false, avail_phys, avail_commit),
+            "moderate commit headroom (2599 MiB) with 7511 MiB free RAM must not trigger emergency flush"
+        );
+        let target = compute_dynamic_target(avail_phys, avail_commit);
+        assert!(
+            target >= 384 * MIB && target <= 512 * MIB,
+            "moderate commit target must stay in 384..512 MiB, got {} MiB",
+            target >> 20
+        );
     }
 
     #[test]
