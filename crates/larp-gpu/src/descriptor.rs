@@ -621,16 +621,39 @@ pub(crate) fn view_table_cap_for_ram(ram_gib: Option<u64>) -> usize {
     }
 }
 
+/// Optional cap for ownerless placed views (`LARP_OWNERLESS_VIEWS`, default `2 << 20`, `0` = unlimited).
+/// Harmonized with the RAM-tiered [`LARP_VIEW_TABLE_CAP`] by taking the tighter non-zero bound.
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("LARP_OWNERLESS_VIEWS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2 << 20);
+        tracing::info!(cap, "descriptor: ownerless view cap resolved (LARP_OWNERLESS_VIEWS)");
+        cap
+    })
+}
+
+pub(crate) fn effective_view_cap(ram_cap: usize, ownerless: usize) -> usize {
+    if ownerless == 0 {
+        ram_cap
+    } else {
+        ram_cap.min(ownerless)
+    }
+}
+
 fn view_table_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         let ram = total_ram_gib();
-        let cap = std::env::var("LARP_VIEW_TABLE_CAP")
+        let ram_cap = std::env::var("LARP_VIEW_TABLE_CAP")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v >= 4096)
             .unwrap_or_else(|| view_table_cap_for_ram(ram));
-        tracing::info!(cap, ram_gib = ?ram, "descriptor: view-table cap resolved (LARP_VIEW_TABLE_CAP)");
+        let cap = effective_view_cap(ram_cap, ownerless_cap());
+        tracing::info!(cap, ram_cap, ram_gib = ?ram, "descriptor: view-table cap resolved (LARP_VIEW_TABLE_CAP)");
         cap
     })
 }
@@ -2219,5 +2242,12 @@ mod tests {
         assert_eq!(super::view_table_cap_for_ram(Some(24)), 262_144);
         assert_eq!(super::view_table_cap_for_ram(Some(32)), 524_288);
         assert_eq!(super::view_table_cap_for_ram(None), 131_072);
+    }
+
+    #[test]
+    fn test_effective_view_cap_harmonizes_ownerless_cap() {
+        assert_eq!(super::effective_view_cap(262_144, 0), 262_144);
+        assert_eq!(super::effective_view_cap(262_144, 2 << 20), 262_144);
+        assert_eq!(super::effective_view_cap(262_144, 65_536), 65_536);
     }
 }

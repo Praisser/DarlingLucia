@@ -494,6 +494,42 @@ const BURST_PARK_REQS: usize = 16;
 const BURST_PARK_BYTES: usize = 2 * 1024 * 1024;
 const BURST_PARK_HYSTERESIS_MS: u64 = 500;
 
+fn flag_default_on(name: &str) -> bool {
+    !std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Layer-on priority policy toggles layered over the embedded `hot_hashes.bin`
+/// store, `HotFillStormThrottle`, elastic `16 MiB` `inflate_cache`, and `LARP_DSTORAGE_BURST`.
+#[derive(Clone, Copy, Debug)]
+struct DstoragePolicy {
+    fifo: bool,
+    shield: bool,
+    barrier_prio: bool,
+    land_protect: bool,
+}
+
+fn dstorage_policy() -> DstoragePolicy {
+    static POLICY: OnceLock<DstoragePolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let p = DstoragePolicy {
+            fifo: flag_default_on("LARP_DSTORAGE_FIFO"),
+            shield: flag_default_on("LARP_DSTORAGE_SHIELD"),
+            barrier_prio: flag_default_on("LARP_DSTORAGE_BARRIER_PRIO"),
+            land_protect: flag_default_on("LARP_DSTORAGE_LAND_PROTECT"),
+        };
+        tracing::info!(
+            fifo = p.fifo,
+            shield = p.shield,
+            barrier_prio = p.barrier_prio,
+            land_protect = p.land_protect,
+            "dstorage: priority layering policy initialized"
+        );
+        p
+    })
+}
+
 fn dstorage_burst_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -955,7 +991,9 @@ fn sync_worker_priority(cur: &mut i32, in_gameplay: bool, job_class: usize) {
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
     // Only demote Low (0) and Normal (1) request classes; keep High (2) / Realtime (3) at NORMAL.
-    let want = if in_gameplay && job_class <= 1 && priority_iso_on() {
+    // When `LARP_DSTORAGE_SHIELD` is enabled, realtime/high workers stay shielded from demotion.
+    let shielded = dstorage_policy().shield && job_class >= 2;
+    let want = if !shielded && in_gameplay && job_class <= 1 && priority_iso_on() {
         THREAD_PRIORITY_BELOW_NORMAL
     } else {
         THREAD_PRIORITY_NORMAL
@@ -1059,10 +1097,20 @@ impl Lanes {
             }
         }
 
+        let policy = dstorage_policy();
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |id: u64, l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq, id);
+        let key = |id: u64, l: &Lane, seq: u64| {
+            // `LARP_DSTORAGE_FIFO`: within realtime (class 3), order strictly FIFO by `seq`
+            // so the title's streaming ring never starves behind smaller newer reads.
+            let lane_order = if policy.fifo && l.class == 3 { 0 } else { l.clock };
+            // `LARP_DSTORAGE_BARRIER_PRIO`: tie-break lanes with pending status barriers ahead.
+            let barrier_rank = usize::from(!(policy.barrier_prio && !l.statuses.is_empty()));
+            // `LARP_DSTORAGE_LAND_PROTECT`: gently protect aged reads (`> 64` sequence lag).
+            let land_rank = u64::from(policy.land_protect && self.next_seq.saturating_sub(seq) > 64);
+            (clock[l.class].saturating_sub(land_rank), l.class, barrier_rank, lane_order, seq, id)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
@@ -3129,5 +3177,14 @@ mod queue_tests {
         assert_eq!(ops.entry_hits.get(&300).copied(), Some(3));
         assert_eq!(ops.ram_miss_inflates.get(&300).copied(), Some(2));
         assert_eq!(ops.ram_miss_cycles.get(&300).copied(), Some(84_000));
+    }
+
+    #[test]
+    fn test_dstorage_policy_fifo_and_shield_defaults() {
+        let policy = dstorage_policy();
+        assert!(policy.fifo);
+        assert!(policy.shield);
+        assert!(policy.barrier_prio);
+        assert!(policy.land_protect);
     }
 }
