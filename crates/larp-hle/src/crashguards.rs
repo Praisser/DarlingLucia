@@ -625,7 +625,7 @@ fn due(said: u64, now: u64) -> bool {
 /// Says in the log what the guards did, for as long as the game runs.
 fn tell() {
     let mut said = [0u64; GUARDS.len()];
-    let mut scripts_said = [0u64; 4];
+    let mut scripts_said = [0u64; 6];
     loop {
         std::thread::sleep(Duration::from_secs(2));
         for (guard, said) in GUARDS.iter().zip(&mut said) {
