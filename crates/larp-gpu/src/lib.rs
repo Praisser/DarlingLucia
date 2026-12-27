@@ -39,6 +39,7 @@ mod made;
 mod heaps;
 mod sparse;
 pub(crate) mod list_shadow;
+mod cardawake;
 pub mod cardmem;
 mod draw_heap_index;
 mod idlepool;

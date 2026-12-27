@@ -435,20 +435,116 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     larp_gpu::pipeline::blobs::flush_and_join(std::time::Duration::from_secs(3));
-    // TerminateProcess skips CRT atexit() handlers, so flush LLVM PGO counters explicitly
-    // when compiled with `-Cprofile-generate` (`scripts/build-pgo.ps1 -Stage Instrument`).
-    #[allow(unexpected_cfgs)]
-    #[cfg(larp_pgo_gen)]
-    {
-        unsafe extern "C" {
-            fn __llvm_profile_write_file() -> i32;
-        }
-        // SAFETY: linked by rustc's profiler_builtins when `-Cprofile-generate` is active.
-        let rc = unsafe { __llvm_profile_write_file() };
-        tracing::info!(rc, "pgo: flushed profile counters before TerminateProcess");
-    }
+    write_profile();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+std::arch::global_asm!(
+    ".pushsection .drectve,\"yni\"",
+    ".ascii \" /ALTERNATENAME:__llvm_profile_write_file=larp_pgo_write_noop \"",
+    ".ascii \" /ALTERNATENAME:__llvm_profile_reset_counters=larp_pgo_reset_noop \"",
+    ".popsection",
+    ".text",
+    ".globl larp_pgo_write_noop",
+    "larp_pgo_write_noop:",
+    "jmp {write_noop}",
+    ".globl larp_pgo_reset_noop",
+    "larp_pgo_reset_noop:",
+    "jmp {reset_noop}",
+    write_noop = sym larp_pgo_write_noop,
+    reset_noop = sym larp_pgo_reset_noop,
+);
+
+const NOT_INSTRUMENTED: std::ffi::c_int = std::ffi::c_int::MIN;
+
+extern "C" fn larp_pgo_write_noop() -> std::ffi::c_int {
+    NOT_INSTRUMENTED
+}
+
+static PGO_RESET_NOOP_HIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn larp_pgo_reset_noop() {
+    PGO_RESET_NOOP_HIT.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Resets LLVM PGO instrumentation counters to zero when built with
+/// `-Cprofile-generate`. Returns `true` when real compiler-rt counters were
+/// reset and `false` on non-instrumented builds (COFF `/ALTERNATENAME` noop).
+pub fn reset_pgo_counters() -> bool {
+    unsafe extern "C" {
+        fn __llvm_profile_reset_counters();
+    }
+    // SAFETY: resolves either to compiler-rt or to `larp_pgo_reset_noop` via `.drectve`.
+    unsafe { __llvm_profile_reset_counters() };
+    !PGO_RESET_NOOP_HIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Returns whether `LARP_PGO_RESET_AFTER_COMPILE=1` is set so startup shader
+/// compilation does not pollute gameplay PGO profiles.
+pub fn pgo_reset_after_compile_enabled() -> bool {
+    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARMED.get_or_init(|| {
+        std::env::var_os("LARP_PGO_RESET_AFTER_COMPILE")
+            .and_then(|v| v.to_str().map(|s| s.trim() == "1"))
+            .unwrap_or(false)
+    })
+}
+
+/// One-shot gate that resets PGO counters after shader compilation settles.
+#[derive(Default)]
+pub struct PgoResetGate {
+    steady_ticks: std::sync::atomic::AtomicU32,
+    done: std::sync::atomic::AtomicBool,
+}
+
+impl PgoResetGate {
+    pub const fn new() -> Self {
+        Self {
+            steady_ticks: std::sync::atomic::AtomicU32::new(0),
+            done: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Returns `true` exactly once after two consecutive steady ticks with
+    /// active draws, zero dropped draws, and no shader builds in flight.
+    pub fn should_trigger(&self, draws: f64, dropped: f64, making: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.done.load(Relaxed) {
+            return false;
+        }
+        if draws <= 0.0 || dropped > 0.0 || making > 0 {
+            self.steady_ticks.store(0, Relaxed);
+            return false;
+        }
+        let ticks = self.steady_ticks.fetch_add(1, Relaxed) + 1;
+        if ticks >= 2 && !self.done.swap(true, Relaxed) {
+            return true;
+        }
+        false
+    }
+}
+
+fn write_counters() -> Option<std::ffi::c_int> {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> std::ffi::c_int;
+    }
+    // SAFETY: resolves either to compiler-rt or to `larp_pgo_write_noop` via `.drectve`.
+    Some(unsafe { __llvm_profile_write_file() }).filter(|&rc| rc != NOT_INSTRUMENTED)
+}
+
+fn write_profile() {
+    static PGO_FLUSHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if PGO_FLUSHED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    match write_counters() {
+        Some(rc) => tracing::info!(
+            rc,
+            "pgo-flush: __llvm_profile_write_file() completed before TerminateProcess"
+        ),
+        None => tracing::debug!("pgo-flush: noop, this build is not instrumented"),
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -503,6 +599,17 @@ mod suspend_tests {
         assert_eq!(s.suspend.register(Some(save), ctx, &mut id), 0);
         constrain_then_suspend(&constrained, &s.suspend);
         assert_eq!(*s.calls.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn pgo_reset_gate_triggers_once_after_two_steady_ticks() {
+        let gate = PgoResetGate::new();
+        assert!(!gate.should_trigger(600.0, 0.0, 0));
+        assert!(!gate.should_trigger(600.0, 1.0, 0));
+        assert!(!gate.should_trigger(600.0, 0.0, 2));
+        assert!(!gate.should_trigger(600.0, 0.0, 0));
+        assert!(gate.should_trigger(600.0, 0.0, 0));
+        assert!(!gate.should_trigger(600.0, 0.0, 0));
     }
 
     #[test]

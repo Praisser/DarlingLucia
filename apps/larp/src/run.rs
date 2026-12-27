@@ -305,6 +305,12 @@ pub fn run(
     // Places where the title ends itself on a full pool or an object that is gone.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguards::install(&hash, image.base()) };
+    // Bounds guard for the visible-object instance list (47,500 records / 5,500 batches).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::instance_list::install(&hash, image.base()) };
+    // Skips repeated SET_VEHICLE_FIXED calls on an undamaged vehicle.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::repairguard::install(&hash, image.base()) };
     // An object new to the scene has no speed: no dots in its ray-traced sun shadow.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::first_speed::install(&hash, image.base()) };
