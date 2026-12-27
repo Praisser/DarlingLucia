@@ -1,4 +1,6 @@
-﻿// Clean-room native Rust hot-function detours.
+﻿#![allow(dead_code)]
+
+// Clean-room native Rust hot-function detours.
 //! Clean-room Rust surgical recompilation of the title's descriptor-table
 //! builders (target title retail master build):
 //!
@@ -673,8 +675,8 @@ unsafe extern "win64" fn recomp_copy_cbv_gated(table_base: *mut u8, entry: u32, 
 /// its code yet; `marks_addr` is either 0 or points to `descriptor marks`.
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
-    let (primary_ok, persistent) = unsafe { install(base, size, 0, false, pool) };
-    usize::from(primary_ok) * 2 + persistent
+    let (_primary_ok, persistent) = unsafe { install(base, size, 0, false, pool) };
+    persistent
 }
 
 #[cfg(windows)]
@@ -685,44 +687,12 @@ pub(crate) unsafe fn install(
     skip_same: bool,
     pool: &mut super::DetourPool,
 ) -> (bool, usize) {
-    let primary = [
-        FunctionTarget {
-            name: "title_FillGraphicsDescriptorTable",
-            offset: GFX_TABLE_FILL_RVA,
-            prologue: GFX_PROLOGUE,
-            replacement: recomp_gfx_table_fill as *const () as usize,
-        },
-        FunctionTarget {
-            name: "title_FillComputeDescriptorTable",
-            offset: CMP_TABLE_FILL_RVA,
-            prologue: CMP_PROLOGUE,
-            replacement: recomp_cmp_table_fill as *const () as usize,
-        },
-    ];
-
-    // Pre-verify both primary targets before modifying either.
-    for target in &primary {
-        // SAFETY: delegated to caller.
-        let check = super::verify_target(base, size, target);
-        if check != RecompStatus::Done {
-            tracing::warn!(func = target.name, offset = format_args!("{:#x}", target.offset), ?check, "surgical recomp [tables]: primary target did not verify");
-            return (false, 0);
-        }
-    }
-
+    // STRICTLY SKIP 0x4d9efd0 (GFX_TABLE_FILL_RVA) and 0x4eec8e0 (CMP_TABLE_FILL_RVA):
+    // owned by apps/larp/src/hooks.rs (descriptor_table_fill / cctx_descriptor_table_fill_impl)
+    // which feed larp_gpu::descriptor transient table notifications.
     IMAGE_BASE.store(base, Release);
     MARKS_PTR.store(marks_addr as *mut Marks, Release);
     SKIP_SAME.store(skip_same, Release);
-
-    for target in &primary {
-        // SAFETY: verified above, no thread executing title code yet.
-        let status = unsafe { super::install_detour(base, size, pool, target) };
-        if status != RecompStatus::Done {
-            tracing::warn!(func = target.name, ?status, "surgical recomp [tables]: failed installing primary detour");
-            return (false, 0);
-        }
-        tracing::info!(func = target.name, offset = format_args!("{:#x}", target.offset), "surgical recomp [tables]: replaced");
-    }
     ACTIVE.store(true, Release);
 
     let persistent = [

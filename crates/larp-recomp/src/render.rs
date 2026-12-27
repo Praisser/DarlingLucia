@@ -1,4 +1,6 @@
-﻿// Clean-room native Rust hot-function detours.
+﻿#![allow(dead_code)]
+
+// Clean-room native Rust hot-function detours.
 //! Clean-room Rust surgical recompilation of hot render-thread descriptor &
 //! material binding functions (target title retail master build):
 //!
@@ -1338,12 +1340,8 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
     IMAGE_BASE.store(base, Relaxed);
 
     let targets = [
-        FunctionTarget {
-            name: "title_BindShaderMaterialParams",
-            offset: BIND_SHADER_PARAMS_RVA,
-            prologue: BIND_SHADER_PARAMS_PROLOGUE,
-            replacement: recomp_bind_shader_material_params as *const () as usize,
-        },
+        // STRICTLY SKIP 0x4da8bd0 (BIND_SHADER_PARAMS_RVA): owned by apps/larp/src/heap_events.rs
+        // (gbuf_material_bind_instances_q) which feeds the title's graphics heap.
         // STRICTLY SKIP 0x4da9ec0 (CLEAR_BOUND_SLOTS_RVA): already detoured by clear_slots.rs.
         FunctionTarget {
             name: "title_BindGraphicsDescriptorTables",
