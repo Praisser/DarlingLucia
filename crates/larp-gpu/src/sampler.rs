@@ -116,7 +116,6 @@ fn second_bias() -> bool {
 
 /// Returns whether the NVIDIA DLSS `auto` mip-bias curve under RR is enabled
 /// (`LARP_RR_MIP_BIAS`, default `1`; `0` disables).
-#[allow(dead_code)]
 pub(crate) fn rr_mip_bias_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -127,7 +126,6 @@ pub(crate) fn rr_mip_bias_enabled() -> bool {
 }
 
 /// NVIDIA DLSS `auto` mip-bias curve for sharp road/surface textures under RR.
-#[allow(dead_code)]
 pub(crate) fn dlss_auto_mip_bias(render_w: u32, output_w: u32, rr_active: bool) -> f32 {
     const DLSS_MIP_BIAS_EPSILON: f32 = 0.05;
     const DLAA_SCALE: f32 = 0.99;
@@ -143,6 +141,30 @@ pub(crate) fn dlss_auto_mip_bias(render_w: u32, output_w: u32, rr_active: bool) 
     let ramp = ((DLAA_SCALE - scale) / (DLAA_SCALE - FULL_BIAS_SCALE)).clamp(0.0, 1.0);
     let nvidia = scale.log2() - ramp * (1.0 - DLSS_MIP_BIAS_EPSILON);
     nvidia.max(SHARPEST_BIAS).min(0.0)
+}
+
+/// Mip-bias hook target for `0x28F_19D0`, logging once when active.
+pub extern "system" fn upscaler_mip_bias(render_w: u32, output_w: u32) -> f32 {
+    let rr_active = crate::rr::ready() && rr_mip_bias_enabled();
+    let bias = dlss_auto_mip_bias(render_w, output_w, rr_active);
+    if rr_active && bias < 0.0 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(render_w, output_w, bias, "samplers: upscaler texture mip LOD bias active");
+        }
+    }
+    bias
+}
+
+/// Sampler-key secondary bias hook target for `0x12B_9680`.
+pub extern "system" fn sampler_key_bias(authored: f32, global: f32) -> f32 {
+    if global != 0.0 {
+        global
+    } else if rr_mip_bias_enabled() && crate::rr::ready() && authored.is_finite() && authored < 0.0 {
+        authored.clamp(-3.0, 0.0)
+    } else {
+        authored
+    }
 }
 
 /// The console's sampler description (27 words): flags, magnification,

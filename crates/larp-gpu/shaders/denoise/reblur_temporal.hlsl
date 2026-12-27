@@ -94,7 +94,15 @@ void main(uint3 id : SV_DispatchThreadID)
     float rough = saturate(nr.w);
 
     float curr_d = (flags & FLAG_HAS_DEPTH) != 0u ? depth_in.Load(int3(px, 0)) : 0.5;
-    float hit_t  = (flags & FLAG_HAS_HIT) != 0u ? max(hit_in.Load(int3(px, 0)), 0.0) : 0.0;
+    float hit_t = 0.0;
+    if ((flags & FLAG_HAS_HIT) != 0u)
+    {
+        uint2 hit_size;
+        hit_in.GetDimensions(hit_size.x, hit_size.y);
+        int2 hit_px = clamp(int2(uint2(px) * hit_size / uint2(width, height)), int2(0, 0), max(int2(hit_size) - 1, int2(0, 0)));
+        float raw_hit = hit_in.Load(int3(hit_px, 0));
+        hit_t = isfinite(raw_hit) ? abs(raw_hit) : 0.0;
+    }
 
     // 3x3 neighborhood moments for anti-lag clamping.
     float3 m1 = 0.0;
@@ -140,7 +148,7 @@ void main(uint3 id : SV_DispatchThreadID)
         int2 mv_px = clamp(int2(uint2(px) * mv_size / uint2(width, height)), int2(0, 0), int2(mv_size) - 1);
         float2 mv = mv_in.Load(int3(mv_px, 0)) * mv_scale;
         if (all(isfinite(mv)))
-            prev_uv = uv + mv;
+            prev_uv = uv + mv / dims;
     }
     if ((flags & FLAG_HAS_CAMERA) != 0u && (flags & FLAG_HAS_DEPTH) != 0u && rough < 0.35 && hit_t > 0.01)
     {

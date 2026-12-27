@@ -6338,6 +6338,7 @@ impl State {
             _ => unsafe { list.raw_shadowed().Dispatch(x, y, z) },
         }
         order_compute_output(list, p);
+        self.try_denoise_post_pass(list, p);
         // It may have written the arguments of a draw to come.
         self.rect_indirect_cache = None;
         drop(record_time);
@@ -6525,12 +6526,49 @@ impl State {
             if !words.is_empty() {
                 crate::rr::note_view(&words);
             }
+        } else if p.stages.iter().any(|s| s.shader.hash == "4031c6c05fa7ec48") {
+            let words = self.probe_view_words(true, 1, 144, 0, 120);
+            if !words.is_empty() {
+                crate::rr::note_view(&words);
+            }
         }
         if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
         }
+    }
+
+    fn dump_spatial_filter_table_once(&self, stage: &crate::pipeline::host::Stage, hash: &str) {
+        static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if DUMPED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let mut entries = Vec::new();
+        for u in &stage.plan.table_used {
+            if !matches!(u.kind, ResourceType::Srv | ResourceType::Uav) {
+                continue;
+            }
+            let Some(res) = self.resolve_table_resource(true, u.slot, u.table_offset_dwords) else {
+                continue;
+            };
+            if res == 0 {
+                continue;
+            }
+            if let Some(copy) = crate::resource::host_copy(res as This) {
+                // SAFETY: live D3D12 resource held by Arc.
+                let desc = unsafe { copy.texture.GetDesc() };
+                entries.push((
+                    u.slot,
+                    u.table_offset_dwords,
+                    format!("{:?}", u.kind),
+                    desc.Format.0,
+                    desc.Width,
+                    desc.Height,
+                ));
+            }
+        }
+        tracing::info!(shader = hash, ?entries, "denoiser: SpatialFilter stage.plan.table_used dump (one-shot)");
     }
 
     fn try_intercept_denoise(&mut self, list: &HostList, p: &HostPipeline) -> bool {
@@ -6546,6 +6584,33 @@ impl State {
         };
         if pass == crate::denoise::TitlePass::GiTemporal {
             crate::denoise::note_gi_seen();
+            return false;
+        }
+        if matches!(
+            pass,
+            crate::denoise::TitlePass::SpatialFilterStd | crate::denoise::TitlePass::SpatialFilter
+        ) {
+            self.dump_spatial_filter_table_once(stage, &stage.shader.hash);
+            // Let SpatialFilter_Std / SpatialFilter execute its 4-part contract (YCoCg->RGB decode,
+            // sky fallback, half->full scatter, and hit_distance+hit_vector UAV write).
+            // ReBLUR / FFX 1.3 run as an in-place post-pass in `try_denoise_post_pass`.
+            if mode == crate::denoise::RayDenoiserMode::BeerRr
+                && let Some(u) = stage
+                    .plan
+                    .table_used
+                    .iter()
+                    .find(|u| u.kind == ResourceType::Srv)
+                && let Some(res) = self.resolve_table_resource(true, u.slot, u.table_offset_dwords)
+                && res != 0
+            {
+                let _ = crate::denoise::try_run_reflection(
+                    list,
+                    crate::denoise::BypassAction::TapOnly,
+                    res,
+                    res,
+                    crate::rr::latest_hit_resource(),
+                );
+            }
             return false;
         }
         // Conservative frame-stat guard for Aggressive mode: detect extra UAVs beyond 1 color target.
@@ -6654,6 +6719,68 @@ impl State {
             self.host_compute_lost();
         }
         replaced
+    }
+
+    fn try_denoise_post_pass(&mut self, list: &HostList, p: &HostPipeline) {
+        let mode = crate::denoise::mode();
+        let action = match mode {
+            crate::denoise::RayDenoiserMode::NrdReblur => crate::denoise::BypassAction::ReplaceWithReblur,
+            crate::denoise::RayDenoiserMode::FfxDenoiser => crate::denoise::BypassAction::ReplaceWithFfxRefl,
+            // `Raw` is a no-op because the title pass already decoded/scattered the center ray.
+            _ => return,
+        };
+        let Some(stage) = p.stages.first() else {
+            return;
+        };
+        let Some(pass) = crate::denoise::classify_title_pass(&stage.shader.hash, &p.name) else {
+            return;
+        };
+        if !matches!(
+            pass,
+            crate::denoise::TitlePass::SpatialFilterStd | crate::denoise::TitlePass::SpatialFilter
+        ) {
+            return;
+        }
+        // Select the decoded full-res color UAV, excluding RGBA8 (28) G-buffer SRVs
+        // and preferring non-RGBA16F or largest-area color UAV over the RGBA16F hit-distance/vector UAV.
+        let mut best: Option<(u8, u64, usize)> = None;
+        for u in &stage.plan.table_used {
+            if u.kind != ResourceType::Uav {
+                continue;
+            }
+            let Some(res) = self.resolve_table_resource(true, u.slot, u.table_offset_dwords) else {
+                continue;
+            };
+            if res == 0 || crate::resource::buffer_bytes(res as This).is_some() {
+                continue;
+            }
+            let Some(copy) = crate::resource::host_copy(res as This) else {
+                continue;
+            };
+            // SAFETY: live D3D12 resource held by Arc.
+            let desc = unsafe { copy.texture.GetDesc() };
+            if desc.Width <= 1 || desc.Height <= 1 {
+                continue;
+            }
+            let fmt = desc.Format.0;
+            // Exclude RGBA8 (28) and non-color formats; prefer R11G11B10F (26) / RGBA32F (2) over RGBA16F (10).
+            if !matches!(fmt, 2 | 10 | 26) {
+                continue;
+            }
+            let prio = if fmt == 26 { 2 } else if fmt == 2 { 1 } else { 0 };
+            let area = desc.Width * u64::from(desc.Height);
+            if best.is_none_or(|(bp, ba, _)| (prio, area) > (bp, ba)) {
+                best = Some((prio, area, res));
+            }
+        }
+        let Some((_, _, color_uav)) = best else {
+            return;
+        };
+        let hit_known = crate::rr::latest_hit_resource();
+        if crate::denoise::try_run_reflection(list, action, color_uav, color_uav, hit_known) {
+            self.after_foreign(list);
+            self.host_compute_lost();
+        }
     }
 
     fn sky_gather_zero(&mut self, list: &HostList, p: &HostPipeline) -> bool {
@@ -10569,6 +10696,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             order_compute_output(list, p);
+            self.try_denoise_post_pass(list, p);
             bump_dispatched();
             self.observe_rr_dispatch(p);
         } else {

@@ -71,7 +71,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
         int2 mv_px = clamp(int2(uint2(px) * mv_size / uint2(width, height)), int2(0, 0), int2(mv_size) - 1);
         float2 mv = mv_in.Load(int3(mv_px, 0)) * float2(mv_scale_x, mv_scale_y);
         if (all(isfinite(mv)))
-            prev_uv = uv + mv;
+            prev_uv = uv + mv / dims;
     }
 
     // 3x3 neighborhood moments for clamping.

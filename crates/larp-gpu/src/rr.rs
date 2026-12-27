@@ -87,7 +87,7 @@ pub(crate) fn latest_denoise_guides(
 ) -> Option<(ID3D12Resource, Option<std::sync::Arc<crate::resource::HostTexture>>, Option<View>)> {
     let map = map()?.ok()?;
     let now = crate::queue::presented() + 1;
-    let bound = gbuffer::latest_for(want_size).or_else(gbuffer::latest)?;
+    let bound = gbuffer::latest_for(want_size)?;
     let limit = fresh_frames();
     let fresh = now.saturating_sub(limit)..=now;
     if !fresh.contains(&bound.frame) {
@@ -112,7 +112,7 @@ pub(crate) fn latest_denoise_guides(
         return None;
     }
     let view = view(&fresh);
-    let made = convert::record(list, bound.size, convert::Kinds::of(map), &inputs, None, None, None, view).ok()?;
+    let made = convert::record(list, bound.size, convert::Kinds::of(map), &inputs, None, None, None, None, None, view).ok()?;
     let depth_copy = (bound.depth != 0)
         .then(|| crate::resource::host_copy(bound.depth as crate::object::This))
         .flatten();
@@ -420,17 +420,28 @@ impl View {
         if !(rotation_rows && no_translation && transposed) {
             return None;
         }
-        let position = [w(48), w(49), w(50)];
+        let position = [-w(48), -w(49), -w(50)];
         if !position.iter().all(|p| p.is_finite()) {
             return None;
         }
         let mut world_to_view = rotation;
-        // Row-vector convention (`v_row * M`): row 3 holds `-pos * R` so `[pos, 1] * WTV == [0, 0, 0, 1]`.
+        // Convert RH (-Z forward) to LH (+Z forward) matching view_to_clip[2][3] = +1.0.
+        for r in 0..3 {
+            world_to_view[r][2] = -world_to_view[r][2];
+        }
+        // Row-vector convention (`v_row * M`): row 3 holds `-pos * R` in f64 so `[pos, 1] * WTV == [0, 0, 0, 1]`.
         for j in 0..3 {
-            world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
+            let dot = f64::from(position[0]) * f64::from(world_to_view[0][j])
+                + f64::from(position[1]) * f64::from(world_to_view[1][j])
+                + f64::from(position[2]) * f64::from(world_to_view[2][j]);
+            world_to_view[3][j] = (-dot) as f32;
         }
         world_to_view[3][3] = 1.0;
-        Some(View { world_to_view, view_to_world: inverse, position, scale })
+        let mut view_to_world = inverse;
+        for c in 0..3 {
+            view_to_world[2][c] = -view_to_world[2][c];
+        }
+        Some(View { world_to_view, view_to_world, position, scale })
     }
 }
 
@@ -551,6 +562,7 @@ pub(crate) struct Guides {
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
     pub reactive: Option<ID3D12Resource>,
+    pub sanitized_color: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     #[allow(dead_code)] // set where the guides are made; nothing reads it yet
@@ -603,7 +615,9 @@ pub(crate) fn gather(
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
-    mv: Option<&ID3D12Resource>,
+    depth: Option<&ID3D12Resource>,
+    reactive_in: Option<&ID3D12Resource>,
+    transparency_in: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -688,12 +702,23 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, mv, view) {
+        let made = match convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &inputs,
+            hit_tex.as_ref(),
+            color,
+            depth,
+            reactive_in,
+            transparency_in,
+            view,
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
         // The hit distance and reactive mask are made only where their input is.
-        let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
+        let convert::Outputs { albedo, specular, normals, hit, reactive, sanitized_color } = made;
         return Some(Guides {
             albedo,
             specular,
@@ -701,6 +726,7 @@ pub(crate) fn gather(
             roughness: None,
             hit,
             reactive,
+            sanitized_color,
             specular_mv,
             packed: true,
             converted: true,
@@ -740,6 +766,7 @@ pub(crate) fn gather(
         roughness,
         hit,
         reactive: None,
+        sanitized_color: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,
@@ -854,7 +881,7 @@ mod tests {
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
         ];
-        let pos = [12.5f32, -34.25, 7.75];
+        let eye = [12.5f32, -34.25, 7.75];
         let mut words = vec![0u32; 51];
         for row in 0..4 {
             for col in 0..4 {
@@ -864,12 +891,16 @@ mod tests {
         }
         words[16] = 1.0f32.to_bits();
         words[21] = 1.0f32.to_bits();
-        words[48] = pos[0].to_bits();
-        words[49] = pos[1].to_bits();
-        words[50] = pos[2].to_bits();
+        // Title CBV stores `-eye` in words[48..51].
+        words[48] = (-eye[0]).to_bits();
+        words[49] = (-eye[1]).to_bits();
+        words[50] = (-eye[2]).to_bits();
 
         let view = View::of_constants(&words).expect("valid camera constants");
-        let p = [pos[0], pos[1], pos[2], 1.0f32];
+        assert_eq!(view.position, eye);
+        assert_eq!(view.world_to_view[2][2], -1.0, "RH->LH column 2 negated");
+        assert_eq!(view.view_to_world[2][2], -1.0, "RH->LH row 2 negated");
+        let p = [eye[0], eye[1], eye[2], 1.0f32];
         let mut transformed = [0.0f32; 4];
         for j in 0..4 {
             transformed[j] = (0..4).map(|i| p[i] * view.world_to_view[i][j]).sum();

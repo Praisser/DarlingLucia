@@ -3077,43 +3077,7 @@ fn job_isolated(dest: u64, inputs: u64) -> Option<(Job, Vec<(Arc<crate::shadow::
     Some((job, copies))
 }
 
-/// Cached TLAS/BLAS prebuild sizes: avoids repeated
-/// `GetRaytracingAccelerationStructurePrebuildInfo` driver calls and per-job `geometries.clone()`.
-static TLAS_PREBUILD_CACHE: std::sync::RwLock<
-    Option<crate::host::FastMap<(u32, u32), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>>,
-> = std::sync::RwLock::new(None);
-
-fn tlas_prebuild_info(
-    ready: &Ready,
-    flags: u32,
-    count: u32,
-    stand_in: u64,
-) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
-    let key = (flags & !0x20, count);
-    if prebuild_memo_on()
-        && let Some(info) = TLAS_PREBUILD_CACHE
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|m| m.get(&key).copied())
-    {
-        return info;
-    }
-    let instances = if count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(true, key.0, count, &[], instances);
-    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-    if prebuild_memo_on() {
-        let mut cache = TLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
-        let map = cache.get_or_insert_with(crate::host::FastMap::default);
-        if map.len() >= 4096 {
-            map.clear();
-        }
-        map.insert(key, info);
-    }
-    info
-}
+mod prebuild;
 
 /// Whether TLAS/BLAS prebuild memoization is enabled (`LARP_RT_PREBUILD_MEMO`, default ON; `0` disables).
 fn prebuild_memo_on() -> bool {
@@ -3143,38 +3107,16 @@ fn keep_replaced_top_on() -> bool {
     })
 }
 
-static BLAS_PREBUILD_CACHE: std::sync::RwLock<
-    Option<crate::host::FastMap<(u32, u64), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>>,
-> = std::sync::RwLock::new(None);
-
-fn blas_prebuild_key(flags: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> (u32, u64) {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    geometries.len().hash(&mut h);
-    for g in geometries {
-        g.Type.0.hash(&mut h);
-        g.Flags.0.hash(&mut h);
-        // SAFETY: `geometry()` only constructs triangle geometries.
-        let t = unsafe { g.Anonymous.Triangles };
-        (t.Transform3x4 != 0).hash(&mut h);
-        t.IndexFormat.0.hash(&mut h);
-        t.VertexFormat.0.hash(&mut h);
-        t.IndexCount.hash(&mut h);
-        t.VertexCount.hash(&mut h);
-        (t.IndexBuffer != 0).hash(&mut h);
-        (t.VertexBuffer.StartAddress != 0).hash(&mut h);
-        t.VertexBuffer.StrideInBytes.hash(&mut h);
-    }
-    (flags & !0x20, h.finish())
-}
-
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
     if job.top {
-        job.info = tlas_prebuild_info(ready, job.flags, job.count, stand_in);
+        let instances = if job.count > 0 { stand_in } else { 0 };
+        let inputs = host_inputs(true, job.flags & !0x20, job.count, &[], instances);
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        job.info = unsafe { prebuild::prebuild_info(&ready.device, &inputs) };
         return;
     }
     // Mutate in place (`geometry()` leaves transform/index/vertex addresses 0 when queued)
@@ -3188,28 +3130,9 @@ fn size_job(ready: &Ready, job: &mut Job) {
     for g in job.positions.iter().map(|p| p.0) {
         job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let key = blas_prebuild_key(job.flags, &job.geometries);
-    if prebuild_memo_on()
-        && let Some(info) = BLAS_PREBUILD_CACHE
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .and_then(|m| m.get(&key).copied())
-    {
-        job.info = info;
-    } else {
-        let inputs = host_inputs(false, key.0, job.count, &job.geometries, 0);
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
-        if prebuild_memo_on() {
-            let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
-            let map = cache.get_or_insert_with(crate::host::FastMap::default);
-            if map.len() >= 4096 {
-                map.clear();
-            }
-            map.insert(key, job.info);
-        }
-    }
+    let inputs = host_inputs(false, job.flags & !0x20, job.count, &job.geometries, 0);
+    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+    job.info = unsafe { prebuild::prebuild_info(&ready.device, &inputs) };
     for g in job.transforms.iter().map(|t| t.0) {
         job.geometries[g].Anonymous.Triangles.Transform3x4 = 0;
     }
@@ -3422,7 +3345,10 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
     let sized = header(inputs).and_then(|h| {
         if h.top {
-            let info = tlas_prebuild_info(ready, h.flags, h.count, stand_in);
+            let instances = if h.count > 0 { stand_in } else { 0 };
+            let inputs = host_inputs(true, h.flags & !0x20, h.count, &[], instances);
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            let info = unsafe { prebuild::prebuild_info(&ready.device, &inputs) };
             return Ok((true, Some(h.count), info));
         }
         PREBUILD_GEOMS.with(|cell| {
@@ -3431,28 +3357,9 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
-            let key = blas_prebuild_key(h.flags, &geometries);
-            if prebuild_memo_on()
-                && let Some(info) = BLAS_PREBUILD_CACHE
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .and_then(|m| m.get(&key).copied())
-            {
-                return Ok((false, None, info));
-            }
-            let inputs = host_inputs(false, key.0, h.count, &geometries, 0);
-            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            let inputs = host_inputs(false, h.flags & !0x20, h.count, &geometries, 0);
             // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-            if prebuild_memo_on() {
-                let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
-                let map = cache.get_or_insert_with(crate::host::FastMap::default);
-                if map.len() >= 4096 {
-                    map.clear();
-                }
-                map.insert(key, info);
-            }
+            let info = unsafe { prebuild::prebuild_info(&ready.device, &inputs) };
             Ok((false, None, info))
         })
     });
@@ -6539,10 +6446,14 @@ mod recorded_destination_tests {
         g1.Anonymous.Triangles.IndexFormat = DXGI_FORMAT_R16_UINT;
         let mut g2 = g1;
         g2.Anonymous.Triangles.Transform3x4 = 0x1000;
-        let k1 = super::blas_prebuild_key(0, &[g1]);
-        let k1_again = super::blas_prebuild_key(0, &[g1]);
-        let k2 = super::blas_prebuild_key(0, &[g2]);
-        let k3 = super::blas_prebuild_key(4, &[g1]);
+        let inputs1 = super::host_inputs(false, 0, 1, &[g1], 0);
+        let inputs2 = super::host_inputs(false, 0, 1, &[g2], 0);
+        let inputs3 = super::host_inputs(false, 4, 1, &[g1], 0);
+        let (mut k1, mut k1_again, mut k2, mut k3) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        assert!(unsafe { super::prebuild::prebuild_key(&inputs1, &mut k1) });
+        assert!(unsafe { super::prebuild::prebuild_key(&inputs1, &mut k1_again) });
+        assert!(unsafe { super::prebuild::prebuild_key(&inputs2, &mut k2) });
+        assert!(unsafe { super::prebuild::prebuild_key(&inputs3, &mut k3) });
         assert_eq!(k1, k1_again);
         assert_ne!(k1, k2, "transform presence must change key");
         assert_ne!(k1, k3, "flags must change key");

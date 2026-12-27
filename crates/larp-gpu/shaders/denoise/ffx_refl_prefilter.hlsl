@@ -69,7 +69,15 @@ void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID)
     c_n *= rsqrt(c_len2);
     float c_rough = saturate(c_nr.w);
     float c_d = (flags & FLAG_HAS_DEPTH) != 0u ? depth_in.Load(int3(px, 0)) : 0.5;
-    float c_hit = (flags & FLAG_HAS_HIT) != 0u ? max(hit_in.Load(int3(px, 0)), 0.0) : 1.0;
+    float c_hit = 1.0;
+    if ((flags & FLAG_HAS_HIT) != 0u)
+    {
+        uint2 hit_size;
+        hit_in.GetDimensions(hit_size.x, hit_size.y);
+        int2 hit_px = clamp(int2(uint2(px) * hit_size / uint2(width, height)), int2(0, 0), max(int2(hit_size) - 1, int2(0, 0)));
+        float raw_hit = hit_in.Load(int3(hit_px, 0));
+        c_hit = isfinite(raw_hit) ? abs(raw_hit) : 0.0;
+    }
     float c_l = luma(c_rgb);
     float c_sigma = max(var_len_in.Load(int3(px, 0)).y, 0.02);
 

@@ -21,6 +21,11 @@ const RETAIL_BUILD_HASH: &str =
     "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const SWITCH: &str = "LARP_WORLD_LOADER_PRIORITY";
 const LATE: Duration = Duration::from_millis(33);
+const LATE_SMALL_CPU: Duration = Duration::from_millis(50);
+const SMALL_CPU_LIMIT: usize = 12;
+const LATE_STREAK: u32 = 3;
+const HOLD: Duration = Duration::from_millis(500);
+const COOLDOWN: Duration = Duration::from_millis(2000);
 const LOG_EVERY: Duration = Duration::from_secs(10);
 const MIN_LOG_SPAN: Duration = Duration::from_secs(1);
 const ROOM_FROM: usize = 16;
@@ -120,6 +125,10 @@ struct Loader {
     own: i32,
     given: i32,
     late: bool,
+    late_threshold: Duration,
+    late_streak: u32,
+    hold_until: Option<Instant>,
+    cooldown_until: Option<Instant>,
     began: Instant,
     rests: Option<Instant>,
     seat: Seat,
@@ -127,8 +136,21 @@ struct Loader {
 }
 
 impl Loader {
-    fn new(own: i32, now: Instant, seat: Seat) -> Self {
-        Self { own, given: own, late: false, began: now, rests: None, seat, stats: Stats::new(now) }
+    fn new(own: i32, now: Instant, seat: Seat, cpus: usize) -> Self {
+        let late_threshold = if cpus <= SMALL_CPU_LIMIT { LATE_SMALL_CPU } else { LATE };
+        Self {
+            own,
+            given: own,
+            late: false,
+            late_threshold,
+            late_streak: 0,
+            hold_until: None,
+            cooldown_until: None,
+            began: now,
+            rests: None,
+            seat,
+            stats: Stats::new(now),
+        }
     }
 
     fn settle(&mut self, seat: Seat) -> Option<i32> {
@@ -144,9 +166,25 @@ impl Loader {
     fn round(&mut self, now: Instant, seat: Seat) -> (Option<i32>, Option<Summary>) {
         let took = now.saturating_duration_since(self.began);
         self.began = now;
-        self.late |= took > LATE;
+        let is_late = took > self.late_threshold;
+        if is_late {
+            self.late_streak = self.late_streak.saturating_add(1);
+            if self.late {
+                self.hold_until = Some(now + HOLD);
+            } else if self.late_streak >= LATE_STREAK && self.cooldown_until.is_none_or(|until| now >= until) {
+                self.late = true;
+                self.hold_until = Some(now + HOLD);
+            }
+        } else {
+            self.late_streak = 0;
+            if self.late && self.hold_until.is_some_and(|until| now >= until) {
+                self.late = false;
+                self.hold_until = None;
+                self.cooldown_until = Some(now + COOLDOWN);
+            }
+        }
         self.stats.rounds += 1;
-        self.stats.late += u32::from(took > LATE);
+        self.stats.late += u32::from(is_late);
         self.stats.longest = self.stats.longest.max(took);
         let passed = now.saturating_duration_since(self.stats.since);
         let summary = (passed >= LOG_EVERY || seat != self.seat).then(|| Summary {
@@ -161,7 +199,12 @@ impl Loader {
 
     fn rests(&mut self, now: Instant) -> Option<i32> {
         self.rests = Some(now);
-        self.late = false;
+        self.late_streak = 0;
+        if self.late && self.hold_until.is_none_or(|until| now >= until) {
+            self.late = false;
+            self.hold_until = None;
+            self.cooldown_until = Some(now + COOLDOWN);
+        }
         self.settle(self.seat)
     }
 
@@ -187,7 +230,8 @@ impl Running {
             DuplicateHandle(process, GetCurrentThread(), process, &mut thread, 0, 0, DUPLICATE_SAME_ACCESS);
             GetThreadPriority(GetCurrentThread())
         };
-        Self { thread: thread as usize, loader: Loader::new(own, now, seat) }
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        Self { thread: thread as usize, loader: Loader::new(own, now, seat, cpus) }
     }
 
     fn apply(&self, priority: Option<i32>) {
@@ -306,11 +350,51 @@ mod tests {
     }
 
     #[test]
-    fn loader_raises_when_late_and_restores_on_rest() {
-        let t0 = Instant::now();
-        let mut loader = Loader::new(-1, t0, Seat::WhileLate);
-        assert_eq!(loader.round(t0 + Duration::from_millis(5), Seat::WhileLate).0, None);
-        assert_eq!(loader.round(t0 + Duration::from_millis(50), Seat::WhileLate).0, Some(0));
-        assert_eq!(loader.rests(t0 + Duration::from_millis(55)), Some(-1));
+    fn loader_requires_late_streak_holds_across_brief_rest_and_enforces_cooldown() {
+        let mut t = Instant::now();
+        let mut loader = Loader::new(-1, t, Seat::WhileLate, 12);
+
+        // On <= 12T, 40 ms is below the 50 ms threshold and does not build a streak.
+        t += Duration::from_millis(40);
+        assert_eq!(loader.round(t, Seat::WhileLate).0, None);
+
+        // Two 55 ms rounds are not enough (streak = 2 < 3).
+        for _ in 0..2 {
+            t += Duration::from_millis(55);
+            assert_eq!(loader.round(t, Seat::WhileLate).0, None);
+        }
+
+        // Third consecutive late round promotes to NORMAL (0) and arms 500 ms hold.
+        t += Duration::from_millis(55);
+        assert_eq!(loader.round(t, Seat::WhileLate).0, Some(0));
+
+        // Brief rest within 500 ms hold window keeps NORMAL priority.
+        t += Duration::from_millis(100);
+        assert_eq!(loader.rests(t), None);
+
+        // Rest after 500 ms hold expires demotes back to -1 and starts 2000 ms cooldown.
+        t += Duration::from_millis(450);
+        assert_eq!(loader.rests(t), Some(-1));
+        loader.wakes(t);
+
+        // Three late rounds during 2000 ms cooldown do NOT re-promote.
+        for _ in 0..3 {
+            t += Duration::from_millis(55);
+            assert_eq!(loader.round(t, Seat::WhileLate).0, None);
+        }
+
+        // Once cooldown (>= 2000 ms) has elapsed, another late round promotes again.
+        t += Duration::from_millis(2000);
+        assert_eq!(loader.round(t, Seat::WhileLate).0, Some(0));
+    }
+
+    #[test]
+    fn loader_uses_33ms_threshold_above_12_threads() {
+        let mut t = Instant::now();
+        let mut loader = Loader::new(-1, t, Seat::WhileLate, 16);
+        for expected in [None, None, Some(0)] {
+            t += Duration::from_millis(40);
+            assert_eq!(loader.round(t, Seat::WhileLate).0, expected);
+        }
     }
 }

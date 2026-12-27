@@ -214,7 +214,7 @@ pub(crate) fn record_reflection(list: &HostList, inputs: &PassInputs<'_>) -> Res
     unsafe {
         let nr_fmt = inputs.normals_rough.GetDesc().Format;
         let depth_fmt = inputs.depth.map_or(DXGI_FORMAT_R32_FLOAT, |t| super::safe_depth_srv_format(t.GetDesc().Format));
-        let hit_fmt = inputs.hit.map_or(DXGI_FORMAT_R16_FLOAT, |t| t.GetDesc().Format);
+        let hit_fmt = inputs.hit.map_or(DXGI_FORMAT_R16_FLOAT, |t| super::safe_hit_srv_format(t.GetDesc().Format));
         let mv_fmt = inputs.mv.map_or(DXGI_FORMAT_R16G16_FLOAT, |t| t.GetDesc().Format);
 
         // Pass 1: Classify (2 SRV + 1 UAV)
