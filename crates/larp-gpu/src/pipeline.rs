@@ -207,7 +207,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 quad: OnceLock::new(),
                 gloss: crate::ambient::gloss::layout(&full.to_hex()[..16], bytes),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                cull: crate::cullfirst::of_container(stage, bytes),
+                cull: crate::cullfirst::of_container(stage, bytes)
+                    || crate::cullfirst::window_draw(&full.to_hex()[..16]),
             })
         })
         .clone()
@@ -518,37 +519,33 @@ impl Shader {
         }
     }
 
-    /// Translates a mesh-output pruned variant of this shader via `shader_cache`.
-    pub(crate) fn translate_pruned_variant(
-        &self,
-        quad: bool,
-        kept_vtx_mask: u64,
-        kept_prim_mask: u64,
-    ) -> Option<Arc<Translated>> {
-        let container = self.bytes_for_translation("mesh prune variant")?;
-        let t = catch_translation(self.stage, &self.hash, quad, || {
-            translate_pruned(&container, quad, kept_vtx_mask, kept_prim_mask)
-        })
-        .ok()?;
+    /// Translates a variant of this shader made for one pipeline via `shader_cache`.
+    pub(crate) fn translate_variant(&self, quad: bool, variant: Variant) -> Option<Arc<Translated>> {
+        let container = self.bytes_for_translation("pipeline variant")?;
+        let mut t = catch_translation(self.stage, &self.hash, quad, || translate_variant(&container, quad, variant))
+            .inspect_err(|e| tracing::debug!(shader = ?self, error = %e, ?variant, "variant: does not translate so"))
+            .ok()?;
+        // One copy of its code, where `dxil_bytes_for_stage` takes it from: left in `host` it
+        // would be read from the cache again and held twice.
+        t.store_dxil();
         Some(Arc::new(t))
     }
 
-    /// Returns DXIL bytes for a `Stage`, using `pruned` (with cache reload) when present.
+    /// Returns DXIL bytes for a `Stage`, using its variant (with cache reload) when present.
     pub(crate) fn dxil_bytes_for_stage(
         &self,
         quad: bool,
-        prune: Option<(u64, u64)>,
-        pruned: Option<&Translated>,
+        variant: Option<Variant>,
+        made: Option<&Translated>,
     ) -> Option<Arc<[u8]>> {
-        let Some(t) = pruned else {
+        let Some(t) = made else {
             return self.dxil_bytes(quad);
         };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             return Some(Arc::clone(bytes));
         }
-        let (kv, kp) = prune?;
-        let container = self.bytes_for_translation("pruned dxil reload")?;
-        let host = crate::shader_cache::host_shader_pruned(&container, quad, kv, kp).ok()?;
+        let container = self.bytes_for_translation("variant dxil reload")?;
+        let host = variant?.host_shader(&container, quad).ok()?;
         Some(repin_dxil(&t.dxil, Arc::from(host.dxil)))
     }
 
@@ -718,12 +715,29 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     Ok(native_half(host, programs))
 }
 
-fn translate_pruned(
-    container: &[u8],
-    quad_masked: bool,
-    kept_vtx_mask: u64,
-    kept_prim_mask: u64,
-) -> Result<Translated, String> {
+/// A form of a mesh pipeline's programs made for that pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Variant {
+    /// The rows of the mesh program's outputs kept, per vertex and per primitive.
+    pub(crate) kept_vtx: u64,
+    pub(crate) kept_prim: u64,
+    /// The 16-bit values between the two go over packed (`larp_shader::emit::translate_packed`).
+    pub(crate) packed: bool,
+}
+
+impl Variant {
+    fn host_shader(self, container: &[u8], quad_masked: bool) -> Result<larp_shader::emit::HostShader, String> {
+        if self.packed {
+            if quad_masked {
+                return Err("no packed variant of a quad mask variant".to_owned());
+            }
+            return crate::shader_cache::host_shader_packed(container, self.kept_vtx, self.kept_prim);
+        }
+        crate::shader_cache::host_shader_pruned(container, quad_masked, self.kept_vtx, self.kept_prim)
+    }
+}
+
+fn translate_variant(container: &[u8], quad_masked: bool, variant: Variant) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -731,13 +745,7 @@ fn translate_pruned(
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader_pruned(
-        container,
-        quad_masked,
-        kept_vtx_mask,
-        kept_prim_mask,
-    )?;
-    Ok(native_half(host, programs))
+    Ok(native_half(variant.host_shader(container, quad_masked)?, programs))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -1481,6 +1489,7 @@ pub mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 pub(crate) mod crashed;
 mod created;
+pub(crate) mod first_bind;
 mod guard;
 pub(crate) mod hang_fallback;
 pub(crate) mod host;

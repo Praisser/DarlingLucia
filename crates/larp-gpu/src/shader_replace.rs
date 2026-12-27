@@ -248,6 +248,38 @@ fn independent_neon_paths() {
     }
 }
 
+/// The sun's ray-traced shadow programs built to test leaves by their texture
+/// (`shaders/replace/sun_leaf.hlsli`), by the names of the entries they stand in for.
+static SUN_LEAF: OnceLock<&'static [(&'static str, &'static [u8])]> = OnceLock::new();
+
+/// Registers the build of the sun's shadow programs [`sun_leaf_alpha`] picks. Called at process
+/// startup before [`open`]. Later calls are ignored.
+pub fn set_sun_leaf(entries: &'static [(&'static str, &'static [u8])]) {
+    let _ = SUN_LEAF.set(entries);
+}
+
+/// `LARP_SUN_LEAF_ALPHA=1` (off by default): leaves cast the shadow of their cut-out shape in the
+/// sun's ray-traced shadows, not of the whole card they are drawn on.
+fn sun_leaf_alpha() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SUN_LEAF_ALPHA")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// The faster programs for light, reflections and culling (`shaders/replace/fast`), by file name.
+static FAST: OnceLock<&'static [(&'static str, &'static [u8])]> = OnceLock::new();
+/// The usable ones of [`FAST`], read by [`open`] with the embedded table; empty where a folder
+/// is used in its place.
+static FAST_FILES: OnceLock<HashMap<(ReplacementHash, &'static str), File>> = OnceLock::new();
+
+/// Registers the faster programs [`fast_file`] picks. Called at process startup before [`open`].
+/// Later calls are ignored.
+pub fn set_fast(entries: &'static [(&'static str, &'static [u8])]) {
+    let _ = FAST.set(entries);
+}
+
 static EMBEDDED: OnceLock<&'static [(&'static str, &'static [u8])]> = OnceLock::new();
 
 /// Registers the build-time embedded `shader-replace` entries (`<filename>`, `<bytes>`).
@@ -294,6 +326,7 @@ pub(crate) fn identity() -> [u8; 32] {
         u8::from(switched_off()),
         u8::from(skip_nvidia_shadow_oom_now(false)),
         u8::from(quad_mask_replaced_on()),
+        u8::from(sun_leaf_alpha()),
     ]);
     hash.update(&neon().map(u8::from));
     if crate::neon::options()[4] { hash.update(b"neon3-original-gi"); }
@@ -369,6 +402,48 @@ struct Interface {
 /// the haze's blur where the picture is drawn small.
 const NVIDIA_ONLY: [&str; 2] = ["52a86f2c41d1882b", "68029c67dca01425"];
 
+/// Replacements that march the fog faster (`shaders/replace/gather_march.hlsli`), and the
+/// switch that picks them ([`faster_wanted`]).
+const FOG_PROGRAMS: [&str; 2] = ["915ed81ea580a276", "8bbcbda6008eaa37"];
+const FOG_SWITCH: &str = "LARP_FOG_PROGRAMS";
+
+/// The switch that picks the faster programs of `shaders/replace/fast` ([`fast_file`]).
+const FAST_SWITCH: &str = "LARP_FAST_PROGRAMS";
+
+/// Whether the programs of a switch ([`FOG_SWITCH`], [`FAST_SWITCH`]) are used: `asked` 0 never,
+/// 1 on any card, anything else on NVIDIA cards (elsewhere they were not measured).
+fn faster_wanted(asked: Option<&str>, nvidia: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => nvidia,
+    }
+}
+
+/// Whether `hash` is one of the [`FOG_PROGRAMS`] and they are not used.
+fn fog_left_out(hash: &str) -> bool {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    FOG_PROGRAMS.contains(&hash)
+        && !faster_wanted(
+            ASKED.get_or_init(|| std::env::var(FOG_SWITCH).ok()).as_deref(),
+            larp_shader::emit::host_nvidia(),
+        )
+}
+
+/// The faster program for `hash`, where they are used. The variants of the light's blend over time
+/// that the neon switches pick are of the other file: with one picked, that file is used.
+fn fast_file(hash: &str, stage: &str) -> Option<&'static File> {
+    static ASKED: OnceLock<Option<String>> = OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var(FAST_SWITCH).ok()).as_deref();
+    if !faster_wanted(asked, larp_shader::emit::host_nvidia())
+        || (hash == crate::neon::GI && gi_index(neon()) != 0)
+    {
+        return None;
+    }
+    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    FAST_FILES.get()?.get(&(ReplacementHash::parse(hash)?, stage))
+}
+
 /// Whether `hash` is in `LARP_SHADER_REPLACE_SKIP`, program hashes with commas between:
 /// their translation runs instead of the replacement.
 fn skipped(hash: &str) -> bool {
@@ -379,8 +454,14 @@ fn skipped(hash: &str) -> bool {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    if skipped(hash) || (NVIDIA_ONLY.contains(&hash) && !larp_shader::emit::host_nvidia()) {
+    if skipped(hash)
+        || fog_left_out(hash)
+        || (NVIDIA_ONLY.contains(&hash) && !larp_shader::emit::host_nvidia())
+    {
         return None;
+    }
+    if let Some(fast) = fast_file(hash, stage) {
+        return Some(fast);
     }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
@@ -412,6 +493,9 @@ pub fn open() -> Result<(), String> {
             let read_embedded_with_id = |entries| {
                 // Embedded replacement bytes are already hashed in `manifest::Parts::exe`.
                 let _ = READ_IDENTITY.set(*blake3::hash(b"embedded").as_bytes());
+                if let Some(&fast) = FAST.get() {
+                    let _ = FAST_FILES.set(read_embedded(fast)?);
+                }
                 read_embedded(entries)
             };
             let allow_disk = std::env::var("LARP_SHADER_REPLACE_DISK").as_deref() == Ok("1");
@@ -535,6 +619,11 @@ fn read(dir: &Path) -> Result<HashMap<(ReplacementHash, &'static str), File>, St
 }
 
 fn read_embedded(entries: &[(&'static str, &'static [u8])]) -> Result<HashMap<(ReplacementHash, &'static str), File>, String> {
+    let leaves: &[(&'static str, &'static [u8])] =
+        if sun_leaf_alpha() { SUN_LEAF.get().copied().unwrap_or_default() } else { &[] };
+    if sun_leaf_alpha() {
+        tracing::info!(programs = leaves.len(), "sun shadows: leaves by their cut-out shape (LARP_SUN_LEAF_ALPHA)");
+    }
     let mut wrapped: Vec<SourceEntry> = entries
         .iter()
         .map(|&(name, mut bytes)| {
@@ -551,6 +640,8 @@ fn read_embedded(entries: &[(&'static str, &'static [u8])]) -> Result<HashMap<(R
                     bytes = GI_VARIANTS.get().expect("register GI variants before open")[index - 1];
                 }
                 tracing::info!(index, "neon: GI variant");
+            } else if let Some(&(_, leaf)) = leaves.iter().find(|l| l.0 == name) {
+                bytes = leaf;
             }
             SourceEntry::Embedded { name, bytes }
         })
@@ -1276,7 +1367,20 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_interface, parse_views, read_embedded};
+    use super::{faster_wanted, parse_interface, parse_views, read_embedded};
+
+    #[test]
+    fn the_faster_programs_are_for_nvidia_cards_unless_asked() {
+        for (asked, nvidia, used) in [
+            (None, true, true),
+            (None, false, false),
+            (Some(" 0 "), true, false),
+            (Some("1"), false, true),
+            (Some(""), false, false),
+        ] {
+            assert_eq!(faster_wanted(asked, nvidia), used, "{asked:?} {nvidia}");
+        }
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {

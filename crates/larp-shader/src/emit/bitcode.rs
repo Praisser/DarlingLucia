@@ -11,6 +11,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub mod loops;
 pub mod opt;
 mod pairs;
+mod weave;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -313,6 +314,9 @@ pub(crate) struct Module {
     pixel_stage: bool,
     /// True when lowering a mesh shader (`LARP_ABI_WIDE_LOADS` RDNA 2 guard).
     mesh_stage: bool,
+    /// Several lanes were put in one thread (`weave`): the clean-up drops the side of a
+    /// choice nothing is known of (`opt`), which the rewrite leaves where a copy is not there.
+    woven: bool,
 }
 
 impl Module {

@@ -1506,6 +1506,10 @@ pub(crate) enum Wait {
     CopyAfter,
     /// The window visibility list and draw arguments must be visible to later work on this queue.
     WindowVisibility,
+    /// Before an indirect draw of the distant windows' emissive mask ([`window_mask`]).
+    WindowMask,
+    /// Before the exposure's histograms are added up ([`exposure_sums`]).
+    ExposureSums,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1544,6 +1548,15 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
             },
+            // ALL_SHADING holds the compute read of the arguments by a rectangle expansion too.
+            Wait::WindowMask => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+            },
+            Wait::ExposureSums => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1557,6 +1570,8 @@ impl Wait {
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
             Wait::WindowVisibility => "after the window visibility dispatch",
+            Wait::WindowMask => "before a distant window draw",
+            Wait::ExposureSums => "before the exposure's sums",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1569,9 +1584,28 @@ impl Wait {
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
+            Wait::WindowMask => stats::SITE_WINDOW_MASK,
+            Wait::ExposureSums => stats::SITE_EXPOSURE_SUMS,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// Whether `hash` is `PS_DistantWindowEmissivesDeferred`, whose indirect draws take their
+/// arguments and what their programs read from the windows' culling dispatch
+/// ([`Wait::WindowMask`]). `LARP_WINDOW_FENCE=0` leaves them to the title's own barriers.
+pub(crate) fn window_mask(hash: &str) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    hash == "a09dcf112c9345a7" && *ON.get_or_init(|| crate::switch_on("LARP_WINDOW_FENCE"))
+}
+
+/// Whether `hash` is the program that adds up the exposure's histograms. The title runs it right
+/// behind the one that clears them with no barrier between, an order D3D12 promises on no card:
+/// side by side, the brightness of the whole picture jumps ([`Wait::ExposureSums`], one a frame).
+/// `LARP_EXPOSURE_WAIT=0` leaves it out.
+pub(crate) fn exposure_sums(hash: &str) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    hash == "214cae4f6e1ef745" && *ON.get_or_init(|| crate::switch_on("LARP_EXPOSURE_WAIT"))
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -2403,8 +2437,10 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 35;
     pub(crate) const SITE_WINDOW_VISIBILITY: usize = 34;
+    pub(crate) const SITE_WINDOW_MASK: usize = 35;
+    pub(crate) const SITE_EXPOSURE_SUMS: usize = 36;
+    const COUNTERS: usize = 37;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2572,7 +2608,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp, {:.1} after window visibility; {:.1} of these between \
+             clamp, {:.1} after window visibility, {:.1} before distant windows; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2583,6 +2619,7 @@ pub(crate) mod stats {
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
             c[SITE_WINDOW_VISIBILITY],
+            c[SITE_WINDOW_MASK],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -4461,6 +4498,8 @@ mod window_visibility_tests {
         assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
         assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
         assert!(Wait::after_compute("577248728544d74b").is_none());
+        let draw = Wait::WindowMask.global();
+        assert!(draw.global_takes() && draw.orders_indirect());
     }
 }
 

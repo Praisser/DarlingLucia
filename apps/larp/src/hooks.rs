@@ -961,6 +961,19 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
 /// calls.
 static PAGER_GLOBALS: std::sync::OnceLock<PagerGlobals> = std::sync::OnceLock::new();
 
+/// The title's allocation of a mip job, as it was.
+static MIP_JOB_ALLOC: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's allocation of a mip job: the same call, told of no
+/// more free bytes than the job can hold (`larp_gpu::pager::raise`).
+extern "system" fn mip_job_alloc(free: i64, b: u64, c: u64, d: u64) -> usize {
+    // SAFETY: the address the detour stored, of the function's moved start,
+    // with its arguments as they came.
+    let alloc: extern "system" fn(i64, u64, u64, u64) -> usize =
+        unsafe { std::mem::transmute(MIP_JOB_ALLOC.load(Ordering::Acquire)) };
+    alloc(larp_hle::pager::raise::job_free_bytes(free), b, c, d)
+}
+
 struct PagerGlobals {
     window_a: usize,
     window_size: usize,
@@ -1221,6 +1234,15 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
                               half replaced", f.rva),
         }
     }
+    if larp_hle::pager::raise::asked() {
+        let f = &p.mip_job_alloc;
+        let hook = mip_job_alloc as *const () as usize;
+        // SAFETY: as above; `detour` compares the entry's bytes itself.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_JOB_ALLOC) } {
+            Ok(()) => larp_hle::pager::raise::hooked(),
+            Err(e) => tracing::warn!("hook: the mip job's allocation at title+{:#x} not placed: {e}", f.rva),
+        }
+    }
     Ok(())
 }
 
@@ -1453,6 +1475,8 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if is_block_written(index) || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
+    // A part of a split lighting may leave the block to an earlier one; not with the lock held.
+    crate::lighting_split::before_first_bind(index);
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1485,7 +1509,13 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     GLOBAL_TABLE_INSIDE.set(false);
     drop(drained);
     drop(held);
+    crate::lighting_split::after_first_bind(index);
     result
+}
+
+/// This thread is inside a global block's first bind, with the lock held.
+pub fn in_global_table_bind() -> bool {
+    GLOBAL_TABLE_INSIDE.get()
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -1534,6 +1564,10 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+    // A graphics context's; async compute is off where the lighting is split.
+    if N == 0 {
+        crate::lighting_split::before_fill(block, layout);
+    }
     let result = original(block, layout, table);
     larp_hle::tablefill::filled(table, layout);
     result
@@ -2221,8 +2255,11 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
+///
+/// Behind an upscaler the distance is first put back to the output's
+/// (`larp_hle::cardmem::stream_distance`).
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let x = d2 * scale * larp_hle::cardmem::stream_distance();
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0
@@ -2243,7 +2280,8 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
 /// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the texture detail option does nothing";
-    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
+    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let Some(f) = hooks.and_then(|h| h.stream_band) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
         return;
     };
@@ -2252,6 +2290,11 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
         Ok(()) => {
             larp_hle::cardmem::texture_drop_placed();
+            if let Some(m) = hooks.and_then(|h| h.mip_counts) {
+                // SAFETY: the fourth of the title's four scales, its bands' own for an upscaler, in the
+                // image of this exact build, which stays mapped.
+                unsafe { larp_hle::cardmem::title_term_at(base + m.scales + 3 * size_of::<f32>()) };
+            }
             tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);
         }
         Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),

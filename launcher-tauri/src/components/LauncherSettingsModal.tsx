@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import { DEFAULT_PATHS, formatBytes, pickPathDialog } from '@/lib/tauriBridge'
 import DevEnvTab from '@/components/DevEnvTab'
+import SaveBackupsCard from '@/components/SaveBackupsCard'
 import type {
   AppPaths,
   BackdropPresetId,
@@ -62,6 +63,8 @@ interface LauncherSettingsModalProps {
   onRequestUninstallSdk: (sdk: SdkStatus) => void
   onRescanStorage: () => void
   onCleanPipelines: () => void
+  movingCache: boolean
+  onMoveCache: () => void
   onClearOldLogs: () => void
   onOpenFolder: (path: string) => void
   onRefreshReleases: () => void
@@ -113,6 +116,8 @@ export default function LauncherSettingsModal({
   onRequestUninstallSdk,
   onRescanStorage,
   onCleanPipelines,
+  movingCache,
+  onMoveCache,
   onClearOldLogs,
   onOpenFolder,
   onRefreshReleases,
@@ -1091,10 +1096,20 @@ export default function LauncherSettingsModal({
                       <div className="flex flex-wrap items-center gap-2 pt-1">
                         <button
                           type="button"
+                          disabled={movingCache}
                           onClick={onCleanPipelines}
-                          className="h-8.5 px-3.5 rounded-lg bg-[#ededed] hover:bg-white text-[#0a0a0a] text-[12px] font-semibold cursor-pointer"
+                          className="disabled:opacity-50 h-8.5 px-3.5 rounded-lg bg-[#ededed] hover:bg-white text-[#0a0a0a] text-[12px] font-semibold cursor-pointer"
                         >
                           Clean Shader Cache
+                        </button>
+                        <button
+                          type="button"
+                          disabled={movingCache}
+                          onClick={onMoveCache}
+                          title="Moves the files to a folder you pick, on another drive for example, and uses them from there. This can take minutes."
+                          className="h-8.5 px-3.5 rounded-lg bg-[#0d0d0d] hover:bg-[#1b1b1b] border border-[#262626] text-[12px] text-[#dedede] disabled:opacity-50 cursor-pointer disabled:cursor-default"
+                        >
+                          {movingCache ? 'Moving Shader Cache…' : 'Move Shader Cache…'}
                         </button>
                         <button
                           type="button"
@@ -1140,6 +1155,8 @@ export default function LauncherSettingsModal({
                         </div>
                       ))}
                     </section>
+
+                    <SaveBackupsCard onSavesChanged={onRescanStorage} />
                   </>
                 )}
               </div>

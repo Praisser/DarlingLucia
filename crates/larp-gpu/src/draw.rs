@@ -573,7 +573,7 @@ pub(crate) struct State {
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
-    /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
+    /// current `(host_list_id, HostList::arguments_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
     /// Per-`State` cache for `memory::ready` keyed on `(list.id(), frame, memory_gen, addr_hash, const_hash)`.
     memory_ready_cache: Option<crate::memory::ReadyCache>,
@@ -659,7 +659,7 @@ fn picks_incremental_on() -> bool {
 /// Cached GPU-expanded indirect argument buffer for zero-GS `TOPO(19)` draws.
 struct RectIndirectCache {
     list_id: u64,
-    epoch: u64,
+    epoch: (u64, u64, u64),
     kind: u32,
     stride: u32,
     max: u32,
@@ -4905,7 +4905,7 @@ impl State {
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            p.first_bind.run(pso_raw, || unsafe { l.SetPipelineState(&p.pso) });
             self.host_pipeline = pso_raw;
             list.used_pipeline_id(pso_raw, &p.name);
             // The title may release the pipeline before it submits the list.
@@ -6281,6 +6281,9 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        if p.stages.first().is_some_and(|s| crate::barriers::exposure_sums(&s.shader.hash)) {
+            crate::barriers::wait(list, crate::barriers::Wait::ExposureSums);
+        }
         let n3 = if crate::neon::active() { Some(self.neon_before(list,p,true)) } else { None };
         let record_time = w5::span(w5::RECORD);
         match group_base(p) {
@@ -6304,6 +6307,8 @@ impl State {
             _ => unsafe { list.raw_shadowed().Dispatch(x, y, z) },
         }
         order_compute_output(list, p);
+        // It may have written the arguments of a draw to come.
+        self.rect_indirect_cache = None;
         drop(record_time);
         if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
         #[cfg(feature = "diagnostics")]
@@ -10229,6 +10234,12 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        if kind != DISPATCH && p.stages.iter().any(|s| crate::barriers::window_mask(&s.shader.hash)) {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
+        if kind == DISPATCH && p.stages.first().is_some_and(|s| crate::barriers::exposure_sums(&s.shader.hash)) {
+            crate::barriers::wait(list, crate::barriers::Wait::ExposureSums);
+        }
         let (bounded, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -10237,7 +10248,7 @@ impl State {
             let mut ran_compute = false;
             let resolved = if expand_rects {
                 let list_id = list.id();
-                let epoch = list.indirect_epoch();
+                let epoch = list.arguments_epoch();
                 let cached = self.rect_indirect_cache.as_ref().filter(|c| {
                     c.list_id == list_id
                         && c.epoch == epoch
@@ -10265,7 +10276,8 @@ impl State {
                             }
                             self.rect_indirect_cache = Some(RectIndirectCache {
                                 list_id,
-                                epoch,
+                                // (After the expansion, whose own wait moves it.)
+                                epoch: list.arguments_epoch(),
                                 kind,
                                 stride,
                                 max,

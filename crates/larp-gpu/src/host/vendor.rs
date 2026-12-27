@@ -32,6 +32,9 @@ impl Host {
                 last[2] >> 20
             );
             self.log_video_memory("right after that change");
+            if own.Budget < last[0] {
+                crate::neighbours::say(format!("as the system took the budget from {} to {} MB", last[0] >> 20, own.Budget >> 20));
+            }
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
@@ -130,7 +133,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved (`crate::cardmem::reserve`).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -148,6 +151,14 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Asks the system to keep `bytes` of the card's own memory for this
+    /// process.
+    pub(crate) fn reserve_video_memory(&self, bytes: u64) -> windows::core::Result<()> {
+        let Some(adapter) = self.adapter.as_ref() else { return Ok(()) };
+        // SAFETY: a live adapter, its one node, the card's own memory.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }
     }
 
     pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
@@ -526,6 +537,7 @@ impl Host {
         &self,
         pool: Pool,
         size: u64,
+        lead: u64,
     ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
         if !crate::heapfeed::mapped_heap_allowed(self.card_mapped_supported()) {
             return None;
@@ -534,7 +546,7 @@ impl Host {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: lead + size.max(1),
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
                 ..Default::default()
@@ -549,7 +561,7 @@ impl Host {
             tracing::warn!(size, "host buffers: no heap in card memory the CPU maps for an unordered-access buffer");
             return None;
         };
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
         let read = D3D12_RANGE::default();
         let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: live buffer in CPU-visible heap; empty read range = write-only PCIe mapping.
@@ -563,12 +575,14 @@ impl Host {
         Some((buffer, heap, data.cast()))
     }
 
-    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
+    /// An unordered-access buffer of `size` bytes over a zeroed heap of its
+    /// own, `lead` bytes (on 64 KiB) into it.
+    pub(crate) fn uav_buffer_in_heap(&self, pool: Pool, size: u64, lead: u64) -> Option<(ID3D12Resource, ID3D12Heap)> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: size.max(1),
+            SizeInBytes: lead + size.max(1),
             Properties: D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -588,7 +602,7 @@ impl Host {
         };
         crate::hostmem::heap(pool, &heap);
         crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
-        let buffer = self.uav_buffer_from(&heap, 0, size)?;
+        let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
     }

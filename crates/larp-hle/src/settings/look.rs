@@ -102,7 +102,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.fixes", &["+weather_fix"]),
+            ("look.section.fixes", &["+weather_fix", "+rain_fix"]),
             ("look.section.menu", &["*style", "*see", "*restart"]),
         ],
     ),
@@ -120,7 +120,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ),
             ("look.section.keyboard", &["+keyboard_layout"]),
             ("look.section.camera", &["first_person"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts", "+pad_vibration", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (

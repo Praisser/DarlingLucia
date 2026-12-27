@@ -442,6 +442,9 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if ov.get("LARP_HOLD_FPS").is_some_and(|v| v.trim() == "1") {
         cmd.env("LARP_HOLD_FPS", "1");
     }
+    if ov.get("LARP_STREAM_POOL_RAISE").is_some_and(|v| v.trim() == "1") {
+        cmd.env("LARP_STREAM_POOL_RAISE", "1");
+    }
     if let Some(value) = ov.get("reflex_with_xefg") {
         cmd.env("LARP_REFLEX_WITH_XEFG", value);
     }
@@ -600,6 +603,7 @@ pub fn launch_game(
     preload_only: bool,
 ) -> Result<String, String> {
     let mut pid_guard = state.active_pid.lock().map_err(|e| e.to_string())?;
+    crate::cache_move::check_idle()?;
     if pid_guard.is_some() {
         return Err("A DarlingLucia session is already running.".into());
     }
@@ -625,6 +629,17 @@ pub fn launch_game(
         .open(&log_path)
         .map_err(|e| e.to_string())?;
     let log_file = Arc::new(Mutex::new(file));
+
+    if !preload_only {
+        let (lvl, msg) = match crate::saves::before_session(&settings) {
+            Ok(None) => ("", String::new()),
+            Ok(Some(backup)) => ("INFO", format!("launcher: the saves changed and were backed up ({})", backup.id)),
+            Err(e) => ("WARN", format!("launcher: the saves could not be backed up: {e}")),
+        };
+        if !msg.is_empty() {
+            let _ = app.emit("session-log", LogPayload { lvl: lvl.into(), msg });
+        }
+    }
 
     let launch_exe = resolve_launch_exe(rt);
     let allow_disk_shaders = std::env::var("LARP_SHADER_REPLACE_DISK").as_deref() == Ok("1")
@@ -870,6 +885,7 @@ fn run_runtime_tool_sync(
     if args.len() != 1 || !ALLOWED_TOOLS.contains(&args[0].as_str()) {
         return Err("Security check: unsupported runtime tool command.".into());
     }
+    crate::cache_move::check_idle()?;
     let rt = Path::new(&runtime_exe);
     if !rt.is_file()
         || !rt

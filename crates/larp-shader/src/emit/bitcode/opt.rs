@@ -59,6 +59,7 @@ use super::{
 };
 
 mod guarded;
+mod road;
 
 pub static ABI_WIDE_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static GFX_REG_SUNK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -822,6 +823,9 @@ impl Module {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
+        }
+        if passes != 0 && self.pixel_stage && road::road_gradients_on() {
+            self.road_normal_gradients();
         }
     }
 
@@ -3042,6 +3046,17 @@ impl Module {
                 None
             }
             Op::Select(mut c, mut t, mut f) => {
+                // A side nothing is known of is never looked at: the other one will do. (Only in a
+                // module `weave` rewrote: the other programs' translations stay as they are.)
+                if self.woven {
+                    let none = |v: V| matches!(v, V::Const(i) if matches!(self.consts[i as usize].1, Const::Undef));
+                    if none(f) {
+                        return Some(t);
+                    }
+                    if none(t) {
+                        return Some(f);
+                    }
+                }
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }

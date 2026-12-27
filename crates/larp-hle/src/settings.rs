@@ -99,8 +99,18 @@ impl Opt {
         }
     }
 
+    /// Whether the title keeps something here that is no level of a hidden
+    /// quality field, so the place is not ours to write.
+    fn no_level(&self) -> bool {
+        larp_game::settings::HIDDEN_QUALITY.contains(&self.def.key)
+            && self.title.is_some_and(|v| ![0.0, 1.0, 2.0, 3.0].contains(&v))
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        if self.no_level() {
+            return None;
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -1156,18 +1166,18 @@ unsafe fn applying_state(s: &mut State, block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first {
+            o.title = Some(was);
+        }
         match o.written() {
             // (a field the draw scale moves keeps the title's value it was
             // scaled from, not the scaled one the block holds since)
             None => {
-                if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                if o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
                     o.title = Some(was);
                 }
             }
             Some(v) => {
-                if first {
-                    o.title = Some(was);
-                }
                 if o.def.key == "taa"
                     && v == 0.0
                     && upscaler_active
@@ -1317,6 +1327,7 @@ pub unsafe fn asking(manager: usize) {
             redraw_scale = true;
             given.push(format!("draw_scale={}", pick.map_or("default", |i| o.def.choices[i].text)));
         } else if o.def.target.in_block()
+            && !o.no_level()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
@@ -1462,6 +1473,28 @@ mod tests {
         assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+        }
+    }
+
+    #[test]
+    fn a_hidden_quality_field_is_written_only_over_one_of_its_levels() {
+        for key in larp_game::settings::HIDDEN_QUALITY {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let opt = |title| Opt {
+                def,
+                wanted: Some(3),
+                running: Some(3),
+                queued: None,
+                title,
+                env: None,
+                env_locked: false,
+            };
+            for own in [None, Some(0.0), Some(1.0), Some(2.0), Some(3.0)] {
+                assert_eq!(opt(own).written(), Some(3.0), "{key} over {own:?}");
+            }
+            for own in [-1.0, 4.0, 640.0] {
+                assert_eq!(opt(Some(own)).written(), None, "{key} over {own}");
+            }
         }
     }
 

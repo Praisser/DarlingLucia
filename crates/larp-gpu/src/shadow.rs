@@ -180,18 +180,40 @@ pub(crate) struct Shadow {
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
-/// The host heap a copy's buffer is placed over, whole, and the buffers
-/// placed in it from a later 64 KiB line on ([`Shadow::on_element`]).
+/// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
+/// and the buffers placed in it from another 64 KiB line on
+/// ([`Shadow::on_element`]).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// The copy's buffer's bytes; the heap has [`LEAD`] more before them.
     bytes: u64,
-    /// By line: the buffer from that line to the heap's end. Made at the
-    /// first view that needs the line and kept while the copy stands.
+    /// By the heap byte it starts at: the buffer from there to the heap's
+    /// end. Made at the first view that needs it and kept while the copy
+    /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// Write-only CPU mapping when placed in a `D3D12_HEAP_TYPE_GPU_UPLOAD` heap
     /// (`LARP_HEAP_DIRECT`), or `0` for ordinary card memory.
     mapped: usize,
+}
+
+/// Bytes of a fed heap's host heap before its copy's buffer: two 64 KiB
+/// lines, for the typed views in the copy's first lines that are off its
+/// element grid. 12-byte elements move by 4 bytes a line, so two lines
+/// reach every dword ([`grid_start`]).
+const LEAD: u64 = 2 << 16;
+
+/// For a view `offset` bytes into a copy that lies `lead` bytes into its
+/// host heap, of elements of `element` bytes: the heap byte, on a 64 KiB
+/// line and not the copy's own first, from which a buffer has the view
+/// begin a whole number of elements in. Lines of the copy are tried before
+/// those ahead of it, nearest first.
+fn grid_start(offset: u64, element: u64, lead: u64) -> Option<u64> {
+    const LINE: u64 = 1 << 16;
+    let at = lead.checked_add(offset)?;
+    // The grid repeats within `element` lines either way.
+    let inside = (1..element).map(|k| lead + k * LINE);
+    let ahead = (1..element).filter_map(|k| lead.checked_sub(k * LINE));
+    inside.chain(ahead).find(|&from| from <= at && (at - from).is_multiple_of(element))
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2440,12 +2462,12 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         let mapped = crate::heapfeed::direct_wanted()
-            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size))
+            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
             .flatten();
         let (buffer, heap, mapped) = match mapped {
             Some((buffer, heap, data)) => (buffer, heap, data as usize),
             None => {
-                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
                 (buffer, heap, 0)
             }
         };
@@ -2487,9 +2509,9 @@ impl Shadow {
     /// the grid by 65,536 mod 12 = 4 bytes, so a buffer from the heap's 0th,
     /// 1st or 2nd line has such a view on an element.
     ///
-    /// The fed heap's copy is placed over a heap of the layer's for this
-    /// ([`Shadow::fed_copy`]): the buffers from its later lines take no
-    /// memory and show the copy's bytes, which
+    /// The fed heap's copy is placed in a heap of the layer's for this
+    /// ([`Shadow::fed_copy`]), [`LEAD`] bytes in: the buffers from its other
+    /// lines take no memory and show the copy's bytes, which
     /// reach the card through the copy's own buffer alone (the feed's
     /// copies, in submissions of their own ahead of the lists'; shaders'
     /// writes). No aliasing barrier is recorded between a list's write
@@ -2498,30 +2520,26 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// A view in the heap's first line (or its first two, where its bytes
-    /// lie 8 past an element) has no line below it to start from, and is
-    /// left null. Every other copy is a buffer of its own with no heap to
-    /// place in: its views off its elements are left null. Unordered views
-    /// off an element use this same placed buffer (`crate::descriptor::host`
-    /// `buffer_uav`).
+    /// A view in the copy's first line (or its first two, where its bytes
+    /// lie 8 past an element) has none of the copy's lines to start from: its
+    /// buffer starts in the [`LEAD`] ahead of the copy, whose bytes no
+    /// view reads. Left null, as it was, the frame's shadow tiles missed every
+    /// entity whenever the title's page fell there. Every other copy is a
+    /// buffer of its own with no heap to place in: its views off its
+    /// elements are left null. Unordered views off an element use this same
+    /// placed buffer (`crate::descriptor::host` `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
-        if element == 0 {
-            return None;
-        }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
+        let from = grid_start(offset, element, LEAD)?;
+        let end = LEAD + lines.bytes;
+        if from >= end {
             return None;
         }
-        let bytes = lines.bytes - from;
+        let (bytes, at) = (end - from, LEAD + offset - from);
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+        if let Some(buffer) = made.iter().find(|m| m.0 == from) {
+            return Some((buffer.1.clone(), at, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -2531,10 +2549,10 @@ impl Shadow {
             "fed graphics heap: a buffer of {} MB placed at {from:#x} of its host heap of {} MB for typed buffer views of \
              {element}-byte elements on its element grid",
             bytes >> 20,
-            lines.bytes >> 20
+            end >> 20
         );
-        made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        made.push((from, buffer.clone()));
+        Some((buffer, at, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -5698,6 +5716,22 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod grid_start_tests {
+    use super::{LEAD, grid_start};
+
+    #[test]
+    fn every_dword_of_the_copy_has_a_line_to_start_from() {
+        for offset in (4..1 << 18).step_by(4).filter(|o| o % 12 != 0) {
+            let from = grid_start(offset, 12, LEAD).expect("a line");
+            assert!(from != LEAD && from % (1 << 16) == 0 && from <= LEAD + offset);
+            assert_eq!((LEAD + offset - from) % 12, 0);
+        }
+        assert_eq!(grid_start(18_064, 0, LEAD), None);
+        assert_eq!(grid_start(18_064, 12, 0), None);
+    }
 }
 
 #[cfg(test)]

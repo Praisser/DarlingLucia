@@ -144,6 +144,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
         first: Some("LARP_PROMPTS"),
     },
+    Start { key: "pad_vibration", store: Store::Menu, values: ON_OFF, first: Some("LARP_PAD_VIBRATION") },
     Start {
         key: "ds_triggers",
         store: Store::Menu,
@@ -197,6 +198,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start { key: "weather_fix", store: Store::Menu, values: OFF_ON, first: Some("LARP_WEATHER_FIX") },
+    Start { key: "rain_fix", store: Store::Menu, values: OFF_ON, first: Some("LARP_RAIN_FIX") },
     Start {
         key: "fg_backend",
         store: Store::Menu,
@@ -457,7 +459,7 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::MouseCamera => false,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "reflex_sleep"
+            "display_mode" | "pad_vibration" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "reflex_sleep"
         ) || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             || (o.key == "prompts" && crate::modules::gameinput::prompt_style_mode_live()),
     }
@@ -615,6 +617,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
                             | "hdr"
                             | "mfg_unlocker"
                             | "weather_fix"
+                            | "rain_fix"
                             | "fg_backend"
                             | "fsr_version"
                             | "fsr_fg_version"
@@ -710,6 +713,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        return;
+    }
+    if o.key == "pad_vibration" {
+        crate::modules::gameinput::set_vibration(value != "0");
+        println!("settings       menu: pad_vibration -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_trigger_strength" {

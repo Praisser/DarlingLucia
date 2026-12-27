@@ -2037,6 +2037,25 @@ fn listed() {
         });
         drop(states);
         drop(catalog.list_bytes);
+        // The known ones this install has not listed. Their keys are not
+        // among those read: they are not in the file, and the title's own
+        // creation of one is listed as any other.
+        let known_list = super::created::known_variants();
+        let mut known_states = super::created::GraphicsStates::default();
+        let mut known = 0u64;
+        super::created::visit_listed(&known_list, |listed| {
+            if SHUTDOWN.load(Ordering::Acquire) || disk_keys.contains(&listed.key_cached(&mut known_states)) {
+                return;
+            }
+            let Ok((p, false)) = pending_from_listed(&listed, &mut known_states, &mut stored) else { return };
+            known += 1;
+            other_graphics.push((p, false, false));
+            if opts.batches && other_graphics.len() == listed_batch {
+                segments.push(std::mem::replace(&mut other_graphics, Vec::with_capacity(listed_batch)));
+            }
+        });
+        drop(known_states);
+        drop(known_list);
         let cfg11 = w11::options();
         let bytes = catalog.shader_bytes.len();
         flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants, false);
@@ -2142,6 +2161,7 @@ fn listed() {
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
+            known_besides = known,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
@@ -2511,6 +2531,7 @@ fn progress() {
                         // side by side.
                         let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
                         let (abi_wide_fused, lighting_gates_applied, gfx_reg_sunk) = larp_shader::pass_telemetry();
+                        let [mesh_lanes_joined, mesh_lanes_refused] = larp_shader::emit::mesh_lanes_tally();
                         tracing::info!(
                             made,
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
@@ -2530,6 +2551,10 @@ fn progress() {
                             abi_wide_fused,
                             lighting_gates_applied,
                             gfx_reg_sunk,
+                            mesh_lanes_joined,
+                            mesh_lanes_refused,
+                            mesh_packed = super::host::MESH_PACKED_PIPELINES[0].load(Ordering::Relaxed),
+                            mesh_packed_refused = super::host::MESH_PACKED_PIPELINES[1].load(Ordering::Relaxed),
                             worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                             "pipelines: every queued one is made, the title gets its input"
                         );

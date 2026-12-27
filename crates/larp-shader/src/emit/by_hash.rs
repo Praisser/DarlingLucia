@@ -425,6 +425,94 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code works
+/// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
+/// (`lower`, `array_kind`). Read as a 2D array, the sample gets nothing (black).
+/// What each reads: with the entries.
+const CUBE_ARRAYS: &[u64] = include!("by_hash/cube_arrays.rs");
+
+/// `LARP_CUBE_ARRAYS=0` leaves [`CUBE_ARRAYS`] out (those reads come back black, as before).
+/// The key of each listed program takes it ([`rules_for`]); no other program reads it.
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_CUBE_ARRAYS"))
+}
+
+/// Whether `switch` is anything but a plain no.
+fn on_unless_off(switch: &str) -> bool {
+    std::env::var(switch)
+        .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `CS_DistanceWindowEmissivesCulling`, which parts the lit windows of far buildings in two lists
+/// with four samples of the depth pyramid. Far away that test can drop a whole facade in plain
+/// sight, and takes it back a frame later. `lower` (`write_f`) puts the far plane in place of
+/// the two depths it compares with, on both paths, so the two lists stay apart; the frustum, the
+/// places on the screen and the depth test of the draw stay as they are.
+const WINDOW_CULL: u64 = 0xa1f6cdf8874960a9;
+const WINDOW_CULL_DEPTHS: [usize; 2] = [0xd00, 0xe74];
+
+/// `LARP_WINDOW_FAR=0` keeps the title's own test.
+fn window_far_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_WINDOW_FAR"))
+}
+
+/// `CS_TemporalResolve2_Water`. Its centre and all its depth-guided neighbours leave a texel out
+/// whose ray number has bit 29 set (no ray was sent there; the light of such a texel is never
+/// written). The ten taps of its two fallback searches ask no such thing and could take what an
+/// earlier frame, or another texture, left there: patches of water that flash. These are the
+/// byte offsets of the ten in this exact program. Adapted from other GPL-3.0-or-later builds.
+const WATER_RESOLVE: u64 = 0x9a33a94e28209a2f;
+const WATER_FALLBACK_LOADS: [usize; 10] = [
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c, //
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+/// Its views (root table slot, dword in the table), as `Lower::table_place` gives them.
+const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
+const WATER_RAY_ID: (u8, u32) = (1, 6 * 8);
+/// The bit of a ray's number that says no ray was sent.
+pub(super) const WATER_NO_RAY: u32 = 1 << 29;
+
+/// `LARP_WATER_RAY_CHECK=0` keeps the ten taps as the title has them.
+fn water_ray_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_WATER_RAY_CHECK"))
+}
+
+/// Whether the load at `offset` of the current program is one of [`WATER_FALLBACK_LOADS`].
+pub(super) fn water_fallback_load(offset: usize) -> bool {
+    current_lowering().water_ray_check && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+/// Whether the texture at `place` holds the ray numbers of [`WATER_RESOLVE`] (integers).
+pub(super) fn water_ray_ids(place: Option<(u8, u32)>) -> bool {
+    current_lowering().water_ray_check && place == Some(WATER_RAY_ID)
+}
+
+/// Where the ray numbers that go with the light at `radiance` lie: only if the same table
+/// (`user_data`) is one the program already reads them from.
+pub(super) fn water_ray_view(
+    radiance: Option<(u8, u32)>,
+    user_data: u8,
+    used: &[crate::UsedResource],
+) -> Option<u32> {
+    (radiance == Some(WATER_RADIANCE)
+        && used.iter().any(|u| {
+            u.root == crate::RootType::Table
+                && u.kind == crate::ResourceType::Srv
+                && u.user_data == user_data
+                && (u.slot, u.table_offset_dwords) == WATER_RAY_ID
+                && u.dwords == 8
+        }))
+    .then_some(WATER_RAY_ID.1)
+}
+
+/// Whether the float result at `offset` of the current program is one of [`WINDOW_CULL_DEPTHS`].
+pub(super) fn window_cull_depth(offset: usize) -> bool {
+    WINDOW_CULL_DEPTHS.contains(&offset) && current_lowering().window_far
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -446,6 +534,12 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`].
+    pub cube_arrays: bool,
+    /// [`WINDOW_CULL`].
+    pub window_far: bool,
+    /// [`WATER_RESOLVE`].
+    pub water_ray_check: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -466,6 +560,9 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_arrays: CUBE_ARRAYS.contains(&h) && cube_arrays_on(),
+        window_far: h == WINDOW_CULL && window_far_on(),
+        water_ray_check: h == WATER_RESOLVE && water_ray_check_on(),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
@@ -495,6 +592,9 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            cube_arrays: false,
+            window_far: false,
+            water_ray_check: false,
             uint_buffer: None,
         }) };
 }
@@ -577,6 +677,49 @@ fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
+/// Mesh programs whose threads each take several of the console's lanes (`bitcode/weave.rs`),
+/// and how many: an NVIDIA card runs the 128 threads of a group as four rounds of 32, each
+/// waiting for its own reads, and with four lanes in a thread those reads go out together.
+/// Programs with much behind branches lose by it, so only those measured to gain are named.
+const LANES: &[(u64, u8)] = include!("by_hash/lanes.rs");
+
+/// The lanes a thread of mesh program `h` takes on this host ([`LANES`], on NVIDIA cards only);
+/// one with `LARP_MESH_LANES=0`, and with 2 or 4 there so many for every mesh program on any
+/// card (to measure). Part of a kept translation's key ([`rules_for`]).
+pub(super) fn lanes_in_one(h: u64) -> usize {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_MESH_LANES").as_deref().map(str::trim) {
+        Ok("0") => Some(1),
+        Ok("2") => Some(2),
+        Ok("4") => Some(4),
+        _ => None,
+    });
+    if let Some(n) = asked {
+        return n;
+    }
+    if !super::host_nvidia() {
+        return 1;
+    }
+    LANES.iter().find(|e| e.0 == h).map_or(1, |e| usize::from(e.1))
+}
+
+/// Mesh and pixel programs whose pipelines run both as their packed variants
+/// ([`super::translate_packed`]): (mesh, pixel).
+const PACKED: &[(u64, u64)] = include!("by_hash/packed.rs");
+
+/// Whether the pipeline of these two programs runs their packed variants on this host
+/// ([`PACKED`], on NVIDIA cards only); none with `LARP_PACK_HALVES=0`, and with 1 every
+/// pipeline that has them on any card (to measure).
+pub fn packs_halves(mesh: u64, pixel: u64) -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_PACK_HALVES").as_deref().map(str::trim) {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| super::host_nvidia() && PACKED.contains(&(mesh, pixel)))
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
@@ -629,7 +772,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, cube_arrays, window_far, water_ray_check, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -654,6 +797,22 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if bounded_scalar_reads {
             f.u64(9);
         }
+        if cube_arrays {
+            f.u64(13);
+        }
+        if window_far {
+            f.u64(14);
+            f.list(&WINDOW_CULL_DEPTHS, |f, &offset| f.usize(offset));
+        }
+        if water_ray_check {
+            f.u64(15);
+            f.u32(WATER_NO_RAY);
+            for (slot, dword) in [WATER_RADIANCE, WATER_RAY_ID] {
+                f.u8(slot);
+                f.u32(dword);
+            }
+            f.list(&WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -666,6 +825,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    let lanes = lanes_in_one(h);
+    if lanes > 1 {
+        f.u64(12);
+        f.usize(lanes);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -787,7 +952,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -802,6 +967,7 @@ mod loops_open_tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();

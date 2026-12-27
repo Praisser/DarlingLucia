@@ -20,7 +20,8 @@
 //!   host structure's (a pass of ours; an instance naming no host structure gets mask 0 and no
 //!   structure, and is counted). An update needs the structure it updates; without one it is
 //!   a full build, counted. Its scratch is the range of the title's scratch buffer the call
-//!   names ([`title_scratch`]);
+//!   names ([`title_scratch`]), or the layer's own where an update made a full build needs more
+//!   than that ([`own_scratch`]);
 //! - **rehydrate**: a full build from the call's geometry descriptions (the build does not
 //!   read the dehydrated bytes; diagnostics builds count their leaves' opaque bits), with
 //!   scratch of the layer's own (the title gives a rehydrate none);
@@ -3886,6 +3887,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     let post = (sized > 0).then(|| post_build(u64::from(sized))).flatten();
     let mut slots = 0u32;
+    // Bytes of the layer's own scratch this call's builds took ([`own_scratch`]).
+    let mut own_used = 0u64;
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
@@ -3972,6 +3975,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                         .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l)))),
                 },
             };
+            let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
+            // An update made a full build needs the full build's scratch, more than the title gave
+            // it: the layer's own (made here, before the map is locked).
+            let short = job.scratch.is_some_and(|(_, range)| own_scratch_for(job.flags, updating, job.top, need, range));
+            let own = if short { own_scratch(need, own_used) } else { None };
             let mut m_guard = map();
             let m = m_guard.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
@@ -3996,19 +4004,27 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     continue;
                 }
             }
-            let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            match job.scratch {
-                // (an update the layer makes a full build needs the full build's scratch, more
-                // than the title gave it)
-                Some((_, range)) if need > range => {
+            match (job.scratch, own) {
+                (title, Some((scratch, loan))) => {
+                    said_short(true, need, title.map_or(0, |t| t.1));
+                    own_used += loan.0;
+                    l.keep(&scratch);
+                    l.hold(Box::new(loan));
+                    // SAFETY: a live buffer, kept by the list.
+                    scratch_at.push((Ok(unsafe { scratch.GetGPUVirtualAddress() }), need));
+                }
+                (Some((_, range)), None) if need > range => {
+                    if short {
+                        said_short(false, need, range);
+                    }
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     let old = gone(m, job.dest);
                     drop(m_guard);
                     drop(old);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push((Ok(at), need)),
-                None => {
+                (Some((at, _)), None) => scratch_at.push((Ok(at), need)),
+                (None, None) => {
                     scratch_at.push((Err(scratch_len), need));
                     scratch_len += need.max(1).next_multiple_of(256);
                 }
@@ -4275,6 +4291,109 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     l.note_rt_write();
     drop(jobs);
     passes
+}
+
+/// Own scratch: a bottom level the title asks to update, but that stands nowhere or was built
+/// with other flags or geometry, is built in full ([`record_jobs`]), and needs a full build's
+/// scratch where the title gave an update's. Without scratch of the layer's own it was taken out
+/// until the title's next full build, and the object was missing from ray-traced shadows and
+/// reflections until then. These are the most bytes one build takes, the builds of one call, and
+/// the lists that have not run yet hold together.
+const OWN_SCRATCH_BUILD: u64 = 16 << 20;
+const OWN_SCRATCH_CALL: u64 = 64 << 20;
+const OWN_SCRATCH_HELD: u64 = 64 << 20;
+/// What a buffer takes of a heap at least, so the bounds are of memory in use.
+const OWN_SCRATCH_STEP: u64 = 64 << 10;
+static OWN_SCRATCH_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_RT_OWN_SCRATCH`: on unless `0`.
+fn own_scratch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_OWN_SCRATCH")
+            .is_ok_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.trim().eq_ignore_ascii_case(o)))
+    })
+}
+
+/// Whether a build may take the layer's own scratch: a bottom level's update (by the title's
+/// `flags`) made a full build, for which the title's `range` is too small.
+fn own_scratch_for(flags: u32, updating: bool, top: bool, need: u64, range: u64) -> bool {
+    flags & PERFORM_UPDATE != 0 && !updating && !top && need > range
+}
+
+/// The bytes a build of `need` takes, where its call took `used` already; `None` past a bound.
+fn own_scratch_bytes(need: u64, used: u64) -> Option<u64> {
+    let bytes = need.checked_next_multiple_of(OWN_SCRATCH_STEP)?;
+    (bytes <= OWN_SCRATCH_BUILD && used.checked_add(bytes)? <= OWN_SCRATCH_CALL).then_some(bytes)
+}
+
+/// Bytes of own scratch counted in [`OWN_SCRATCH_OUT`] until dropped, with its list's reset.
+struct OwnScratch(u64);
+
+impl Drop for OwnScratch {
+    fn drop(&mut self) {
+        OWN_SCRATCH_OUT.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
+/// A buffer for a build that needs `need` bytes of scratch, and its count; `None` past a bound,
+/// without memory, or with `LARP_RT_OWN_SCRATCH=0`.
+fn own_scratch(need: u64, used: u64) -> Option<(ID3D12Resource, OwnScratch)> {
+    if !own_scratch_on() {
+        return None;
+    }
+    let bytes = own_scratch_bytes(need, used)?;
+    OWN_SCRATCH_OUT
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            held.checked_add(bytes).filter(|&n| n <= OWN_SCRATCH_HELD)
+        })
+        .ok()?;
+    let loan = OwnScratch(bytes);
+    let made = buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing own scratch")?;
+    Some((made, loan))
+}
+
+/// Says in the log that a build was short of scratch, at the 1st, 2nd, 4th, 8th... time.
+fn said_short(own: bool, need: u64, range: u64) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static BUILT: AtomicU64 = AtomicU64::new(0);
+    let built = BUILT.fetch_add(u64::from(own), Ordering::Relaxed) + u64::from(own);
+    let times = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() {
+        tracing::info!(
+            times,
+            built,
+            need,
+            range,
+            "host ray tracing: an object's update had to be a full build, which needs more scratch than the title \
+             gave; with the layer's own it is built, else it is missing from ray-traced shadows and reflections until \
+             its next full build (LARP_RT_OWN_SCRATCH)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod own_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_update_made_a_full_build_takes_it() {
+        assert!(own_scratch_for(PERFORM_UPDATE, false, false, 1025, 256));
+        assert!(!own_scratch_for(PERFORM_UPDATE, false, false, 256, 256));
+        assert!(!own_scratch_for(PERFORM_UPDATE, true, false, 1025, 256));
+        assert!(!own_scratch_for(PERFORM_UPDATE, false, true, 1025, 256));
+        assert!(!own_scratch_for(0, false, false, 1025, 256));
+    }
+
+    #[test]
+    fn it_is_bounded_per_build_and_per_call() {
+        assert_eq!(own_scratch_bytes(1025, 0), Some(OWN_SCRATCH_STEP));
+        assert_eq!(own_scratch_bytes(OWN_SCRATCH_BUILD, 0), Some(OWN_SCRATCH_BUILD));
+        assert_eq!(own_scratch_bytes(OWN_SCRATCH_BUILD + 1, 0), None);
+        assert_eq!(own_scratch_bytes(1, OWN_SCRATCH_CALL - OWN_SCRATCH_STEP), Some(OWN_SCRATCH_STEP));
+        assert_eq!(own_scratch_bytes(1, OWN_SCRATCH_CALL), None);
+        assert_eq!(own_scratch_bytes(u64::MAX, 0), None);
+    }
 }
 
 /// Whether a structure mapped as `(top, updatable, build_flags, geom_sig)` can be updated in

@@ -43,6 +43,8 @@ interface TuningViewProps {
   hardware: HardwareInfo
   modifiedF10Count: number
   onSelectSpecPreset: (preset: SpecPresetId) => void
+  onExportPreset: () => void
+  onImportPreset: () => void
   onUpdateQuickDock: (patch: Partial<LauncherSettings>) => void
   onUpdateSettings: (patch: Partial<LauncherSettings>) => void
   onChangeF10Value: (key: string, value: string) => void
@@ -90,6 +92,8 @@ export default function TuningView({
   hardware,
   modifiedF10Count,
   onSelectSpecPreset,
+  onExportPreset,
+  onImportPreset,
   onUpdateQuickDock,
   onUpdateSettings,
   onChangeF10Value,
@@ -189,6 +193,22 @@ export default function TuningView({
               <FileCode2 className="w-3.5 h-3.5 text-[#888888]" />
               <span>Preview INI</span>
             </button>
+            {(
+              [
+                ['Export', 'Save these picture settings as a file', onExportPreset],
+                ['Import', 'Use the picture settings of a file', onImportPreset],
+              ] as const
+            ).map(([label, title, onClick]) => (
+              <button
+                key={label}
+                type="button"
+                title={title}
+                onClick={onClick}
+                className="h-9 px-3.5 rounded-xl bg-[#141414] hover:bg-[#1c1c1c] border border-[#242424] text-[12.5px] text-[#dedede] cursor-pointer"
+              >
+                {label}
+              </button>
+            ))}
             <button
               type="button"
               onClick={() => onSelectSpecPreset('auto')}

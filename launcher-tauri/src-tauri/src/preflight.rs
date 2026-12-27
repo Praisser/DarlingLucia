@@ -83,7 +83,7 @@ fn cached_cache_sizes_mb(cache_dir: &Path) -> Option<(u64, u64)> {
     None
 }
 
-fn invalidate_cache_sizes() {
+pub(crate) fn invalidate_cache_sizes() {
     if let Ok(mut guard) = CACHED_SIZES.lock() {
         guard.generation += 1;
         guard.directory = None;
@@ -623,12 +623,11 @@ pub fn toggle_mod(file: String) -> Result<bool, String> {
     if !current.is_file() {
         return Err("Mod file not found.".into());
     }
-    let (next_name, now_enabled) = if let Some(stripped) = file.strip_suffix(".disabled") {
-        (stripped.to_string(), true)
-    } else {
-        (format!("{file}.disabled"), false)
+    let (name, now_enabled) = match file.strip_suffix(".disabled") {
+        Some(name) => (name, true),
+        None => (file.as_str(), false),
     };
-    fs::rename(&current, mods_dir.join(next_name)).map_err(|e| e.to_string())?;
+    crate::mod_sets::switch(&mods_dir, name, now_enabled)?;
     Ok(now_enabled)
 }
 
@@ -641,6 +640,7 @@ pub async fn clean_pipeline_cache() -> Result<u64, String> {
 }
 
 fn clean_pipeline_cache_blocking() -> Result<u64, String> {
+    crate::cache_move::check_idle()?;
     let pipe_dir = crate::config::current_cache_dir().join("pipelines");
     let freed_mb = dir_size_bytes(&pipe_dir) / (1024 * 1024);
     let cleaned = (|| {
@@ -742,6 +742,7 @@ pub fn open_folder(path: String) -> Result<(), String> {
 pub fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     let allowed = trimmed == "https://fluxer.gg/i0J9ggEM"
+        || trimmed == "https://aka.ms/vs/17/release/vc_redist.x64.exe"
         || trimmed.starts_with("https://github.com/Praisser/DarlingLucia");
     if !allowed {
         return Err("Refused to open untrusted external URL.".into());

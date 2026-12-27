@@ -808,6 +808,13 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+        self.barrier_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// What the arguments of an indirect draw on this list hold with: it changes with an indirect
+    /// dispatch, a barrier and a refresh of the host's copies.
+    pub(crate) fn arguments_epoch(&self) -> (u64, u64, u64) {
+        (self.indirect_epoch(), self.barrier_epoch.load(Ordering::Relaxed), self.refresh_key().1)
     }
 
     /// Whether nothing recorded since the list was opened does any work:

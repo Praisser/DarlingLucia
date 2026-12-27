@@ -148,6 +148,39 @@ pub fn hooked() {
     HOOKED.store(true, Ordering::Relaxed);
 }
 
+/// What the title-side hooks sent for a present that came before the
+/// title's write-back job ([`send_late`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Late {
+    /// The next frame's heaps were being filled already: the flip announced
+    /// those of the frame, and only the pool was sent.
+    pub next_open: bool,
+    /// The bytes announced.
+    pub bytes: u64,
+}
+
+static LATE: OnceLock<fn() -> Option<Late>> = OnceLock::new();
+
+/// Sets the title-side function [`send_late`] calls.
+pub fn set_late(send: fn() -> Option<Late>) {
+    let _ = LATE.set(send);
+}
+
+/// `LARP_LATE_HEAPS=0`: a present that comes before the title's write-back
+/// job lets the frame run on what the card has of its heaps.
+pub fn late_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch_on("LARP_LATE_HEAPS"))
+}
+
+/// A present comes before the title's write-back job: announces what that
+/// job would and has not yet (none: nothing was left, or it is switched
+/// off).
+pub(crate) fn send_late() -> Option<Late> {
+    let send = LATE.get()?;
+    if on() && late_on() { send() } else { None }
+}
+
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
 pub fn on() -> bool {

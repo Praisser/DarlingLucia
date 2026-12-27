@@ -38,6 +38,7 @@ export default function TelemetryCharts({
   const [copiedRaw, setCopiedRaw] = useState(false)
   const [expandedModal, setExpandedModal] = useState(false)
   const [comparisonOpen, setComparisonOpen] = useState(false)
+  const [otherId, setOtherId] = useState('')
 
   const slicedSamples = useMemo<TelemetryPoint[]>(() => {
     if (!activeRun) return []
@@ -73,6 +74,7 @@ export default function TelemetryCharts({
   }
 
   const top6Runs = runs.slice(0, 6)
+  const otherRun = runs.find((r) => r.id === otherId && r.id !== activeRun?.id)
   const maxComparisonFps = Math.max(120, ...top6Runs.map((r) => r.avgFps))
 
   const hoveredSample =
@@ -308,6 +310,32 @@ export default function TelemetryCharts({
                 })}
               </div>
 
+              {activeRun && runs.length > 1 && (
+                <div className="pt-3 border-t border-[#1f1f1f] space-y-3">
+                  <div className="flex flex-wrap items-center gap-2 text-[12px] text-[#a3a3a3]">
+                    <span>{activeRun.label} against</span>
+                    <select
+                      value={otherRun?.id ?? ''}
+                      onChange={(e) => setOtherId(e.target.value)}
+                      aria-label="Session to compare with"
+                      className="h-8 px-2.5 rounded-lg bg-[#0c0c0c] border border-[#262626] text-[12px] text-white cursor-pointer"
+                    >
+                      <option value="" className="bg-[#141414]">
+                        Pick a session
+                      </option>
+                      {runs
+                        .filter((r) => r.id !== activeRun.id)
+                        .map((r) => (
+                          <option key={r.id} value={r.id} className="bg-[#141414]">
+                            {r.label} ({r.startedAt})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  {otherRun && <RunDifference run={activeRun} other={otherRun} />}
+                </div>
+              )}
+
               <div className="pt-3 border-t border-[#1f1f1f] flex items-center justify-end gap-2">
                 <button
                   type="button"
@@ -377,6 +405,76 @@ export default function TelemetryCharts({
           </motion.div>
         )}
       </AnimatePresence>
+    </div>
+  )
+}
+
+const COMPARED: Array<{
+  label: string
+  unit: string
+  digits: number
+  value: (r: TelemetryRunSummary) => number
+  /** Which way is better; none where neither is. */
+  better?: 'more'
+}> = [
+  { label: 'Average FPS', unit: '', digits: 1, value: (r) => r.avgFps, better: 'more' },
+  { label: '1% Low FPS', unit: '', digits: 1, value: (r) => r.onePercentLow, better: 'more' },
+  { label: 'VRAM Peak', unit: ' GB', digits: 1, value: (r) => r.vramGb },
+  { label: 'GPU', unit: '%', digits: 0, value: (r) => r.gpuPct },
+  { label: 'CPU', unit: '%', digits: 0, value: (r) => r.cpuPct },
+]
+
+function RunDifference({
+  run,
+  other,
+}: {
+  run: TelemetryRunSummary
+  other: TelemetryRunSummary
+}) {
+  const settings = (r: TelemetryRunSummary) =>
+    `${r.buildVersion} · ${r.resolution} · ${r.upscaler} · ${Math.round(r.durationSec / 60)} min · shaders ${r.cacheWarm ? 'ready' : 'not ready'}`
+  return (
+    <div className="space-y-2">
+      <table className="w-full text-[12px] text-left">
+        <thead className="text-[#777777]">
+          <tr>
+            <th className="font-normal py-1" />
+            <th className="font-normal text-right">This</th>
+            <th className="font-normal text-right">Other</th>
+            <th className="font-normal text-right">Difference</th>
+          </tr>
+        </thead>
+        <tbody className="font-mono tabular-nums text-white">
+          {COMPARED.map((c) => {
+            const [a, b] = [c.value(run), c.value(other)]
+            const diff = Number((a - b).toFixed(c.digits))
+            const colour =
+              c.better && diff !== 0
+                ? diff > 0
+                  ? 'text-emerald-400'
+                  : 'text-[#f87171]'
+                : 'text-[#a3a3a3]'
+            return (
+              <tr key={c.label} className="border-t border-[#1b1b1b]">
+                <th className="font-sans font-normal text-[#a3a3a3] py-1.5">{c.label}</th>
+                <td className="text-right">{a.toFixed(c.digits)}{c.unit}</td>
+                <td className="text-right">{b.toFixed(c.digits)}{c.unit}</td>
+                <td className={`text-right ${colour}`}>
+                  {diff > 0 ? '+' : ''}{diff.toFixed(c.digits)}{c.unit}
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+      <div className="text-[11.5px] text-[#777777] space-y-0.5">
+        <div>This: {settings(run)}</div>
+        <div>Other: {settings(other)}</div>
+        <div>
+          Two sessions only compare well on the same route, at the same time of day and with
+          the same settings.
+        </div>
+      </div>
     </div>
   )
 }

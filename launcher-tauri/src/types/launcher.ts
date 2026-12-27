@@ -101,6 +101,8 @@ export interface HardwareInfo {
   freeDiskGb: number
   nvShaderHeapMib: 512 | 1024 | 2048
   dlssdDllPresent: boolean
+  pageFileSmall: boolean
+  cppRuntime: boolean
   recommendedTier: 'Low Spec' | 'Balanced' | 'High 1440p'
 }
 
@@ -286,6 +288,14 @@ export interface StorageBucket {
 export interface StorageStats {
   totalBytes: number
   buckets: StorageBucket[]
+}
+
+export interface SaveBackup {
+  id: string
+  epochS: number
+  /** The player's own, before a session, or before saves were replaced. */
+  kind: 'manual' | 'automatic' | 'replaced'
+  bytes: number
 }
 
 export interface InstalledBuild {

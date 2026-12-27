@@ -47,7 +47,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -64,6 +64,14 @@ struct Live {
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
+
+/// The title makes more recording threads than the build's five.
+static MORE: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`recording_threads`] gave the title more threads.
+pub fn more_threads() -> bool {
+    MORE.load(Ordering::Acquire)
+}
 
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
@@ -236,44 +244,6 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
     }
     view
-}
-
-/// `LARP_LIGHTING_SPLIT`: strictly OFF by default (`0`) to prevent
-/// a beach/sand flicker race.
-#[allow(dead_code)]
-fn lighting_split_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_LIGHTING_SPLIT")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-    })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-enum LptMode {
-    Dynamic,
-    All,
-    TopN(usize),
-    Off,
-}
-
-#[allow(dead_code)]
-fn parse_lpt_mode(raw: Option<&str>) -> LptMode {
-    let Some(raw) = raw else {
-        return LptMode::Dynamic;
-    };
-    let t = raw.trim().to_ascii_lowercase();
-    match t.as_str() {
-        "" | "dynamic" | "dyn" | "auto" => LptMode::Dynamic,
-        "0" | "off" | "false" | "no" => LptMode::Off,
-        "all" => LptMode::All,
-        _ => {
-            let n = t.strip_prefix("top").unwrap_or(&t).parse::<usize>().ok();
-            n.map_or(LptMode::Dynamic, |k| LptMode::TopN(k.min(32)))
-        }
-    }
 }
 
 unsafe extern "C" {
@@ -551,6 +521,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
         larp_loader::replay_for(live.added);
     });
+    crate::lighting_split::before_phases(list);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     original(list, b, c, d)
@@ -802,9 +773,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
+        Ok(replayed) => {
+            MORE.store(true, Ordering::Release);
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            );
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }

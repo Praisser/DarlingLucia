@@ -230,6 +230,10 @@ pub fn run(
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // Foam and ripples on small water (LARP_WATER_DISTURBER_ORDER). Before larp-recomp, which
+    // puts its own code in place of the lock routine this checks.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     // SAFETY: image stays mapped for the process lifetime and no title thread is running yet.
     unsafe { larp_recomp::install(&hash, image.base(), image.info().size_of_image as usize) };
     if std::env::var("LARP_HW_RT").as_deref() != Ok("0") {
@@ -253,6 +257,9 @@ pub fn run(
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
+    // The lighting recorded in three parts (LARP_LIGHTING_SPLIT, off by default).
+    // SAFETY: the mapped title image, after its recording threads; no title thread runs yet.
+    unsafe { crate::lighting_split::install(&hash, image.base()) };
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
@@ -269,6 +276,7 @@ pub fn run(
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(&hash, image.base(), crate::weather::follows_update());
     // The mouse on the world map (supported build only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -288,6 +296,12 @@ pub fn run(
     // A child entity gone from memory: skipped, not called (supported build).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    // Places where the title ends itself on a full pool or an object that is gone.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::crashguards::install(&hash, image.base()) };
+    // An object new to the scene has no speed: no dots in its ray-traced sun shadow.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::first_speed::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -759,7 +773,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 20] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -772,6 +786,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("hdr", "LARP_HDR", |v| (v == "1").then_some("1")),
+        ("pad_vibration", "LARP_PAD_VIBRATION", |v| (v == "0").then_some("0")),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
@@ -809,6 +824,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("weather_fix", "LARP_WEATHER_FIX", |v| (v == "1").then_some("1")),
+        ("rain_fix", "LARP_RAIN_FIX", |v| (v == "1").then_some("1")),
         ("fg_backend", "LARP_FG_BACKEND", |v| match v {
             "ngx" => Some("ngx"),
             "streamline" => Some("streamline"),

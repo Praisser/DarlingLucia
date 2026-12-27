@@ -768,6 +768,10 @@ pub struct StreamPager {
     /// a copy is wanted, `xmem_new16`, the size of a plain texture.
     pub readback_dest: Function,
     pub readback_calls: ReadbackCalls,
+    /// The allocation of a mip job, `fn(free_bytes) -> job`: the job keeps
+    /// the pool's free bytes as a 32-bit count of 64 KiB pages
+    /// (`larp_gpu::pager::raise`).
+    pub mip_job_alloc: Function,
     /// Offsets in the image of `g_xmem_pager_lock` and the functions that
     /// take and give it.
     pub lock: usize,
@@ -1089,6 +1093,11 @@ pub struct FrameHeapGlobals {
     /// each), which the write-back job writes back whole.
     pub gpupool: usize,
     pub gpupool_size: usize,
+    /// One byte: 0 while the frame's heaps are closed (their bytes are
+    /// final), not 0 while the next frame's are being filled. Not read from
+    /// the title's code here: `apps/larp` `heap_events` rests on it only
+    /// once it has seen the byte change.
+    pub open: usize,
 }
 
 /// The transient pool (R2) and what the enqueues read of its pages.
@@ -1555,6 +1564,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             copy_wanted: 0x4F6_68F0,
             new16: 0x4F9_7130,
             plain_size: 0x97_9820,
+        },
+        // `push rsi`, `push rdi`, `sub rsp, 28h`, `mov rdi, rcx`.
+        mip_job_alloc: Function {
+            rva: 0x20C_F700,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF],
+            rip_relative: &[],
         },
         lock: 0x71B_FAD8,
         lock_fn: 0x4B40,
@@ -2041,6 +2056,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             cards: [4],
             gpupool: 0x77A_E390,
             gpupool_size: 0x77A_E398,
+            open: 0x77A_E3A4,
         },
         transient: TransientPages {
             pool_base: 0x75D_F1B8,

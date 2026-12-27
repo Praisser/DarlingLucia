@@ -24,6 +24,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod awake;
 mod band;
 mod feedback;
 mod feel;
@@ -40,7 +41,7 @@ mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
 
-pub(crate) use feedback::set_feedback_strength;
+pub(crate) use feedback::{set_feedback_strength, set_vibration};
 use feedback::Feedback;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
@@ -947,6 +948,7 @@ struct Slot {
 struct State {
     mapped: bool,
     taps: [taps::Taps; FALLBACK + 1],
+    pad_taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1120,6 +1122,7 @@ impl Hub {
             state: Mutex::new(State {
                 mapped: true,
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1211,6 +1214,9 @@ impl Hub {
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let kinds: [_; PADS] = std::array::from_fn(|slot| source.pad_kind(slot));
             // `LARP_TRAINER=1`: publish host pad buttons to a mod menu's shared page and hold menu buttons while open.
+            if pads.iter().flatten().any(PadState::pressed) {
+                awake::pad_used(asked);
+            }
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
             if held_by_trainer != 0 {
@@ -1248,6 +1254,16 @@ impl Hub {
             && maps_keys()
             && (mouse::controls_mode() == mouse::ControlsMode::Mnk || mnk_device_active);
         crate::vehicle::set_mnk_input_active(mnk_active);
+        // The player has gone over to the keyboard and mouse: a pad that
+        // still vibrates on the desk is stopped, once.
+        if feedback::set_typing(mnk_active) {
+            let feedback = Feedback::current();
+            for (slot, pad) in pads.iter().enumerate() {
+                if pad.is_some() {
+                    lock(&self.pending_rumble)[slot] = Some((feedback, (0, 0, 0, 0)));
+                }
+            }
+        }
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
@@ -1323,7 +1339,9 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            // A short press of a pad's button too ends before the title reads.
+            let held = self.pad_taps[slot].poll_buttons(pad.unwrap_or_default(), pad.is_some() && !blocked, now);
+            let pad = pad.map(|_| with_keys(held, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1497,7 +1515,10 @@ extern "system" fn current_reading(
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    if result == S_OK && let Some((slot, pad)) = seen {
+        state.taps[slot].read(pad);
+        state.pad_taps[slot].read(pad);
+    }
     result
 }
 
@@ -1830,7 +1851,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
-        unsafe { *params }
+        feedback::felt(unsafe { *params }, feedback::typing())
     };
     if playstation::enabled() {
         playstation::set_levels(feedback, left_trigger, right_trigger);
@@ -2221,7 +2242,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {

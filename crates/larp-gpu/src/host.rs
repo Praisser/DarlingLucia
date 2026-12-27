@@ -3038,6 +3038,9 @@ pub(crate) struct HostList {
     compute: bool,
     /// Bumped whenever commands that may mutate indirect-argument buffers run on this list.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Bumped with every buffer or global barrier: what earlier commands wrote may be read after
+    /// one, so nothing expanded from a title's draw arguments before it holds.
+    barrier_epoch: std::sync::atomic::AtomicU64,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
@@ -7634,6 +7637,7 @@ impl Host {
                 title: false,
                 compute,
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                barrier_epoch: std::sync::atomic::AtomicU64::new(0),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),

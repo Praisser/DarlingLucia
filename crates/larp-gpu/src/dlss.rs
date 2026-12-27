@@ -50,7 +50,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE, ID3D12CommandAllocator, ID3D12CommandQueue,
+    ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 use windows::core::Interface;
 
 use crate::object::This;
@@ -357,6 +360,17 @@ pub(crate) fn upscaler() -> u32 {
         NOT_TAKEN => asked_for(),
         taken => taken,
     })
+}
+
+/// The render size as a part of the output's that the title was last told;
+/// 1 before it was told anything, and with its own upscaler, which does not
+/// go by what is asked here.
+pub(crate) fn answered_scale() -> f32 {
+    match TAKEN.load(Relaxed) {
+        NOT_TAKEN => 1.0,
+        taken if upscaler_of(taken) == OWN => 1.0,
+        taken => f32::from_bits(taken as u32),
+    }
 }
 
 /// DLSS or FSR answers as the title was last told, or as asked before it
@@ -1025,7 +1039,8 @@ struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
-    feature: Mutex<FeatureSlot>,
+    /// Shared with the thread that fills it first ([`make_first_ahead`]).
+    feature: Arc<Mutex<FeatureSlot>>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS/XeSS.
@@ -1161,7 +1176,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
-        feature: Mutex::new(FeatureSlot::default()),
+        feature: Arc::default(),
         rr_feature: Mutex::new(FeatureSlot::default()),
         dispatches: AtomicU64::new(0),
         fsr,
@@ -1177,6 +1192,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    if ctx.fsr.is_none() && ctx.xess.is_none() {
+        make_first_ahead(&ctx);
+    }
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     code
@@ -1486,7 +1504,7 @@ fn ensure_feature(
     crate::cardzones::own(list, CARD_UPSCALING);
     let made = {
         let _held = lock();
-        make_feature(ngx, ctx, raw, request)
+        make_feature(ngx, ctx.flags, raw, request)
     };
     slot.refused = made.is_none().then_some(request);
     let feature = made.map(Arc::new);
@@ -1517,11 +1535,93 @@ fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -
     ])
 }
 
+/// Has the run's first feature made on a thread of its own while the title
+/// loads. The title says its sizes a minute or more before it first
+/// dispatches, and the first feature of its sizes on a PC has NVIDIA's driver
+/// compile the network (kept on disk from then on), seconds in which the
+/// title's first picture stands still. A dispatch meanwhile waits at the slot
+/// as it would for its own feature, and one that asks for another feature
+/// makes that, as before. Not with Ray Reconstruction, which has a feature of
+/// its own. `LARP_DLSS_AHEAD=0` leaves the first dispatch to make it.
+fn make_first_ahead(ctx: &Context) {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let Some(ngx) = NGX.get() else { return };
+    if !crate::switch_on("LARP_DLSS_AHEAD")
+        || crate::rr::asked()
+        || ctx.max_render.contains(&0)
+        || ctx.max_upscale.contains(&0)
+        || DONE.swap(true, Relaxed)
+    {
+        return;
+    }
+    let (slot, flags) = (Arc::clone(&ctx.feature), ctx.flags);
+    // What the title's first dispatch will ask for: its context's sizes.
+    let request = FeatureRequest {
+        render: ctx.max_render,
+        output: ctx.max_upscale,
+        auto_exposure: flags & FFX_AUTO_EXPOSURE != 0,
+        packed: None,
+    };
+    let work = move || {
+        let since = Instant::now();
+        let Some(host) = crate::host::host() else { return };
+        let made = fill_ahead(&slot, || {
+            on_own_list(&host.device, |list| {
+                let _held = lock();
+                make_feature(ngx, flags, list.as_raw(), request)
+            })
+        });
+        tracing::info!(made, ms = since.elapsed().as_millis() as u64, "DLSS: the first feature, while the title loads");
+    };
+    // No thread: the first dispatch makes it.
+    let _ = std::thread::Builder::new().name("larp dlss ahead".to_owned()).spawn(work);
+}
+
+/// Fills an empty `slot`, and says whether it did.
+fn fill_ahead<T>(slot: &Mutex<FeatureSlot<T>>, make: impl FnOnce() -> Option<T>) -> bool {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.feature.is_some() || slot.refused.is_some() {
+        return false;
+    }
+    slot.feature = make().map(Arc::new);
+    slot.feature.is_some()
+}
+
+/// Runs what `record` puts on a list, on a queue of its own (the title's are
+/// not held up), and waits for the card: what `record` gave, if it all ran.
+fn on_own_list<T>(device: &ID3D12Device, record: impl FnOnce(&ID3D12GraphicsCommandList) -> Option<T>) -> Option<T> {
+    let run = || -> windows::core::Result<Option<T>> {
+        // SAFETY: plain objects of the host's device, kept until the card is
+        // done with them.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let Some(made) = record(&list) else { return Ok(None) };
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            queue.Signal(&fence, 1)?;
+            // No event: waits here.
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())?;
+            Ok(Some(made))
+        }
+    };
+    run().unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "DLSS: the first feature was not made while the title loads");
+        None
+    })
+}
+
 /// Makes a feature on `list` for a render size up to `render` and an output
-/// of `output`.
+/// of `output`, with the title's context `title_flags`.
 fn make_feature(
     ngx: &Ngx,
-    ctx: &Context,
+    title_flags: u32,
     list: *mut c_void,
     request: FeatureRequest,
 ) -> Option<Feature> {
@@ -1538,16 +1638,16 @@ fn make_feature(
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
     let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
+    if title_flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
     }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+    if title_flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
         flags |= DLSS_MV_LOW_RES;
     }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
+    if title_flags & FFX_MV_JITTERED != 0 {
         flags |= DLSS_MV_JITTERED;
     }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
+    if title_flags & FFX_DEPTH_INVERTED != 0 {
         flags |= DLSS_DEPTH_INVERTED;
     }
     if auto_exposure {
@@ -2214,6 +2314,17 @@ mod tests {
         assert_eq!(sanitize_scalars(-0.5, f32::NAN), (1.0, 16.667));
         assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
         assert_eq!(sanitize_scalars(f32::INFINITY, f32::NEG_INFINITY), (1.0, 16.667));
+    }
+
+    #[test]
+    fn the_first_feature_is_made_ahead_only_into_an_empty_slot() {
+        use super::{FeatureSlot, Mutex, fill_ahead};
+        let slot = Mutex::new(FeatureSlot::<u32>::default());
+        assert!(!fill_ahead(&slot, || None), "a failure leaves the first dispatch to try");
+        assert!(slot.lock().unwrap().refused.is_none());
+        assert!(fill_ahead(&slot, || Some(1)));
+        assert!(!fill_ahead(&slot, || panic!("the dispatch came first")));
+        assert_eq!(slot.lock().unwrap().feature.as_deref(), Some(&1));
     }
 
     #[test]

@@ -792,11 +792,16 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 /// What decides a request's decoded bytes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Key([u8; KEY]);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Key([u8; KEY]);
 
 impl Key {
-    fn of(file: &FileId, request: &Request) -> Key {
+    #[cfg(test)]
+    pub(super) fn for_test(n: u8) -> Key {
+        Key([n; KEY])
+    }
+
+    pub(super) fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
         let intermediate = if decoding & ZLIB != 0 && decoding & BCPACK != 0 {

@@ -12,6 +12,7 @@ mod heap_events;
 mod hooks;
 mod host_name;
 mod inspect;
+mod lighting_split;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -23,6 +24,7 @@ mod shader;
 mod subrender;
 mod translate;
 mod version;
+mod rain;
 mod weather;
 mod ziplogs;
 
@@ -472,6 +474,8 @@ pub fn run_cli() -> Result<()> {
         include_bytes!(concat!(env!("OUT_DIR"), "/gi2.dxil")),
         include_bytes!(concat!(env!("OUT_DIR"), "/gi3.dxil")),
     ]);
+    larp_hle::modules::d3d12x::shader_replace::set_sun_leaf(embedded_shaders::EMBEDDED_SUN_LEAF);
+    larp_hle::modules::d3d12x::shader_replace::set_fast(embedded_shaders::EMBEDDED_FAST);
     larp_hle::modules::d3d12x::shader_replace::set_embedded(
         embedded_shaders::EMBEDDED_SHADER_REPLACE,
     );
@@ -810,5 +814,15 @@ mod tests {
         )
         .expect("all embedded replacement shaders must parse without refusal");
         assert!(count > 0);
+        let leaves = super::embedded_shaders::EMBEDDED_SUN_LEAF;
+        let count = larp_hle::modules::d3d12x::shader_replace::validate_embedded(leaves)
+            .expect("the leaf build of the sun's shadow programs must parse without refusal");
+        assert_eq!(count, 20);
+        for (name, _) in leaves {
+            assert!(super::embedded_shaders::EMBEDDED_SHADER_REPLACE.iter().any(|(n, _)| n == name), "{name}");
+        }
+        let count = larp_hle::modules::d3d12x::shader_replace::validate_embedded(super::embedded_shaders::EMBEDDED_FAST)
+            .expect("the faster programs must parse without refusal");
+        assert_eq!(count, 9);
     }
 }

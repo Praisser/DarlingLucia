@@ -26,7 +26,9 @@ import {
   oldPresetRows,
   resolveAutoTier,
   upgradePresetRows,
+  readPresetFile,
   serializeSettingsIni,
+  writePresetFile,
 } from '@/data/f10Schema'
 import {
   DEFAULT_CONTROLS,
@@ -35,11 +37,13 @@ import {
   applyNvShaderHeap,
   cancelDownload,
   cleanPipelineCache,
+  moveShaderCache,
   clearBufferedLogs,
   clearOldLogs,
   deleteCachedBuild,
   downloadPresentMon,
   downloadRelease,
+  exportPreset,
   fetchGithubReleases,
   getBufferedLogs,
   getPortWatchStatus,
@@ -47,6 +51,7 @@ import {
   getStorageStats,
   importBackdrop,
   importBackdropFromPath,
+  importPreset,
   launchGame,
   listInstalledBuilds,
   listTelemetryRuns,
@@ -64,6 +69,7 @@ import {
   runRuntimeTool,
   saveF10Menu,
   saveSettings,
+  repairPageFile,
   scanHardware,
   selfUpdateLauncher,
   setWindowsResolution,
@@ -124,6 +130,8 @@ const INITIAL_HARDWARE: HardwareInfo = {
   freeDiskGb: 0,
   nvShaderHeapMib: 1024,
   dlssdDllPresent: true,
+  pageFileSmall: false,
+  cppRuntime: true,
   recommendedTier: 'Balanced',
 }
 
@@ -179,6 +187,7 @@ export default function App() {
   const [isRefreshingPreflight, setIsRefreshingPreflight] = useState(false)
   const [busyPreflightAction, setBusyPreflightAction] = useState<string | null>(null)
   const [busyToolCmd, setBusyToolCmd] = useState<string | null>(null)
+  const [movingCache, setMovingCache] = useState(false)
   const [isWarmingShaders, setIsWarmingShaders] = useState(false)
   const [isZippingLogs, setIsZippingLogs] = useState(false)
   const [isSelfUpdating, setIsSelfUpdating] = useState(false)
@@ -532,6 +541,45 @@ export default function App() {
     [f10Values, hardware.vramTotalGb, hwCtx, persist, pushToast, refreshAllDiagnostics, settings],
   )
 
+  const handleExportPreset = useCallback(async () => {
+    try {
+      if (await exportPreset(writePresetFile(f10Values, settings))) {
+        pushToast('success', 'Preset exported')
+      }
+    } catch (err) {
+      pushToast('error', 'Export Failed', String(err))
+    }
+  }, [f10Values, pushToast, settings])
+
+  const handleImportPreset = useCallback(async () => {
+    try {
+      const text = await importPreset()
+      if (text === null) return
+      const preset = readPresetFile(text, f10Values, settings)
+      const nextF10 = preset.values
+      const nextSettings: LauncherSettings = {
+        ...settings,
+        rayTracing: preset.rayTracing,
+        dlssPreset: preset.dlssPreset,
+      }
+      for (const key of Object.keys(nextF10)) {
+        Object.assign(nextSettings, deriveQuickDockPatchFromF10(key, nextF10[key], nextF10))
+      }
+      nextSettings.presetRevision = PRESET_REVISION
+      setSettings(nextSettings)
+      setF10Values(nextF10)
+      if (!(await persist(saveSettings(nextSettings, nextF10, settings, f10Values)))) return
+      await refreshAllDiagnostics(nextSettings, nextF10)
+      pushToast(
+        'success',
+        'Preset imported',
+        preset.left > 0 ? `${preset.left} settings are unknown to this version and were left out.` : undefined,
+      )
+    } catch (err) {
+      pushToast('error', 'Import Failed', err instanceof Error ? err.message : String(err))
+    }
+  }, [f10Values, persist, pushToast, refreshAllDiagnostics, settings])
+
   // A preset saved by an older version keeps rows that presets no longer lower.
   // Settings the player tuned are only told about it, once. Smaller cards stay
   // as they are: a fuller picture could run them out of memory.
@@ -662,6 +710,18 @@ export default function App() {
 
       setBusyPreflightAction(actionId)
       try {
+        if (actionId === 'get-cpp-runtime') {
+          await openExternalUrl('https://aka.ms/vs/17/release/vc_redist.x64.exe')
+          pushToast('info', 'Run the file your browser downloads', 'Then start the launcher again.')
+          return
+        }
+        if (actionId === 'repair-page-file') {
+          const message = await repairPageFile()
+          setHardware(await scanHardware())
+          await refreshAllDiagnostics(settings, f10Values)
+          pushToast('success', 'Page file repaired', message)
+          return
+        }
         if (actionId === 'verify-sha256') {
           await verifyOrCacheSha256()
         } else if (actionId === 'warm-shaders') {
@@ -1063,6 +1123,8 @@ export default function App() {
                   hardware={hardware}
                   modifiedF10Count={modifiedF10Count}
                   onSelectSpecPreset={(p) => void handleSelectSpecPreset(p)}
+                  onExportPreset={() => void handleExportPreset()}
+                  onImportPreset={() => void handleImportPreset()}
                   onUpdateQuickDock={(p) => void handleUpdateSettings(p)}
                   onUpdateSettings={(p) => void handleUpdateSettings(p)}
                   onChangeF10Value={(k, v) => void handleChangeF10Value(k, v)}
@@ -1083,10 +1145,11 @@ export default function App() {
                   mods={preflight.mods}
                   modsDir={`${settings.paths.dataFolder}\\mods`}
                   onToggleMod={(id, enabled) => {
-                    void toggleMod(id, enabled).then(async () => {
-                      await refreshAllDiagnostics(settings, f10Values)
-                    })
+                    void toggleMod(id, enabled)
+                      .catch((e) => pushToast('error', 'Add-on not changed', String(e)))
+                      .then(() => refreshAllDiagnostics(settings, f10Values))
                   }}
+                  onChanged={() => refreshAllDiagnostics(settings, f10Values)}
                   onOpenModsFolder={() => {
                     void openFolder(`${settings.paths.dataFolder}\\mods`)
                     pushToast('info', 'Opened Add-ons Folder')
@@ -1305,6 +1368,17 @@ export default function App() {
             await refreshAllDiagnostics(settings, f10Values)
             pushToast('success', 'Shader Cache Cleaned')
           })
+        }}
+        movingCache={movingCache}
+        onMoveCache={() => {
+          setMovingCache(true)
+          void moveShaderCache()
+            .then(async (message) => {
+              if (message) pushToast('success', 'Shader Cache Moved', message)
+              setStorage(await getStorageStats())
+            })
+            .catch((err) => pushToast('error', 'Shader Cache Not Moved', String(err)))
+            .finally(() => setMovingCache(false))
         }}
         onClearOldLogs={() => {
           void clearOldLogs().then((st) => {

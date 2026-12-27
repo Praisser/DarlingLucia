@@ -135,6 +135,11 @@ pub(crate) fn with_settings<T>(operation: impl FnOnce(LauncherSettings) -> Resul
     operation(store.snapshot()?.0)
 }
 
+/// One change by the launcher itself, on the newest settings.
+pub(crate) fn edit(change: impl FnOnce(&mut LauncherSettings) -> Result<(), String>) -> Result<LauncherSettings, String> {
+    Store::open(&config::data_root())?.update(Projection::Current, change)
+}
+
 pub(crate) fn launch_snapshot() -> Result<(LauncherSettings, Option<PathBuf>), String> {
     let store = Store::open(&config::data_root())?;
     let cfg = store.snapshot()?.0;

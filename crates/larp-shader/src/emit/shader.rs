@@ -868,6 +868,24 @@ impl Shader {
         self.finish_with_flags().0
     }
 
+    /// Several of the group's lanes in one thread, for the mesh programs that gain by it
+    /// (`bitcode/weave.rs`), and the clean-up of what that leaves. Before the features the code
+    /// uses are read: the clean-up may add a wave operation.
+    fn join_mesh_lanes(&mut self, passes: u32) {
+        let lanes = super::by_hash::lanes_in_one(super::by_hash::current_hash());
+        if lanes > 1
+            && self.mesh.is_some()
+            && let Some([threads, 1, 1]) = self.threads
+        {
+            let joined = self.m.weave(lanes, threads);
+            super::count_woven(joined.is_ok());
+            if joined.is_ok() {
+                self.threads = Some([threads / lanes as u32, 1, 1]);
+                self.m.optimise(passes);
+            }
+        }
+    }
+
     pub fn finish_with_flags(mut self) -> (Vec<u8>, u64) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
@@ -890,6 +908,7 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            self.join_mesh_lanes(passes);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

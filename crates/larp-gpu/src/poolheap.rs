@@ -255,9 +255,14 @@ fn max_host_overlap_bytes(
     lim_a.min(lim_b)
 }
 
+/// Whether two members are kept apart for their format: an R11G11B10 one
+/// shares with no other, one of its own format included. Water samples the
+/// last frame's picture of that format; where the title has two share only
+/// some pages, the bytes they have in common lie elsewhere on the host, and
+/// the other's writes could reach texels the console keeps.
 fn fmt26_conflicts(a_format: i32, b_format: i32, isolate: bool) -> bool {
     const DXGI_FORMAT_R11G11B10_FLOAT: i32 = 26;
-    isolate && (a_format == DXGI_FORMAT_R11G11B10_FLOAT || b_format == DXGI_FORMAT_R11G11B10_FLOAT) && a_format != b_format
+    isolate && (a_format == DXGI_FORMAT_R11G11B10_FLOAT || b_format == DXGI_FORMAT_R11G11B10_FLOAT)
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
@@ -536,6 +541,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 continue;
             };
             crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+            // The title's render targets and depth buffers lie here. With
+            // memory of their own they have this priority each
+            // (`residency::for_texture_flags`); left at the default one, the
+            // heap is what Windows moves off a full card first, and every
+            // pass then reads it over the bus.
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
             let heap_slot = heaps.len();
             crate::host::name(&heap, || {
                 format!("the alias pool {:#x}+{:#x}, heap {n}.{chunk_idx}", range.0, range.1 - range.0)
@@ -959,10 +970,10 @@ mod tests {
     }
 
     #[test]
-    fn fmt26_conflicts_with_other_formats_when_enabled() {
+    fn fmt26_conflicts_with_every_format_when_enabled() {
         assert!(fmt26_conflicts(26, 87, true));
         assert!(fmt26_conflicts(87, 26, true));
-        assert!(!fmt26_conflicts(26, 26, true));
+        assert!(fmt26_conflicts(26, 26, true));
         assert!(!fmt26_conflicts(87, 87, true));
         assert!(!fmt26_conflicts(26, 87, false));
     }

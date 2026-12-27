@@ -18,7 +18,9 @@
 //!
 //! A BCPack request from a file is served from the decoded-result store
 //! when it holds the same request's bytes, and its decoded bytes are kept
-//! there when not ([`store`]); every other request is decoded.
+//! there when not ([`store`]). A zlib request from a file is served from
+//! memory when it was unpacked a short while ago ([`kept`]). Every other
+//! request is decoded.
 //! Diagnostics builds count the requests and their time ([`stats`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -34,6 +36,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod kept;
 mod stats;
 mod work;
 mod store;
@@ -571,7 +574,7 @@ struct Job {
 unsafe impl Send for Job {}
 
 #[cfg(windows)]
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -582,7 +585,7 @@ fn total_ram_gib() -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     None
 }
 
@@ -1430,6 +1433,18 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // Unpacked a short while ago and still in memory: a copy.
+    let place = kept::key(request);
+    if let Some(unpacked) = place.as_ref().and_then(kept::find) {
+        let n = unpacked.len().min(size);
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                out[..n].copy_from_slice(&unpacked[..n]);
+                Ok(n)
+            })
+        })?;
+        return Ok(Served::Kept);
+    }
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
@@ -1466,6 +1481,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         }
     }
     let mut kept = None;
+    let mut to_keep = None;
     unpacked_source(request, bc, |source| {
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1473,12 +1489,18 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if let Some(wanted) = &wanted {
                     kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
                 }
+                if place.is_some() {
+                    to_keep = kept::copy(&out[..n]);
+                }
                 Ok(n)
             })
         })
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
         wanted.put(kept);
+    }
+    if let (Some(place), Some(unpacked)) = (place, to_keep) {
+        kept::put(place, unpacked);
     }
     tracing::trace!(
         options = format_args!("{options:#x}"),

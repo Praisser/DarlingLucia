@@ -53,6 +53,21 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchNoCull")
         || has("CullMaskPass")
         || n == "CS_Visibility"
+        || n == "CS_DistanceWindowEmissivesCulling"
+}
+
+/// Whether `hash` is a vertex or pixel program of the distant windows' draws. They hand over to one another
+/// (near materials, far ones, the emissive mask), so one left out while its pipeline is made
+/// blinks: they are waited for as the culling is. By hash, as other materials share their names.
+pub(crate) fn window_draw(hash: &str) -> bool {
+    matches!(
+        hash,
+        "81749e9de9a48b7b"
+            | "5661fc67ffeefd94"
+            | "2deec721a63fe8a5"
+            | "7bdefdfde461f6e3"
+            | "ee41ebc3eb3fbbdc"
+    )
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
@@ -99,6 +114,7 @@ mod tests {
             "CS_Tree_BatchCull",
             "CS_Visibility",
             "CS_CullMaskPass",
+            "g:CS_DistanceWindowEmissivesCulling_0123abcd",
         ] {
             assert!(in_chain(n), "{n}");
         }

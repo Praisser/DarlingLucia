@@ -29,6 +29,7 @@ import type {
   PortWatchValidationReport,
   PreflightReport,
   ReadinessCheckItem,
+  SaveBackup,
   ResolutionQuickId,
   SdkId,
   SdkStatus,
@@ -68,6 +69,8 @@ interface BackendHostHardware {
   storageFreeGb: number
   nvHeapMb: number | null
   nvHeapUnset: boolean
+  pageFileSmall: boolean
+  cppRuntime: boolean
 }
 
 interface BackendGraphicsConfig {
@@ -583,6 +586,8 @@ function mapBackendHardware(hw: BackendHostHardware): HardwareInfo {
     freeDiskGb: Math.round(hw.storageFreeGb * 10) / 10,
     nvShaderHeapMib,
     dlssdDllPresent: true,
+    pageFileSmall: hw.pageFileSmall,
+    cppRuntime: hw.cppRuntime,
     recommendedTier,
   }
 }
@@ -762,6 +767,8 @@ export async function scanHardware(): Promise<HardwareInfo> {
       freeDiskGb: 100,
       nvShaderHeapMib: 1024,
       dlssdDllPresent: true,
+      pageFileSmall: false,
+      cppRuntime: true,
       recommendedTier: 'Balanced',
     }
   )
@@ -1387,6 +1394,24 @@ export async function runPreflight(
       status: hw.commitFreeGb < 4 ? 'warn' : 'pass',
     },
     {
+      id: 'page-file',
+      label: 'Page file',
+      detail: hw.pageFileSmall
+        ? 'Off or too small: the game can run out of memory and close'
+        : 'Large enough',
+      status: hw.pageFileSmall ? 'warn' : 'pass',
+      actionLabel: hw.pageFileSmall ? 'Let Windows manage it' : undefined,
+      actionId: 'repair-page-file',
+    },
+    {
+      id: 'cpp-runtime',
+      label: 'Microsoft C++ runtime',
+      detail: hw.cppRuntime ? 'Installed' : 'Missing: the game cannot start without it',
+      status: hw.cppRuntime ? 'pass' : 'fail',
+      actionLabel: hw.cppRuntime ? undefined : 'Download from Microsoft',
+      actionId: 'get-cpp-runtime',
+    },
+    {
       id: 'shader-cache',
       label: 'Shader cache',
       detail: warm
@@ -1424,6 +1449,23 @@ export async function toggleMod(modId: string, _enabled: boolean): Promise<ModEn
   return []
 }
 
+export async function listModSets(): Promise<string[]> {
+  return isTauriRuntime() ? invoke<string[]>('list_mod_sets') : []
+}
+
+export async function saveModSet(name: string): Promise<void> {
+  if (isTauriRuntime()) await invoke('save_mod_set', { name })
+}
+
+/** The names of the set's add-ons that are not installed any more. */
+export async function applyModSet(name: string): Promise<string[]> {
+  return isTauriRuntime() ? invoke<string[]>('apply_mod_set', { name }) : []
+}
+
+export async function deleteModSet(name: string): Promise<void> {
+  if (isTauriRuntime()) await invoke('delete_mod_set', { name })
+}
+
 export async function cleanPipelineCache(): Promise<StorageStats> {
   if (isTauriRuntime()) {
     const freed = await invoke<number>('clean_pipeline_cache')
@@ -1431,6 +1473,17 @@ export async function cleanPipelineCache(): Promise<StorageStats> {
     return getStorageStats()
   }
   return getStorageStats()
+}
+
+/** What to tell the player; null when no folder was picked. */
+export async function moveShaderCache(): Promise<string | null> {
+  const path = await pickPathDialog({
+    title: 'Pick a folder for the shader cache',
+    directory: true,
+  })
+  if (!path) return null
+  await latestWrite
+  return invoke<string>('move_shader_cache', { path })
 }
 
 export async function uninstallSdk(sdkId: SdkId): Promise<SdkStatus[]> {
@@ -1532,6 +1585,40 @@ export async function clearOldLogs(): Promise<StorageStats> {
     return getStorageStats()
   }
   return getStorageStats()
+}
+
+export async function repairPageFile(): Promise<string> {
+  return isTauriRuntime() ? invoke<string>('repair_page_file') : ''
+}
+
+/** Whether a file was written; not when the dialog was closed. */
+export async function exportPreset(text: string): Promise<boolean> {
+  return isTauriRuntime() ? invoke<boolean>('export_preset', { text }) : false
+}
+
+export async function importPreset(): Promise<string | null> {
+  return isTauriRuntime() ? invoke<string | null>('import_preset') : null
+}
+
+export async function listSaveBackups(): Promise<SaveBackup[]> {
+  return isTauriRuntime() ? invoke<SaveBackup[]>('list_save_backups') : []
+}
+
+export async function createSaveBackup(): Promise<void> {
+  if (isTauriRuntime()) await invoke('create_save_backup')
+}
+
+export async function restoreSaveBackup(id: string): Promise<void> {
+  if (isTauriRuntime()) await invoke('restore_save_backup', { id })
+}
+
+/** How many saves were taken over; null when no folder was picked. */
+export async function importSaves(): Promise<number | null> {
+  const path = await pickPathDialog({
+    title: "Pick the other build's data or saves folder",
+    directory: true,
+  })
+  return path ? invoke<number>('import_saves', { path }) : null
 }
 
 // ============================================================================

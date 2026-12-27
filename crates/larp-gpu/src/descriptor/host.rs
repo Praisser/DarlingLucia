@@ -2692,14 +2692,8 @@ macro_rules! once_debug {
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
-    // Promote single cubes to 1-cube arrays so all RDNA2 `dim = 3` image ops
-    // lower uniformly as DXIL `TextureCubeArray`.
-    if words[1] == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 {
-        words[1] = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
-        words[8] = words[6];
-        words[6] = 0;
-        words[7] = 1;
-    }
+    // (A cube stays a cube: every program reads it as `TextureCube`, translated or replaced, and
+    // a view of another kind than the program names is undefined.)
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)

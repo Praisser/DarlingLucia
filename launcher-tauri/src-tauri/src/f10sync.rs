@@ -589,6 +589,7 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     lever("LARP_SUBRENDER_WORKERS", "launcher_env", "key", "Subrender Workers", "Command-list recording worker threads (6 recommended on 6C/8C CPUs).", &["4", "5", "6", "7", "8", "12"], "start", Some("Applied at startup."), Some("LARP_SUBRENDER_WORKERS"), Some("6"), Some("Lowest p99 stutter without oversubscribing 6C/8C CPUs.")),
     lever("LARP_DSP_CONVOLVE", "launcher_env", "key", "Audio Reverb DSP", "Audio convolution reverb mode (dry recommended to reduce CPU overhead).", &["dry", "on", "off"], "start", Some("Applied at startup."), Some("LARP_DSP_CONVOLVE"), Some("dry"), Some("Saves CPU FFT convolution (+1-2.8 FPS) with full stem loudness.")),
     item("LARP_HOLD_FPS", "launcher_env", "world", "Hold 30 FPS (Experimental)", "Draws detailed objects less far away while the game runs under 30 FPS, and brings your own distance back when there is time to spare (default OFF).", &["0","1"], "start", Some("LARP_HOLD_FPS")),
+    item("LARP_STREAM_POOL_RAISE", "launcher_env", "textures", "Larger Texture Pool (Experimental)", "Keeps more textures loaded than the console does. For cards of 16 GB or more in a PC with 24 GB of RAM or more, with the Series X profile and Stream Budget on Auto. Uses more memory (default OFF).", &["0","1"], "start", Some("LARP_STREAM_POOL_RAISE")),
 
     // Display & Upscaling (22)
     item("language", "picture", "display", "Menu Language", "Display language for the menu, performance overlay and advisor.", &["en","de","fr","pl","tr","zh-CN","zh-TW","es","pt-BR"], "now", Some("LARP_LANGUAGE")),
@@ -649,13 +650,16 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     item("world_height_shadow_quality", "untested", "shadows_rt", "Height-Map Shadow Quality", "Quality of world height-map shadows.", N03, "now", None),
     item("async_compute_enabled", "untested", "shadows_rt", "Asynchronous Compute", "Lets the title schedule work on its async compute queue.", SW, "now", None),
 
-    // Lighting, Reflections & Atmosphere (11)
+    // Lighting, Reflections & Atmosphere (14)
     lever("global_illumination_quality", "untested", "lighting", "Global Illumination", "Quality of indirect global illumination.", Q, "reset", Some("Applies on launch / renderer reset - avoid toggling mid-world."), None, Some("low"), Some("Major GPU frame-time lever; requires renderer reset.")),
     lever("reflection_quality", "untested", "lighting", "Reflection Quality", "Quality of world reflections.", Q, "reset", Some("Applies on launch / renderer reset."), None, Some("low"), Some("Cuts SSR/probe pass cost in wet urban scenes.")),
     lever("volumetrics_quality", "untested", "lighting", "Volumetrics Quality", "Quality of volumetric effects (fog, light shafts).", Q, "now", None, None, Some("low"), Some("Reduces volumetric raymarch overhead ~8-12%.")),
     item("volumetrics_lighting_quality", "untested", "lighting", "Volumetric Lighting", "Quality of lighting evaluated inside volumetrics.", Q, "reset", None),
+    item("volumetrics_raymarch_quality", "untested", "lighting", "Fog Detail", "Steps taken through fog and light shafts. The game itself uses Medium.", Q, "reset", None),
     item("volumetrics_raymarch_resolution_unclamped", "untested", "lighting", "Volumetric Full Resolution", "Ray marching of volumetric effects at unclamped resolution.", SW, "reset", None),
+    item("ambient_lighting_quality", "untested", "lighting", "Ambient Lighting", "Quality of indirect ambient light. The game itself uses Medium.", Q, "reset", None),
     item("lighting_quality", "untested", "lighting", "Lighting Quality", "Quality of direct lighting.", Q, "now", None),
+    item("particle_lighting_quality", "untested", "lighting", "Particle Lighting", "Quality of the light on smoke, dust and spray. The game itself uses Low.", Q, "reset", None),
     item("mirror_quality", "untested", "lighting", "Mirror Quality", "Quality of mirror reflections.", Q, "reset", None),
     item("ssro_sample_count", "untested", "lighting", "Screen-Space Samples", "Samples for screen-space reflection and occlusion.", &["1","2","4","8"], "now", None),
     item("subsurface_scatter_quality", "untested", "lighting", "Subsurface Scattering", "Quality of subsurface scattering on skin and foliage.", Q, "reset", None),
@@ -907,8 +911,8 @@ pub(crate) fn apply_overrides(cfg: &mut crate::config::LauncherSettings, values:
             let item = F10_SCHEMA.iter().find(|it| it.key == k)?;
             if item.page == "launcher_env" {
                 let value = match (k.as_str(), v.as_str()) {
-                    ("reflex_with_xefg" | "LARP_HOLD_FPS", "on") => "1",
-                    ("reflex_with_xefg" | "LARP_HOLD_FPS", "off") => "0",
+                    ("reflex_with_xefg" | "LARP_HOLD_FPS" | "LARP_STREAM_POOL_RAISE", "on") => "1",
+                    ("reflex_with_xefg" | "LARP_HOLD_FPS" | "LARP_STREAM_POOL_RAISE", "off") => "0",
                     ("stream_budget", "auto") => "default",
                     _ => v.trim(),
                 };
@@ -981,7 +985,7 @@ mod tests_catalog {
         for item in F10_SCHEMA {
             assert!(keys.insert(item.key), "duplicate F10 key: {}", item.key);
         }
-        assert_eq!(F10_SCHEMA.len(), 117);
+        assert_eq!(F10_SCHEMA.len(), 121);
     }
 }
 

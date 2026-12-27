@@ -30,6 +30,8 @@ macro_rules! assert_layout {
 
 pub use larp_gpu::xess;
 pub mod crashguard;
+pub mod crashguards;
+pub mod first_speed;
 pub mod firstperson;
 pub mod fov;
 mod host;
@@ -44,6 +46,7 @@ pub mod modmenu;
 mod minigames;
 pub mod settings;
 pub mod vehicle;
+pub mod water_order;
 pub mod weapon_equip;
 
 pub use host::HostPolicy;

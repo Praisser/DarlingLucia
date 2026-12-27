@@ -34,6 +34,8 @@ pub(super) enum Served {
     Decoded,
     /// Its decoded bytes came from the store.
     Stored,
+    /// Its decoded bytes were still in memory ([`super::kept`]).
+    Kept,
     Failed,
 }
 
@@ -237,7 +239,7 @@ mod on {
         let served = match served {
             Served::Plain => 0,
             Served::Decoded => 1,
-            Served::Stored => 2,
+            Served::Stored | Served::Kept => 2,
             Served::Failed => {
                 FAILED.fetch_add(1, Relaxed);
                 return;

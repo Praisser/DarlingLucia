@@ -46,7 +46,11 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod outputdetail;
 pub(crate) mod placeline;
+pub(crate) mod reserve;
+
+pub use outputdetail::{stream_distance, title_term_at};
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -975,6 +979,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let detail_note = outputdetail::note();
     let dyn_note = match dynamic_stage() {
         0 => String::new(),
         stage => format!(
@@ -987,7 +992,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{dyn_note}",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{dyn_note}{detail_note}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },

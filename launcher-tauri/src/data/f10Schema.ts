@@ -419,8 +419,11 @@ export const F10_SCHEMA: F10ItemSchema[] = [
   gameRow('reflection_quality', 'Reflection Quality', 'Lighting & Volumetrics', 'reset', 'High', Q, 'Quality of world reflections.'),
   gameRow('volumetrics_quality', 'Volumetrics Quality', 'Lighting & Volumetrics', 'now', 'High', Q, 'Quality of volumetric effects (fog, light shafts).', true),
   gameRow('volumetrics_lighting_quality', 'Volumetric Lighting', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Quality of lighting evaluated inside volumetrics.'),
+  gameRow('volumetrics_raymarch_quality', 'Fog Detail', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Steps taken through fog and light shafts. The game itself uses Medium.'),
   gameRow('volumetrics_raymarch_resolution_unclamped', 'Volumetric Full Resolution', 'Lighting & Volumetrics', 'reset', 'High', SW, 'Ray marching of volumetric effects at unclamped resolution.'),
+  gameRow('ambient_lighting_quality', 'Ambient Lighting', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Quality of indirect ambient light. The game itself uses Medium.'),
   gameRow('lighting_quality', 'Lighting Quality', 'Lighting & Volumetrics', 'now', 'Medium', Q, 'Quality of direct lighting.'),
+  gameRow('particle_lighting_quality', 'Particle Lighting', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Quality of the light on smoke, dust and spray. The game itself uses Low.'),
   gameRow('mirror_quality', 'Mirror Quality', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Quality of mirror reflections.'),
   gameRow('ssro_sample_count', 'Screen-Space Samples', 'Lighting & Volumetrics', 'now', 'Medium', ['1', '2', '4', '8'], 'Samples for screen-space reflection and occlusion.'),
   gameRow('subsurface_scatter_quality', 'Subsurface Scattering', 'Lighting & Volumetrics', 'reset', 'Low', Q, 'Quality of subsurface scattering on skin and foliage.'),
@@ -473,6 +476,19 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     iniKey: 'stream_budget',
     envVar: 'LARP_STREAM_BUDGET_MB',
     description: 'Residency pool cap. Over-allocating triggers PCIe paging stutter.',
+  },
+  {
+    key: 'LARP_STREAM_POOL_RAISE',
+    label: 'Larger Texture Pool (Experimental)',
+    group: 'Textures & Streaming',
+    kind: 'toggle',
+    defaultValue: '0',
+    applyTiming: 'start',
+    perfImpact: 'High',
+    iniSection: 'LauncherEnv',
+    iniKey: 'stream_pool_raise',
+    envVar: 'LARP_STREAM_POOL_RAISE',
+    description: 'Keeps more textures loaded than the console does. For cards of 16 GB or more in a PC with 24 GB of RAM or more, with the Series X profile and Stream Budget on Auto. Uses more memory.',
   },
   {
     key: 'texture_detail',
@@ -629,6 +645,12 @@ export function buildPresetF10Values(
     base.resolution = '2560x1440'
     base.frame_rate = '60'
     base.upscaler_mode = 'quality'
+    if (vram >= FULL_PICTURE_VRAM_GB) {
+      // Each one level above the game's own, which its quality levels never raise.
+      base.volumetrics_raymarch_quality = 'high'
+      base.ambient_lighting_quality = 'high'
+      base.particle_lighting_quality = 'medium'
+    }
   } else if (effective === 'testing') {
     // PortWatch Lab's rule: 4K output upscaled from 1440p (DLSS or FSR on Quality),
     // ray tracing on, no frame generation, compared with the Series X picture.
@@ -837,6 +859,88 @@ export function deriveQuickDockPatchFromF10(
     }
   }
   return patch
+}
+
+const PRESET_FORMAT = 'darlinglucia-preset'
+
+/** What belongs to a PC or its player and not to a set of picture settings. */
+const OWN_ROWS = new Set(['language', 'display_mode', 'hdr', 'nvapi_cvv'])
+
+export interface PresetFile {
+  values: F10Values
+  rayTracing: boolean
+  dlssPreset: LauncherSettings['dlssPreset']
+}
+
+export function writePresetFile(values: F10Values, settings: LauncherSettings): string {
+  const rows: F10Values = {}
+  for (const item of F10_SCHEMA) {
+    if (!OWN_ROWS.has(item.key)) rows[item.key] = values[item.key] ?? item.defaultValue
+  }
+  return JSON.stringify(
+    {
+      format: PRESET_FORMAT,
+      version: 1,
+      rayTracing: settings.rayTracing,
+      dlssPreset: settings.dlssPreset,
+      values: rows,
+    },
+    null,
+    2,
+  )
+}
+
+function isValidRow(item: F10ItemSchema, value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  if (value === 'default' || value === item.defaultValue) return true
+  if (item.kind === 'toggle') return ['on', 'off', 'true', 'false', '1', '0'].includes(value)
+  if (item.options) return item.options.some((option) => option.value === value)
+  const number = value.trim() === '' ? NaN : Number(value)
+  return number >= (item.min ?? -Infinity) && number <= (item.max ?? Infinity)
+}
+
+/**
+ * The settings of a preset file on top of `current`. Rows the file lacks get
+ * their default, so that a preset looks the same on every PC; rows this
+ * version does not know, or values it does not have, are left out and counted.
+ */
+export function readPresetFile(
+  text: string,
+  current: F10Values,
+  settings: LauncherSettings,
+): PresetFile & { left: number } {
+  let file: Record<string, unknown>
+  try {
+    file = JSON.parse(text.replace(/^\uFEFF/, ''))
+  } catch {
+    throw new Error('This file is not a preset.')
+  }
+  const rows = file?.values
+  if (file?.format !== PRESET_FORMAT || !rows || typeof rows !== 'object') {
+    throw new Error('This file is not a preset.')
+  }
+  if (file.version !== 1) throw new Error('This preset needs a newer launcher.')
+  const given = new Map(Object.entries(rows))
+  const values: F10Values = { ...current }
+  let used = 0
+  for (const item of F10_SCHEMA) {
+    if (OWN_ROWS.has(item.key)) {
+      given.delete(item.key)
+      continue
+    }
+    const value = given.get(item.key)
+    const valid = isValidRow(item, value)
+    values[item.key] = valid ? value : item.defaultValue
+    if (valid) used += 1
+  }
+  if (used === 0) throw new Error('This preset has no settings this version knows.')
+  const letter = String(file.dlssPreset)
+  return {
+    values,
+    rayTracing: typeof file.rayTracing === 'boolean' ? file.rayTracing : settings.rayTracing,
+    dlssPreset: /^[KJEDCA]$/.test(letter) ? (letter as PresetFile['dlssPreset']) : settings.dlssPreset,
+    left: given.size - used,
+  }
 }
 
 export function serializeSettingsIni(

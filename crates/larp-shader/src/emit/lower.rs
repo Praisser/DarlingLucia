@@ -37,6 +37,14 @@ use super::meshexact::MeshExact;
 
 type Why = &'static str;
 
+/// The DXIL shape of an image access `name` of the console's 2D array dimension: a 2D array (7),
+/// or a cube array (9) where the program in hand samples one (`by_hash::CUBE_ARRAYS`). The
+/// console has one dimension for both, and its code names a cube array's texel by the face
+/// coordinates and the face plus 8 times the slice.
+fn array_kind(name: &str) -> u32 {
+    if name.starts_with("image_sample") && super::by_hash::current_lowering().cube_arrays { 9 } else { 7 }
+}
+
 /// Round to nearest, breaking ties toward positive infinity. Adding 0.5 in
 /// f32 first would round 0.5.next_down() up to 1 and shift odd integers
 /// between 2^23 and 2^24. Keep the original floor for NaN and infinities.
@@ -3121,6 +3129,41 @@ thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_packed_halves`].
+    static PACKED_HALVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with mesh and pixel programs lowered as their packed variant
+/// ([`super::translate_packed`]): the 16-bit values between them go over two to a 32-bit
+/// value, as the console packs them, where the plain translation widens each to a float of
+/// its own. A host card keeps room for a mesh group's outputs by their number: fewer of
+/// them, more groups at once. The pixel program reads each pair at the triangle's corners
+/// and interpolates its halves itself, by the barycentrics of the mode it asked for.
+/// Adapted from another GPL-3.0 project of this kind.
+pub(super) fn with_packed_halves<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PACKED_HALVES.set(self.0);
+        }
+    }
+    let _restore = Restore(PACKED_HALVES.replace(true));
+    f()
+}
+
+/// Whether element `e` goes over packed in the variant ([`with_packed_halves`]). Told from
+/// the element alone, so that the program that writes it and the one that reads it agree.
+fn goes_packed(e: &SigElement) -> bool {
+    PACKED_HALVES.get() && e.half && e.kind == 0 && e.comp == 9 && e.row.is_some()
+}
+
+/// The elements as the variant declares them: a constant uint for every two halves.
+fn declare_packed(elements: &mut [SigElement]) {
+    for e in elements.iter_mut().filter(|e| goes_packed(e)) {
+        e.comp = 5;
+        e.cols = e.cols.div_ceil(2);
+        e.interp = 1;
+    }
 }
 
 /// [from larp #3535] Runs `f` with every lane of a pixel program going on past its kills
@@ -4687,6 +4730,12 @@ impl<'a> Lower<'a> {
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         super::mesh_prune::leave_out(&mut self.s).map_err(|why| unsupported(0, why))?;
+        // (after the pruning, which goes by the program's own rows and sizes)
+        if self.s.pixel {
+            declare_packed(&mut self.s.inputs);
+        } else if self.s.mesh.is_some() {
+            declare_packed(&mut self.s.outputs);
+        }
         let (ms_vtx_mask, ms_prim_mask, ms_output_bytes, ms_prune_eligible) =
             super::mesh_prune::ms_output_info(&self.s.outputs, &self.s.prims, self.s.mesh);
         let (ps_consumed_vtx, ps_consumed_prim, ps_mask_known) =
@@ -7279,6 +7328,11 @@ impl<'a> Lower<'a> {
         if v.clamp {
             f = self.unary(7, f);
         }
+        // The far plane in place of a depth of the pyramid (`by_hash::WINDOW_CULL`).
+        if super::by_hash::window_cull_depth(inst.machine.offset) {
+            let far = self.s.m.f32(0.0f32.to_bits());
+            f = self.s.m.bin(self.cur, Bin::Mul, f, far);
+        }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");
         };
@@ -9655,7 +9709,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(un),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -13839,6 +13893,9 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        if goes_packed(&self.s.inputs[id]) {
+            return self.eval_packed(id, col, eval);
+        }
         let mode = match eval {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
@@ -13868,6 +13925,65 @@ impl<'a> Lower<'a> {
         }
         let acc = acc.ok_or("an interpolation")?;
         Ok(self.as_int(acc))
+    }
+
+    /// [`Self::eval_channel`] of a half that goes over with another ([`with_packed_halves`]).
+    fn eval_packed(&mut self, id: usize, col: u8, eval: Eval) -> Result<V, Why> {
+        let (p0, i, j) = match eval {
+            Eval::Mode(1) => (true, None, None),
+            Eval::Mode(mode) => {
+                let kind = BARYCENTRICS
+                    .into_iter()
+                    .find(|&k| interp_mode(k) == Some(mode))
+                    .ok_or("packed halves in this interpolation mode")?;
+                let mut ij = [None; 2];
+                for (index, w) in ij.iter_mut().enumerate() {
+                    let x = match self.barycentric(kind, index as u8) {
+                        Val::I32(x) => x,
+                        Val::Missing(w) => return Err(w),
+                        Val::Bit(_) => return Err("barycentrics that are no number"),
+                    };
+                    *w = Some(self.as_float(x));
+                }
+                (true, ij[0], ij[1])
+            }
+            Eval::Weights { p0, i, j } => (p0, i, j),
+        };
+        let v0 = self.packed_input(id, col, 0);
+        let c = self.cur;
+        let mut acc = p0.then_some(v0);
+        for (k, w) in [(1, i), (2, j)] {
+            let Some(w) = w else { continue };
+            let vk = self.packed_input(id, col, k);
+            let d = self.s.m.bin(c, Bin::Sub, vk, v0);
+            acc = Some(match acc {
+                Some(a) => self.fmad(w, d, a),
+                None => self.s.m.bin(c, Bin::Mul, w, d),
+            });
+        }
+        let acc = acc.ok_or("an interpolation")?;
+        Ok(self.as_int(acc))
+    }
+
+    /// Half `col` of packed input element `id` at vertex `k`, as a float.
+    fn packed_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        self.s.inputs[id].usage |= 1 << (col / 2);
+        self.s.flags |= flags::BARYCENTRICS;
+        let entry = self.s.entry;
+        let args = [
+            self.s.m.i32(id as u32),
+            self.s.m.i32(0),
+            self.s.m.i8(col / 2),
+            self.s.m.i8(k),
+        ];
+        let i32t = self.s.t.i32;
+        let mut x = self.s.op(entry, "attributeAtVertex.i32", Attr::ReadNone, i32t, 137, &args);
+        if col % 2 == 1 {
+            let k16 = self.s.m.i32(16);
+            x = self.s.m.bin(entry, Bin::LShr, x, k16);
+        }
+        let f32t = self.s.t.f32;
+        self.s.op(entry, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
     }
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
@@ -13956,9 +14072,11 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
+        // Sampled by a direction: a cube, or a cube array (`array_kind`).
+        let cube = kind == 5 || kind == 9;
         // Address VGPRs in order.
         let mut regs = Vec::new();
         for a in addr {
@@ -14204,7 +14322,11 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let int_load = !sample && !*d16 && self.image_load_read_as_int(inst);
+        let int_load = !sample
+            && !*d16
+            && (self.image_load_read_as_int(inst)
+                // (the ray numbers: integers also where the code's own use does not show it)
+                || (kind == 2 && !uav && *dmask == 1 && super::by_hash::water_ray_ids(self.table_place(src))));
         let load_props = if int_load {
             (kind | if uav { 0x1000 } else { 0 }, 0x405)
         } else {
@@ -14215,6 +14337,9 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
+        // Whether a ray was sent for the texel read; without one its light is black
+        // (`by_hash::WATER_RESOLVE`).
+        let mut sent_ray = None;
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
@@ -14249,7 +14374,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -14269,7 +14394,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // image_get_lod has no array slice. Exclude it before packing the
@@ -14290,9 +14415,12 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (dir, slice) = l.cube_direction(cs[0], cs[1], cs[2], kind == 9);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -14341,7 +14469,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -14429,7 +14557,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -14468,7 +14596,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -14657,6 +14785,9 @@ impl<'a> Lower<'a> {
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
             } else {
+                if kind == 2 && !uav && !*d16 && super::by_hash::water_fallback_load(inst.machine.offset) {
+                    sent_ray = self.water_ray_sent(src, &args);
+                }
                 vec![self.s.op(
                     c,
                     "textureLoad.f32",
@@ -14694,6 +14825,13 @@ impl<'a> Lower<'a> {
                     x
                 }
             };
+            let x = match sent_ray {
+                Some(sent) => {
+                    let black = self.s.m.f32(0);
+                    self.s.m.select(c, sent, x, black)
+                }
+                None => x,
+            };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
@@ -14722,6 +14860,41 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// For the load of light with `args` from `radiance` (`by_hash::WATER_FALLBACK_LOADS`):
+    /// whether a ray was sent for the texel, read from the ray numbers of the same table at the
+    /// same texel and level. None where the program does not itself read them there.
+    fn water_ray_sent(&mut self, radiance: &Source, args: &[V]) -> Option<V> {
+        let Source::Loaded { load, .. } = radiance else {
+            return None;
+        };
+        let param = self.scalar.get(load)?.param;
+        let dword = super::by_hash::water_ray_view(
+            self.table_place(radiance),
+            self.x.native.layout.get(param)?.user_data,
+            &self.x.native.used,
+        )?;
+        let (slot, _) = self.table_place(radiance)?;
+        let Val::I32(base) = self.user(param, 0) else {
+            return None;
+        };
+        // As in `note_slot`: the host tracks a texture by its 32-byte entry.
+        self.slot_entries.insert((slot, dword / 8));
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let offset = self.s.m.i32(dword * 4);
+        let address = self.s.m.bin(c, Bin::Add, base, offset);
+        let index = self.heap_slot(RootType::Table, address, false);
+        let mut args = args.to_vec();
+        args[0] = self.s.heap_handle(c, index, false, false, (2, 0x405));
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let r = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
+        let ray = self.s.m.extract(c, r, 0);
+        let none = self.s.m.i32(super::by_hash::WATER_NO_RAY);
+        let none = self.s.m.bin(c, Bin::And, ray, none);
+        let zero = self.s.m.i32(0);
+        Some(self.s.m.cmp(c, pred::EQ, none, zero))
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
@@ -14807,9 +14980,9 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 Ã— the slice).
-    fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
+    /// With `array` the view is a cube array, whose third coordinate is the face plus 8 times
+    /// the slice: the slice too, as the host's sampler takes it.
+    fn cube_direction(&mut self, s: V, t: V, face: V, array: bool) -> ([V; 3], Option<V>) {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
         let (two, three) = (k(self, 2.0), k(self, 3.0));
@@ -14823,14 +14996,21 @@ impl<'a> Lower<'a> {
             self.s.m.bin(c, Bin::Sub, z, v),
         );
         let (one, mone) = (k(self, 1.0), k(self, -1.0));
-        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let mut slice = None;
+        if array {
+            let (three, seven) = (self.s.m.i32(3), self.s.m.i32(7));
+            let n = self.s.m.bin(c, Bin::LShr, f, three);
+            slice = Some(self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32));
+            f = self.s.m.bin(c, Bin::And, f, seven);
+        }
         // Per face +x, -x, +y, -y, +z, -z.
         let table = [
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
         ];
-        table.map(|row| {
+        let dir = table.map(|row| {
             let mut r = row[0];
             for (n, &x) in row.iter().enumerate().skip(1) {
                 let kn = self.s.m.i32(n as u32);
@@ -14838,7 +15018,8 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, x, r);
             }
             r
-        })
+        });
+        (dir, slice)
     }
 
     /// A buffer atomic `op` (an `atomicBinOp` operation, or `u32::MAX` for
@@ -15567,6 +15748,11 @@ impl<'a> Lower<'a> {
         {
             return Err("a 16-bit output the stage data does not mark");
         }
+        let packed = if mesh && !primitive {
+            packed_stores(&self.s.outputs, &mut stores)?
+        } else {
+            Vec::new()
+        };
         // A mesh lane writes its own vertex or primitive, where it exports.
         let at = if mesh {
             let flat = self.mesh_thread();
@@ -15618,6 +15804,32 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        for PackedStore { id, col, low, high } in packed {
+            let c = self.cur;
+            let k16 = self.s.m.i32(16);
+            let mut x = self.i32_of(low.0)?;
+            // (both halves of one dword as they are: nothing to put together)
+            if low.1 || high != Some((low.0, true)) {
+                if low.1 {
+                    x = self.s.m.bin(c, Bin::LShr, x, k16);
+                }
+                if let Some((value, of_high)) = high {
+                    let mut y = self.i32_of(value)?;
+                    if of_high {
+                        y = self.s.m.bin(c, Bin::LShr, y, k16);
+                    }
+                    let mask = self.s.m.i32(0xffff);
+                    x = self.s.m.bin(c, Bin::And, x, mask);
+                    y = self.s.m.bin(c, Bin::Shl, y, k16);
+                    x = self.s.m.bin(c, Bin::Or, x, y);
+                }
+            }
+            self.s.outputs[id].usage |= 1 << col;
+            let args = [self.s.m.i32(id as u32), self.s.m.i32(0), self.s.m.i8(col), x, self.mesh_thread()];
+            let void = self.s.t.void;
+            self.s.op(self.cur, "storeVertexOutput.i32", Attr::NoUnwind, void, 171, &args);
+            self.mesh_wrote(0);
+        }
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -16298,6 +16510,55 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 }
+
+/// A 16-bit half an export gives: the dword it is in, and whether it is the upper half there.
+type Half = (Value, bool);
+
+/// Two halves of an element that go over as one 32-bit value ([`with_packed_halves`]).
+struct PackedStore {
+    /// The element and the value's place in it.
+    id: usize,
+    col: u8,
+    low: Half,
+    /// None past the element's end.
+    high: Option<Half>,
+}
+
+/// Takes the halves that go over packed out of an export's `stores` (element, channel, dword,
+/// half), two by two. An export that gives one of two alone is refused: the other would be lost.
+fn packed_stores(
+    outputs: &[SigElement],
+    stores: &mut Vec<(usize, u8, Value, Option<bool>)>,
+) -> Result<Vec<PackedStore>, Why> {
+    let mut out = Vec::new();
+    let half = |id: usize, col: u8| -> Option<Half> {
+        stores.iter().find(|s| s.0 == id && s.1 == col).and_then(|s| Some((s.2, s.3?)))
+    };
+    for &(id, col, value, high) in stores.iter().filter(|s| goes_packed(&outputs[s.0])) {
+        let of_high = high.ok_or("a 16-bit output the stage data does not mark")?;
+        if col % 2 == 1 {
+            half(id, col - 1).ok_or("a half exported without the one before it")?;
+            continue;
+        }
+        let next = half(id, col + 1);
+        if next.is_none() && col + 1 < outputs[id].cols {
+            return Err("a half exported without the one after it");
+        }
+        out.push(PackedStore { id, col: col / 2, low: (value, of_high), high: next });
+    }
+    stores.retain(|s| !goes_packed(&outputs[s.0]));
+    Ok(out)
+}
+
+/// The kinds of barycentrics with an interpolation mode of the host ([`interp_mode`]).
+const BARYCENTRICS: [Barycentric; 6] = [
+    Barycentric::PerspectiveCenter,
+    Barycentric::PerspectiveCentroid,
+    Barycentric::PerspectiveSample,
+    Barycentric::LinearCenter,
+    Barycentric::LinearCentroid,
+    Barycentric::LinearSample,
+];
 
 /// The DXIL interpolation mode of a kind of barycentrics (none for the
 /// pull model).
