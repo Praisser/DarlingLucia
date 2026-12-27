@@ -1581,6 +1581,7 @@ fn make_first_ahead(ctx: &Context) {
         output: ctx.max_upscale,
         auto_exposure: flags & FFX_AUTO_EXPOSURE != 0,
         packed: None,
+        rr_preset: 0,
     };
     let work = move || {
         let since = Instant::now();
