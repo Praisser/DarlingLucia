@@ -338,3 +338,10 @@ Keep the save, route, camera, weather and time fixed. Compare LOD 0.5 with 1.0 f
 |---|---|---|---|
 | `LARP_RAIN_FIX` | `1` to install | `0` (off) | Rain falls in free roam (also in `F10`, Display, from the next start): a wet weather whose data does not rain is lent the data and the sky of the title's own rain, and the drops fall at the strength it names. Missions and cutscenes keep their weather, and nothing of it is in a save. Rain costs frame time on the card. Installed only if every place it goes by is found in the title's code. |
 | `LARP_WEATHER_FIX` | `1` to install | `0` (off) | Opt-in runtime fixes for the title's dynamic weather progression and seasonal schedule (also toggleable directly in `F1` / `F10 → Display`): a weather override's `persist_after_overtime` no longer outlives the preset it belongs to; a hold timer cleared mid-overtime is not re-armed by the following frames; a save whose persisted season fell behind the story's progression is re-synced once the title's own tables are up; and the day-0 pattern lookup no longer wraps to the previous day. All ten hook sites and the one byte patch are verified against the loaded image before anything is placed, so a build with no weather hook table, or a different image, installs nothing. |
+
+### Ray Denoiser Quality & Reactive Masks (`Cache: NONE`)
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_RR_MIP_BIAS` | `1` / `0` | `1` | Apply the NVIDIA DLSS `auto` mip-bias curve (`log2 - ramp * 0.95`, clamped `[-3.0, 0.0]`) under Ray Reconstruction to keep road textures sharp (`0` disables). |
+| `LARP_RR_SANITIZE_COLOR` | `1` / `0` | `1` | Clamp `NaN`/`Inf`/negative HDR values to `0` and cap luminance at `65000` before DLSS-RR evaluation (`0` disables). |
+| `LARP_UPSCALER_MASKS` | `1` / `0` | `1` | Enable 3x3 spatial-contrast firefly & reactive mask generation for DLSS-RR (`0` disables). |

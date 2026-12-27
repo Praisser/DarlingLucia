@@ -86,6 +86,18 @@ pub(crate) struct Pending {
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
+static WARMUP_DONE_HOOK: OnceLock<fn()> = OnceLock::new();
+
+pub(crate) fn on_warmup_done(f: fn()) {
+    let _ = WARMUP_DONE_HOOK.set(f);
+}
+
+fn fire_warmup_done_hook() {
+    if let Some(f) = WARMUP_DONE_HOOK.get() {
+        f();
+    }
+}
+
 unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
@@ -2510,6 +2522,7 @@ fn progress() {
                                 "pipelines: every queued one is made, finishing preload"
                             );
                             crate::bg_throttle::mark_warmup_done();
+                        fire_warmup_done_hook();
                             if hide {
                                 crate::overlay::hide_top();
                             }
@@ -2559,6 +2572,7 @@ fn progress() {
                             "pipelines: every queued one is made, the title gets its input"
                         );
                         crate::bg_throttle::mark_warmup_done();
+                        fire_warmup_done_hook();
                     }
                     if hide {
                         crate::overlay::hide_top();

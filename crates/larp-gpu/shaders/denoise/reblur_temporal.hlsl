@@ -114,15 +114,15 @@ void main(uint3 id : SV_DispatchThreadID)
             w_sum += w;
         }
     }
-    m1 /= max(w_sum, 1e-4);
-    m2 /= max(w_sum, 1e-4);
+    m1 /= max(w_sum, 1e-5);
+    m2 /= max(w_sum, 1e-5);
     float3 sigma = sqrt(max(m2 - m1 * m1, 0.0));
     float  k_clamp = lerp(1.15, 2.15, rough);
     float3 ycc_min = m1 - k_clamp * sigma;
     float3 ycc_max = m1 + k_clamp * sigma;
 
     bool sky_depth = (flags & FLAG_HAS_DEPTH) != 0u
-        && (((flags & FLAG_DEPTH_INV) != 0u) ? (curr_d <= 1e-6) : (curr_d >= 1.0 - 1e-6));
+        && (((flags & FLAG_DEPTH_INV) != 0u) ? (curr_d <= 1e-5) : (curr_d >= 1.0 - 1e-5));
 
     if ((flags & FLAG_RESET) != 0u || !valid_n || sky_depth)
     {

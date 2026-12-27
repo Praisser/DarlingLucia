@@ -311,6 +311,15 @@ pub fn run(
     // Skips repeated SET_VEHICLE_FIXED calls on an undamaged vehicle.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::repairguard::install(&hash, image.base()) };
+    if larp_hle::modules::lifecycle::pgo_reset_after_compile_enabled() {
+        larp_gpu::pipeline::on_warmup_done(|| {
+            static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let reset = larp_hle::modules::lifecycle::reset_pgo_counters();
+                tracing::info!(reset, "PGO: counters reset after startup shader warmup");
+            }
+        });
+    }
     // An object new to the scene has no speed: no dots in its ray-traced sun shadow.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::first_speed::install(&hash, image.base()) };

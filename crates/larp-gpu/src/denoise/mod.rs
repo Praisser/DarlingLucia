@@ -204,7 +204,84 @@ static BYPASS: AtomicU8 = AtomicU8::new(UNSET);
 static DENOISE_GPU_MS_X100: AtomicU32 = AtomicU32::new(u32::MAX);
 static DENOISE_MODE_ID: AtomicU8 = AtomicU8::new(0);
 static SKIPPED_TITLE_PASSES: AtomicU32 = AtomicU32::new(0);
-static SAID_SKIP: AtomicBool = AtomicBool::new(false);
+static SAID_REPLACED: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+
+/// Master gate for automatically enabling Beer RR on high-tier RTX GPUs
+/// at High/Ultra presets. Kept `false` until live visual A/B completes.
+pub const AUTO_BRR_DEFAULT_ENABLED: bool = false;
+
+/// Returns `true` only when `AUTO_BRR_DEFAULT_ENABLED` is turned on AND the
+/// adapter + graphics preset meet the high-tier RTX threshold (never low/mid
+/// GPUs such as RTX 3060 or Low/Medium presets).
+#[allow(dead_code)]
+pub fn should_auto_enable_beer_rr(
+    adapter_name: &str,
+    dedicated_vram_mb: u64,
+    graphics_preset: u32,
+) -> bool {
+    if !AUTO_BRR_DEFAULT_ENABLED {
+        return false;
+    }
+    auto_beer_rr_eligible(adapter_name, dedicated_vram_mb, graphics_preset)
+}
+
+pub(crate) fn auto_beer_rr_eligible(
+    adapter_name: &str,
+    dedicated_vram_mb: u64,
+    graphics_preset: u32,
+) -> bool {
+    // High/Ultra presets only (0=Low, 1=Med, 2=High, 3+=Ultra).
+    if graphics_preset < 2 || dedicated_vram_mb < 11_000 {
+        return false;
+    }
+    let name = adapter_name.to_ascii_lowercase();
+    if !name.contains("rtx") {
+        return false;
+    }
+    // Strong desktop/laptop flagship classes: 3080+, 4070+, 5070+.
+    ["3080", "3090", "4070", "4080", "4090", "5070", "5080", "5090"]
+        .iter()
+        .any(|tier| name.contains(tier))
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn is_sky_depth(depth: f32, depth_inverted: bool) -> bool {
+    if depth_inverted {
+        depth <= 1e-5
+    } else {
+        depth >= 1.0 - 1e-5
+    }
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn gloss_to_roughness(gloss: f32) -> f32 {
+    (1.0 - gloss.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn sanitize_hdr_channel(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v.min(65_000.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+pub(crate) fn is_dummy_dims(width: u64, height: u32) -> bool {
+    width <= 1 || height <= 1
+}
+
+#[inline]
+fn log_replaced_once(mode: RayDenoiserMode, size: [u32; 2]) {
+    let idx = (mode as usize).min(4);
+    if !SAID_REPLACED[idx].swap(true, Relaxed) {
+        tracing::info!(?mode, ?size, "denoiser: replaced title SpatialFilter pass cleanly");
+    }
+}
 
 pub(crate) fn has_explicit_mode() -> bool {
     let _ = init_mode();
@@ -1129,9 +1206,7 @@ pub(crate) fn try_run_reflection(
         };
         return match res {
             Ok(()) => {
-                if !SAID_SKIP.swap(true, Relaxed) {
-                    tracing::info!(?mode, ?size, "denoiser: replaced title SpatialFilter pass cleanly");
-                }
+                log_replaced_once(mode, size);
                 SKIPPED_TITLE_PASSES.fetch_add(1, Relaxed);
                 true
             }
@@ -1161,6 +1236,10 @@ pub(crate) fn try_run_reflection(
     };
     let nd = unsafe { noisy_copy.texture.GetDesc() };
     let td = unsafe { target_copy.texture.GetDesc() };
+    // Silently skip 1x1 dummy SpatialFilter dispatches so they never log false rejections.
+    if is_dummy_dims(nd.Width, nd.Height) || is_dummy_dims(td.Width, td.Height) {
+        return false;
+    }
     if nd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || td.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || nd.Width != td.Width
@@ -1203,7 +1282,8 @@ pub(crate) fn try_run_reflection(
         .and_then(|u| crate::resource::host_copy(u.mv_res as crate::object::This));
     let mv_layout = mv_copy.as_ref().and_then(|c| list.layout_of_now(c, 0));
     let mv_scale = fresh_upscale.map_or([1.0, 1.0], |u| u.mv_scale);
-    let depth_inverted = fresh_upscale.is_some_and(|u| u.depth_inverted);
+    // Title uses Reversed-Z (0.0 = far sky, 1.0 = near camera); default inverted when stale/missing.
+    let depth_inverted = fresh_upscale.is_none_or(|u| u.depth_inverted);
     let vtc = fresh_upscale.and_then(|u| u.view_to_clip);
 
     let mut guard = CAMERA.lock().unwrap_or_else(|e| e.into_inner());
@@ -1240,9 +1320,7 @@ pub(crate) fn try_run_reflection(
     });
     match res {
         Ok(()) => {
-            if !SAID_SKIP.swap(true, Relaxed) {
-                tracing::info!(?mode, ?size, "denoiser: replaced title SpatialFilter pass cleanly");
-            }
+            log_replaced_once(mode, size);
             SKIPPED_TITLE_PASSES.fetch_add(1, Relaxed);
             true
         }
@@ -1286,6 +1364,10 @@ pub(crate) fn try_run_shadow(
     }
     let nd = unsafe { noisy_copy.texture.GetDesc() };
     let td = unsafe { target_copy.texture.GetDesc() };
+    // Silently skip 1x1 dummy SpatialFilter dispatches so they never log false rejections.
+    if is_dummy_dims(nd.Width, nd.Height) || is_dummy_dims(td.Width, td.Height) {
+        return false;
+    }
     if nd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || td.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || nd.Width != td.Width
@@ -1488,5 +1570,57 @@ mod tests {
             BypassAction::KeepTitle,
             "Packed integer shadow masks must not be interpreted as float"
         );
+    }
+
+    #[test]
+    fn test_reversed_z_sky_mask_and_gloss_conversion() {
+        assert!(!is_sky_depth(0.98, true), "near vehicle depth must not be masked on Reversed-Z");
+        assert!(is_sky_depth(0.0, true));
+        assert!(is_sky_depth(1e-5, true));
+        assert!(!is_sky_depth(0.001, true));
+        assert!(is_sky_depth(1.0, false));
+        assert!((gloss_to_roughness(0.9) - 0.1).abs() < 1e-5);
+        assert!((gloss_to_roughness(0.0) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_dummy_dims_skip_and_per_mode_log_slots() {
+        assert!(is_dummy_dims(1, 1));
+        assert!(is_dummy_dims(1, 544));
+        assert!(!is_dummy_dims(960, 544));
+        assert_eq!(SAID_REPLACED.len(), 5);
+        assert_ne!(RayDenoiserMode::Raw as usize, RayDenoiserMode::NrdReblur as usize);
+        assert_ne!(RayDenoiserMode::NrdReblur as usize, RayDenoiserMode::FfxDenoiser as usize);
+    }
+
+    #[test]
+    fn test_frame_zero_history_seed_and_hdr_sanitizer() {
+        let mut tracker = CameraTracker::default();
+        let f0 = tracker.advance(RayDenoiserMode::NrdReblur, [960, 544], 1, None, None);
+        assert!(f0.reset, "activation frame 0 must seed history with 100% current radiance");
+        let f1 = tracker.advance(RayDenoiserMode::NrdReblur, [960, 544], 2, None, None);
+        assert!(f1.reset, "activation frame 1 must keep history seeded");
+        let f2 = tracker.advance(RayDenoiserMode::NrdReblur, [960, 544], 3, None, None);
+        assert!(!f2.reset, "frame 2 begins temporal accumulation");
+        assert_eq!(sanitize_hdr_channel(f32::NAN), 0.0);
+        assert_eq!(sanitize_hdr_channel(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_hdr_channel(-2.0), 0.0);
+        assert_eq!(sanitize_hdr_channel(99_999.0), 65_000.0);
+        assert_eq!(sanitize_hdr_channel(12.5), 12.5);
+    }
+
+    #[test]
+    fn test_should_auto_enable_beer_rr_tier_matrix() {
+        // Master default stays false until live visual A/B completes.
+        const { assert!(!AUTO_BRR_DEFAULT_ENABLED) };
+        assert!(!should_auto_enable_beer_rr("NVIDIA GeForce RTX 4080", 16384, 3));
+        // Eligibility matrix once flipped on:
+        assert!(!auto_beer_rr_eligible("NVIDIA GeForce RTX 3060", 12288, 3));
+        assert!(!auto_beer_rr_eligible("NVIDIA GeForce RTX 4080", 16384, 1));
+        assert!(auto_beer_rr_eligible("NVIDIA GeForce RTX 4080", 16384, 2));
+        assert!(auto_beer_rr_eligible("NVIDIA GeForce RTX 4080", 16384, 3));
+        assert!(auto_beer_rr_eligible("NVIDIA GeForce RTX 3080", 12288, 3));
+        assert!(auto_beer_rr_eligible("NVIDIA GeForce RTX 5090", 32768, 3));
+        assert!(!auto_beer_rr_eligible("AMD Radeon RX 7900 XTX", 24576, 3));
     }
 }

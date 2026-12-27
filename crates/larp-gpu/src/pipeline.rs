@@ -1521,6 +1521,11 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+/// Registers a one-shot callback invoked once startup pipeline warmup finishes.
+pub fn on_warmup_done(f: fn()) {
+    make::on_warmup_done(f);
+}
+
 /// The pipeline cache folder, if there is one.
 pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
     blobs::dir()

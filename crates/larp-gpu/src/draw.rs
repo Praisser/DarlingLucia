@@ -6590,6 +6590,27 @@ impl State {
                 extra_uavs += 1;
             }
         }
+        // Match the largest valid non-dummy (SRV, UAV) pair sharing dimensions so
+        // 1x1 dummy bindings can never shadow the real RT reflection buffers.
+        let pick_pair = |srvs: &[usize], uavs: &[usize]| -> Option<(usize, usize)> {
+            let mut best: Option<(u64, usize, usize)> = None;
+            for &s in srvs {
+                let Some(sc) = crate::resource::host_copy(s as This) else { continue };
+                let sd = unsafe { sc.texture.GetDesc() };
+                if sd.Width <= 1 || sd.Height <= 1 { continue; }
+                for &t in uavs {
+                    let Some(tc) = crate::resource::host_copy(t as This) else { continue };
+                    let td = unsafe { tc.texture.GetDesc() };
+                    if td.Width == sd.Width && td.Height == sd.Height {
+                        let area = sd.Width * u64::from(sd.Height);
+                        if best.is_none_or(|(b, _, _)| area > b) {
+                            best = Some((area, s, t));
+                        }
+                    }
+                }
+            }
+            best.map(|(_, s, t)| (s, t))
+        };
         let has_frame_stat_uav = extra_uavs > 0 || color_uavs.len() > 1;
         let action = crate::denoise::bypass_decision(
             pass,
@@ -6604,16 +6625,11 @@ impl State {
             }
             crate::denoise::BypassAction::PassThroughRaw => {
                 if pass == crate::denoise::TitlePass::ShadowPoisson {
-                    let Some(&noisy) = shadow_srvs.first() else { return false };
-                    let Some(&target) = shadow_uavs.first() else { return false };
+                    let Some((noisy, target)) = pick_pair(&shadow_srvs, &shadow_uavs)
+                        .or_else(|| shadow_srvs.first().zip(shadow_uavs.first()).map(|(&a, &b)| (a, b))) else { return false };
                     crate::denoise::try_run_shadow(list, noisy, target)
                 } else {
-                    let Some(&noisy) = color_srvs.first() else {
-                        crate::denoise::log_reject_once(mode, "missing_color_srv");
-                        return false;
-                    };
-                    let Some(&target) = color_uavs.first() else {
-                        crate::denoise::log_reject_once(mode, "missing_color_uav");
+                    let Some((noisy, target)) = pick_pair(&color_srvs, &color_uavs) else {
                         return false;
                     };
                     crate::denoise::try_run_reflection(list, action, noisy, target, hit_known)
@@ -6622,19 +6638,14 @@ impl State {
             crate::denoise::BypassAction::TapOnly
             | crate::denoise::BypassAction::ReplaceWithReblur
             | crate::denoise::BypassAction::ReplaceWithFfxRefl => {
-                let Some(&noisy) = color_srvs.first() else {
-                    crate::denoise::log_reject_once(mode, "missing_color_srv");
-                    return false;
-                };
-                let Some(&target) = color_uavs.first() else {
-                    crate::denoise::log_reject_once(mode, "missing_color_uav");
+                let Some((noisy, target)) = pick_pair(&color_srvs, &color_uavs) else {
                     return false;
                 };
                 crate::denoise::try_run_reflection(list, action, noisy, target, hit_known)
             }
             crate::denoise::BypassAction::ReplaceWithFfxShadow => {
-                let Some(&noisy) = shadow_srvs.first() else { return false };
-                let Some(&target) = shadow_uavs.first() else { return false };
+                let Some((noisy, target)) = pick_pair(&shadow_srvs, &shadow_uavs)
+                    .or_else(|| shadow_srvs.first().zip(shadow_uavs.first()).map(|(&a, &b)| (a, b))) else { return false };
                 crate::denoise::try_run_shadow(list, noisy, target)
             }
         };

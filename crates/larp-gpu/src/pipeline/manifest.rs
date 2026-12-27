@@ -304,6 +304,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BEER_RR_SCOPE",
     "LARP_DENOISE_SKIP_TITLE",
     "LARP_VIEW_TABLE_CAP",
+    // Ray denoiser quality / mip-bias / mask toggles (Cache: NONE)
+    "LARP_RR_MIP_BIAS",
+    "LARP_RR_SANITIZE_COLOR",
+    "LARP_UPSCALER_MASKS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

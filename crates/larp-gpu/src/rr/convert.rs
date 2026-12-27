@@ -132,9 +132,38 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
-        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+        float3 safe = float3(
+            (isfinite(c.x) && c.x > 0.0) ? min(c.x, 65000.0) : 0.0,
+            (isfinite(c.y) && c.y > 0.0) ? min(c.y, 65000.0) : 0.0,
+            (isfinite(c.z) && c.z > 0.0) ? min(c.z, 65000.0) : 0.0
+        );
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        float hdr_react = saturate((luma - 4.0) / 12.0) * 0.85;
+        // 3x3 spatial-contrast firefly guard keeps steady highlights calm while flagging spikes.
+        float nsum = 0.0;
+        uint ncnt = 0u;
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int2 q = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), int2(int(width) - 1, int(height) - 1));
+                float3 nc = color_in[q].rgb;
+                float3 ns = float3(
+                    (isfinite(nc.x) && nc.x > 0.0) ? min(nc.x, 65000.0) : 0.0,
+                    (isfinite(nc.y) && nc.y > 0.0) ? min(nc.y, 65000.0) : 0.0,
+                    (isfinite(nc.z) && nc.z > 0.0) ? min(nc.z, 65000.0) : 0.0
+                );
+                nsum += dot(ns, float3(0.2126, 0.7152, 0.0722));
+                ncnt++;
+            }
+        }
+        float nmean = nsum / max((float)ncnt, 1.0);
+        float hdr_react = 0.0;
+        if (luma > 4.0 && luma > max(nmean * 2.5, 2.0)) {
+            float ratio = luma / max(nmean, 0.25);
+            float contrast = saturate((ratio - 2.5) / 1.5);
+            hdr_react = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;
+        }
         float mv_react = 0.0;
         if ((flags & 4u) != 0u) {
             uint2 mv_size;
