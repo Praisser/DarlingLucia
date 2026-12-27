@@ -528,6 +528,8 @@
     "look.start.pad_vibration.label": "Controller vibration",
     "look.start.perf_overlay.about": "Shows the performance panel from the start; F3 still shows or hides it.",
     "look.start.perf_overlay.label": "Performance panel at start (F3)",
+  "look.start.perf_overlay_compact.about": "Shows only a compact single-line FPS and frame-time bar when the F3 performance overlay is open.",
+  "look.start.perf_overlay_compact.label": "Compact FPS-only overlay (F3)",
     "look.start.prompts.about": "Which buttons the game shows: chosen by the controller connected (auto), Xbox, PlayStation or keyboard keys.",
     "look.start.prompts.label": "Button icons",
     "look.start.rain_fix.about": "Lets rain fall in free roam when the weather is wet. It costs some performance. Takes effect at the next start.",

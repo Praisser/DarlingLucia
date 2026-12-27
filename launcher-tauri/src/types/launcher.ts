@@ -206,23 +206,52 @@ export interface F10ItemSchema {
 export type F10Values = Record<string, string>
 
 // --- Controls & Input (controls.ini + menu_style.ini) ---
+export type AutoOffOn = 'Auto' | 'Off' | 'On'
+
 export interface ControlsConfig {
-  // Mouse & Keyboard (7)
+  // Mouse & Keyboard (Core)
+  inputPriority: 'Auto' | 'Mouse & Keyboard' | 'Controller'
   mouseSensitivity: number // 0.25 .. 3.0
+  adsSensitivity: number // 0.25 .. 2.0
+  walkScale: number // 0.2 .. 0.8
   keyboardLayout: 'Auto' | 'QWERTY' | 'AZERTY' | 'QWERTZ'
   mouseCameraMode: 'Direct (1:1)' | 'Right-Stick'
-  vehicleAutoCenter: 'Auto (1.5s hold)' | 'On' | 'Off'
   scrollWheelScopeZoom: boolean
   invertMouseY: boolean
   invertMouseWheel: boolean
+  aimToggle: boolean
+  sprintToggle: boolean
+  lmbMelee: boolean
 
-  // DualSense & Overlay (8)
+  // Driving, Aircraft & Map
+  keyboardDriving: boolean
+  vehicleAutoCenter: 'Auto (1.5s hold)' | 'On' | 'Off'
+  vehicleAutoCenterDelay: number // 0.5 .. 5.0
+  flightMouse: boolean
+  invertYFlight: AutoOffOn
+  invertYDrag: AutoOffOn
+  stickDragRange: number // 100 .. 1200
+  mapMouse: boolean
+  mapWheelInvert: boolean
+  mapDragInvert: boolean
+  mapDragSens: number // 0.5 .. 8.0
+
+  // Weapon Wheel & Menus
+  menuControls: boolean
+  weaponWheelMouse: boolean
+  wheelScrollReverse: boolean
+  wheelSlotKeys: boolean
+  wheelSlotCycle: boolean
+
+  // DualSense & Overlay
   buttonPrompts: 'Auto' | 'Keyboard & Mouse' | 'Xbox' | 'PlayStation'
   adaptiveTriggers: 'Auto' | 'On' | 'Off'
   triggerStrength: 'Strong' | 'Medium' | 'Weak' | 'Off'
   lightbarMode: 'Dynamic' | 'Off' | 'Blue' | 'Red' | 'Amber' | 'Magenta' | 'White'
+  dualsenseHaptics: 'Auto' | 'On' | 'Off'
   hapticsGainDb: number // 0 .. 14
   performanceOverlayF3: boolean
+  performanceOverlayCompact: boolean
   startupAdvisor: boolean
   stretchToFill: boolean
 }

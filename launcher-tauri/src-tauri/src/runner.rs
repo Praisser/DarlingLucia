@@ -445,6 +445,36 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if ov.get("LARP_STREAM_POOL_RAISE").is_some_and(|v| v.trim() == "1") {
         cmd.env("LARP_STREAM_POOL_RAISE", "1");
     }
+    if ov.get("perf_overlay").is_some_and(|v| v.trim() == "1") {
+        cmd.env("LARP_PERF_OVERLAY", "1");
+    }
+    if ov.get("perf_overlay_compact").is_some_and(|v| v.trim() == "1") {
+        cmd.env("LARP_PERF_OVERLAY_COMPACT", "1");
+    }
+    if ov.get("advisor").is_some_and(|v| v.trim() == "0") {
+        cmd.env("LARP_NO_ADVISOR", "1");
+    }
+    if ov.get("stretch").is_some_and(|v| v.trim() == "1") {
+        cmd.env("LARP_STRETCH", "1");
+    }
+    if let Some(v) = ov.get("fg_backend").map(|s| s.trim()).filter(|s| matches!(*s, "ngx" | "streamline")) {
+        cmd.env("LARP_FG_BACKEND", v);
+    }
+    if let Some(v) = ov.get("fsr_version").map(|s| s.trim()).filter(|s| matches!(*s, "3.1" | "4.0")) {
+        cmd.env("LARP_FSR_VERSION", v);
+    }
+    if let Some(v) = ov.get("fsr_fg_version").map(|s| s.trim()).filter(|s| matches!(*s, "3.1" | "4.0")) {
+        cmd.env("LARP_FSR_FG_VERSION", v);
+    }
+    if let Some(v) = ov.get("card_budget").map(|s| s.trim()).filter(|s| s.parse::<u64>().is_ok_and(|n| n > 0)) {
+        cmd.args(["--card-budget", v]);
+    }
+    if let Some(v) = ov.get("ds_trigger_strength").map(|s| s.trim()).filter(|s| matches!(*s, "strong" | "medium" | "weak" | "off")) {
+        cmd.env("LARP_DS_TRIGGER_STRENGTH", v);
+    }
+    if let Some(v) = ov.get("haptics_gain").map(|s| s.trim()).filter(|s| s.parse::<u32>().is_ok()) {
+        cmd.env("LARP_HAPTICS_GAIN_DB", v);
+    }
     if let Some(value) = ov.get("reflex_with_xefg") {
         cmd.env("LARP_REFLEX_WITH_XEFG", value);
     }

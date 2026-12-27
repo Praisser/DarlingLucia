@@ -527,6 +527,8 @@
     "look.start.pad_vibration.label": "Wibracje kontrolera",
     "look.start.perf_overlay.about": "Pokazuje panel wydajności od startu; F3 nadal go pokazuje lub ukrywa.",
     "look.start.perf_overlay.label": "Panel wydajności przy starcie (F3)",
+  "look.start.perf_overlay_compact.about": "Shows only a compact single-line FPS and frame-time bar when the F3 performance overlay is open.",
+  "look.start.perf_overlay_compact.label": "Compact FPS-only overlay (F3)",
     "look.start.prompts.about": "Jakie przyciski pokazuje gra: według podłączonego kontrolera (auto), Xbox, PlayStation lub klawisze.",
     "look.start.prompts.label": "Ikony przycisków",
     "look.start.rain_fix.about": "Przy mokrej pogodzie w swobodnej grze pada deszcz. Kosztuje nieco wydajności. Działa po ponownym uruchomieniu.",

@@ -393,8 +393,12 @@ pub struct F10MenuConfig {
     pub fsr_version: String,
     pub fsr_fg_version: String,
     pub perf_overlay: bool,
+    #[serde(default)]
+    pub perf_overlay_compact: bool,
     pub advisor: bool,
     pub stretch: bool,
+    #[serde(default)]
+    pub controls: String,
     pub prompts: String,
     pub ds_triggers: String,
     pub ds_trigger_strength: String,
@@ -409,6 +413,46 @@ pub struct F10MenuConfig {
     pub keyboard_layout: String,
     pub vehicle_auto_center: String,
     pub mouse_camera: String,
+    #[serde(default)]
+    pub keyboard_driving: bool,
+    #[serde(default)]
+    pub menu_controls: bool,
+    #[serde(default)]
+    pub weapon_wheel_mouse: bool,
+    #[serde(default)]
+    pub wheel_scroll_reverse: bool,
+    #[serde(default)]
+    pub wheel_slot_keys: bool,
+    #[serde(default)]
+    pub wheel_slot_cycle: bool,
+    #[serde(default)]
+    pub lmb_melee: bool,
+    #[serde(default)]
+    pub aim_toggle: bool,
+    #[serde(default)]
+    pub sprint_toggle: bool,
+    #[serde(default)]
+    pub walk_scale: String,
+    #[serde(default)]
+    pub ads_sensitivity: String,
+    #[serde(default)]
+    pub flight_mouse: bool,
+    #[serde(default)]
+    pub stick_drag_range: String,
+    #[serde(default)]
+    pub map_mouse: bool,
+    #[serde(default)]
+    pub map_wheel_invert: bool,
+    #[serde(default)]
+    pub map_drag_invert: bool,
+    #[serde(default)]
+    pub map_drag_sens: String,
+    #[serde(default)]
+    pub invert_y_flight: String,
+    #[serde(default)]
+    pub invert_y_drag: String,
+    #[serde(default)]
+    pub vehicle_auto_center_delay: String,
 }
 
 fn get_or(map: &BTreeMap<String, String>, key: &str, def: &str) -> String {
@@ -450,8 +494,10 @@ pub fn load_f10_menu() -> F10MenuConfig {
         fsr_version: get_or(&m, "fsr_version", "auto"),
         fsr_fg_version: get_or(&m, "fsr_fg_version", "auto"),
         perf_overlay: get_bool(&m, "perf_overlay", false),
+        perf_overlay_compact: get_bool(&m, "perf_overlay_compact", false),
         advisor: get_bool(&m, "advisor", true),
         stretch: get_bool(&m, "stretch", false),
+        controls: get_or(&m, "controls", "auto"),
         prompts: get_or(&m, "prompts", "auto"),
         ds_triggers: get_or(&m, "ds_triggers", "auto"),
         ds_trigger_strength: get_or(&m, "ds_trigger_strength", "strong"),
@@ -465,6 +511,26 @@ pub fn load_f10_menu() -> F10MenuConfig {
         keyboard_layout: get_or(&c, "keyboard_layout", "auto"),
         vehicle_auto_center: get_or(&c, "vehicle_auto_center", "auto"),
         mouse_camera: get_or(&c, "mouse_camera", "direct"),
+        keyboard_driving: get_bool(&c, "keyboard_driving", false),
+        menu_controls: get_bool(&c, "menu_controls", true),
+        weapon_wheel_mouse: get_bool(&c, "weapon_wheel_mouse", true),
+        wheel_scroll_reverse: get_bool(&c, "wheel_scroll_reverse", false),
+        wheel_slot_keys: get_bool(&c, "wheel_slot_keys", true),
+        wheel_slot_cycle: get_bool(&c, "wheel_slot_cycle", true),
+        lmb_melee: get_bool(&c, "lmb_melee", false),
+        aim_toggle: get_bool(&c, "aim_toggle", false),
+        sprint_toggle: get_bool(&c, "sprint_toggle", false),
+        walk_scale: get_or(&c, "walk_scale", "0.4"),
+        ads_sensitivity: get_or(&c, "ads_sensitivity", "1"),
+        flight_mouse: get_bool(&c, "flight_mouse", false),
+        stick_drag_range: get_or(&c, "stick_drag_range", "400"),
+        map_mouse: get_bool(&c, "map_mouse", true),
+        map_wheel_invert: get_bool(&c, "map_wheel_invert", false),
+        map_drag_invert: get_bool(&c, "map_drag_invert", false),
+        map_drag_sens: get_or(&c, "map_drag_sens", "2.5"),
+        invert_y_flight: get_or(&c, "invert_y_flight", "-1"),
+        invert_y_drag: get_or(&c, "invert_y_drag", "-1"),
+        vehicle_auto_center_delay: get_or(&c, "vehicle_auto_center_delay", "1.5"),
     }
 }
 
@@ -489,8 +555,10 @@ fn save_controls(settings: &crate::config::LauncherSettings, cfg: F10MenuConfig)
             ("fsr_version", &cfg.fsr_version),
             ("fsr_fg_version", &cfg.fsr_fg_version),
             ("perf_overlay", b(cfg.perf_overlay)),
+            ("perf_overlay_compact", b(cfg.perf_overlay_compact)),
             ("advisor", b(cfg.advisor)),
             ("stretch", b(cfg.stretch)),
+            ("controls", &cfg.controls),
             ("prompts", &cfg.prompts),
             ("ds_triggers", &cfg.ds_triggers),
             ("ds_trigger_strength", &cfg.ds_trigger_strength),
@@ -511,6 +579,26 @@ fn save_controls(settings: &crate::config::LauncherSettings, cfg: F10MenuConfig)
             ("keyboard_layout", &cfg.keyboard_layout),
             ("vehicle_auto_center", &cfg.vehicle_auto_center),
             ("mouse_camera", &cfg.mouse_camera),
+            ("keyboard_driving", b(cfg.keyboard_driving)),
+            ("menu_controls", b(cfg.menu_controls)),
+            ("weapon_wheel_mouse", b(cfg.weapon_wheel_mouse)),
+            ("wheel_scroll_reverse", b(cfg.wheel_scroll_reverse)),
+            ("wheel_slot_keys", b(cfg.wheel_slot_keys)),
+            ("wheel_slot_cycle", b(cfg.wheel_slot_cycle)),
+            ("lmb_melee", b(cfg.lmb_melee)),
+            ("aim_toggle", b(cfg.aim_toggle)),
+            ("sprint_toggle", b(cfg.sprint_toggle)),
+            ("walk_scale", &cfg.walk_scale),
+            ("ads_sensitivity", &cfg.ads_sensitivity),
+            ("flight_mouse", b(cfg.flight_mouse)),
+            ("stick_drag_range", &cfg.stick_drag_range),
+            ("map_mouse", b(cfg.map_mouse)),
+            ("map_wheel_invert", b(cfg.map_wheel_invert)),
+            ("map_drag_invert", b(cfg.map_drag_invert)),
+            ("map_drag_sens", &cfg.map_drag_sens),
+            ("invert_y_flight", &cfg.invert_y_flight),
+            ("invert_y_drag", &cfg.invert_y_drag),
+            ("vehicle_auto_center_delay", &cfg.vehicle_auto_center_delay),
         ],
         None,
     )?;
@@ -590,6 +678,16 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     lever("LARP_DSP_CONVOLVE", "launcher_env", "key", "Audio Reverb DSP", "Audio convolution reverb mode (dry recommended to reduce CPU overhead).", &["dry", "on", "off"], "start", Some("Applied at startup."), Some("LARP_DSP_CONVOLVE"), Some("dry"), Some("Saves CPU FFT convolution (+1-2.8 FPS) with full stem loudness.")),
     item("LARP_HOLD_FPS", "launcher_env", "world", "Hold 30 FPS (Experimental)", "Draws detailed objects less far away while the game runs under 30 FPS, and brings your own distance back when there is time to spare (default OFF).", &["0","1"], "start", Some("LARP_HOLD_FPS")),
     item("LARP_STREAM_POOL_RAISE", "launcher_env", "textures", "Larger Texture Pool (Experimental)", "Keeps more textures loaded than the console does. For cards of 16 GB or more in a PC with 24 GB of RAM or more, with the Series X profile and Stream Budget on Auto. Uses more memory (default OFF).", &["0","1"], "start", Some("LARP_STREAM_POOL_RAISE")),
+    item("perf_overlay", "launcher_env", "display", "Performance Overlay at Start (F3)", "Shows the F3 performance overlay automatically when the game starts (F3 still toggles it anytime).", &["0","1"], "start", Some("LARP_PERF_OVERLAY")),
+    item("perf_overlay_compact", "launcher_env", "display", "Compact FPS-Only Overlay (F3)", "Shows only a small single-line FPS and frame-time bar when the F3 performance overlay is open (default OFF).", &["0","1"], "now", Some("LARP_PERF_OVERLAY_COMPACT")),
+    item("advisor", "launcher_env", "display", "In-Game Performance Advisor", "Shows short tips in-game when a setting or memory limit is holding frame rate back (default ON).", &["1","0"], "start", Some("LARP_NO_ADVISOR")),
+    item("stretch", "launcher_env", "display", "Stretch Aspect Ratio", "Stretches the rendered picture to fill ultrawide or non-16:9 displays instead of letterboxing.", &["0","1"], "start", Some("LARP_STRETCH")),
+    item("fg_backend", "launcher_env", "upscaling", "DLSS Frame Gen Backend", "Selects NGX or Streamline backend for NVIDIA frame generation (default Auto).", &["auto","ngx","streamline"], "start", Some("LARP_FG_BACKEND")),
+    item("fsr_version", "launcher_env", "upscaling", "FSR Upscaler Version", "Selects AMD FSR 3.1 or FSR 4.0 upscaler when FSR is active (default Auto).", &["auto","3.1","4.0"], "start", Some("LARP_FSR_VERSION")),
+    item("fsr_fg_version", "launcher_env", "upscaling", "FSR Frame Gen Version", "Selects AMD FSR 3.1 or FSR 4.0 frame generation when FSR FG is active (default Auto).", &["auto","3.1","4.0"], "start", Some("LARP_FSR_FG_VERSION")),
+    item("card_budget", "launcher_env", "textures", "GPU VRAM Budget (MiB)", "Overrides the VRAM ceiling reported to the texture pager (leave Default unless troubleshooting).", &["4096","6144","8192","10240","12288"], "start", Some("LARP_CARD_BUDGET_MB")),
+    item("ds_trigger_strength", "launcher_env", "key", "DualSense Trigger Strength", "Adaptive trigger resistance intensity on DualSense controllers.", &["strong","medium","weak","off"], "now", Some("LARP_DS_TRIGGER_STRENGTH")),
+    item("haptics_gain", "launcher_env", "key", "DualSense Haptics Gain (dB)", "Boosts or lowers DualSense actuator haptic audio loudness (default +8 dB).", &["0","4","6","8","10","12","14"], "now", Some("LARP_HAPTICS_GAIN_DB")),
 
     // Display & Upscaling (22)
     item("language", "picture", "display", "Menu Language", "Display language for the menu, performance overlay and advisor.", &["en","de","fr","pl","tr","zh-CN","zh-TW","es","pt-BR"], "now", Some("LARP_LANGUAGE")),
@@ -911,9 +1009,9 @@ pub(crate) fn apply_overrides(cfg: &mut crate::config::LauncherSettings, values:
             let item = F10_SCHEMA.iter().find(|it| it.key == k)?;
             if item.page == "launcher_env" {
                 let value = match (k.as_str(), v.as_str()) {
-                    ("reflex_with_xefg" | "LARP_HOLD_FPS" | "LARP_STREAM_POOL_RAISE", "on") => "1",
-                    ("reflex_with_xefg" | "LARP_HOLD_FPS" | "LARP_STREAM_POOL_RAISE", "off") => "0",
-                    ("stream_budget", "auto") => "default",
+                    ("reflex_with_xefg" | "LARP_HOLD_FPS" | "LARP_STREAM_POOL_RAISE" | "perf_overlay" | "perf_overlay_compact" | "advisor" | "stretch", "on") => "1",
+                    ("reflex_with_xefg" | "LARP_HOLD_FPS" | "LARP_STREAM_POOL_RAISE" | "perf_overlay" | "perf_overlay_compact" | "advisor" | "stretch", "off") => "0",
+                    ("stream_budget" | "card_budget", "auto") => "default",
                     _ => v.trim(),
                 };
                 (is_default(value) || item.choices.contains(&value)).then(|| (k, value.to_owned()))
@@ -985,7 +1083,7 @@ mod tests_catalog {
         for item in F10_SCHEMA {
             assert!(keys.insert(item.key), "duplicate F10 key: {}", item.key);
         }
-        assert_eq!(F10_SCHEMA.len(), 121);
+        assert_eq!(F10_SCHEMA.len(), 131);
     }
 }
 

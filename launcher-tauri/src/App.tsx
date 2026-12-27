@@ -8,12 +8,9 @@ import CommandPalette, {
 } from '@/components/CommandPalette'
 import GlobalModals from '@/components/GlobalModals'
 import LauncherSettingsModal from '@/components/LauncherSettingsModal'
-import Sidebar from '@/components/Sidebar'
-import Titlebar from '@/components/Titlebar'
-import ModsView from '@/components/views/ModsView'
-import PerformanceView from '@/components/views/PerformanceView'
+import TopBar, { type RevampTabId } from '@/components/TopBar'
 import PlayView from '@/components/views/PlayView'
-import SdkPanel from '@/components/views/SdkPanel'
+import SystemHubView, { type SystemSectionId } from '@/components/views/SystemHubView'
 import TuningView from '@/components/views/TuningView'
 import {
   applyQuickDockToF10,
@@ -498,6 +495,14 @@ export default function App() {
 
   const handleSelectSpecPreset = useCallback(
     async (preset: SpecPresetId) => {
+      if (preset === 'custom') {
+        const nextSettings: LauncherSettings = { ...settings, specPreset: 'custom' }
+        setSettings(nextSettings)
+        if (!(await persist(saveSettings(nextSettings, f10Values, settings, f10Values)))) return
+        await refreshAllDiagnostics(nextSettings, f10Values)
+        pushToast('info', 'Profile set to CUSTOM', 'Current graphics settings kept.')
+        return
+      }
       const effective = preset === 'auto' ? resolveAutoTier(hwCtx) : preset
       const nextF10 = buildPresetF10Values(preset, hwCtx)
       const nextSettings: LauncherSettings = {
@@ -512,10 +517,24 @@ export default function App() {
       nextSettings.specPreset = preset
       nextSettings.presetRevision = PRESET_REVISION
       nextF10.dlss_rr = nextSettings.dlssRayReconstruction ? 'on' : 'off'
-      // Presets set quality. The window, language, camera and tone stay as chosen.
+      // Presets set quality. Window, language, HUD/overlay, input, backend version,
+      // camera, and tone preferences stay as chosen by the user.
       nextF10.display_mode = settings.displayMode
       nextF10.nvapi_cvv = settings.nvapiCpuVisibleVram ? 'on' : 'off'
-      nextF10.language = f10Values.language ?? 'default'
+      for (const keepKey of [
+        'language',
+        'perf_overlay',
+        'perf_overlay_compact',
+        'advisor',
+        'stretch',
+        'ds_trigger_strength',
+        'haptics_gain',
+        'fg_backend',
+        'fsr_version',
+        'fsr_fg_version',
+      ]) {
+        if (f10Values[keepKey] !== undefined) nextF10[keepKey] = f10Values[keepKey]
+      }
       if (preset !== 'testing') {
         for (const key of Object.keys(nextF10)) {
           if (/^(fov_|first_person$|gamma$|exposure$)/.test(key)) nextF10[key] = f10Values[key] ?? nextF10[key]
@@ -602,7 +621,7 @@ export default function App() {
         pushToast(
           'info',
           'Some picture settings are low',
-          'If they came from an older preset, choose a preset again in Tuning for a fuller picture.',
+          'If they came from an older preset, choose a preset again in Graphics for a fuller picture.',
         )
       }
     })
@@ -645,6 +664,12 @@ export default function App() {
       setIsGameRunning(false)
       return
     }
+    if (!settings.paths.titleFolder?.trim()) {
+      setSettingsSubTab('builds')
+      setSettingsModalOpen(true)
+      pushToast('info', 'Select Game Folder', 'Choose your game folder under Updates & Builds -> Paths first.')
+      return
+    }
     setLaunchStage('Syncing display profile & launching...')
     try {
       await launchGame()
@@ -655,7 +680,7 @@ export default function App() {
     } finally {
       setLaunchStage(null)
     }
-  }, [isGameRunning, pushToast])
+  }, [isGameRunning, pushToast, settings.paths.titleFolder])
 
   const handleWarmShaders = useCallback(async () => {
     setIsWarmingShaders(true)
@@ -1004,7 +1029,7 @@ export default function App() {
         const file = e.dataTransfer.files?.[0]
         if (file) void handleImportBackdropFile(file)
       }}
-      className="relative h-screen w-screen overflow-hidden bg-[#0a0a0a] text-[#ededed] flex flex-col"
+      className="relative h-screen w-screen overflow-hidden bg-[#07080c] text-[#f4f4f5] flex flex-col"
     >
       <BackdropLayer
         activeTabIsPlay={activeTab === 'play'}
@@ -1013,44 +1038,40 @@ export default function App() {
         isDragOver={isDragOver}
       />
 
-      <Titlebar
-        activeTab={activeTab}
+      <TopBar
+        activeTab={
+          activeTab === 'play'
+            ? 'play'
+            : activeTab === 'tuning'
+              ? 'graphics'
+              : 'system'
+        }
+        onSelectTab={(tab: RevampTabId) => {
+          if (tab === 'play') setActiveTab('play')
+          else if (tab === 'graphics') setActiveTab('tuning')
+          else setActiveTab('sdks')
+        }}
+        hardware={hardware}
+        versionLabel={settings.activeBuildVersion || 'v2.5.7'}
+        actionableChecksCount={preflight.checks.filter((c) => c.status !== 'pass').length}
         newerReleaseTag={newerReleaseTag}
         isSelfUpdating={isSelfUpdating}
         saveStatus={saveStatus}
         isGameRunning={isGameRunning}
         sessionElapsedFormatted={sessionElapsedFormatted}
-        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         onQuickPlayStop={() => void handlePlayOrStop()}
         onSelfUpdate={() => void handleSelfUpdate()}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+        onOpenSettingsModal={() => setSettingsModalOpen(true)}
         onMinimizeToTray={() => void minimizeToTray()}
         onClose={() => void quitLauncher()}
       />
 
       <div className="relative z-10 flex-1 min-h-0 flex overflow-hidden">
-        <Sidebar
-          activeTab={activeTab}
-          onSelectTab={setActiveTab}
-          modifiedF10Count={modifiedF10Count}
-          enabledModsCount={enabledModsCount}
-          isGameRunning={isGameRunning}
-          hardware={hardware}
-          pinned={settings.sidebarPinned}
-          onTogglePin={() =>
-            void handleUpdateSettings({ sidebarPinned: !settings.sidebarPinned })
-          }
-          onOpenFluxer={() => {
-            void openExternalUrl(FLUXER_INVITE_URL).catch((err) =>
-              pushToast('error', 'Could not open Fluxer', String(err)),
-            )
-          }}
-          onOpenSettingsModal={() => setSettingsModalOpen(true)}
-        />
-
         <main className="flex-1 min-w-0 h-full overflow-hidden">
           <AnimatePresence mode="wait">
             <motion.div
-              key={activeTab}
+              key={activeTab === 'play' ? 'play' : activeTab === 'tuning' ? 'graphics' : 'system'}
               initial={{ opacity: 0, y: 4 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -4 }}
@@ -1060,6 +1081,8 @@ export default function App() {
               {activeTab === 'play' && (
                 <PlayView
                   settings={settings}
+                  hardware={hardware}
+                  modifiedF10Count={modifiedF10Count}
                   preflight={preflight}
                   latestRelease={releases[0] ?? null}
                   lastRun={telemetryRuns[0] ?? null}
@@ -1083,8 +1106,23 @@ export default function App() {
                   onOpenHelp={setHelpPopover}
                   onVerifySha256={() => void handleVerifySha256()}
                   onOpenGameFolder={() => {
+                    if (!settings.paths.titleFolder?.trim()) {
+                      setSettingsSubTab('builds')
+                      setSettingsModalOpen(true)
+                      pushToast('info', 'Select Game Folder', 'Set your game folder in Updates & Builds -> Paths first.')
+                      return
+                    }
                     void openFolder(settings.paths.titleFolder)
                     pushToast('info', 'Opened Game Folder', settings.paths.titleFolder)
+                  }}
+                  onOpenSavesFolder={() => {
+                    if (!settings.paths.savesFolder?.trim()) {
+                      setSettingsSubTab('builds')
+                      setSettingsModalOpen(true)
+                      return
+                    }
+                    void openFolder(settings.paths.savesFolder)
+                    pushToast('info', 'Opened Saves Folder', settings.paths.savesFolder)
                   }}
                   onOpenPatchNotes={() => setPatchNotesOpen(true)}
                   onJumpToTuning={() => {
@@ -1140,29 +1178,33 @@ export default function App() {
                 />
               )}
 
-              {activeTab === 'mods' && (
-                <ModsView
-                  mods={preflight.mods}
-                  modsDir={`${settings.paths.dataFolder}\\mods`}
-                  onToggleMod={(id, enabled) => {
-                    void toggleMod(id, enabled)
-                      .catch((e) => pushToast('error', 'Add-on not changed', String(e)))
-                      .then(() => refreshAllDiagnostics(settings, f10Values))
-                  }}
-                  onChanged={() => refreshAllDiagnostics(settings, f10Values)}
-                  onOpenModsFolder={() => {
-                    void openFolder(`${settings.paths.dataFolder}\\mods`)
-                    pushToast('info', 'Opened Add-ons Folder')
-                  }}
-                />
-              )}
-
-              {activeTab === 'sdks' && (
-                <SdkPanel
+              {(activeTab === 'mods' || activeTab === 'sdks' || activeTab === 'performance') && (
+                <SystemHubView
+                  initialSection={
+                    (activeTab === 'mods'
+                      ? 'addons'
+                      : activeTab === 'performance'
+                        ? 'diagnostics'
+                        : 'sdks') as SystemSectionId
+                  }
+                  hardware={hardware}
+                  settings={settings}
                   sdks={preflight.sdks}
+                  mods={preflight.mods}
+                  logs={logs}
+                  isGameRunning={isGameRunning}
+                  isZippingLogs={isZippingLogs}
                   busyToolCmd={busyToolCmd}
-                  rescanning={busyPreflightAction === 'rescan-sdks'}
-                  onRescan={() => {
+                  rescanningSdks={busyPreflightAction === 'rescan-sdks'}
+                  telemetryRuns={telemetryRuns}
+                  activeTelemetryRun={activeTelemetryRun}
+                  performanceSubTab={performanceSubTab}
+                  portWatch={portWatch}
+                  validationReport={validationReport}
+                  onSelectPerformanceSubTab={setPerformanceSubTab}
+                  onOpenNvHeapModal={() => setNvHeapModalOpen(true)}
+                  onOpenLauncherSettings={() => setSettingsModalOpen(true)}
+                  onRescanSdks={() => {
                     setBusyPreflightAction('rescan-sdks')
                     void refreshAllDiagnostics(settings, f10Values)
                       .then(() => pushToast('info', 'SDKs Re-scanned'))
@@ -1204,26 +1246,23 @@ export default function App() {
                       .catch((err) => pushToast('error', String(err)))
                       .finally(() => setBusyToolCmd(null))
                   }}
-                  onOpenFolder={(folderPath) => {
-                    void openFolder(folderPath)
-                    pushToast('info', 'Opened Folder', folderPath)
-                  }}
                   onRequestUninstallSdk={setConfirmUninstallSdk}
-                />
-              )}
-
-              {activeTab === 'performance' && (
-                <PerformanceView
-                  subTab={performanceSubTab}
-                  onSelectSubTab={setPerformanceSubTab}
-                  logs={logs}
-                  logsFolder={settings.paths.logsFolder}
-                  isGameRunning={isGameRunning}
-                  isZippingLogs={isZippingLogs}
-                  telemetryRuns={telemetryRuns}
-                  activeTelemetryRun={activeTelemetryRun}
-                  portWatch={portWatch}
-                  validationReport={validationReport}
+                  onToggleMod={(id, enabled) => {
+                    void toggleMod(id, enabled)
+                      .catch((e) => pushToast('error', 'Add-on not changed', String(e)))
+                      .then(() => refreshAllDiagnostics(settings, f10Values))
+                  }}
+                  onModsChanged={() => refreshAllDiagnostics(settings, f10Values)}
+                  onOpenFolder={(p) => {
+                    if (!p?.trim()) {
+                      setSettingsSubTab('builds')
+                      setSettingsModalOpen(true)
+                      pushToast('info', 'Select Folder Path', 'Set your game folder in Updates & Builds -> Paths first.')
+                      return
+                    }
+                    void openFolder(p)
+                    pushToast('info', 'Opened Folder', p)
+                  }}
                   onSelectTelemetryRun={(runId) => {
                     void parseRunTelemetry(runId).then(setActiveTelemetryRun)
                   }}
@@ -1248,10 +1287,6 @@ export default function App() {
                         pushToast('error', 'Export Failed', String(err))
                       })
                       .finally(() => setIsZippingLogs(false))
-                  }}
-                  onOpenFolder={(p) => {
-                    void openFolder(p)
-                    pushToast('info', 'Opened Folder', p)
                   }}
                   onClearLogs={() => {
                     clearBufferedLogs()

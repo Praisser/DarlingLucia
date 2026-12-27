@@ -201,8 +201,10 @@ interface BackendF10MenuConfig {
   fsrVersion: string
   fsrFgVersion: string
   perfOverlay: boolean
+  perfOverlayCompact: boolean
   advisor: boolean
   stretch: boolean
+  controls: string
   prompts: string
   dsTriggers: string
   dsTriggerStrength: string
@@ -216,6 +218,26 @@ interface BackendF10MenuConfig {
   keyboardLayout: string
   vehicleAutoCenter: string
   mouseCamera: string
+  keyboardDriving: boolean
+  menuControls: boolean
+  weaponWheelMouse: boolean
+  wheelScrollReverse: boolean
+  wheelSlotKeys: boolean
+  wheelSlotCycle: boolean
+  lmbMelee: boolean
+  aimToggle: boolean
+  sprintToggle: boolean
+  walkScale: string
+  adsSensitivity: string
+  flightMouse: boolean
+  stickDragRange: string
+  mapMouse: boolean
+  mapWheelInvert: boolean
+  mapDragInvert: boolean
+  mapDragSens: string
+  invertYFlight: string
+  invertYDrag: string
+  vehicleAutoCenterDelay: string
 }
 
 interface BackendStorageStats {
@@ -342,20 +364,45 @@ export const DEFAULT_SETTINGS: LauncherSettings = {
 }
 
 export const DEFAULT_CONTROLS: ControlsConfig = {
+  inputPriority: 'Auto',
   mouseSensitivity: 1.0,
+  adsSensitivity: 1.0,
+  walkScale: 0.4,
   keyboardLayout: 'Auto',
   mouseCameraMode: 'Direct (1:1)',
-  vehicleAutoCenter: 'Auto (1.5s hold)',
   scrollWheelScopeZoom: true,
   invertMouseY: false,
   invertMouseWheel: false,
+  aimToggle: false,
+  sprintToggle: false,
+  lmbMelee: false,
+
+  keyboardDriving: false,
+  vehicleAutoCenter: 'Auto (1.5s hold)',
+  vehicleAutoCenterDelay: 1.5,
+  flightMouse: false,
+  invertYFlight: 'Auto',
+  invertYDrag: 'Auto',
+  stickDragRange: 400,
+  mapMouse: true,
+  mapWheelInvert: false,
+  mapDragInvert: false,
+  mapDragSens: 2.5,
+
+  menuControls: true,
+  weaponWheelMouse: true,
+  wheelScrollReverse: false,
+  wheelSlotKeys: true,
+  wheelSlotCycle: true,
 
   buttonPrompts: 'Auto',
   adaptiveTriggers: 'Auto',
-  triggerStrength: 'Medium',
+  triggerStrength: 'Strong',
   lightbarMode: 'Dynamic',
+  dualsenseHaptics: 'Auto',
   hapticsGainDb: 8,
-  performanceOverlayF3: true,
+  performanceOverlayF3: false,
+  performanceOverlayCompact: false,
   startupAdvisor: true,
   stretchToFill: false,
 }
@@ -1011,43 +1058,112 @@ export async function loadF10Menu(): Promise<ControlsConfig> {
     try {
       const m = await invoke<BackendF10MenuConfig>('load_f10_menu')
       cachedF10Menu = m
-      return {
-        mouseSensitivity: Number(m.sensitivity) || 1.0,
-        keyboardLayout: (['Auto', 'QWERTY', 'AZERTY', 'QWERTZ'].includes(m.keyboardLayout)
-          ? m.keyboardLayout
-          : 'Auto') as ControlsConfig['keyboardLayout'],
-        mouseCameraMode:
-          m.mouseCamera === 'right_stick' ? 'Right-Stick' : 'Direct (1:1)',
-        vehicleAutoCenter:
-          m.vehicleAutoCenter === 'off'
+      const parseAutoOffOn = (v?: string): ControlsConfig['invertYFlight'] =>
+        v === '1' || v?.toLowerCase() === 'on'
+          ? 'On'
+          : v === '0' || v?.toLowerCase() === 'off'
             ? 'Off'
-            : m.vehicleAutoCenter === 'on'
-              ? 'On'
-              : 'Auto (1.5s hold)',
+            : 'Auto'
+      const parseKb = (v?: string): ControlsConfig['keyboardLayout'] => {
+        const l = (v ?? '').toLowerCase()
+        if (l === 'qwerty') return 'QWERTY'
+        if (l === 'azerty') return 'AZERTY'
+        if (l === 'qwertz') return 'QWERTZ'
+        return 'Auto'
+      }
+      const parseStrength = (v?: string): ControlsConfig['triggerStrength'] => {
+        const l = (v ?? '').toLowerCase()
+        if (l === 'medium') return 'Medium'
+        if (l === 'weak') return 'Weak'
+        if (l === 'off') return 'Off'
+        return 'Strong'
+      }
+      const parseLightbar = (v?: string): ControlsConfig['lightbarMode'] => {
+        const map: Record<string, ControlsConfig['lightbarMode']> = {
+          dynamic: 'Dynamic',
+          off: 'Off',
+          blue: 'Blue',
+          red: 'Red',
+          amber: 'Amber',
+          magenta: 'Magenta',
+          white: 'White',
+        }
+        return map[(v ?? '').toLowerCase()] ?? 'Dynamic'
+      }
+      return {
+        inputPriority:
+          m.controls === 'mnk'
+            ? 'Mouse & Keyboard'
+            : m.controls === 'pad'
+              ? 'Controller'
+              : 'Auto',
+        mouseSensitivity: Number(m.sensitivity) || 1.0,
+        adsSensitivity: Number(m.adsSensitivity) || 1.0,
+        walkScale: Number(m.walkScale) || 0.4,
+        keyboardLayout: parseKb(m.keyboardLayout),
+        mouseCameraMode:
+          m.mouseCamera === 'stick' || m.mouseCamera === 'right_stick'
+            ? 'Right-Stick'
+            : 'Direct (1:1)',
         scrollWheelScopeZoom: !!m.scrollScopeZoom,
         invertMouseY: !!m.invertY,
         invertMouseWheel: !!m.wheelInvert,
+        aimToggle: !!m.aimToggle,
+        sprintToggle: !!m.sprintToggle,
+        lmbMelee: !!m.lmbMelee,
+
+        keyboardDriving: !!m.keyboardDriving,
+        vehicleAutoCenter:
+          m.vehicleAutoCenter === '0' || m.vehicleAutoCenter === 'off'
+            ? 'Off'
+            : m.vehicleAutoCenter === '1' || m.vehicleAutoCenter === 'on'
+              ? 'On'
+              : 'Auto (1.5s hold)',
+        vehicleAutoCenterDelay: Number(m.vehicleAutoCenterDelay) || 1.5,
+        flightMouse: !!m.flightMouse,
+        invertYFlight: parseAutoOffOn(m.invertYFlight),
+        invertYDrag: parseAutoOffOn(m.invertYDrag),
+        stickDragRange: Number(m.stickDragRange) || 400,
+        mapMouse: m.mapMouse ?? true,
+        mapWheelInvert: !!m.mapWheelInvert,
+        mapDragInvert: !!m.mapDragInvert,
+        mapDragSens: Number(m.mapDragSens) || 2.5,
+
+        menuControls: m.menuControls ?? true,
+        weaponWheelMouse: m.weaponWheelMouse ?? true,
+        wheelScrollReverse: !!m.wheelScrollReverse,
+        wheelSlotKeys: m.wheelSlotKeys ?? true,
+        wheelSlotCycle: m.wheelSlotCycle ?? true,
+
         buttonPrompts:
-          m.prompts === 'kbm'
+          m.prompts === 'keys' || m.prompts === 'kbm'
             ? 'Keyboard & Mouse'
             : m.prompts === 'xbox'
               ? 'Xbox'
-              : m.prompts === 'ps'
+              : m.prompts === 'playstation' || m.prompts === 'ps'
                 ? 'PlayStation'
                 : 'Auto',
         adaptiveTriggers:
-          m.dsTriggers === 'on' ? 'On' : m.dsTriggers === 'off' ? 'Off' : 'Auto',
-        triggerStrength: (['Strong', 'Medium', 'Weak', 'Off'].includes(m.dsTriggerStrength)
-          ? m.dsTriggerStrength
-          : 'Medium') as ControlsConfig['triggerStrength'],
-        lightbarMode: (['Dynamic', 'Off', 'Blue', 'Red', 'Amber', 'Magenta', 'White'].includes(
-          m.dsLightbar,
-        )
-          ? m.dsLightbar
-          : 'Dynamic') as ControlsConfig['lightbarMode'],
-        hapticsGainDb: m.hapticsGain === '' || Number.isNaN(Number(m.hapticsGain)) ? 8 : Number(m.hapticsGain),
+          m.dsTriggers === '1' || m.dsTriggers === 'on'
+            ? 'On'
+            : m.dsTriggers === '0' || m.dsTriggers === 'off'
+              ? 'Off'
+              : 'Auto',
+        triggerStrength: parseStrength(m.dsTriggerStrength),
+        lightbarMode: parseLightbar(m.dsLightbar),
+        dualsenseHaptics:
+          m.dsHaptics === '1' || m.dsHaptics === 'on'
+            ? 'On'
+            : m.dsHaptics === '0' || m.dsHaptics === 'off'
+              ? 'Off'
+              : 'Auto',
+        hapticsGainDb:
+          m.hapticsGain === '' || Number.isNaN(Number(m.hapticsGain))
+            ? 8
+            : Number(m.hapticsGain),
         performanceOverlayF3: !!m.perfOverlay,
-        startupAdvisor: !!m.advisor,
+        performanceOverlayCompact: !!m.perfOverlayCompact,
+        startupAdvisor: m.advisor ?? true,
         stretchToFill: !!m.stretch,
       }
     } catch {
@@ -1071,54 +1187,116 @@ export async function saveF10Menu(controls: ControlsConfig): Promise<void> {
       crowdDensity: 'default',
       trafficDensity: 'default',
       weatherFix: false,
-      reflexSleep: false,
+      reflexSleep: true,
       fgBackend: 'auto',
-      fsrVersion: 'default',
-      fsrFgVersion: 'default',
-      perfOverlay: true,
+      fsrVersion: 'auto',
+      fsrFgVersion: 'auto',
+      perfOverlay: false,
+      perfOverlayCompact: false,
       advisor: true,
       stretch: false,
+      controls: 'auto',
       prompts: 'auto',
       dsTriggers: 'auto',
-      dsTriggerStrength: 'Medium',
-      dsLightbar: 'Dynamic',
+      dsTriggerStrength: 'strong',
+      dsLightbar: 'dynamic',
       dsHaptics: 'auto',
       hapticsGain: '8',
-      sensitivity: '1.0',
+      sensitivity: '1',
       invertY: false,
       wheelInvert: false,
       scrollScopeZoom: true,
-      keyboardLayout: 'Auto',
+      keyboardLayout: 'auto',
       vehicleAutoCenter: 'auto',
       mouseCamera: 'direct',
+      keyboardDriving: false,
+      menuControls: true,
+      weaponWheelMouse: true,
+      wheelScrollReverse: false,
+      wheelSlotKeys: true,
+      wheelSlotCycle: true,
+      lmbMelee: false,
+      aimToggle: false,
+      sprintToggle: false,
+      walkScale: '0.4',
+      adsSensitivity: '1',
+      flightMouse: false,
+      stickDragRange: '400',
+      mapMouse: true,
+      mapWheelInvert: false,
+      mapDragInvert: false,
+      mapDragSens: '2.5',
+      invertYFlight: '-1',
+      invertYDrag: '-1',
+      vehicleAutoCenterDelay: '1.5',
     }
+    const toAutoOffOn = (v: ControlsConfig['invertYFlight']) =>
+      v === 'On' ? '1' : v === 'Off' ? '0' : '-1'
     const next: BackendF10MenuConfig = {
       ...base,
+      controls:
+        controls.inputPriority === 'Mouse & Keyboard'
+          ? 'mnk'
+          : controls.inputPriority === 'Controller'
+            ? 'pad'
+            : 'auto',
       sensitivity: String(controls.mouseSensitivity),
-      keyboardLayout: controls.keyboardLayout,
-      mouseCamera: controls.mouseCameraMode === 'Right-Stick' ? 'right_stick' : 'direct',
+      adsSensitivity: String(controls.adsSensitivity),
+      walkScale: String(controls.walkScale),
+      keyboardLayout: controls.keyboardLayout.toLowerCase(),
+      mouseCamera: controls.mouseCameraMode === 'Right-Stick' ? 'stick' : 'direct',
       vehicleAutoCenter:
         controls.vehicleAutoCenter === 'Off'
-          ? 'off'
+          ? '0'
           : controls.vehicleAutoCenter === 'On'
-            ? 'on'
+            ? '1'
             : 'auto',
+      vehicleAutoCenterDelay: String(controls.vehicleAutoCenterDelay),
       scrollScopeZoom: controls.scrollWheelScopeZoom,
       invertY: controls.invertMouseY,
       wheelInvert: controls.invertMouseWheel,
+      aimToggle: controls.aimToggle,
+      sprintToggle: controls.sprintToggle,
+      lmbMelee: controls.lmbMelee,
+      keyboardDriving: controls.keyboardDriving,
+      flightMouse: controls.flightMouse,
+      invertYFlight: toAutoOffOn(controls.invertYFlight),
+      invertYDrag: toAutoOffOn(controls.invertYDrag),
+      stickDragRange: String(controls.stickDragRange),
+      mapMouse: controls.mapMouse,
+      mapWheelInvert: controls.mapWheelInvert,
+      mapDragInvert: controls.mapDragInvert,
+      mapDragSens: String(controls.mapDragSens),
+      menuControls: controls.menuControls,
+      weaponWheelMouse: controls.weaponWheelMouse,
+      wheelScrollReverse: controls.wheelScrollReverse,
+      wheelSlotKeys: controls.wheelSlotKeys,
+      wheelSlotCycle: controls.wheelSlotCycle,
       prompts:
         controls.buttonPrompts === 'Keyboard & Mouse'
-          ? 'kbm'
+          ? 'keys'
           : controls.buttonPrompts === 'Xbox'
             ? 'xbox'
             : controls.buttonPrompts === 'PlayStation'
-              ? 'ps'
+              ? 'playstation'
               : 'auto',
-      dsTriggers: controls.adaptiveTriggers.toLowerCase(),
-      dsTriggerStrength: controls.triggerStrength,
-      dsLightbar: controls.lightbarMode,
+      dsTriggers:
+        controls.adaptiveTriggers === 'On'
+          ? '1'
+          : controls.adaptiveTriggers === 'Off'
+            ? '0'
+            : 'auto',
+      dsTriggerStrength: controls.triggerStrength.toLowerCase(),
+      dsLightbar: controls.lightbarMode.toLowerCase(),
+      dsHaptics:
+        controls.dualsenseHaptics === 'On'
+          ? '1'
+          : controls.dualsenseHaptics === 'Off'
+            ? '0'
+            : 'auto',
       hapticsGain: String(controls.hapticsGainDb),
       perfOverlay: controls.performanceOverlayF3,
+      perfOverlayCompact: controls.performanceOverlayCompact,
       advisor: controls.startupAdvisor,
       stretch: controls.stretchToFill,
     }

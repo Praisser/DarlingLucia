@@ -531,6 +531,8 @@
     "look.start.pad_vibration.label": "Controller-Vibration",
     "look.start.perf_overlay.about": "Zeigt die Leistungsanzeige ab dem Start; F3 blendet sie weiterhin ein oder aus.",
     "look.start.perf_overlay.label": "Leistungsanzeige beim Start (F3)",
+  "look.start.perf_overlay_compact.about": "Shows only a compact single-line FPS and frame-time bar when the F3 performance overlay is open.",
+  "look.start.perf_overlay_compact.label": "Compact FPS-only overlay (F3)",
     "look.start.prompts.about": "Welche Tasten das Spiel zeigt: nach angeschlossenem Controller (auto), Xbox, PlayStation oder Tastatur.",
     "look.start.prompts.label": "Tastensymbole",
     "look.start.rain_fix.about": "Lässt bei nassem Wetter im freien Spiel Regen fallen. Kostet etwas Leistung. Wirkt beim nächsten Start.",

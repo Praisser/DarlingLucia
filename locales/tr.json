@@ -528,6 +528,8 @@
     "look.start.pad_vibration.label": "Kontrolcü titreşimi",
     "look.start.perf_overlay.about": "Performans panelini baştan gösterir; F3 yine gösterir veya gizler.",
     "look.start.perf_overlay.label": "Başlangıçta performans paneli (F3)",
+  "look.start.perf_overlay_compact.about": "Shows only a compact single-line FPS and frame-time bar when the F3 performance overlay is open.",
+  "look.start.perf_overlay_compact.label": "Compact FPS-only overlay (F3)",
     "look.start.prompts.about": "Oyunun gösterdiği düğmeler: bağlı kumandaya göre (otomatik), Xbox, PlayStation veya klavye tuşları.",
     "look.start.prompts.label": "Düğme simgeleri",
     "look.start.rain_fix.about": "Serbest dolaşımda hava yağışlıyken yağmur yağar. Biraz performans kaybettirir. Bir sonraki başlatmada geçerlidir.",

@@ -530,6 +530,8 @@
     "look.start.pad_vibration.label": "手把震動",
     "look.start.perf_overlay.about": "從啟動起顯示效能面板；仍可用 F3 顯示或隱藏。",
     "look.start.perf_overlay.label": "啟動時顯示效能面板 (F3)",
+  "look.start.perf_overlay_compact.about": "Shows only a compact single-line FPS and frame-time bar when the F3 performance overlay is open.",
+  "look.start.perf_overlay_compact.label": "Compact FPS-only overlay (F3)",
     "look.start.prompts.about": "遊戲顯示的按鈕：依連接的手把（自動）、Xbox、PlayStation 或鍵盤按鍵。",
     "look.start.prompts.label": "按鈕圖示",
     "look.start.rain_fix.about": "潮濕天氣時在自由漫遊中降雨。會略微影響效能。下次啟動生效。",

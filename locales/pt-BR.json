@@ -527,6 +527,8 @@
     "look.start.pad_vibration.label": "Vibração do controle",
     "look.start.perf_overlay.about": "Mostra o painel de desempenho desde o início; F3 continua mostrando ou ocultando.",
     "look.start.perf_overlay.label": "Painel de desempenho ao iniciar (F3)",
+  "look.start.perf_overlay_compact.about": "Shows only a compact single-line FPS and frame-time bar when the F3 performance overlay is open.",
+  "look.start.perf_overlay_compact.label": "Compact FPS-only overlay (F3)",
     "look.start.prompts.about": "Quais botões o jogo mostra: conforme o controle conectado (automático), Xbox, PlayStation ou teclas do teclado.",
     "look.start.prompts.label": "Ícones de botões",
     "look.start.rain_fix.about": "Faz chover no modo livre quando o clima é úmido. Custa um pouco de desempenho. Efeito na próxima inicialização.",

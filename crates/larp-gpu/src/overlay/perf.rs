@@ -35,7 +35,36 @@ pub fn set_build_label(label: impl Into<String>) {
 /// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
 /// environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
+/// Compact FPS-only mode (0 = full panel, 1 = single-row compact FPS bar);
+/// [`UNREAD`] until `LARP_PERF_OVERLAY_COMPACT` is read.
+static COMPACT: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
+
+/// Whether the F3 performance overlay is in compact FPS-only mode.
+pub fn is_compact() -> bool {
+    let c = COMPACT.load(Ordering::Acquire);
+    if c != UNREAD {
+        return c != 0;
+    }
+    let on = std::env::var("LARP_PERF_OVERLAY_COMPACT")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "fps" | "compact"));
+    let _ = COMPACT.compare_exchange(UNREAD, u32::from(on), Ordering::AcqRel, Ordering::Acquire);
+    COMPACT.load(Ordering::Acquire) != 0
+}
+
+/// Switches the F3 performance overlay between full and compact FPS-only mode live.
+pub fn set_compact(compact: bool) {
+    COMPACT.store(u32::from(compact), Ordering::Release);
+    let mut guard = sampler::lock();
+    if let Some(s) = guard.as_mut() {
+        s.reset_refresh();
+        if visible() {
+            let now = std::time::Instant::now();
+            let panel = s.build_panel(now);
+            super::show_in_corner(panel);
+        }
+    }
+}
 
 /// [`TOGGLES`], read from the environment the first time.
 fn toggles() -> u32 {
@@ -101,6 +130,8 @@ mod sampler {
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
     const COLUMNS: u16 = 30;
+    /// Compact FPS-only panel width in characters (fits `120 (240) fps 8.3 ms` in one row).
+    const COMPACT_COLUMNS: u16 = 21;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -275,10 +306,15 @@ mod sampler {
         }
     }
 
+    /// A span that ends at the given right edge width.
+    fn right_in(columns: u16, text: impl Into<String>, tone: Tone) -> Span {
+        let text = text.into();
+        span(columns.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
+    }
+
     /// A span that ends at the panel's right edge.
     fn right(text: impl Into<String>, tone: Tone) -> Span {
-        let text = text.into();
-        span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
+        right_in(COLUMNS, text, tone)
     }
 
     /// A row of a label at the left and its value at the right.
@@ -487,10 +523,19 @@ mod sampler {
     }
 
     impl Sampler {
+        pub(super) fn reset_refresh(&mut self) {
+            self.refreshed = None;
+        }
+
+        pub(super) fn build_panel(&mut self, now: Instant) -> Panel {
+            self.panel(now)
+        }
+
         fn panel(&mut self, now: Instant) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
+            let compact = super::is_compact();
             let each = crate::dlssfg::generated_each();
             let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
             let sl_shown = crate::slfg::shown_per_frame();
@@ -515,6 +560,7 @@ mod sampler {
                 (n, sum) = (n + 1, sum + ms);
             }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            let head_cols = if compact { COMPACT_COLUMNS } else { COLUMNS };
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
@@ -527,12 +573,21 @@ mod sampler {
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+                if !compact || shown.is_none() {
+                    head.push(right_in(head_cols, format!("{:.1} ms", sum / n as f32), Tone::Value));
+                }
             } else {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            if compact {
+                return Panel {
+                    columns: COMPACT_COLUMNS,
+                    rows,
+                    scrollbar: None,
+                };
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.

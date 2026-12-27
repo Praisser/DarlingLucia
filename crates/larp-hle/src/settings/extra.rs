@@ -219,6 +219,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "reflex_sleep", store: Store::Menu, values: ON_OFF, first: Some("LARP_REFLEX_SLEEP") },
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
+    Start { key: "perf_overlay_compact", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY_COMPACT") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "display_mode",
@@ -459,7 +460,7 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::MouseCamera => false,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "pad_vibration" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "reflex_sleep"
+            "display_mode" | "pad_vibration" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "reflex_sleep" | "perf_overlay_compact"
         ) || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             || (o.key == "prompts" && crate::modules::gameinput::prompt_style_mode_live()),
     }
@@ -758,6 +759,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "reflex_sleep" {
         larp_gpu::reflex::set_sleep_enabled(value != "0");
         println!("settings       menu: reflex_sleep -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "perf_overlay_compact" {
+        larp_gpu::overlay::perf::set_compact(value == "1");
+        println!("settings       menu: perf_overlay_compact -> {}", name(o.values[to].1));
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));

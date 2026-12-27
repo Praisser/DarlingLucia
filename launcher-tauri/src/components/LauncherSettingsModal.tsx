@@ -131,8 +131,14 @@ export default function LauncherSettingsModal({
 
   const [advAppearanceOpen, setAdvAppearanceOpen] = useState(false)
   const [cachedBuildsOpen, setCachedBuildsOpen] = useState(false)
-  const [pathsOpen, setPathsOpen] = useState(false)
+  const [pathsOpen, setPathsOpen] = useState(() => !settings.paths.titleFolder?.trim())
   const [driverOverridesOpen, setDriverOverridesOpen] = useState(false)
+
+  useEffect(() => {
+    if (open && subTab === 'builds' && !settings.paths.titleFolder?.trim()) {
+      setPathsOpen(true)
+    }
+  }, [open, settings.paths.titleFolder, subTab])
 
   useEffect(() => {
     if (!open) return
@@ -190,7 +196,7 @@ export default function LauncherSettingsModal({
             className="w-full max-w-4xl h-[80vh] max-h-[680px] rounded-2xl bg-[#0e0e0e] border border-[#222222] shadow-[0_32px_90px_rgba(0,0,0,0.92)] flex overflow-hidden"
           >
             {/* Left Settings Navigation */}
-            <aside className="w-52 shrink-0 bg-[#0a0a0a] border-r border-[#1e1e1e] p-4 flex flex-col justify-between">
+            <aside className="w-56 shrink-0 bg-[#0a0a0a] border-r border-[#1e1e1e] p-4 flex flex-col justify-between">
               <div className="space-y-4">
                 <div className="px-2 pt-1">
                   <h2 className="text-[14px] font-semibold text-white">
@@ -212,14 +218,14 @@ export default function LauncherSettingsModal({
                         key={item.id}
                         type="button"
                         onClick={() => onSelectSubTab(item.id)}
-                        className={`w-full h-9.5 px-3 rounded-xl flex items-center gap-2.5 text-[13px] font-medium transition-colors cursor-pointer ${
+                        className={`w-full h-9.5 px-3 flex items-center gap-2.5 text-left text-[13px] font-medium transition-colors cursor-pointer ${
                           active
-                            ? 'bg-[#181818] text-white border border-[#282828]'
+                            ? 'bg-[#181818] text-white border border-[#282828] border-l-2 border-l-[var(--dl-accent)]'
                             : 'text-[#8a8a8a] hover:text-white hover:bg-[#141414]'
                         }`}
                       >
                         <Icon className="w-4 h-4 shrink-0" />
-                        <span>{item.label}</span>
+                        <span className="truncate whitespace-nowrap">{item.label}</span>
                       </button>
                     )
                   })}

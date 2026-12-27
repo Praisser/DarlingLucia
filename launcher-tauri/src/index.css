@@ -10,11 +10,12 @@
 @layer base {
   :root,
   [data-theme='pitch-black'] {
-    --dl-accent: #ffffff;
+    --dl-accent: #f4f4f5;
     --dl-accent-dot: #10b981;
-    --dl-cta-bg: #f5f5f5;
-    --dl-cta-hover: #ffffff;
-    --dl-cta-text: #0a0a0a;
+    --dl-cta-bg: #ffffff;
+    --dl-cta-hover: #e4e4e7;
+    --dl-cta-text: #09090b;
+    --dl-cta-glow: rgba(255, 255, 255, 0.24);
   }
 
   [data-theme='twilight-plum'] {
@@ -23,20 +24,22 @@
     --dl-cta-bg: #f43f5e;
     --dl-cta-hover: #fb7185;
     --dl-cta-text: #ffffff;
+    --dl-cta-glow: rgba(244, 63, 94, 0.38);
   }
 
   [data-theme='coastal-teal'] {
     --dl-accent: #2dd4bf;
     --dl-accent-dot: #2dd4bf;
-    --dl-cta-bg: #2dd4bf;
-    --dl-cta-hover: #5eead4;
+    --dl-cta-bg: #14b8a6;
+    --dl-cta-hover: #2dd4bf;
     --dl-cta-text: #041311;
+    --dl-cta-glow: rgba(45, 212, 191, 0.36);
   }
 
   html {
     font-family: var(--font-sans);
-    background-color: #0a0a0a;
-    color: #ededed;
+    background-color: #07080c;
+    color: #f4f4f5;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     user-select: none;
@@ -50,10 +53,108 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Custom thin dark scrollbars matching #0a0a0a / #222222 launcher theme */
+  /* Sharp architectural glass panel (zero rounded pills; crisp hairline + subtle top sheen) */
+  .dl-glass {
+    background: linear-gradient(180deg, rgba(18, 20, 27, 0.84) 0%, rgba(10, 11, 16, 0.92) 100%);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow: 0 14px 38px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+
+  /* Solid opaque floating popover / dropdown menu (zero background bleed-through) */
+  .dl-popover {
+    background: #0d0f16;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-shadow: 0 22px 54px rgba(0, 0, 0, 0.92), 0 0 0 1px rgba(0, 0, 0, 0.7);
+  }
+
+  /* Sharp angular chip / badge */
+  .dl-pill {
+    background: rgba(14, 16, 22, 0.82);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+  }
+
+  /* Signature 45-degree chamfered corners (top-left + bottom-right cut) */
+  .dl-chamfer {
+    clip-path: polygon(
+      11px 0,
+      100% 0,
+      100% calc(100% - 11px),
+      calc(100% - 11px) 100%,
+      0 100%,
+      0 11px
+    );
+  }
+
+  .dl-chamfer-sm {
+    clip-path: polygon(
+      6px 0,
+      100% 0,
+      100% calc(100% - 6px),
+      calc(100% - 6px) 100%,
+      0 100%,
+      0 6px
+    );
+  }
+
+  /* Crisp metallic 1px chamfered border wrapper (draws border along the 45° cut too) */
+  .dl-chamfer-frame {
+    padding: 1px;
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0.08) 50%, rgba(255, 255, 255, 0.22) 100%);
+    clip-path: polygon(
+      7px 0,
+      100% 0,
+      100% calc(100% - 7px),
+      calc(100% - 7px) 100%,
+      0 100%,
+      0 7px
+    );
+    transition: background 150ms ease;
+  }
+  .dl-chamfer-frame:hover {
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.45) 0%, rgba(255, 255, 255, 0.16) 50%, rgba(255, 255, 255, 0.36) 100%);
+  }
+
+  /* Subtle CTA sheen sweep on hover */
+  .dl-cta-sheen {
+    position: relative;
+    overflow: hidden;
+  }
+  .dl-cta-sheen::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(110deg, transparent 30%, rgba(255, 255, 255, 0.26) 50%, transparent 70%);
+    transform: translateX(-120%);
+    transition: transform 520ms cubic-bezier(0.22, 1, 0.36, 1);
+    pointer-events: none;
+  }
+  .dl-cta-sheen:hover::after {
+    transform: translateX(120%);
+  }
+
+  /* Subtle tactical corner-accent line for primary panels */
+  .dl-accent-bar {
+    position: relative;
+  }
+  .dl-accent-bar::before {
+    content: '';
+    position: absolute;
+    top: -1px;
+    left: 0;
+    width: 44px;
+    height: 2px;
+    background: var(--dl-accent);
+    opacity: 0.9;
+    pointer-events: none;
+  }
+
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+    scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
   }
 
   *::-webkit-scrollbar {
@@ -66,17 +167,29 @@
   }
 
   *::-webkit-scrollbar-thumb {
-    background-color: rgba(255, 255, 255, 0.14);
-    border-radius: 9999px;
+    background-color: rgba(255, 255, 255, 0.18);
+    border-radius: 0;
   }
 
   *::-webkit-scrollbar-thumb:hover {
-    background-color: rgba(255, 255, 255, 0.26);
+    background-color: rgba(255, 255, 255, 0.34);
   }
 
+  /* Global sharp architectural edges across all views and modals */
+  .rounded-sm,
+  .rounded,
+  .rounded-md,
+  .rounded-lg,
+  .rounded-xl,
+  .rounded-2xl,
+  .rounded-3xl {
+    border-radius: 0 !important;
+  }
+
+  /* High-contrast accessible keyboard focus ring */
   :where(a, button, input, select, textarea, summary, [role='button'], [role='tab']):focus-visible {
-    outline: 1px solid #ededed;
-    outline-offset: 1px;
+    outline: 2px solid var(--dl-accent);
+    outline-offset: 2px;
   }
 
   @media (prefers-reduced-motion: reduce) {

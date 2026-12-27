@@ -531,6 +531,8 @@
     "look.start.pad_vibration.label": "手柄震动",
     "look.start.perf_overlay.about": "从启动起显示性能面板；仍可用 F3 显示或隐藏。",
     "look.start.perf_overlay.label": "启动时显示性能面板 (F3)",
+  "look.start.perf_overlay_compact.about": "Shows only a compact single-line FPS and frame-time bar when the F3 performance overlay is open.",
+  "look.start.perf_overlay_compact.label": "Compact FPS-only overlay (F3)",
     "look.start.prompts.about": "游戏显示的按钮：按所连接的手柄（自动）、Xbox、PlayStation 或键盘按键。",
     "look.start.prompts.label": "按钮图标",
     "look.start.rain_fix.about": "潮湿天气时在自由漫游中降雨。会略微影响性能。下次启动生效。",

@@ -531,6 +531,8 @@
     "look.start.pad_vibration.label": "Vibration de la manette",
     "look.start.perf_overlay.about": "Affiche le panneau de performances dès le démarrage ; F3 l’affiche ou le masque toujours.",
     "look.start.perf_overlay.label": "Panneau de performances au démarrage (F3)",
+  "look.start.perf_overlay_compact.about": "Shows only a compact single-line FPS and frame-time bar when the F3 performance overlay is open.",
+  "look.start.perf_overlay_compact.label": "Compact FPS-only overlay (F3)",
     "look.start.prompts.about": "Les boutons affichés : selon la manette branchée (auto), Xbox, PlayStation ou touches du clavier.",
     "look.start.prompts.label": "Icônes des boutons",
     "look.start.rain_fix.about": "Fait tomber la pluie en exploration libre par temps humide. Coûte un peu de performances. Effet au prochain démarrage.",
