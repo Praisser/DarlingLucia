@@ -240,6 +240,7 @@ pub fn mode() -> RayDenoiserMode {
 
 pub fn set_mode(next: RayDenoiserMode) {
     EXPLICIT_MODE.store(true, Release);
+    crate::rr::reset_refusal_latch();
     let prev = RayDenoiserMode::from_u8(MODE.swap(next as u8, AcqRel));
     DENOISE_MODE_ID.store(next as u8, Relaxed);
     if prev != next {
@@ -424,21 +425,18 @@ pub(crate) fn bypass_decision(
             }
         }
         TitlePass::SpatialFilterStd | TitlePass::SpatialFilter => {
-            if mode == RayDenoiserMode::Raw {
-                return BypassAction::PassThroughRaw;
-            }
-            if bypass == TitleDenoiserBypass::Off {
-                return if mode == RayDenoiserMode::BeerRr {
-                    BypassAction::TapOnly
-                } else {
-                    BypassAction::KeepTitle
-                };
-            }
             match mode {
                 RayDenoiserMode::Off => BypassAction::KeepTitle,
-                RayDenoiserMode::Raw | RayDenoiserMode::BeerRr => BypassAction::PassThroughRaw,
+                RayDenoiserMode::Raw => BypassAction::PassThroughRaw,
                 RayDenoiserMode::NrdReblur => BypassAction::ReplaceWithReblur,
                 RayDenoiserMode::FfxDenoiser => BypassAction::ReplaceWithFfxRefl,
+                RayDenoiserMode::BeerRr => {
+                    if bypass == TitleDenoiserBypass::Off {
+                        BypassAction::TapOnly
+                    } else {
+                        BypassAction::PassThroughRaw
+                    }
+                }
             }
         }
         TitlePass::TemporalResolve2 | TitlePass::TemporalResolve1Alpha => {
@@ -1058,6 +1056,14 @@ struct UpscaleFrame {
 }
 
 static UPSCALE_FRAME: Mutex<Option<UpscaleFrame>> = Mutex::new(None);
+static REJECT_LOGGED: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+
+pub(crate) fn log_reject_once(mode: RayDenoiserMode, reason: &str) {
+    let idx = (mode as usize).min(4);
+    if !REJECT_LOGGED[idx].swap(true, Relaxed) {
+        tracing::info!(?mode, reason, "denoiser: SpatialFilter not replaced on this frame");
+    }
+}
 
 pub(crate) fn note_upscale_frame(
     mv_res: usize,
@@ -1130,7 +1136,7 @@ pub(crate) fn try_run_reflection(
                 true
             }
             Err(why) => {
-                tracing::debug!(?mode, "denoiser: raw passthrough fallback ({why})");
+                log_reject_once(mode, &why);
                 false
             }
         };
@@ -1143,12 +1149,14 @@ pub(crate) fn try_run_reflection(
         crate::resource::host_copy(noisy_title as crate::object::This),
         crate::resource::host_copy(target_title as crate::object::This),
     ) else {
+        log_reject_once(mode, "missing_host_copy");
         return false;
     };
     let (Some(noisy_layout), Some(target_layout)) = (
         list.layout_of_now(&noisy_copy, 0),
         list.layout_of_now(&target_copy, 0),
     ) else {
+        log_reject_once(mode, "missing_resource_layout");
         return false;
     };
     let nd = unsafe { noisy_copy.texture.GetDesc() };
@@ -1161,16 +1169,17 @@ pub(crate) fn try_run_reflection(
         || td.SampleDesc.Count != 1
         || !is_color_reflection_format(nd.Format.0)
         || !is_color_reflection_format(td.Format.0)
-        || can_uav_color_target(&target_copy.texture).is_none()
     {
+        log_reject_once(mode, &format!("unsupported_format_or_dims({},{})", nd.Format.0, td.Format.0));
+        return false;
+    }
+    if can_uav_color_target(&target_copy.texture).is_none() {
+        log_reject_once(mode, "no_uav");
         return false;
     }
     let size = [nd.Width as u32, nd.Height];
     let Some((normals_rough, depth_opt, view_opt)) = crate::rr::latest_denoise_guides(list, size) else {
-        static SAID_NO_GBUF: AtomicBool = AtomicBool::new(false);
-        if !SAID_NO_GBUF.swap(true, Relaxed) {
-            tracing::info!(?size, "denoiser: waiting for linearized G-buffer guides before replacing SpatialFilter");
-        }
+        log_reject_once(mode, "gbuffer_not_captured");
         return false;
     };
 
@@ -1179,16 +1188,12 @@ pub(crate) fn try_run_reflection(
     let depth_layout = depth_opt.as_ref().and_then(|c| list.layout_of_now(c, 0));
     // Frame-0 / missing-guide guard: require depth and specular hitT to be bound and tracked
     // before replacing the title SpatialFilter pass.
-    if depth_opt.is_none() || depth_layout.is_none() || hit_copy.is_none() || hit_layout.is_none() {
-        static SAID_MISSING_GUIDES: AtomicBool = AtomicBool::new(false);
-        if !SAID_MISSING_GUIDES.swap(true, Relaxed) {
-            tracing::debug!(
-                ?mode,
-                has_depth = depth_opt.is_some() && depth_layout.is_some(),
-                has_hit = hit_copy.is_some() && hit_layout.is_some(),
-                "denoiser: waiting for depth + hitT guides before replacing SpatialFilter"
-            );
-        }
+    if depth_opt.is_none() || depth_layout.is_none() {
+        log_reject_once(mode, "missing_depth");
+        return false;
+    }
+    if hit_copy.is_none() || hit_layout.is_none() {
+        log_reject_once(mode, "missing_hit");
         return false;
     }
     let upscale = *UPSCALE_FRAME.lock().unwrap_or_else(|e| e.into_inner());
@@ -1362,6 +1367,14 @@ mod tests {
         assert_eq!(
             bypass_decision(TitlePass::SpatialFilterStd, RayDenoiserMode::Raw, TitleDenoiserBypass::Off, false),
             BypassAction::PassThroughRaw
+        );
+        assert_eq!(
+            bypass_decision(TitlePass::SpatialFilterStd, RayDenoiserMode::NrdReblur, TitleDenoiserBypass::Off, false),
+            BypassAction::ReplaceWithReblur
+        );
+        assert_eq!(
+            bypass_decision(TitlePass::SpatialFilterStd, RayDenoiserMode::FfxDenoiser, TitleDenoiserBypass::Off, false),
+            BypassAction::ReplaceWithFfxRefl
         );
         assert_eq!(
             bypass_decision(TitlePass::ShadowPoisson, RayDenoiserMode::Raw, TitleDenoiserBypass::Off, false),

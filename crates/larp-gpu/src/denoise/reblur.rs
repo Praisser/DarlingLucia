@@ -98,7 +98,9 @@ fn ensure_history<'a>(
 ) -> Result<&'a mut History, String> {
     let recreate = state.history.as_ref().is_none_or(|h| h.size != size);
     if recreate {
-        state.history = None;
+        if let Some(old) = state.history.take() {
+            crate::host::retire_release(64 << 20, old);
+        }
         let h = History {
             size,
             copy_fmt,

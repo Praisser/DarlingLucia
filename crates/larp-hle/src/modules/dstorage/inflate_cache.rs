@@ -24,7 +24,7 @@ const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const GIB: u64 = 1 << 30;
 const MAX_ENTRIES_PER_SHARD: usize = 4096;
-const MAX_RECORD_BYTES: usize = 4 * MIB;
+const MAX_RECORD_BYTES: usize = 16 * MIB;
 const MIN_RECORD_BYTES: usize = 512;
 
 const ENTER_PHYS_BYTES: u64 = 1536 * (MIB as u64);
@@ -235,12 +235,22 @@ pub(super) fn take_miss_buffer(size: usize) -> Vec<u8> {
     vec![0u8; size]
 }
 
+#[inline]
+pub(super) fn entry_fits_budget(bytes: usize, total_budget: usize, shard_budget: usize) -> bool {
+    (MIN_RECORD_BYTES..=MAX_RECORD_BYTES).contains(&bytes)
+        && bytes <= total_budget / 8
+        && shard_budget >= bytes
+}
+
 pub(super) fn can_accept(bytes: usize) -> bool {
-    if !(MIN_RECORD_BYTES..=MAX_RECORD_BYTES).contains(&bytes) {
-        return false;
-    }
+    let total = if let Some(manual) = manual_budget_bytes() {
+        manual
+    } else {
+        ensure_target_initialized();
+        TARGET_BUDGET_BYTES.load(Relaxed)
+    };
     let budget = shard_budget();
-    budget >= bytes && !is_low_ram()
+    entry_fits_budget(bytes, total, budget) && !is_low_ram()
 }
 
 pub(super) fn recycle_buffer(buf: Vec<u8>) {
@@ -706,6 +716,16 @@ mod tests {
 
         let req_bcpack = Request { options: ZLIB | (1 << 1), ..req_a };
         assert!(build_key(&req_bcpack, 0).is_none());
+    }
+
+    #[test]
+    fn test_inflate_cache_accepts_12_75_mib_entry_within_budget() {
+        let entry_bytes = 13_056 * 1024; // 12.75 MiB parked repeat chunk
+        // On 256..640 MiB tier: total=256 MiB => total/8 = 32 MiB >= 12.75 MiB, shard = 16 MiB >= 12.75 MiB.
+        assert!(entry_fits_budget(entry_bytes, 256 * MIB, 16 * MIB));
+        assert!(entry_fits_budget(entry_bytes, 512 * MIB, 32 * MIB));
+        // On small 64 MiB budget: total/8 = 8 MiB < 12.75 MiB -> rejected so small caches aren't thrashed.
+        assert!(!entry_fits_budget(entry_bytes, 64 * MIB, 4 * MIB));
     }
 
     #[test]

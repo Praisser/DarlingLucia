@@ -1982,6 +1982,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let safe_jitter = sanitize_jitter(jitter);
         let safe_scale = sanitize_mv_scale(scale);
         let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
+        if reset {
+            crate::rr::reset_refusal_latch();
+        }
         let planes = [read::<f32>(desc, 0x19C), read::<f32>(desc, 0x1A0)];
         let fov = read::<f32>(desc, 0x1A4);
         let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
@@ -1992,6 +1995,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if crate::rr::ready()
             && let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), vectors_res)
         {
+            let wtv = guides.view.map(|v| v.world_to_view);
+            if guides.hit.is_none() || wtv.is_none() || vtc.is_none() {
+                static SAID_SKIP_EVAL: AtomicBool = AtomicBool::new(false);
+                if !SAID_SKIP_EVAL.swap(true, Relaxed) {
+                    tracing::info!(
+                        has_hit = guides.hit.is_some(),
+                        has_wtv = wtv.is_some(),
+                        has_vtc = vtc.is_some(),
+                        "Ray Reconstruction: waiting for mandatory hit/camera guides before NGX evaluate (SR fallback without counting refusal)"
+                    );
+                }
+            } else {
             let rr_request = FeatureRequest {
                 render: wanted_render,
                 output: upscale,
@@ -2003,8 +2018,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if let Some(rr_feature) = rr_feature {
                 let map = Map { params: rr_feature.params as *mut Params, layout: ngx.layout };
                 crate::cardzones::own(list, CARD_UPSCALING);
-                let wtv = guides.view.map(|v| v.world_to_view);
-                let rr_reset = reset || crate::rr::switching(crate::rr::Denoiser::Rr);
+                let rr_reset = reset || rr_made || crate::rr::switching(crate::rr::Denoiser::Rr);
                 let (result, rr_reset) = {
                     let _held = lock();
                     let rr_reset = rr_feature.needs_reset(dispatch_id, rr_reset);
@@ -2076,11 +2090,30 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     return;
                 }
                 once_failed("evaluating RR", result);
+                static SAID_RR_INPUTS: AtomicBool = AtomicBool::new(false);
+                if !SAID_RR_INPUTS.swap(true, Relaxed) {
+                    tracing::warn!(
+                        result = format_args!("{result:#x}"),
+                        preset = crate::rr::preset_letter(),
+                        has_color = !color.is_null(),
+                        has_out = !out.is_null(),
+                        has_depth = !depth.is_null(),
+                        has_mv = !vectors.is_null(),
+                        has_exposure = exposure.is_some(),
+                        has_hit = guides.hit.is_some(),
+                        has_reactive = guides.reactive.is_some(),
+                        has_spec_mv = guides.specular_mv.is_some(),
+                        has_wtv = wtv.is_some(),
+                        has_vtc = vtc.is_some(),
+                        "Ray Reconstruction: EvaluateFeature diagnostic input state"
+                    );
+                }
                 crate::rr::eval_failed(result);
             } else if rr_made {
                 state.after_foreign(list);
                 crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
                 crate::rr::creation_failed();
+            }
             }
         }
 

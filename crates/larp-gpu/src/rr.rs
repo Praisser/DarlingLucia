@@ -197,12 +197,18 @@ pub fn preset_letter() -> &'static str {
 }
 
 #[allow(dead_code)]
+pub(crate) fn reset_refusal_latch() {
+    GIVEN_UP.store(false, Relaxed);
+    FAILED_IN_A_ROW.store(0, Relaxed);
+}
+
 pub fn set_preset(p: u32) {
     let clamped = match p {
         0 | 4 | 5 | 6 => p,
         _ => 6,
     };
     RR_PRESET.store(clamped, Release);
+    reset_refusal_latch();
     tracing::info!(preset = preset_letter(), "Ray Reconstruction: preset updated");
 }
 
@@ -823,6 +829,14 @@ mod tests {
         assert_eq!(preset_from_setting(Some("e")), Some(5));
         assert_eq!(preset_from_setting(Some("f")), Some(6));
         assert_eq!(preset_from_setting(Some("k")), None);
+
+        // Changing preset clears any 30-refusal fallback latch.
+        GIVEN_UP.store(true, Relaxed);
+        FAILED_IN_A_ROW.store(30, Relaxed);
+        set_preset(4);
+        assert!(!GIVEN_UP.load(Relaxed));
+        assert_eq!(FAILED_IN_A_ROW.load(Relaxed), 0);
+        set_preset(6);
     }
 
     #[test]

@@ -134,7 +134,9 @@ fn ensure_refl_history<'a>(
 ) -> Result<&'a mut ReflHistory, String> {
     let recreate = state.refl.as_ref().is_none_or(|h| h.size != size);
     if recreate {
-        state.refl = None;
+        if let Some(old) = state.refl.take() {
+            crate::host::retire_release(64 << 20, old);
+        }
         let tile_size = [size[0].div_ceil(GROUP), size[1].div_ceil(GROUP)];
         let h = ReflHistory {
             size,
@@ -395,7 +397,9 @@ pub(crate) fn record_shadow(list: &HostList, inputs: &ShadowInputs<'_>) -> Resul
     let state = guard.get_or_insert_with(State::default);
     let recreate = state.shadow.as_ref().is_none_or(|s| s.size != inputs.size);
     if recreate {
-        state.shadow = None;
+        if let Some(old) = state.shadow.take() {
+            crate::host::retire_release(16 << 20, old);
+        }
         state.shadow = Some(ShadowHistory {
             size: inputs.size,
             copy_fmt: noisy_fmt,

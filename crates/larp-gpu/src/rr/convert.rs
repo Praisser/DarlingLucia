@@ -478,6 +478,9 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
 
 fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Outputs, String> {
     let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = held.0.take_if(|t| t.size != size) {
+        crate::host::retire_release(64 << 20, old);
+    }
     fill(&mut held.0, size, want, |guide| {
         let made = create_texture(device, size, guide.format());
         if made.is_ok() {

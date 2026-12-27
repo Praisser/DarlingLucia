@@ -6608,16 +6608,28 @@ impl State {
                     let Some(&target) = shadow_uavs.first() else { return false };
                     crate::denoise::try_run_shadow(list, noisy, target)
                 } else {
-                    let Some(&noisy) = color_srvs.first() else { return false };
-                    let Some(&target) = color_uavs.first() else { return false };
+                    let Some(&noisy) = color_srvs.first() else {
+                        crate::denoise::log_reject_once(mode, "missing_color_srv");
+                        return false;
+                    };
+                    let Some(&target) = color_uavs.first() else {
+                        crate::denoise::log_reject_once(mode, "missing_color_uav");
+                        return false;
+                    };
                     crate::denoise::try_run_reflection(list, action, noisy, target, hit_known)
                 }
             }
             crate::denoise::BypassAction::TapOnly
             | crate::denoise::BypassAction::ReplaceWithReblur
             | crate::denoise::BypassAction::ReplaceWithFfxRefl => {
-                let Some(&noisy) = color_srvs.first() else { return false };
-                let Some(&target) = color_uavs.first() else { return false };
+                let Some(&noisy) = color_srvs.first() else {
+                    crate::denoise::log_reject_once(mode, "missing_color_srv");
+                    return false;
+                };
+                let Some(&target) = color_uavs.first() else {
+                    crate::denoise::log_reject_once(mode, "missing_color_uav");
+                    return false;
+                };
                 crate::denoise::try_run_reflection(list, action, noisy, target, hit_known)
             }
             crate::denoise::BypassAction::ReplaceWithFfxShadow => {
