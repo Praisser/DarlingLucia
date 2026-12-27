@@ -707,16 +707,20 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Default recording thread count when `LARP_SUBRENDER_WORKERS` is unset:
+/// `6` on `<= 12T` CPUs (never `8` on 6P/12T), or `most` on wider CPUs.
+fn default_workers_for_cpus(cpus: usize, most: usize) -> Option<usize> {
+    let want = if cpus <= 12 { most.min(6) } else { most };
+    (want > BUILT).then_some(want)
+}
+
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `BUILT` (5) on <= 12T CPUs or `most`
-/// on wider CPUs.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `6` (clamped to `most`) on <= 12T
+/// CPUs or `most` on wider CPUs.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
         let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-        if cpus <= 12 {
-            return None;
-        }
-        return (most > BUILT).then_some(most);
+        return default_workers_for_cpus(cpus, most);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -904,4 +908,17 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_workers_for_cpus;
+
+    #[test]
+    fn default_workers_picks_six_on_twelve_threads() {
+        assert_eq!(default_workers_for_cpus(6, 8), Some(6));
+        assert_eq!(default_workers_for_cpus(12, 8), Some(6));
+        assert_eq!(default_workers_for_cpus(12, 5), None);
+        assert_eq!(default_workers_for_cpus(16, 8), Some(8));
+    }
 }

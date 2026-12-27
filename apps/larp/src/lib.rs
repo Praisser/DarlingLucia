@@ -28,6 +28,8 @@ mod translate;
 mod version;
 mod rain;
 mod weather;
+#[cfg(windows)]
+mod world_loader;
 mod ziplogs;
 
 mod embedded_shaders {

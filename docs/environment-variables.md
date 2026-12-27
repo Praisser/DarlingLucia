@@ -297,6 +297,9 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DSTORAGE_HOT_PROFILE` | `0`, `1` | `0` | Capture Mode: disables DirectStorage disk store reads and writes (`0` SSD store I/O), keeps RAM `inflate_cache` active, ranks repeated `BCPack` and `ZLIB >= 16 KiB` assets by cycle density per byte, and atomically writes `hot_hashes.bin` + `hot_hashes_report.txt` every `60 s` and on exit (`1` enables). |
 | `LARP_DSTORAGE_HOT_HASH` | `0`, `1` | `1` when `hot_hashes.bin` exists | Controls the fixed-8 GiB one-time hot-hash DirectStorage disk cache (`hot_hashes.bin`); populates only manifest keys once, auto-locks permanently read-only when full/complete, and resets stale legacy stores once on manifest change (`0` forces Off with `0` SSD store I/O; also toggleable live under `F1/F10 -> Memory`). |
 | `LARP_DSTORAGE_BURST` | `0`, `1` | `1` | Pre-spawns a parked burst DirectStorage decompression worker (`2` steady -> `3` max on 6C/12T tail SMT siblings `7, 9, 11`) that wakes on `> 48` reqs or `> 6 MiB` and re-parks after `500 ms` below `16` reqs / `2 MiB` (`0` disables). |
+| `LARP_RECOMP_OCCLUSION` | `0`, `1` | `1` | Enables the AVX-512F / AVX2+FMA `CPreScanGraph` software occlusion rasterizer & triangle binner detours (`+0x4de9760`, `+0x4de98b0`, `+0x52836e0`, `+0x5283bf0`; runtime-dispatched to AVX2+FMA when AVX-512F is absent, `0` disables). |
+| `LARP_WORLD_LOADER_PRIORITY` | `-1`, `0`, `1`, `2`, `late` | `late` on `< 16T` CPUs, `-1` otherwise | Raises the world-loader thread priority to `NORMAL` (`0`) when a round exceeds 33 ms and restores it on rest (`-1` leaves title default). |
+| `LARP_RT_COLLECTOR_PREFETCH` | `0`, `1` | `1` | Inserts a lookahead `prefetcht0` stub ahead of each record load in the RT collector loop at `0x0326_2703` (`0` disables). |
 
 ### Streaming pressure and sign captures
 

@@ -239,6 +239,7 @@ pub fn run(
     #[cfg(windows)]
     {
         crate::job_waits::install(&hash, image.base());
+        crate::world_loader::install(&hash, image.base());
         crate::title_opt::install(&hash, image.base(), image.info());
     }
     if std::env::var("LARP_HW_RT").as_deref() != Ok("0") {

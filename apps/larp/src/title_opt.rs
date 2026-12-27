@@ -14,6 +14,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl};
 
 mod cas_sites;
 mod native_jobs;
+mod rt_collector;
 
 use cas_sites::{CAS_SITES, CasPatchKind, CasSite};
 
@@ -417,6 +418,7 @@ unsafe extern "C" fn hook_pso_teardown() {
 
 type PatchSpan = (u64, u64, Option<(u64, u64)>);
 
+#[cfg(test)]
 fn verify_cas_spans_no_interior_targets(
     code_sections: &[(u32, &[u8])],
     pdata_entries: &[(u32, u32, u32)],
@@ -508,7 +510,11 @@ fn verify_spans_no_interior_targets(
     Ok(())
 }
 
-fn verify_image_cas_targets(base: usize, info: &larp_pe::ImageInfo) -> Result<(), String> {
+pub(super) fn verify_image_spans(
+    base: usize,
+    info: &larp_pe::ImageInfo,
+    spans: &mut [PatchSpan],
+) -> Result<(), String> {
     const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
     const UNW_FLAG_CHAININFO: u8 = 0x04;
     let mapped_end = info
@@ -560,7 +566,20 @@ fn verify_image_cas_targets(base: usize, info: &larp_pe::ImageInfo) -> Result<()
             (s.rva, slice)
         })
         .collect();
-    verify_cas_spans_no_interior_targets(&code_sections, &pdata_entries, &chained_entries, &CAS_SITES)
+    verify_spans_no_interior_targets(&code_sections, &pdata_entries, &chained_entries, spans)
+}
+
+fn verify_image_cas_targets(base: usize, info: &larp_pe::ImageInfo) -> Result<(), String> {
+    let mut spans: Vec<PatchSpan> = CAS_SITES
+        .iter()
+        .map(|s| {
+            let start = s.span_rva as u64;
+            let end = (s.span_rva + s.expected.len()) as u64;
+            let own_jne_ip = end.saturating_sub(2);
+            (start, end, Some((own_jne_ip, s.lea_rva as u64)))
+        })
+        .collect();
+    verify_image_spans(base, info, &mut spans)
 }
 
 fn install_cas_to_lock_add(base: usize, info: &larp_pe::ImageInfo) {
@@ -705,6 +724,7 @@ pub(crate) fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) 
     let div4_on = env_default_on("LARP_DIV4_PATCH");
     let tanf_on = env_default_on("LARP_FAST_TANF");
     let native_ext_on = env_default_on("LARP_NATIVE_JOBS_EXT");
+    let rt_prefetch_on = env_default_on("LARP_RT_COLLECTOR_PREFETCH");
 
     TITLE_BASE.store(base, Ordering::Release);
 
@@ -754,6 +774,9 @@ pub(crate) fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) 
     }
     if native_ext_on {
         native_jobs::install(base, info);
+    }
+    if rt_prefetch_on {
+        rt_collector::install(base, info);
     }
 }
 
