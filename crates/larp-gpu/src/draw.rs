@@ -5115,6 +5115,10 @@ impl State {
                         values.clear();
                         values.extend_from_slice(prev);
                         for u in &t.host.user_data {
+                            if u.root == RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) {
+                                values[u.index as usize] = promoted_shifts;
+                                continue;
+                            }
                             if u.slot >= 64 || (dirty & (1u64 << u.slot)) == 0 {
                                 continue;
                             }
@@ -12521,7 +12525,7 @@ fn promoted_stage_cache_on() -> bool {
     *ON.get_or_init(|| env_on_by_default("LARP_PROMOTED_STAGE_CACHE"))
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PromotedStageEpoch {
     list_id: u64,
     refresh_key: (u64, u64),
@@ -12530,10 +12534,12 @@ struct PromotedStageEpoch {
     stage_moved: u64,
     texture_writes: u64,
     objects_emptied: u64,
+    seen_opened: u64,
+    live_serial: u64,
     heap_key: usize,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PromotedTableSnapshot {
     slot: u8,
     persistent: bool,
@@ -12601,6 +12607,7 @@ fn promoted_stage_set(stage_ptr: usize) -> usize {
 fn snapshot_table_slot(
     roots: &[Root],
     table_slots: &[SlotTable],
+    table_epochs: &[u64; 64],
     slot: u8,
 ) -> Option<PromotedTableSnapshot> {
     let idx = usize::from(slot);
@@ -12617,7 +12624,7 @@ fn snapshot_table_slot(
             persistent: false,
             persistent_idx: 0,
             table_addr,
-            version: 0,
+            version: *table_epochs.get(idx)?,
         }),
         Described::Persistent(i) => Some(PromotedTableSnapshot {
             slot,
@@ -12634,6 +12641,7 @@ fn collect_promoted_table_slots(
     stage: &crate::pipeline::host::Stage,
     roots: &[Root],
     table_slots: &[SlotTable],
+    table_epochs: &[u64; 64],
 ) -> Option<([PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES], u8)> {
     let mut out = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
     let mut count = 0usize;
@@ -12644,7 +12652,7 @@ fn collect_promoted_table_slots(
         if count >= PROMOTED_STAGE_MAX_TABLES {
             return false;
         }
-        let Some(snap) = snapshot_table_slot(roots, table_slots, slot) else {
+        let Some(snap) = snapshot_table_slot(roots, table_slots, table_epochs, slot) else {
             return false;
         };
         out[count] = snap;
@@ -12705,6 +12713,8 @@ impl State {
             stage_moved: crate::descriptor::stage::moved(),
             texture_writes: self.seen.textures_emptied,
             objects_emptied: self.seen.objects_emptied,
+            seen_opened: self.seen.opened,
+            live_serial: self.live.serial(),
             heap_key,
         };
         let cache_on = promoted_stage_cache_on();
@@ -12713,6 +12723,7 @@ impl State {
                 stage,
                 self.roots_ref(compute),
                 &self.table_slots[usize::from(compute)],
+                &self.root_table_epoch.0[usize::from(compute)],
             )
         } else {
             None
@@ -12945,7 +12956,13 @@ impl State {
             }
         }
 
-        if cache_on && steady && let Some((tables, tcount)) = tables_snap {
+        let epoch_unchanged = self.live.serial() == epoch.live_serial
+            && self.seen.opened == epoch.seen_opened
+            && self.seen.textures_emptied == epoch.texture_writes
+            && self.seen.objects_emptied == epoch.objects_emptied
+            && crate::descriptor::stage::seq() == epoch.stage_seq
+            && crate::descriptor::stage::moved() == epoch.stage_moved;
+        if cache_on && steady && epoch_unchanged && let Some((tables, tcount)) = tables_snap {
             let sets = self
                 .promoted_stage_cache
                 .sets
@@ -12965,5 +12982,37 @@ impl State {
         }
 
         Some(srv_shifts)
+    }
+}
+
+#[cfg(test)]
+mod promoted_stage_cache_tests {
+    use super::{Described, PromotedStageEpoch, Root, SlotTable, snapshot_table_slot};
+
+    #[test]
+    fn transient_table_snapshot_tracks_root_table_epoch_on_same_address() {
+        let addr = 0x1000_2000u64;
+        let roots = vec![Root::Table(addr)];
+        let slots = vec![SlotTable {
+            table: addr,
+            described: Described::Transient(7),
+            used: true,
+            ..Default::default()
+        }];
+        let mut epochs = [0u64; 64];
+        epochs[0] = 11;
+        let snap1 = snapshot_table_slot(&roots, &slots, &epochs, 0).expect("snap1");
+        assert_eq!(snap1.version, 11);
+        epochs[0] = 12;
+        let snap2 = snapshot_table_slot(&roots, &slots, &epochs, 0).expect("snap2");
+        assert_eq!(snap2.version, 12);
+        assert_ne!(snap1, snap2);
+    }
+
+    #[test]
+    fn promoted_stage_epoch_distinguishes_live_serial_and_seen_opened() {
+        let base = PromotedStageEpoch::default();
+        assert_ne!(PromotedStageEpoch { live_serial: 1, ..base }, base);
+        assert_ne!(PromotedStageEpoch { seen_opened: 1, ..base }, base);
     }
 }
