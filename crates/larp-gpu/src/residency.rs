@@ -103,6 +103,36 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     }
 }
 
+/// Sets the WDDM residency priority of the title's graphics heap
+/// (`LARP_RESIDENCY_TITLE_HEAP`, default ON; `0`/`off`/`false`/`no` disables)
+/// so Windows does not page it to system RAM under VRAM pressure.
+#[allow(dead_code)]
+pub(crate) fn title_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if !title_heap_enabled() {
+        return;
+    }
+    set_heap(device, heap, Priority::Critical);
+}
+
+#[inline]
+fn title_heap_wanted(all: bool, own: bool) -> bool {
+    all && own
+}
+
+#[inline]
+pub(crate) fn title_heap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let own = priority_flag_on(std::env::var_os("LARP_RESIDENCY_TITLE_HEAP").as_deref());
+        let on = title_heap_wanted(priority_enabled(), own);
+        tracing::info!(
+            on,
+            "residency: title graphics heap HIGH priority (LARP_RESIDENCY_TITLE_HEAP)"
+        );
+        on
+    })
+}
+
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
 /// placed inside it).
 pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
@@ -196,6 +226,14 @@ mod priority_tests {
         assert!(normal < elevated);
         assert!(elevated < critical);
         assert!(critical < max);
+    }
+
+    #[test]
+    fn title_heap_requires_both_global_and_own_flags() {
+        assert!(title_heap_wanted(true, true));
+        assert!(!title_heap_wanted(false, true));
+        assert!(!title_heap_wanted(true, false));
+        assert!(!title_heap_wanted(false, false));
     }
 
     #[test]

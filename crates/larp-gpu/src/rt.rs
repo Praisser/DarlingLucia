@@ -2249,12 +2249,27 @@ fn shown_built(
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
+            let keep = keep_replaced_top_on();
             for now in shown.filter(|n| n.gpu == gpu) {
                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
+                    if keep {
+                        let same = holds.as_ref().is_some_and(|n| Arc::ptr_eq(&old, n));
+                        if !same {
+                            l.defer_host(move || crate::host::retire(old.clone()));
+                        }
+                    } else {
+                        crate::host::retire(old);
+                    }
                 }
                 if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
+                    if keep {
+                        let same = span.as_ref().is_some_and(|n| Arc::ptr_eq(&old, n));
+                        if !same {
+                            l.defer_host(move || crate::host::retire(old.clone()));
+                        }
+                    } else {
+                        crate::host::retire(old);
+                    }
                 }
             }
             bump_heap_slots_epoch();
@@ -3075,11 +3090,12 @@ fn tlas_prebuild_info(
     stand_in: u64,
 ) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
     let key = (flags & !0x20, count);
-    if let Some(info) = TLAS_PREBUILD_CACHE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&key).copied())
+    if prebuild_memo_on()
+        && let Some(info) = TLAS_PREBUILD_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&key).copied())
     {
         return info;
     }
@@ -3088,13 +3104,43 @@ fn tlas_prebuild_info(
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-    let mut cache = TLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
-    let map = cache.get_or_insert_with(crate::host::FastMap::default);
-    if map.len() >= 4096 {
-        map.clear();
+    if prebuild_memo_on() {
+        let mut cache = TLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        let map = cache.get_or_insert_with(crate::host::FastMap::default);
+        if map.len() >= 4096 {
+            map.clear();
+        }
+        map.insert(key, info);
     }
-    map.insert(key, info);
     info
+}
+
+/// Whether TLAS/BLAS prebuild memoization is enabled (`LARP_RT_PREBUILD_MEMO`, default ON; `0` disables).
+fn prebuild_memo_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_RT_PREBUILD_MEMO")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(on, "host ray tracing: prebuild size memo (LARP_RT_PREBUILD_MEMO)");
+        on
+    })
+}
+
+/// Whether replaced top-level acceleration structure holds/spans stay alive until the recording
+/// list completes (`LARP_RT_KEEP_REPLACED_TOP`, default ON; `0` retires immediately).
+fn keep_replaced_top_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_RT_KEEP_REPLACED_TOP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "host ray tracing: keep replaced top-level holds/spans until list completes (LARP_RT_KEEP_REPLACED_TOP)"
+        );
+        on
+    })
 }
 
 static BLAS_PREBUILD_CACHE: std::sync::RwLock<
@@ -3143,23 +3189,26 @@ fn size_job(ready: &Ready, job: &mut Job) {
         job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let key = blas_prebuild_key(job.flags, &job.geometries);
-    if let Some(info) = BLAS_PREBUILD_CACHE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|m| m.get(&key).copied())
+    if prebuild_memo_on()
+        && let Some(info) = BLAS_PREBUILD_CACHE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&key).copied())
     {
         job.info = info;
     } else {
         let inputs = host_inputs(false, key.0, job.count, &job.geometries, 0);
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
-        let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
-        let map = cache.get_or_insert_with(crate::host::FastMap::default);
-        if map.len() >= 4096 {
-            map.clear();
+        if prebuild_memo_on() {
+            let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            let map = cache.get_or_insert_with(crate::host::FastMap::default);
+            if map.len() >= 4096 {
+                map.clear();
+            }
+            map.insert(key, job.info);
         }
-        map.insert(key, job.info);
     }
     for g in job.transforms.iter().map(|t| t.0) {
         job.geometries[g].Anonymous.Triangles.Transform3x4 = 0;
@@ -3383,11 +3432,12 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
             let key = blas_prebuild_key(h.flags, &geometries);
-            if let Some(info) = BLAS_PREBUILD_CACHE
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .and_then(|m| m.get(&key).copied())
+            if prebuild_memo_on()
+                && let Some(info) = BLAS_PREBUILD_CACHE
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|m| m.get(&key).copied())
             {
                 return Ok((false, None, info));
             }
@@ -3395,12 +3445,14 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
             // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
             unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-            let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
-            let map = cache.get_or_insert_with(crate::host::FastMap::default);
-            if map.len() >= 4096 {
-                map.clear();
+            if prebuild_memo_on() {
+                let mut cache = BLAS_PREBUILD_CACHE.write().unwrap_or_else(|e| e.into_inner());
+                let map = cache.get_or_insert_with(crate::host::FastMap::default);
+                if map.len() >= 4096 {
+                    map.clear();
+                }
+                map.insert(key, info);
             }
-            map.insert(key, info);
             Ok((false, None, info))
         })
     });

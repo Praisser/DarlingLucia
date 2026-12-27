@@ -77,7 +77,71 @@ use windows::core::Interface;
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
-const IDLE_US: u64 = 2_000_000;
+const NORMAL_IDLE_US: u64 = 2_000_000;
+/// Shorter idle unmap window when VRAM is under pressure or over budget (`LARP_SPARSE_PRESSURE_UNMAP`).
+const PRESSURE_IDLE_US: u64 = 500_000;
+
+fn pressure_unmap_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+}
+
+fn pressure_unmap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pressure_unmap_flag(std::env::var_os("LARP_SPARSE_PRESSURE_UNMAP").as_deref());
+        tracing::info!(
+            on,
+            normal_idle_ms = NORMAL_IDLE_US / 1000,
+            pressure_idle_ms = PRESSURE_IDLE_US / 1000,
+            "sparse: pressure-aware idle tile unmap (LARP_SPARSE_PRESSURE_UNMAP)"
+        );
+        on
+    })
+}
+
+fn idle_timeout_for(enabled: bool, over_budget: impl FnOnce() -> bool) -> u64 {
+    if enabled && over_budget() {
+        PRESSURE_IDLE_US
+    } else {
+        NORMAL_IDLE_US
+    }
+}
+
+fn idle_timeout_us() -> u64 {
+    idle_timeout_for(pressure_unmap_on(), || {
+        // Avoid taking the card figures lock on every calm submission.
+        thread_local! {
+            static CALM: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+        }
+        let frame = crate::frame::current();
+        let now = crate::host::now_us();
+        if CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
+            return false;
+        }
+        let over = crate::cardmem::figures().is_some_and(|f| f.budget > 0 && f.used > f.target());
+        if !over {
+            CALM.set(Some((frame, now + 50_000)));
+        }
+        over
+    })
+}
+
+/// Last idle start eligible this submission. Sample pressure only once
+/// the oldest chunk could expire, before taking the registry lock.
+fn idle_cutoff(now: u64, oldest: u64, timeout: impl FnOnce() -> u64) -> Option<u64> {
+    if now.saturating_sub(oldest) < PRESSURE_IDLE_US {
+        return None;
+    }
+    now.checked_sub(timeout()).filter(|&cutoff| oldest <= cutoff)
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -490,8 +554,15 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let idle_us = if idle.front().is_some_and(|&(at, ..)| {
+            idle_cutoff(now, at, || PRESSURE_IDLE_US).is_some()
+        }) {
+            idle_timeout_us()
+        } else {
+            NORMAL_IDLE_US
+        };
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();
@@ -627,5 +698,48 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod pressure_unmap_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn pressure_unmap_flag_defaults_on_and_disables_cleanly() {
+        assert!(pressure_unmap_flag(None));
+        assert!(pressure_unmap_flag(Some(OsStr::new("1"))));
+        for off in ["0", "off", "OFF", "false", "no"] {
+            assert!(!pressure_unmap_flag(Some(OsStr::new(off))));
+        }
+    }
+
+    #[test]
+    fn idle_timeout_shortens_only_when_enabled_and_over_budget() {
+        assert_eq!(idle_timeout_for(true, || false), NORMAL_IDLE_US);
+        assert_eq!(idle_timeout_for(true, || true), PRESSURE_IDLE_US);
+        assert_eq!(idle_timeout_for(false, || true), NORMAL_IDLE_US);
+    }
+
+    #[test]
+    fn idle_cutoff_skips_pressure_sample_before_min_window() {
+        let mut sampled = false;
+        assert_eq!(
+            idle_cutoff(1_000_000, 600_000, || {
+                sampled = true;
+                PRESSURE_IDLE_US
+            }),
+            None
+        );
+        assert!(!sampled);
+        assert_eq!(
+            idle_cutoff(1_000_000, 400_000, || {
+                sampled = true;
+                PRESSURE_IDLE_US
+            }),
+            Some(500_000)
+        );
+        assert!(sampled);
     }
 }
