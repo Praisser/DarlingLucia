@@ -58,8 +58,34 @@ use super::{
     V, for_each_operand, pred, successors,
 };
 
+use super::uniform_analysis::{Scope, UniformAnalysis};
+
+mod cbv_remat;
+mod certain_loads;
 mod guarded;
+mod half_lanes;
+mod lds_init;
+pub(crate) mod lds_strip;
+mod meet_barriers;
+mod nests;
+mod pressure;
+pub(crate) mod ranges;
 mod road;
+mod stores;
+mod wavec_barriers;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OptContext {
+    pub is_compute: bool,
+    pub is_mesh: bool,
+    #[allow(dead_code)]
+    pub pc_mode: bool,
+    pub threads: Option<[u32; 3]>,
+    pub wave_size: Option<u32>,
+    pub host_wave: u32,
+    pub title_lds_dwords: u32,
+    pub total_lds_dwords: u32,
+}
 
 pub static ABI_WIDE_FUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static GFX_REG_SUNK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -469,13 +495,25 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
+pub(super) struct NaturalLoop {
+    pub header: usize,
+    pub inside: Vec<bool>,
+}
+
 pub(super) struct Tree {
-    order: Vec<usize>,
+    pub(super) order: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
-    idom: Vec<usize>,
+    pub(super) preds: Vec<Vec<usize>>,
+    pub(super) idom: Vec<usize>,
     depth: Vec<usize>,
+    rpo: Vec<usize>,
+}
+
+impl Tree {
+    pub(super) fn dominates(&self, a: usize, b: usize) -> bool {
+        Module::dominates(&self.idom, a, b)
+    }
 }
 
 impl Tree {
@@ -643,7 +681,7 @@ fn signed(bits: u32, x: u64) -> i64 {
 }
 
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -713,7 +751,21 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    fn wavec_barriers_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_WAVEC_BARRIERS"))
+    }
+
+    fn cbv_remat_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_W32_CBV_REMAT"))
+    }
+
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_with(passes, &OptContext::default());
+    }
+
+    pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) {
         let profile = crate::emit::by_hash::current_opt_profile();
         let mut passes = passes;
         if !profile.allows_dom_loads() {
@@ -799,6 +851,7 @@ impl Module {
         }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
             self.retype_float_joins();
+            self.split_f16x2_joins();
             if !self.whole_quad.is_empty() {
                 self.fold_quad_derivatives();
             }
@@ -844,6 +897,35 @@ impl Module {
         }
         if passes != 0 && (Self::shadow_cs_relief() || profile.wants_remat()) {
             self.relieve_pressure(true, true);
+        }
+        if passes & INT_RANGE != 0 && ranges::ranges_on() {
+            self.pass_ldsrange();
+        }
+        if passes & FIXED != 0 && stores::fixed_lds_stores() {
+            self.gather_guarded_stores();
+        }
+        if ctx.is_compute && passes & DEAD != 0 {
+            self.pass_lds_init(ctx);
+            if Self::wavec_barriers_enabled() && ctx.host_wave == 32 && !self.lane_pairs && self.pass_wavec_barriers(ctx) {
+                self.drop_dead();
+                self.pass_wavec_barriers_post(ctx);
+            }
+            self.meet_at_group_barriers(Scope::of_context(ctx));
+        }
+        if passes & DEAD != 0
+            && Self::cbv_remat_enabled()
+            && (profile.wants_remat()
+                || pressure::Pressure::new(self).is_some_and(|p| p.peak >= 120 * pressure::HALF_REG))
+        {
+            self.pass_w32_cbv_remat();
+        }
+        if passes & LOADS != 0
+            && pressure::Pressure::new(self).is_some_and(|p| p.peak >= 96 * pressure::HALF_REG)
+        {
+            self.local_loads(2);
+        }
+        if passes & FOLD != 0 && !self.blocks.is_empty() {
+            self.nest_joins(8);
         }
     }
 
@@ -1253,7 +1335,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -1333,6 +1415,7 @@ impl Module {
             preds,
             idom,
             depth,
+            rpo: number,
         }
     }
 
@@ -5843,6 +5926,251 @@ impl Module {
         self.drop_unused_tables();
     }
 
+    pub(super) fn is_handle_call_inst(&self, id: u32) -> bool {
+        matches!(
+            &self.insts[id as usize].op,
+            Op::Call(f, _)
+                if matches!(
+                    self.funcs[*f as usize].name.as_str(),
+                    "dx.op.createHandle"
+                        | "dx.op.createHandleFromBinding"
+                        | "dx.op.createHandleFromHeap"
+                        | "dx.op.annotateHandle"
+                )
+        )
+    }
+
+    pub(super) fn is_ro_handle(&self, h: V) -> bool {
+        let V::Inst(id) = h else { return false };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        match self.funcs[*f as usize].name.as_str() {
+            "dx.op.annotateHandle" => {
+                let Some(&V::Const(props)) = args.get(2) else {
+                    return false;
+                };
+                let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+                    return false;
+                };
+                let Some(&kind_c) = fields.first() else {
+                    return false;
+                };
+                if !matches!(
+                    self.int_k(V::Const(kind_c)),
+                    Some((32, k)) if (k & 0x7000) == 0 && (1..=13).contains(&(k & 0xff))
+                ) {
+                    return false;
+                }
+                if let Some(&V::Inst(inner)) = args.get(1)
+                    && let Op::Call(inner_f, _) = &self.insts[inner as usize].op
+                    && self.funcs[*inner_f as usize].name == "dx.op.createHandleFromBinding"
+                {
+                    return self.is_ro_handle(V::Inst(inner));
+                }
+                true
+            }
+            "dx.op.createHandleFromBinding" => {
+                let Some(&V::Const(bind)) = args.get(1) else {
+                    return false;
+                };
+                let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+                    return false;
+                };
+                let Some(&class_c) = fields.get(3) else {
+                    return false;
+                };
+                if !matches!(self.int_k(V::Const(class_c)), Some((_, 0 | 2))) {
+                    return false;
+                }
+                let is_slot_memory = matches!(
+                    (
+                        fields.first().and_then(|&c| self.int_k(V::Const(c))),
+                        fields.get(1).and_then(|&c| self.int_k(V::Const(c))),
+                        fields.get(2).and_then(|&c| self.int_k(V::Const(c))),
+                    ),
+                    (Some((_, lo)), Some((_, hi)), Some((_, space)))
+                        if space == u64::from(ROOT_CBV_SPACE)
+                            && lo <= u64::from(SLOT_MEMORY)
+                            && u64::from(SLOT_MEMORY) <= hi
+                );
+                !is_slot_memory
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn only_returns(&self, b: usize) -> bool {
+        let block = &self.blocks[b];
+        block.phis.is_empty() && block.body.is_empty() && matches!(block.term, Some(Term::Ret))
+    }
+
+    pub(super) fn build_def_block(&self) -> Vec<usize> {
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                def_block[id as usize] = b;
+            }
+        }
+        def_block
+    }
+
+    pub(super) fn operand_use_counts(&self) -> Vec<u32> {
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
+                uses[c as usize] += 1;
+            }
+        }
+        uses
+    }
+
+    pub(super) fn is_uav_handle(&self, h: V) -> bool {
+        let V::Inst(id) = h else { return false };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        match self.funcs[*f as usize].name.as_str() {
+            "dx.op.annotateHandle" => {
+                if let Some(&V::Const(props)) = args.get(2)
+                    && let Const::Aggregate(fields) = &self.consts[props as usize].1
+                    && let Some(&kind_c) = fields.first()
+                    && let Some((32, k)) = self.int_k(V::Const(kind_c))
+                    && (k & 0x7000) != 0
+                {
+                    return true;
+                }
+                args.get(1).is_some_and(|&inner| self.is_uav_handle(inner))
+            }
+            "dx.op.createHandleFromBinding" => {
+                if let Some(&V::Const(bind)) = args.get(1)
+                    && let Const::Aggregate(fields) = &self.consts[bind as usize].1
+                    && let Some(&class_c) = fields.get(3)
+                {
+                    return matches!(self.int_k(V::Const(class_c)), Some((_, 1)));
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn has_any_buffer_stores(&self) -> bool {
+        self.blocks.iter().flat_map(|b| &b.body).any(|&i| {
+            let Op::Call(f, _) = &self.insts[i as usize].op else {
+                return false;
+            };
+            let name = self.funcs[*f as usize].name.as_str();
+            let name = name.strip_prefix("dx.op.").unwrap_or(name);
+            name.starts_with("bufferStore") || name.starts_with("rawBufferStore") || name.starts_with("atomic")
+        })
+    }
+
+    pub(super) fn is_host_table_handle(&self, mut h: V) -> bool {
+        for _ in 0..4 {
+            let V::Inst(id) = h else { return false };
+            let Op::Call(f, args) = &self.insts[id as usize].op else {
+                return false;
+            };
+            match self.funcs[*f as usize].name.as_str() {
+                "dx.op.annotateHandle" => {
+                    let Some(&inner) = args.get(1) else { return false };
+                    h = inner;
+                }
+                "dx.op.createHandleFromBinding" => {
+                    let Some(&V::Const(bind)) = args.get(1) else { return false };
+                    let Const::Aggregate(fields) = &self.consts[bind as usize].1 else { return false };
+                    return matches!(
+                        (
+                            fields.first().and_then(|&c| self.int_k(V::Const(c))),
+                            fields.get(2).and_then(|&c| self.int_k(V::Const(c))),
+                            fields.get(3).and_then(|&c| self.int_k(V::Const(c))),
+                        ),
+                        (Some((_, lo)), Some((_, space)), Some((_, 0)))
+                            if space == u64::from(ROOT_CBV_SPACE)
+                                && (lo == u64::from(SLOT_TABLES)
+                                    || lo == u64::from(SLOT_SHIFTS)
+                                    || lo == u64::from(SLOT_STRIDES)
+                                    || lo == u64::from(SLOT_STRIDES_COUNT))
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    pub(super) fn is_uniform_slot_table_handle(&self, _h: V) -> bool {
+        false
+    }
+
+    pub(super) fn mask_implies(&self, _a: V, _b: V) -> bool {
+        false
+    }
+
+    pub(super) fn natural_loops(&self, tree: &Tree) -> Vec<NaturalLoop> {
+        let n = self.blocks.len();
+        let mut loops = Vec::new();
+        for &h in &tree.order {
+            if h == 0 {
+                continue;
+            }
+            let mut stack: Vec<usize> = tree.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| Self::dominates(&tree.idom, h, p))
+                .collect();
+            if stack.is_empty() {
+                continue;
+            }
+            let mut inside = vec![false; n];
+            inside[h] = true;
+            while let Some(x) = stack.pop() {
+                if !inside[x] {
+                    inside[x] = true;
+                    stack.extend(tree.preds[x].iter().copied());
+                }
+            }
+            loops.push(NaturalLoop { header: h, inside });
+        }
+        loops
+    }
+
+    pub(super) fn post_dominators_without(&self, tree: &Tree, cut: &HashSet<(usize, usize)>) -> Vec<usize> {
+        let exit = self.blocks.len();
+        let mut reverse = vec![Vec::new(); exit + 1];
+        let mut forward = vec![Vec::new(); exit + 1];
+        for &b in &tree.order {
+            for &s in successors(self.blocks[b].term).iter().filter(|&&s| !cut.contains(&(b, s))) {
+                reverse[s].push(b);
+                forward[b].push(s);
+            }
+            if forward[b].is_empty() {
+                reverse[exit].push(b);
+                forward[b].push(exit);
+            }
+        }
+        let mut seen = vec![false; exit + 1];
+        let mut order = pressure::reverse_postorder(&reverse, exit, &mut seen);
+        let stuck: Vec<usize> = tree.order.iter().copied().filter(|&b| !seen[b]).collect();
+        if !stuck.is_empty() {
+            for b in stuck {
+                reverse[exit].push(b);
+                forward[b].push(exit);
+            }
+            seen.fill(false);
+            order = pressure::reverse_postorder(&reverse, exit, &mut seen);
+        }
+        pressure::immediate_dominators(&order, &forward)
+    }
+
     fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -6583,7 +6911,7 @@ impl Module {
         }
     }
 
-    fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
         loop {
             if b == a {
                 return true;

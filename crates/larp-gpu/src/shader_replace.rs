@@ -83,6 +83,21 @@ struct Binding {
     /// resource kind 16, in the records of `PSV0` version 1 and later; a raw
     /// SRV by its type).
     structure: bool,
+    /// DXIL resource kind from `PSV0` version 1+ (1..11, 16), if present.
+    resource_kind: Option<u32>,
+}
+
+impl Binding {
+    fn matches_shape(&self, shape: u8) -> bool {
+        let shape = u32::from(shape & 0x7f);
+        if let Some(rk) = self.resource_kind {
+            return rk == shape;
+        }
+        match shape {
+            11 => self.kind == 4 || self.kind == 7,
+            _ => self.kind == 3 || self.kind == 6,
+        }
+    }
 }
 
 /// DXIL's resource kind of a `RaytracingAccelerationStructure`.
@@ -166,6 +181,89 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Promoted static table CBVs from `.cbvs`: `(b_reg, table_slot, entry)`.
+    cbvs: Vec<(u8, u8, u32)>,
+    /// Promoted static constant-offset raw SRVs from `.srvs`: `(t_reg, table_slot, entry, max_bytes)`.
+    srvs: Vec<(u8, u8, u32, u32)>,
+    srv_shift_dword: Option<u32>,
+    /// Promoted 1-DWORD descriptor-table SRVs from `.tsrvs`: `(t_reg, table_slot, entry, shape)`.
+    tsrvs: Vec<(u8, u8, u32, u8)>,
+    tsrv_shift_dword: Option<u32>,
+    /// Promoted 1-DWORD descriptor-table UAVs from `.tuavs`: `(u_reg, table_slot, entry, shape)`.
+    tuavs: Vec<(u8, u8, u32, u8)>,
+    tuav_shift_dword: Option<u32>,
+}
+
+impl File {
+    fn uses_promoted_bindings(&self) -> bool {
+        !self.cbvs.is_empty()
+            || !self.srvs.is_empty()
+            || !self.tsrvs.is_empty()
+            || !self.tuavs.is_empty()
+    }
+
+    fn shift_dword(&self) -> Option<u32> {
+        self.srv_shift_dword
+            .or(self.tsrv_shift_dword)
+            .or(self.tuav_shift_dword)
+    }
+
+    fn raw_uav_shift_base(&self) -> u8 {
+        self.tsrvs
+            .iter()
+            .filter(|t| t.3 == 11)
+            .map(|t| t.0 + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn has_raw_tuavs(&self) -> bool {
+        self.tuavs.iter().any(|u| u.3 & 0x7f == 11)
+    }
+
+    fn tsrv_bundle(&self, enabled: bool) -> u8 {
+        if enabled
+            && self.tsrvs.len() >= 2
+            && self.tsrvs.iter().enumerate().all(|(i, t)| usize::from(t.0) == i)
+        {
+            u8::try_from(self.tsrvs.len()).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    fn validate_shifts(&self) -> Result<(), String> {
+        if let (Some(a), Some(b)) = (self.srv_shift_dword, self.tsrv_shift_dword)
+            && a != b
+        {
+            return Err(format!(".srvs shift dword {a} differs from .tsrvs shift dword {b}"));
+        }
+        if let (Some(a), Some(b)) = (self.srv_shift_dword.or(self.tsrv_shift_dword), self.tuav_shift_dword)
+            && a != b
+        {
+            return Err(format!("shift dword {a} differs from .tuavs shift dword {b}"));
+        }
+        let need_shift = !self.srvs.is_empty()
+            || self.tsrvs.iter().any(|t| t.3 == 11)
+            || self.has_raw_tuavs();
+        if need_shift && self.shift_dword().is_none() {
+            return Err("raw promoted SRVs/UAVs require `shift <dword>` in .srvs/.tsrvs/.tuavs".to_owned());
+        }
+        let uav_base = self.raw_uav_shift_base();
+        for u in &self.tuavs {
+            if u.3 & 0x7f == 11 && u.0.saturating_add(uav_base) > 15 {
+                return Err(format!("raw UAV u{} + base {uav_base} exceeds 16 shift fields", u.0));
+            }
+        }
+        let max_srv = self.srvs.iter().map(|s| s.0.saturating_sub(128)).max();
+        let min_tsrv = self.tsrvs.iter().filter(|t| t.3 == 11).map(|t| 15u8.saturating_sub(t.0)).min();
+        if let (Some(hi_srv), Some(lo_tsrv)) = (max_srv, min_tsrv)
+            && hi_srv >= lo_tsrv
+        {
+            return Err("promoted root SRV and raw table SRV shift fields overlap".to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -672,6 +770,14 @@ fn assemble(source: &str, entries: Vec<SourceEntry>) -> Result<HashMap<(Replacem
         entries.into_iter().partition(|e| e.file_name().ends_with(".views"));
     let (interfaces, entries): (Vec<SourceEntry>, Vec<SourceEntry>) =
         entries.into_iter().partition(|e| e.file_name().ends_with(".interface"));
+    let (cbvs, entries): (Vec<SourceEntry>, Vec<SourceEntry>) =
+        entries.into_iter().partition(|e| e.file_name().ends_with(".cbvs"));
+    let (srvs, entries): (Vec<SourceEntry>, Vec<SourceEntry>) =
+        entries.into_iter().partition(|e| e.file_name().ends_with(".srvs"));
+    let (tsrvs, entries): (Vec<SourceEntry>, Vec<SourceEntry>) =
+        entries.into_iter().partition(|e| e.file_name().ends_with(".tsrvs"));
+    let (tuavs, entries): (Vec<SourceEntry>, Vec<SourceEntry>) =
+        entries.into_iter().partition(|e| e.file_name().ends_with(".tuavs"));
     for entry in entries {
         match load_entry(&entry) {
             Ok((key, file)) => {
@@ -733,6 +839,66 @@ fn assemble(source: &str, entries: Vec<SourceEntry>) -> Result<HashMap<(Replacem
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %entry.display_path().display(), "shader replacement interface refused: {why}");
+        }
+    }
+    for (suffix, entries_group, kind_id) in [
+        (".cbvs", cbvs, 0u8),
+        (".srvs", srvs, 1u8),
+        (".tsrvs", tsrvs, 2u8),
+        (".tuavs", tuavs, 3u8),
+    ] {
+        for entry in entries_group {
+            let name = entry.file_name();
+            let declared = key(name, suffix)
+                .ok_or_else(|| format!("not named <16 lower-case hex digits>.<stage>{suffix}"))
+                .and_then(|(hash, stage, _)| {
+                    let key = (hash, stage);
+                    if !files.contains_key(&key) {
+                        return Err(format!("sidecar with no usable {}.{}.dxil beside it", key.0, key.1));
+                    }
+                    let text = entry.read_text()?;
+                    let file = files.get_mut(&key).expect("checked above");
+                    match kind_id {
+                        0 => file.cbvs = parse_cbvs(&text)?,
+                        1 => {
+                            let (sh, v) = parse_srvs(&text)?;
+                            file.srv_shift_dword = Some(sh);
+                            file.srvs = v;
+                        }
+                        2 => {
+                            let (sh, v) = parse_tsrvs(&text)?;
+                            file.tsrv_shift_dword = sh;
+                            file.tsrvs = v;
+                        }
+                        3 => {
+                            if stage != "compute" && stage != "pixel" {
+                                return Err(".tuavs is only valid on compute or pixel stages".to_owned());
+                            }
+                            let (sh, v) = parse_tuavs(&text)?;
+                            file.tuav_shift_dword = sh;
+                            file.tuavs = v;
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(())
+                });
+            if let Err(why) = declared {
+                refused += 1;
+                if let Some((hash, stage, _)) = key(name, suffix) {
+                    files.remove(&(hash, stage));
+                }
+                tracing::warn!(file = %entry.display_path().display(), "shader replacement refused: {why}; the translation is used");
+            }
+        }
+    }
+    let bad_shifts: Vec<_> = files
+        .iter()
+        .filter_map(|(k, f)| f.validate_shifts().err().map(|e| (*k, e)))
+        .collect();
+    for (k, why) in bad_shifts {
+        refused += 1;
+        if let Some(f) = files.remove(&k) {
+            tracing::warn!(file = %f.path.display(), "shader replacement refused: {why}; the translation is used");
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
@@ -925,6 +1091,13 @@ fn load_entry(entry: &SourceEntry) -> Result<((ReplacementHash, &'static str), F
         views: Vec::new(),
         heap: false,
         interface: None,
+        cbvs: Vec::new(),
+        srvs: Vec::new(),
+        srv_shift_dword: None,
+        tsrvs: Vec::new(),
+        tsrv_shift_dword: None,
+        tuavs: Vec::new(),
+        tuav_shift_dword: None,
     };
     Ok(((hash, stage), file))
 }
@@ -952,12 +1125,14 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     (0..count)
         .map(|i| {
             let at = 12 + info + i * stride;
+            let resource_kind = if stride >= 24 { Some(word(at + 16)?) } else { None };
             Ok(Binding {
                 kind: word(at)?,
                 space: word(at + 4)?,
                 lower: word(at + 8)?,
                 upper: word(at + 12)?,
-                structure: stride >= 24 && word(at + 16)? == KIND_STRUCTURE,
+                structure: resource_kind == Some(KIND_STRUCTURE),
+                resource_kind,
             })
         })
         .collect()
@@ -972,15 +1147,186 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
 /// (`t<SLOT_RTAS + k>`), and nothing else does.
 fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     let root = |slots: &[u8]| b.space == ROOT_CBV_SPACE && u8::try_from(register).is_ok_and(|r| slots.contains(&r));
+    let promoted_tsrv = || {
+        b.space == larp_shader::emit::PROMOTED_TABLE_SRV_SPACE
+            && u8::try_from(register).is_ok_and(|r| {
+                host.promoted_table_srvs
+                    .iter()
+                    .any(|&(t_reg, _, _, shape)| t_reg == r && b.matches_shape(shape))
+            })
+    };
+    let promoted_tuav = || {
+        b.space == larp_shader::emit::PROMOTED_TABLE_SRV_SPACE
+            && u8::try_from(register).is_ok_and(|r| {
+                host.promoted_table_uavs
+                    .iter()
+                    .any(|&(u_reg, _, _, shape)| u_reg == r && b.matches_shape(shape))
+            })
+    };
     match b.kind {
         2 => {
             (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0) || root(&host.root_cbvs)
         }
-        4 => root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure,
-        7 => root(&host.root_uavs),
+        3 => promoted_tsrv(),
+        4 => {
+            (root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure)
+                || (!b.structure && promoted_tsrv())
+        }
+        6 => promoted_tuav(),
+        7 => root(&host.root_uavs) || promoted_tuav(),
         1 => b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len(),
         _ => false,
     }
+}
+
+fn parse_shape(s: &str) -> Result<u8, String> {
+    match s {
+        "tex1d" => Ok(1),
+        "tex1du" => Ok(1 | 0x80),
+        "tex2d" => Ok(2),
+        "tex2du" => Ok(2 | 0x80),
+        "tex2dms" => Ok(3),
+        "tex3d" => Ok(4),
+        "tex3du" => Ok(4 | 0x80),
+        "texcube" => Ok(5),
+        "tex1darray" => Ok(6),
+        "tex2darray" => Ok(7),
+        "tex2darrayu" => Ok(7 | 0x80),
+        "tex2dmsarray" => Ok(8),
+        "buf" => Ok(10),
+        "bufu" => Ok(10 | 0x80),
+        "raw" => Ok(11),
+        "rawu" => Ok(11 | 0x80),
+        _ => Err(format!("unknown shape `{s}`")),
+    }
+}
+
+fn parse_cbvs(text: &str) -> Result<Vec<(u8, u8, u32)>, String> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let &[b_s, slot_s, entry_s] = w.as_slice() else {
+            return Err(format!("line {}: expected `<b_reg> <table_slot> <entry>`", n + 1));
+        };
+        let b_reg: u8 = b_s.parse().map_err(|_| format!("line {}: bad b_reg", n + 1))?;
+        let slot: u8 = slot_s.parse().map_err(|_| format!("line {}: bad slot", n + 1))?;
+        let entry: u32 = entry_s.parse().map_err(|_| format!("line {}: bad entry", n + 1))?;
+        if b_reg < larp_shader::emit::PROMOTED_CBV_BASE {
+            return Err(format!("line {}: b{b_reg} below promoted base", n + 1));
+        }
+        if out.iter().any(|x: &(u8, u8, u32)| x.0 == b_reg) {
+            return Err(format!("line {}: duplicate b{b_reg}", n + 1));
+        }
+        out.push((b_reg, slot, entry));
+    }
+    Ok(out)
+}
+
+fn parse_srvs(text: &str) -> Result<(u32, Vec<(u8, u8, u32, u32)>), String> {
+    let mut shift = None;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if let ["shift", dw_s] = w.as_slice() {
+            let dw: u32 = dw_s.parse().map_err(|_| format!("line {}: bad shift dword", n + 1))?;
+            if dw >= 32 || shift.replace(dw).is_some() {
+                return Err(format!("line {}: invalid or duplicate shift", n + 1));
+            }
+            continue;
+        }
+        let &[t_s, slot_s, entry_s, bytes_s] = w.as_slice() else {
+            return Err(format!("line {}: expected `<t_reg> <table_slot> <entry> <max_bytes>`", n + 1));
+        };
+        let t_reg: u8 = t_s.parse().map_err(|_| format!("line {}: bad t_reg", n + 1))?;
+        let slot: u8 = slot_s.parse().map_err(|_| format!("line {}: bad slot", n + 1))?;
+        let entry: u32 = entry_s.parse().map_err(|_| format!("line {}: bad entry", n + 1))?;
+        let max_bytes: u32 = bytes_s.parse().map_err(|_| format!("line {}: bad max_bytes", n + 1))?;
+        if t_reg < 128 || t_reg >= SLOT_RTAS || !(16..=65536).contains(&max_bytes) {
+            return Err(format!("line {}: t{t_reg} or max_bytes {max_bytes} out of range", n + 1));
+        }
+        if out.iter().any(|x: &(u8, u8, u32, u32)| x.0 == t_reg) {
+            return Err(format!("line {}: duplicate t{t_reg}", n + 1));
+        }
+        out.push((t_reg, slot, entry, max_bytes));
+    }
+    let shift = shift.ok_or_else(|| "missing `shift <dword>` in .srvs".to_owned())?;
+    Ok((shift, out))
+}
+
+fn parse_tsrvs(text: &str) -> Result<(Option<u32>, Vec<(u8, u8, u32, u8)>), String> {
+    let mut shift = None;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if let ["shift", dw_s] = w.as_slice() {
+            let dw: u32 = dw_s.parse().map_err(|_| format!("line {}: bad shift dword", n + 1))?;
+            if dw >= 32 || shift.replace(dw).is_some() {
+                return Err(format!("line {}: invalid or duplicate shift", n + 1));
+            }
+            continue;
+        }
+        let &[t_s, slot_s, entry_s, shape_s] = w.as_slice() else {
+            return Err(format!("line {}: expected `<t_reg> <table_slot> <entry> <shape>`", n + 1));
+        };
+        let t_reg: u8 = t_s.parse().map_err(|_| format!("line {}: bad t_reg", n + 1))?;
+        let slot: u8 = slot_s.parse().map_err(|_| format!("line {}: bad slot", n + 1))?;
+        let entry: u32 = entry_s.parse().map_err(|_| format!("line {}: bad entry", n + 1))?;
+        let shape = parse_shape(shape_s).map_err(|e| format!("line {}: {e}", n + 1))?;
+        if shape == 11 && t_reg >= 16 {
+            return Err(format!("line {}: raw t{t_reg} must be < 16", n + 1));
+        }
+        if out.iter().any(|x: &(u8, u8, u32, u8)| x.0 == t_reg) {
+            return Err(format!("line {}: duplicate t{t_reg}", n + 1));
+        }
+        out.push((t_reg, slot, entry, shape));
+    }
+    Ok((shift, out))
+}
+
+fn parse_tuavs(text: &str) -> Result<(Option<u32>, Vec<(u8, u8, u32, u8)>), String> {
+    let mut shift = None;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        if let ["shift", dw_s] = w.as_slice() {
+            let dw: u32 = dw_s.parse().map_err(|_| format!("line {}: bad shift dword", n + 1))?;
+            if dw >= 32 || shift.replace(dw).is_some() {
+                return Err(format!("line {}: invalid or duplicate shift", n + 1));
+            }
+            continue;
+        }
+        let &[u_s, slot_s, entry_s, shape_s] = w.as_slice() else {
+            return Err(format!("line {}: expected `<u_reg> <table_slot> <entry> <shape>`", n + 1));
+        };
+        let u_reg: u8 = u_s.parse().map_err(|_| format!("line {}: bad u_reg", n + 1))?;
+        let slot: u8 = slot_s.parse().map_err(|_| format!("line {}: bad slot", n + 1))?;
+        let entry: u32 = entry_s.parse().map_err(|_| format!("line {}: bad entry", n + 1))?;
+        let shape = parse_shape(shape_s).map_err(|e| format!("line {}: {e}", n + 1))?;
+        if shape & 0x7f == 11 && u_reg >= 16 {
+            return Err(format!("line {}: raw u{u_reg} must be < 16", n + 1));
+        }
+        if out.len() >= 16 || out.iter().any(|x: &(u8, u8, u32, u8)| x.0 == u_reg) {
+            return Err(format!("line {}: duplicate or too many u{u_reg}", n + 1));
+        }
+        out.push((u_reg, slot, entry, shape));
+    }
+    Ok((shift, out))
 }
 
 /// What the host declares for a stage translated as `host`, for the log.
@@ -1085,9 +1431,15 @@ const STRUCTURED_SHADOW_WINSDK: [u8; 16] = [
     0x6f, 0xb8, 0xd1, 0x0f, 0x4b, 0xe5, 0xb7, 0x3e, 0xb4, 0xad, 0x39, 0xf9, 0x53, 0x4c, 0x2d, 0x9a,
 ];
 
+const STRUCTURED_SHADOW_COMPACT: [u8; 16] = [
+    0xc8, 0x42, 0x39, 0x77, 0xa2, 0x7a, 0x04, 0xf6, 0x29, 0xdd, 0xd9, 0xfd, 0xe6, 0x84, 0x95, 0xfc,
+];
+
 fn structured_shadow(bytes: &[u8]) -> bool {
-    bytes.len() == 40_636
-        && (bytes[4..20] == STRUCTURED_SHADOW_DXC18 || bytes[4..20] == STRUCTURED_SHADOW_WINSDK)
+    bytes.len() >= 20
+        && (bytes[4..20] == STRUCTURED_SHADOW_COMPACT
+            || bytes[4..20] == STRUCTURED_SHADOW_DXC18
+            || bytes[4..20] == STRUCTURED_SHADOW_WINSDK)
 }
 
 fn skip_nvidia_shadow_oom_for_version(version: u32, env_override: Option<&str>, structured: bool, warn: bool) -> bool {
@@ -1131,12 +1483,20 @@ fn skip_nvidia_shadow_oom(hash: &str, stage: &str) -> bool {
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
+fn bundle_tsrvs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch_on("LARP_REPLACE_TSRV_BUNDLE"))
+}
+
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     if skip_nvidia_shadow_oom(hash, stage) {
         return None;
     }
     let file = file(hash, stage)?;
-    let with = match with_views(host, &file.views) {
+    if file.uses_promoted_bindings() && !crate::pipeline::promote_bindings_enabled() {
+        return None;
+    }
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1149,6 +1509,107 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    let had_abi_opt = !with.promoted_cbvs.is_empty()
+        || !with.promoted_srvs.is_empty()
+        || !with.promoted_table_srvs.is_empty()
+        || !with.promoted_table_uavs.is_empty()
+        || with.packed_shifts;
+    if !with.promoted_cbvs.is_empty() {
+        with.root_cbvs.retain(|&s| s < larp_shader::emit::PROMOTED_CBV_BASE);
+        if !with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES) {
+            with.root_srvs.push(larp_shader::emit::SLOT_TABLES);
+        }
+        with.promoted_cbvs.clear();
+    }
+    if !with.promoted_srvs.is_empty() || !with.promoted_table_srvs.is_empty() || !with.promoted_table_uavs.is_empty() {
+        with.root_srvs.retain(|&s| {
+            !(s >= larp_shader::emit::PROMOTED_SRV_BASE && s < larp_shader::emit::sites::SLOT_RTAS)
+        });
+        with.user_data
+            .retain(|u| u.root != RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS));
+        if !with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES) {
+            with.root_srvs.push(larp_shader::emit::SLOT_TABLES);
+        }
+        with.promoted_srvs.clear();
+        with.promoted_table_srvs.clear();
+        with.promoted_table_uavs.clear();
+        with.promoted_bundle = 0;
+    }
+    with.promoted_samplers.clear();
+    if had_abi_opt {
+        with.packed_shifts = false;
+        if with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES)
+            && !with.root_srvs.contains(&larp_shader::emit::SLOT_SHIFTS)
+        {
+            with.root_srvs.push(larp_shader::emit::SLOT_SHIFTS);
+        }
+    }
+    let binds_shifts = file.bindings.iter().any(|b| {
+        b.kind == 4
+            && b.space == ROOT_CBV_SPACE
+            && (b.lower..=b.upper).contains(&u32::from(larp_shader::emit::SLOT_SHIFTS))
+    });
+    if !binds_shifts {
+        with.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_SHIFTS);
+    }
+    let binds_tables = file.bindings.iter().any(|b| {
+        b.kind == 4
+            && b.space == ROOT_CBV_SPACE
+            && (b.lower..=b.upper).contains(&u32::from(larp_shader::emit::SLOT_TABLES))
+    });
+    if !binds_tables {
+        with.root_srvs.retain(|&s| s != larp_shader::emit::SLOT_TABLES);
+    }
+    for &(b_reg, table_slot, entry) in &file.cbvs {
+        if !with.root_cbvs.contains(&b_reg) {
+            with.root_cbvs.push(b_reg);
+        }
+        with.promoted_cbvs.push((b_reg, table_slot, entry));
+    }
+    let needs_raw_shift = !file.srvs.is_empty()
+        || file.tsrvs.iter().any(|&(_, _, _, sh)| sh == 11)
+        || file.has_raw_tuavs();
+    if file.has_raw_tuavs() {
+        with.raw_uav_shift_base = file.raw_uav_shift_base();
+    }
+    if needs_raw_shift {
+        let Some(shift_dw) = file.shift_dword() else {
+            REFUSED.fetch_add(1, Relaxed);
+            return None;
+        };
+        if with.user_data.iter().any(|u| u.index == shift_dw) {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                shift_dw,
+                "shader replacement refused: .srvs/.tsrvs/.tuavs shift dword {shift_dw} collides with existing user_data; the translation is used"
+            );
+            return None;
+        }
+        with.user_data.push(UserData {
+            index: shift_dw,
+            slot: 0,
+            root: RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS),
+            dword: 0,
+        });
+    }
+    for &(t_reg, table_slot, entry, max_bytes) in &file.srvs {
+        if !with.root_srvs.contains(&t_reg) {
+            with.root_srvs.push(t_reg);
+        }
+        with.promoted_srvs.push((t_reg, table_slot, entry, max_bytes));
+    }
+    with.promoted_table_srvs.clone_from(&file.tsrvs);
+    with.promoted_table_uavs.clone_from(&file.tuavs);
+    let unbundled_dwords = with.user_data_dwords()
+        + 2 * (with.root_cbvs.len() as u32 + with.root_srvs.len() as u32)
+        + with.root_uavs.len() as u32
+        + with.promoted_table_srvs.len() as u32
+        + u32::from(!with.promoted_table_uavs.is_empty());
+    let bundle = bundle_tsrvs() || unbundled_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS;
+    with.promoted_bundle = file.tsrv_bundle(bundle);
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -1264,6 +1725,14 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
@@ -1509,6 +1978,10 @@ mod tests {
         winsdk[4..20].copy_from_slice(&super::STRUCTURED_SHADOW_WINSDK);
         assert!(super::structured_shadow(&winsdk));
 
+        let mut compact = vec![0u8; 30_840];
+        compact[4..20].copy_from_slice(&super::STRUCTURED_SHADOW_COMPACT);
+        assert!(super::structured_shadow(&compact));
+
         let mut legacy = vec![0u8; 40_636];
         legacy[4] = 0xAA;
         assert!(!super::structured_shadow(&legacy));
@@ -1521,5 +1994,17 @@ mod tests {
         // Explicit env overrides still win.
         assert!(super::skip_nvidia_shadow_oom_for_version(61742, Some("0"), true, false));
         assert!(!super::skip_nvidia_shadow_oom_for_version(61742, Some("1"), false, false));
+    }
+
+    #[test]
+    fn temporal_resolve2_cbvs_preserves_observe_rr_dispatch_slot_152() {
+        let cbvs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../shaders/replace/71883e40620a567a.compute.cbvs");
+        let text = std::fs::read_to_string(&cbvs_path).expect("71883e40620a567a.compute.cbvs");
+        let cbvs = super::parse_cbvs(&text).expect("parse 71883e40620a567a.compute.cbvs");
+        // observe_rr_dispatch reads table slot 1, dword offset 152 (entry 19 = 152 / 8)
+        // for camera matrices (120 dwords passed to crate::rr::note_view).
+        assert!(cbvs.contains(&(129, 1, 19)), "missing b129 -> slot 1 entry 19 (dword 152): {cbvs:?}");
+        assert_eq!(19u32 * 8, 152);
     }
 }

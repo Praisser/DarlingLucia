@@ -134,7 +134,10 @@ pub use lower::{
     graphics_may_run_wave32, host_float_bits, host_max_wave, host_nvidia, host_uses_wave32,
     set_host_max_wave, set_host_min_wave, set_host_nvidia,
 };
-pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, host_is_amd as host_amd, set_host_amd};
+pub use lower::{
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, host_is_amd as host_amd,
+    promote_bindings_enabled, root_budget_guard, set_host_amd, with_promote_cbvs_disabled,
+};
 pub use lower::{host_is_rdna2, set_host_rdna2};
 
 /// Mesh programs translated since the start with several lanes in one thread, and those named
@@ -163,6 +166,8 @@ impl SwitchDesc {
     }
 }
 
+pub(crate) fn fired(_: &str) {}
+
 pub fn set_host_rdna4(rdna4: bool) {
     HOST_RDNA4.store(rdna4, std::sync::atomic::Ordering::Relaxed);
 }
@@ -184,9 +189,12 @@ pub fn heap_nonuniform() -> SwitchDesc {
 }
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, PROMOTED_CBV_BASE,
+    PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
+    SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE,
+    USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS, USER_QUAD_MASK, USER_RAW, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_INTEGER,
+    VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit,
+    view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -426,6 +434,53 @@ pub struct HostShader {
     pub wave32_split: bool,
     /// Pixel shader recovered `ForceEarlyDepthStencil` (`LARP_EARLY_DEPTH_RECOVER=1`).
     pub early_depth: bool,
+    /// Static table-bound constant buffers promoted to native root CBVs (`b128+` in `space1`).
+    pub promoted_cbvs: Vec<(u8, u8, u32)>,
+    /// Static read-only constant-offset table buffer SRVs promoted to native root SRVs (`t128+` in `space1`).
+    pub promoted_srvs: Vec<(u8, u8, u32, u32)>,
+    /// Static read-only table SRVs promoted to 1-DWORD descriptor tables (`t0..` in `space2`).
+    pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
+    /// How many trailing entries of `promoted_table_srvs` share one root descriptor table.
+    pub promoted_bundle: u8,
+    /// Sampler tables bound as root descriptor tables (`s0..` in `space2`).
+    pub promoted_samplers: Vec<(u8, u8, u32, u8)>,
+    /// Static table UAVs promoted to a 1-DWORD root descriptor table (`u0..` in `space2`).
+    pub promoted_table_uavs: Vec<(u8, u8, u32, u8)>,
+    /// Starting 2-bit shift field index for promoted raw table UAVs in `USER_PROMOTED_SRV_SHIFTS`.
+    pub raw_uav_shift_base: u8,
+    /// Whether `USER_PROMOTED_SRV_SHIFTS` carries packed 2-bit shifts.
+    pub packed_shifts: bool,
+}
+
+/// The most DWORDs a D3D12 root signature holds.
+pub const ROOT_SIGNATURE_DWORDS: u32 = 64;
+
+/// The most root-signature DWORDs one stage's parameters may take while carrying promoted bindings.
+pub fn stage_root_cap(stage: HwStage) -> u32 {
+    match stage {
+        HwStage::Cs => ROOT_SIGNATURE_DWORDS,
+        HwStage::Ps => 36,
+        _ => 28,
+    }
+}
+
+/// How many of `n` promoted table SRVs a bundle of `bundle` holds.
+pub fn bundle_len(n: usize, bundle: u8) -> usize {
+    let b = usize::from(bundle).min(n);
+    if b >= 2 { b } else { 0 }
+}
+
+/// The root descriptor tables the promoted bindings take, a DWORD each.
+pub fn promoted_tables_of(table_srvs: usize, bundle: u8, samplers: usize, table_uavs: usize) -> u32 {
+    let bundled = bundle_len(table_srvs, bundle);
+    (table_srvs - bundled + usize::from(bundled != 0) + samplers + usize::from(table_uavs != 0)) as u32
+}
+
+/// The root-signature DWORDs of one stage's parameters.
+pub fn root_dwords_of(user_dwords: u32, root_cbvs: &[u8], root_srvs: &[u8], root_uavs: &[u8], tables: u32) -> u32 {
+    let srvs: u32 = root_srvs.iter().map(|&s| if s == SLOT_TABLES { 1 } else { 2 }).sum();
+    let uavs: u32 = root_uavs.iter().map(|&s| if s < 64 { 1 } else { 2 }).sum();
+    user_dwords + 2 * root_cbvs.len() as u32 + srvs + uavs + tables
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -443,6 +498,46 @@ impl HostShader {
             .max()
             .unwrap_or(0);
         n.next_multiple_of(4)
+    }
+
+    /// The root-signature DWORDs this stage's parameters take.
+    pub fn root_dwords(&self) -> u32 {
+        root_dwords_of(
+            self.user_data_dwords(),
+            &self.root_cbvs,
+            &self.root_srvs,
+            &self.root_uavs,
+            promoted_tables_of(
+                self.promoted_table_srvs.len(),
+                self.promoted_bundle,
+                self.promoted_samplers.len(),
+                self.promoted_table_uavs.len(),
+            ),
+        )
+    }
+
+    /// The entries of [`Self::promoted_table_srvs`] that have a root descriptor table each,
+    /// and those of the bundle ([`Self::promoted_bundle`]).
+    pub fn table_srv_split(&self) -> (&[(u8, u8, u32, u8)], &[(u8, u8, u32, u8)]) {
+        let n = self.promoted_table_srvs.len();
+        let bundled = bundle_len(n, self.promoted_bundle);
+        self.promoted_table_srvs.split_at(n - bundled)
+    }
+
+    /// The bundle's range: its first register and its descriptor count.
+    pub fn bundle_range(&self) -> Option<(u8, u8)> {
+        let (_, bundled) = self.table_srv_split();
+        let (first, last) = (bundled.first()?.0, bundled.last()?.0);
+        Some((first, last.checked_sub(first)?.checked_add(1)?))
+    }
+
+    /// Whether any binding of the stage was promoted out of its tables.
+    pub fn has_promotions(&self) -> bool {
+        !(self.promoted_cbvs.is_empty()
+            && self.promoted_srvs.is_empty()
+            && self.promoted_table_srvs.is_empty()
+            && self.promoted_samplers.is_empty()
+            && self.promoted_table_uavs.is_empty())
     }
 }
 
@@ -633,6 +728,14 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         ms_prune_eligible: false,
         wave32_split: false,
         early_depth: false,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     })
 }
 
@@ -1629,6 +1732,11 @@ fn emit_program(
         mesh_stride,
     };
     let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    if let Some(place) = by_hash::raw_ray_place(by_hash::current_hash()) {
+        if let Some(u) = l.user_data.iter_mut().find(|u| u.index == 6 && !matches!(u.root, RootType::Other(_))) {
+            u.root = RootType::Other(USER_RAW + place);
+        }
+    }
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -1666,6 +1774,14 @@ fn emit_program(
         ms_prune_eligible: l.ms_prune_eligible,
         wave32_split: l.wave32_split,
         early_depth: l.early_depth,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
+        packed_shifts: false,
     };
     Ok((shader, wave_size))
 }

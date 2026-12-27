@@ -259,6 +259,17 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` base code for raw-ray spatial-filter override dwords
+/// (`place = 0` for `SpatialFilter_Std`, `place = 1` for `SpatialFilter`).
+pub const USER_RAW: u32 = 0x10b;
+/// `RootType::Other` code for packed 2-bit promoted SRV/UAV structure shifts.
+pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10c;
+/// Register space for promoted 1-DWORD descriptor-table SRVs/samplers/UAVs.
+pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;
+/// First shader register (`b<PROMOTED_CBV_BASE>` in [`ROOT_CBV_SPACE`]) for promoted root CBVs.
+pub const PROMOTED_CBV_BASE: u8 = 128;
+/// First shader register (`t<PROMOTED_SRV_BASE>` in [`ROOT_CBV_SPACE`]) for promoted root SRVs.
+pub const PROMOTED_SRV_BASE: u8 = 128;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -910,7 +921,21 @@ impl Shader {
         self.m.set_mesh_stage(self.mesh.is_some());
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            self.m.set_group(self.threads, self.wave_size);
+            let ctx = super::bitcode::opt::OptContext {
+                is_compute: self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none(),
+                is_mesh: self.mesh.is_some(),
+                pc_mode: false,
+                threads: self.threads,
+                wave_size: self.wave_size,
+                host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+                title_lds_dwords: self.lds_dwords,
+                total_lds_dwords: self.lds_dwords,
+            };
+            self.m.optimise_with(passes, &ctx);
+            if super::bitcode::opt::lds_strip::write_only_lds_strip() {
+                self.lds_dwords = self.m.strip_write_only_lds(self.lds_dwords);
+            }
             self.join_mesh_lanes(passes);
             let used = self.m.usage();
             for (flag, used) in [

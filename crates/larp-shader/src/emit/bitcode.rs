@@ -12,6 +12,8 @@ pub mod loops;
 pub mod opt;
 mod even;
 mod pairs;
+mod pressure;
+mod uniform_analysis;
 mod weave;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
@@ -95,11 +97,19 @@ enum TypeDef {
     Int(u32),
     Float,
     Double,
+    Half,
     /// Pointee and address space.
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
     Func(Ty, Vec<Ty>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LdsState {
+    Absent,
+    Valid { global: V, dwords: u32 },
+    Unsupported,
 }
 
 /// A value: a global variable, a function, a module constant, or an
@@ -113,6 +123,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[derive(Clone)]
 struct Global {
     name: String,
     ty: Ty,
@@ -129,6 +140,7 @@ struct Global {
 enum Const {
     Int(i64),
     Float(u32),
+    Half(u16),
     Undef,
     Aggregate(Vec<u32>),
 }
@@ -264,6 +276,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[derive(Clone)]
 struct Func {
     name: String,
     ty: Ty,
@@ -275,13 +288,14 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[derive(Clone)]
 enum MdDef {
     Str(String),
     Value(Ty, V),
     Node(Vec<Option<Md>>),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: FxHashMap<TypeDef, u32>,
@@ -321,6 +335,9 @@ pub(crate) struct Module {
     /// Several lanes were put in one thread (`weave`): the clean-up drops the side of a
     /// choice nothing is known of (`opt`), which the rewrite leaves where a copy is not there.
     woven: bool,
+    pub(crate) lane_pairs: bool,
+    pub(crate) group: opt::ranges::Group,
+    uniform_solutions: uniform_analysis::UniformityCache,
 }
 
 impl Module {
@@ -378,6 +395,9 @@ impl Module {
     pub fn double(&mut self) -> Ty {
         self.ty(TypeDef::Double)
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn ptr(&mut self, to: Ty) -> Ty {
         self.ty(TypeDef::Ptr(to, 0))
     }
@@ -427,6 +447,10 @@ impl Module {
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
         self.constant(t, Const::Float(bits))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn undef(&mut self, ty: Ty) -> V {
         self.constant(ty, Const::Undef)
@@ -532,6 +556,144 @@ impl Module {
     /// See the field.
     pub(crate) fn set_exact_guarded_muls(&mut self, on: bool) {
         self.exact_guarded_muls = on;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn group_shared_bytes(&self) -> u32 {
+        self.globals
+            .iter()
+            .filter(|g| g.space == 3)
+            .map(|g| match self.types[g.ty.0 as usize] {
+                TypeDef::Array(n, _) => n * 4,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn verify(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    pub(crate) fn is_lds_ptr(&self, ptr: V) -> bool {
+        matches!(self.types[self.type_of(ptr).0 as usize], TypeDef::Ptr(_, 3))
+    }
+
+    pub(crate) fn is_const_global_ptr(&self, mut ptr: V) -> bool {
+        for _ in 0..8 {
+            match ptr {
+                V::Global(g) => return self.globals.get(g as usize).is_some_and(|g| g.init.is_some()),
+                V::Inst(id) => match &self.insts[id as usize].op {
+                    Op::Gep(_, base, _) | Op::Cast(Cast::Bitcast, base) => ptr = *base,
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    pub(crate) fn resolve_lds_state(&self) -> LdsState {
+        let mut found: Option<(u32, u32)> = None;
+        for (idx, g) in self.globals.iter().enumerate() {
+            if g.space != 3 {
+                continue;
+            }
+            if found.is_some() || g.init.is_some() || g.name != "lds" {
+                return LdsState::Unsupported;
+            }
+            let TypeDef::Array(len, elem_ty) = self.types[g.ty.0 as usize] else {
+                return LdsState::Unsupported;
+            };
+            if len == 0 || self.types[elem_ty.0 as usize] != TypeDef::Int(32) {
+                return LdsState::Unsupported;
+            }
+            if self.types[g.ptr.0 as usize] != TypeDef::Ptr(g.ty, 3) {
+                return LdsState::Unsupported;
+            }
+            found = Some((idx as u32, len));
+        }
+        match found {
+            None => LdsState::Absent,
+            Some((idx, dwords)) => LdsState::Valid {
+                global: V::Global(idx),
+                dwords,
+            },
+        }
+    }
+
+    pub(crate) fn func_name(&self, f: u32) -> &str {
+        self.funcs.get(f as usize).map_or("", |func| func.name.as_str())
+    }
+
+    pub(crate) fn split_tail(&mut self, block: usize, pos: usize) -> usize {
+        let tail = self.new_block();
+        self.blocks[tail].body = self.blocks[block].body.split_off(pos);
+        self.blocks[tail].term = self.blocks[block].term.take();
+        for &s in successors(self.blocks[tail].term).iter() {
+            for &id in &self.blocks[s].phis {
+                if let Op::Phi(inc) = &mut self.insts[id as usize].op {
+                    for (_, p) in inc {
+                        if *p == block {
+                            *p = tail;
+                        }
+                    }
+                }
+            }
+        }
+        tail
+    }
+
+    pub(crate) fn remove_body_insts(&mut self, block: usize, pred: impl Fn(u32) -> bool) {
+        self.blocks[block].body.retain(|&id| !pred(id));
+    }
+
+    pub(crate) fn replace_uses(&mut self, old: V, new: V) {
+        if old == new {
+            return;
+        }
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| {
+                if *v == old {
+                    *v = new;
+                }
+            });
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(cond, _, _)) = &mut blk.term
+                && *cond == old
+            {
+                *cond = new;
+            }
+        }
+    }
+
+    pub(crate) fn checked_rewrite(&mut self, apply: impl FnOnce(&mut Self) -> bool) -> bool {
+        let blocks = self.blocks.clone();
+        let insts = self.insts.clone();
+        let consts = self.consts.len();
+        let types = self.types.len();
+        if apply(self) {
+            return true;
+        }
+        self.blocks = blocks;
+        self.insts = insts;
+        for constant in self.consts.drain(consts..) {
+            self.const_ids.remove(&constant);
+        }
+        for def in self.types.drain(types..) {
+            self.type_ids.remove(&def);
+        }
+        for cached in [
+            &mut self.ty_void,
+            &mut self.ty_i1,
+            &mut self.ty_i8,
+            &mut self.ty_i32,
+            &mut self.ty_f32,
+        ] {
+            *cached = cached.filter(|t| (t.0 as usize) < types);
+        }
+        false
     }
 
     /// Enables safe non-strict `fmul + fadd -> FMad` contraction in
@@ -1265,6 +1427,7 @@ impl Module {
                 TypeDef::Void => w.record(2, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
@@ -1357,6 +1520,7 @@ impl Module {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();
                     r.extend(ids.iter().map(|&i| const_id(i)));

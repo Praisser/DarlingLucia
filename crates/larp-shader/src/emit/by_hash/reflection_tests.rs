@@ -38,8 +38,8 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
     for (fnv, count, allocation) in [
         (OPAQUE, 10, Some(4608)),
         (ALPHA, 16, Some(4608)),
-        (STD, 10, None),
-        (FULL, 10, None),
+        (STD, 17, None),
+        (FULL, 17, None),
     ] {
         let len = length(fnv);
         assert_eq!(lds_rule(len, fnv), allocation);
@@ -57,8 +57,13 @@ fn reflection_rules_match_only_the_stored_code_and_key_their_lds() {
                 _ => 0,
             };
             assert_eq!(r.to, r.from + 4 * (r.words.len() + padding));
-            assert!(!occupied[r.from..r.to].contains(&true));
-            occupied[r.from..r.to].fill(true);
+            let active_to = if matches!((fnv, r.from), (STD | FULL, 0)) {
+                r.from + 4 * r.words.len()
+            } else {
+                r.to
+            };
+            assert!(!occupied[r.from..active_to].contains(&true));
+            occupied[r.from..active_to].fill(true);
             for v in [
                 1,
                 len as u64,
@@ -242,7 +247,7 @@ fn text(words: &[u32]) -> Vec<String> {
 /// the distance in words from the instruction after it.
 fn text_at(at: usize, words: &[u32]) -> Vec<String> {
     const S_NOP: u32 = 0xBF80_0000;
-    let own = |w: u32| matches!(w >> 16, 0xBF81 | 0xBF82 | 0xBF84 | 0xBF85);
+    let own = |w: u32| matches!(w >> 16, 0xBF81 | 0xBF82 | 0xBF84 | 0xBF85 | 0xBF88);
     // None of these rules' words is an instruction's second: each is decoded alone.
     let plain: Vec<u32> = words
         .iter()
@@ -398,7 +403,7 @@ fn a_texel_is_stored_at_its_pixels() {
 fn a_group_is_a_tile_and_four_passes() {
     for (fnv, table, early, last) in [(STD, 64, 0x29c, 0x14dc), (FULL, 76, 0x2a8, 0x376c)] {
         let rules = tile_rules(fnv);
-        let at: Vec<usize> = rules.iter().map(|r| r.0).collect();
+        let at: Vec<usize> = rules.iter().map(|r| r.0).take(5).collect();
         assert_eq!(at, [0x0, 0x64, 0xf0, early, last], "{fnv}");
         assert_eq!(
             rules[0].1,

@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     pub(crate) full_hash: [u8; 32],
     container: ContainerSlot,
     translated: OnceLock<Option<Translated>>,
+    /// The unpromoted (`lean`) translation ([`Shader::unpromoted_translated`]).
+    unpromoted: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
     /// The indirect-light role of a compute program ([`crate::ambient`]), never cached on disk.
@@ -130,6 +132,32 @@ fn shed_dxil_enabled() -> bool {
             tracing::info!("translated DXIL shed after warmup (LARP_SHED_DXIL)");
         }
         on
+    })
+}
+
+pub(crate) fn promote_bindings_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PROMOTE_BINDINGS")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+pub(crate) fn root_budget_guard_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_ROOT_BUDGET_GUARD")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
     })
 }
 
@@ -204,6 +232,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 full_hash: *full.as_bytes(),
                 container: ContainerSlot::new(bytes),
                 translated: OnceLock::new(),
+                unpromoted: OnceLock::new(),
                 quad: OnceLock::new(),
                 gloss: crate::ambient::gloss::layout(&full.to_hex()[..16], bytes),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
@@ -487,6 +516,28 @@ impl Shader {
         )
     }
 
+    pub(crate) fn unpromoted_translated(&self) -> Option<&Translated> {
+        timed(&self.unpromoted, || {
+            let container = self.bytes_for_translation("unpromoted translation")?;
+            let container: &[u8] = &container;
+            let zone = larp_tracy::zone!("shader translation (unpromoted)", "{}", self.hash);
+            let done = catch_translation(self.stage, &self.hash, false, || {
+                larp_shader::emit::with_promote_cbvs_disabled(|| translate(container, false))
+            });
+            drop(zone);
+            match done {
+                Ok(mut t) => {
+                    t.store_dxil();
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(stage = self.stage, hash = %self.hash, error = %e, "unpromoted translation failed");
+                    None
+                }
+            }
+        })
+    }
+
     /// Host DXIL bytecode for pipeline creation: returns the held buffer, or
     /// reloads it from the on-disk shader cache once shed and keeps it held
     /// again ([`repin_dxil`]): a shader asked for after the shed is a hot one
@@ -494,6 +545,17 @@ impl Shader {
     /// programs), so the next permutation does not read and decode the cache
     /// again on the in-world compile workers. Only shaders no pipeline asks
     /// for after warmup stay shed.
+    pub(crate) fn unpromoted_dxil_bytes(&self) -> Option<Arc<[u8]>> {
+        let t = self.unpromoted_translated()?;
+        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(Arc::clone(bytes));
+        }
+        let container = self.bytes_for_translation("unpromoted dxil reload")?;
+        larp_shader::emit::with_promote_cbvs_disabled(|| crate::shader_cache::host_shader(&container))
+            .ok()
+            .map(|host| repin_dxil(&t.dxil, Arc::from(host.dxil)))
+    }
+
     pub(crate) fn dxil_bytes(&self, quad: bool) -> Option<Arc<[u8]>> {
         let t = if quad { self.quad_translated()? } else { self.translated()? };
         if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -660,6 +722,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         full_hash: [0; 32],
         container: ContainerSlot::empty(),
         translated,
+        unpromoted: OnceLock::new(),
         quad: OnceLock::new(),
         gloss: None,
         ambient: None,
@@ -1884,6 +1947,14 @@ fn store_dxil_moves_host_dxil_into_sheddable_slot() {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
             half_accesses: 0,

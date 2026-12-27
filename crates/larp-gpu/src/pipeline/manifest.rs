@@ -223,6 +223,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AUDIO_TAIL_SMT",
     "LARP_AUDIO_PRIORITY",
     "LARP_DSP_CONVOLVE",
+    // Promoted bindings & water redirect runtime-only knobs
+    "LARP_PROMOTED_STAGE_CACHE",
+    "LARP_WATER_REDIRECT",
     // Overlay / MFG / storage runtime-only switches (Cache: NONE)
     "LARP_PANEL_POSITION",
     "LARP_MENU_SCALE",
