@@ -18,7 +18,7 @@ const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    "py", "c", "cpp", "h", "mk", "def", "views", "interface", "cbvs", "srvs", "tsrvs", "tuavs", "ini", "ftl", "cs", "xaml",
+    "py", "c", "cpp", "h", "mk", "def", "views", "interface", "ini", "ftl", "cs", "xaml",
     "ts", "tsx", "js", "jsx", "css", "html", "svg", "nsi",
 ];
 const ALLOWED_NAMES: &[&str] = &[

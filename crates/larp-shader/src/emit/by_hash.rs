@@ -180,40 +180,6 @@ pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
     lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
 }
 
-#[allow(dead_code)]
-pub(crate) fn keep_lds_size() -> bool {
-    matches!(
-        current_hash(),
-        0x21f7_ad78_6362_0328
-            | 0x6b63_8f32_efd6_f858
-            | 0x7c9a_6a83_826c_dfac
-            | 0xda96_a811_7d87_567a
-            | 0x2561_af95_77c4_7289
-            | 0x22f4_9712_93b8_fdcc
-            | 0x3d82_8e61_f0b6_bddd
-            | 0x3e55_d5ea_47db_cfb1
-            | 0x6608_1415_3af4_3185
-            | 0xa929_1095_52ce_1e84
-    )
-}
-
-pub(crate) fn raw_ray_place(h: u64) -> Option<u32> {
-    match h {
-        0x6338_1c32_50b2_87fa => Some(0),
-        0xff6f_df23_ce0b_9048 => Some(1),
-        _ => None,
-    }
-}
-
-pub(crate) fn rt_opaque_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_RT_OPAQUE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
-        })
-    })
-}
-
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -1210,11 +1176,6 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(profile.tag());
         any = true;
     }
-    if super::lower::promote_bindings_enabled() {
-        f.u64(21);
-        f.bool(super::lower::root_budget_guard());
-        any = true;
-    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1409,7 +1370,7 @@ mod loops_open_tests {
                 standard += 1;
             }
         }
-        assert_eq!(PROFILES.len(), 61);
+        assert_eq!(PROFILES.len(), 53);
         assert_eq!(standard, 7);
         assert_eq!(opt_profile_of(0x922e1d0ee1e19a85), OptProfile::NoHoist);
         assert_eq!(opt_profile_of(0xbad01f53f53248e5), OptProfile::Standard);

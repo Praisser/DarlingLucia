@@ -8,8 +8,6 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-mod water;
-
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -587,8 +585,6 @@ pub(crate) struct State {
     input_has_uploaded: bool,
     /// L1 open-addressed cache for steady `readable()` calls within the current list epochs.
     read_dedup: ReadDedup,
-    /// 128x2 MRU cache for promoted-binding stage root arguments.
-    promoted_stage_cache: PromotedStageCache,
     /// Bumped only on `set_heaps` or actual `Root::Table` changes (`[graphics, compute]`).
     table_epoch: [u64; 2],
     /// Bumped only on actual `Root::Constants` changes (`[graphics, compute]`).
@@ -3637,7 +3633,6 @@ impl State {
             last_bind,
             root_table_epoch,
             stage_now: _,
-            promoted_stage_cache: _,
         } = self;
         crate::descriptor::release_dynamic_batch(dynamic);
         dynamic.clear();
@@ -4531,20 +4526,6 @@ impl State {
             // does not read the dword.
             return 0;
         }
-        if (larp_shader::emit::USER_RAW..larp_shader::emit::USER_RAW + 2).contains(&kind) {
-            return match crate::denoise::mode() {
-                crate::denoise::RayDenoiserMode::Raw
-                | crate::denoise::RayDenoiserMode::NrdReblur
-                | crate::denoise::RayDenoiserMode::FfxDenoiser => 31,
-                crate::denoise::RayDenoiserMode::BeerRr
-                    if crate::denoise::bypass_mode()
-                        != crate::denoise::TitleDenoiserBypass::Off =>
-                {
-                    31
-                }
-                _ => 0,
-            };
-        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "host value: a shader reads one this build does not know, it reads 0");
             return 0;
@@ -4966,7 +4947,6 @@ impl State {
                 && (dirty & plan.all_roots_mask) == 0
                 && !plan.memory
                 && !plan.structures
-                && !plan.raw_mode
                 && !stage.heap_structures
             {
                 continue;
@@ -5086,24 +5066,8 @@ impl State {
             };
             drop(memory_time);
             let _root_time = w5::span(w5::ROOT);
-            let has_promoted = !stage.promoted_cbvs.is_empty()
-                || !stage.promoted_srvs.is_empty()
-                || !stage.promoted_table_srvs.is_empty()
-                || stage.promoted_bundle.is_some()
-                || !stage.promoted_table_uavs.is_empty()
-                || stage.promoted_uav_bundle.is_some();
-            let promoted_shifts = if has_promoted {
-                let Some(shifts) = self.bind_promoted(list, stage, compute) else {
-                    self.scratch.made = made;
-                    return false;
-                };
-                shifts
-            } else {
-                0
-            };
             if let Some((param, dwords)) = stage.user_data {
-                let skip_user_delta = !has_promoted
-                    && delta_dirty.is_some_and(|dirty| (dirty & plan.user_data_mask) == 0);
+                let skip_user_delta = delta_dirty.is_some_and(|dirty| (dirty & plan.user_data_mask) == 0);
                 if !skip_user_delta {
                     let _user = w6::span(5);
                     let mut values = std::mem::take(&mut self.scratch.values);
@@ -5115,10 +5079,6 @@ impl State {
                         values.clear();
                         values.extend_from_slice(prev);
                         for u in &t.host.user_data {
-                            if u.root == RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) {
-                                values[u.index as usize] = promoted_shifts;
-                                continue;
-                            }
                             if u.slot >= 64 || (dirty & (1u64 << u.slot)) == 0 {
                                 continue;
                             }
@@ -5197,10 +5157,6 @@ impl State {
                                 });
                                 continue;
                             }
-                            if u.root == RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) {
-                                values[u.index as usize] = promoted_shifts;
-                                continue;
-                            }
                             if let RootType::Other(kind) = u.root {
                                 values[u.index as usize] =
                                     self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
@@ -5234,15 +5190,6 @@ impl State {
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 let _views = w6::span(if srv { 7 } else { 6 });
                 for &(slot, param) in views {
-                    if !srv && slot >= larp_shader::emit::PROMOTED_CBV_BASE {
-                        continue;
-                    }
-                    if srv
-                        && slot >= larp_shader::emit::PROMOTED_SRV_BASE
-                        && slot < larp_shader::emit::sites::SLOT_RTAS
-                    {
-                        continue;
-                    }
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -6669,6 +6616,7 @@ impl State {
         // Conservative frame-stat guard for Aggressive mode: detect extra UAVs beyond 1 color target.
         let mut color_srvs = Vec::new();
         let mut color_uavs = Vec::new();
+        let mut spatial_color_uav: Option<usize> = None;
         let mut shadow_srvs = Vec::new();
         let mut shadow_uavs = Vec::new();
         let mut extra_uavs = 0usize;
@@ -6692,6 +6640,23 @@ impl State {
             // SAFETY: live D3D12 resource held by Arc.
             let desc = unsafe { copy.texture.GetDesc() };
             let fmt = desc.Format.0;
+            if pass == crate::denoise::TitlePass::SpatialFilterStd
+                && u.kind == ResourceType::Uav
+                && u.slot == 1
+            {
+                // Semantic bindings for `SpatialFilter_Std` (`63381c3250b287fa`):
+                // `(1, 72)` is `R11G11B10_FLOAT` (26) reflection color UAV;
+                // `(1, 80)` is `RGBA16F` (10) hit-distance/vector UAV (never overwrite).
+                if u.table_offset_dwords == 72 && fmt != 10 && crate::denoise::is_color_reflection_format(fmt) {
+                    spatial_color_uav = Some(res);
+                    color_uavs.push(res);
+                    continue;
+                }
+                if u.table_offset_dwords == 80 || fmt == 10 {
+                    extra_uavs += 1;
+                    continue;
+                }
+            }
             if crate::denoise::is_color_reflection_format(fmt) {
                 if u.kind == ResourceType::Srv {
                     color_srvs.push(res);
@@ -6747,7 +6712,12 @@ impl State {
                         .or_else(|| shadow_srvs.first().zip(shadow_uavs.first()).map(|(&a, &b)| (a, b))) else { return false };
                     crate::denoise::try_run_shadow(list, noisy, target)
                 } else {
-                    let Some((noisy, target)) = pick_pair(&color_srvs, &color_uavs) else {
+                    let Some((noisy, target)) = pick_spatial_color_pair(
+                        &color_srvs,
+                        &color_uavs,
+                        spatial_color_uav,
+                        |s, u| pick_pair(s, u),
+                    ) else {
                         return false;
                     };
                     crate::denoise::try_run_reflection(list, action, noisy, target, hit_known)
@@ -6756,7 +6726,12 @@ impl State {
             crate::denoise::BypassAction::TapOnly
             | crate::denoise::BypassAction::ReplaceWithReblur
             | crate::denoise::BypassAction::ReplaceWithFfxRefl => {
-                let Some((noisy, target)) = pick_pair(&color_srvs, &color_uavs) else {
+                let Some((noisy, target)) = pick_spatial_color_pair(
+                    &color_srvs,
+                    &color_uavs,
+                    spatial_color_uav,
+                    |s, u| pick_pair(s, u),
+                ) else {
                     return false;
                 };
                 crate::denoise::try_run_reflection(list, action, noisy, target, hit_known)
@@ -10529,18 +10504,6 @@ impl State {
             return true;
         }
         let len = u64::from(stride) * u64::from(max);
-        let span = (arguments.saturating_sub(args.offset(arguments)), args.offset(arguments) + args_left);
-        let water = if kind == DISPATCH && max == 1 && count.is_none() {
-            let records = water::Records {
-                address: arguments,
-                bytes: len,
-                buffer_start: span.0,
-            };
-            self.water_arguments(p, &records, span)
-        } else {
-            None
-        };
-        let arguments = water.as_ref().map_or(arguments, |w| w.address);
         let counter = match count {
             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
                 Some(s) if s.left(at) >= 4 && s.offset(at).is_multiple_of(4) => Some((s, at)),
@@ -10576,9 +10539,7 @@ impl State {
         } else {
             None
         };
-        let exempt = based
-            .and(p.indirect_bound)
-            .filter(|_| !water.as_ref().is_some_and(|w| w.needs_split));
+        let exempt = based.and(p.indirect_bound);
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
@@ -12514,636 +12475,37 @@ fn direct_dispatch_mesh_on() -> bool {
     *ON.get_or_init(|| env_on_by_default("LARP_DIRECT_DISPATCH_MESH"))
 }
 
-const PROMOTED_STAGE_SETS: usize = 128;
-const PROMOTED_STAGE_WAYS: usize = 2;
-const PROMOTED_STAGE_MAX_TABLES: usize = 4;
-const PROMOTED_STAGE_MAX_ARGS: usize = 36;
-
-#[inline]
-fn promoted_stage_cache_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_on_by_default("LARP_PROMOTED_STAGE_CACHE"))
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PromotedStageEpoch {
-    list_id: u64,
-    refresh_key: (u64, u64),
-    indirect_epoch: u64,
-    stage_seq: u64,
-    stage_moved: u64,
-    texture_writes: u64,
-    objects_emptied: u64,
-    seen_opened: u64,
-    live_serial: u64,
-    heap_key: usize,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct PromotedTableSnapshot {
-    slot: u8,
-    persistent: bool,
-    persistent_idx: u32,
-    table_addr: u64,
-    version: u64,
-}
-
-#[derive(Clone, Copy)]
-struct PromotedCachedArg {
-    param: u32,
-    arg: Arg,
-    val: u64,
-}
-
-impl Default for PromotedCachedArg {
-    fn default() -> Self {
-        Self { param: 0, arg: Arg::Srv, val: 0 }
+fn pick_spatial_color_pair<F>(
+    color_srvs: &[usize],
+    color_uavs: &[usize],
+    spatial_color_uav: Option<usize>,
+    pick_pair: F,
+) -> Option<(usize, usize)>
+where
+    F: FnOnce(&[usize], &[usize]) -> Option<(usize, usize)>,
+{
+    if let Some(target) = spatial_color_uav {
+        let target_only = [target];
+        if let Some(pair) = pick_pair(color_srvs, &target_only) {
+            return Some(pair);
+        }
+        return color_srvs.first().map(|&noisy| (noisy, target));
     }
-}
-
-#[derive(Clone)]
-struct PromotedStageEntry {
-    stage_ptr: usize,
-    epoch: PromotedStageEpoch,
-    tables: [PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES],
-    table_count: u8,
-    args: [PromotedCachedArg; PROMOTED_STAGE_MAX_ARGS],
-    arg_len: u8,
-    srv_shifts: u32,
-}
-
-impl Default for PromotedStageEntry {
-    fn default() -> Self {
-        Self {
-            stage_ptr: 0,
-            epoch: PromotedStageEpoch::default(),
-            tables: [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES],
-            table_count: 0,
-            args: [PromotedCachedArg::default(); PROMOTED_STAGE_MAX_ARGS],
-            arg_len: 0,
-            srv_shifts: 0,
-        }
-    }
-}
-
-#[derive(Clone, Default)]
-struct PromotedStageSet {
-    ways: [PromotedStageEntry; PROMOTED_STAGE_WAYS],
-    mru: u8,
-}
-
-#[derive(Default)]
-struct PromotedStageCache {
-    sets: Option<Box<[PromotedStageSet]>>,
-}
-
-#[inline]
-fn promoted_stage_set(stage_ptr: usize) -> usize {
-    const _: () = assert!(PROMOTED_STAGE_SETS.is_power_of_two());
-    ((stage_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        >> (64 - PROMOTED_STAGE_SETS.trailing_zeros())) as usize
-}
-
-fn snapshot_table_slot(
-    roots: &[Root],
-    table_slots: &[SlotTable],
-    table_epochs: &[u64; 64],
-    slot: u8,
-) -> Option<PromotedTableSnapshot> {
-    let idx = usize::from(slot);
-    let &Root::Table(table_addr) = roots.get(idx)? else {
-        return None;
-    };
-    let st = table_slots.get(idx)?;
-    if st.table != table_addr {
-        return None;
-    }
-    match st.described {
-        Described::Transient(_) => Some(PromotedTableSnapshot {
-            slot,
-            persistent: false,
-            persistent_idx: 0,
-            table_addr,
-            version: *table_epochs.get(idx)?,
-        }),
-        Described::Persistent(i) => Some(PromotedTableSnapshot {
-            slot,
-            persistent: true,
-            persistent_idx: i,
-            table_addr,
-            version: crate::tablefill::writes(i),
-        }),
-        Described::None => None,
-    }
-}
-
-fn collect_promoted_table_slots(
-    stage: &crate::pipeline::host::Stage,
-    roots: &[Root],
-    table_slots: &[SlotTable],
-    table_epochs: &[u64; 64],
-) -> Option<([PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES], u8)> {
-    let mut out = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
-    let mut count = 0usize;
-    let mut add = |slot: u8| -> bool {
-        if out[..count].iter().any(|s| s.slot == slot) {
-            return true;
-        }
-        if count >= PROMOTED_STAGE_MAX_TABLES {
-            return false;
-        }
-        let Some(snap) = snapshot_table_slot(roots, table_slots, table_epochs, slot) else {
-            return false;
-        };
-        out[count] = snap;
-        count += 1;
-        true
-    };
-    for &(table_slot, _, _) in &stage.promoted_cbvs {
-        if !add(table_slot) {
-            return None;
-        }
-    }
-    for &(_, table_slot, _, _, _) in &stage.promoted_srvs {
-        if !add(table_slot) {
-            return None;
-        }
-    }
-    for &(_, table_slot, _, _, _) in &stage.promoted_table_srvs {
-        if !add(table_slot) {
-            return None;
-        }
-    }
-    if let Some(bundle) = &stage.promoted_bundle {
-        for &(_, _, table_slot, _, _) in &bundle.views {
-            if !add(table_slot) {
-                return None;
-            }
-        }
-    }
-    for &(_, table_slot, _, _, _) in &stage.promoted_table_uavs {
-        if !add(table_slot) {
-            return None;
-        }
-    }
-    if let Some(bundle) = &stage.promoted_uav_bundle {
-        for &(_, _, table_slot, _, _) in &bundle.views {
-            if !add(table_slot) {
-                return None;
-            }
-        }
-    }
-    Some((out, count as u8))
-}
-
-impl State {
-    fn bind_promoted(
-        &mut self,
-        list: &HostList,
-        stage: &crate::pipeline::host::Stage,
-        compute: bool,
-    ) -> Option<u32> {
-        let view_heap_pair = select_view_heap(&self.heaps);
-        let heap_key = view_heap_pair.map_or(0, |(k, _)| k);
-        let stage_ptr = std::ptr::from_ref(stage) as usize;
-        let epoch = PromotedStageEpoch {
-            list_id: list.id(),
-            refresh_key: list.refresh_key(),
-            indirect_epoch: list.indirect_epoch(),
-            stage_seq: crate::descriptor::stage::seq(),
-            stage_moved: crate::descriptor::stage::moved(),
-            texture_writes: self.seen.textures_emptied,
-            objects_emptied: self.seen.objects_emptied,
-            seen_opened: self.seen.opened,
-            live_serial: self.live.serial(),
-            heap_key,
-        };
-        let cache_on = promoted_stage_cache_on();
-        let tables_snap = if cache_on {
-            collect_promoted_table_slots(
-                stage,
-                self.roots_ref(compute),
-                &self.table_slots[usize::from(compute)],
-                &self.root_table_epoch.0[usize::from(compute)],
-            )
-        } else {
-            None
-        };
-        if cache_on
-            && let Some((ref tables, tcount)) = tables_snap
-            && let Some(sets) = self.promoted_stage_cache.sets.as_mut()
-        {
-            let set = &mut sets[promoted_stage_set(stage_ptr)];
-            for (way_idx, way) in set.ways.iter().enumerate() {
-                if way.stage_ptr == stage_ptr
-                    && way.epoch == epoch
-                    && way.table_count == tcount
-                    && way.tables[..usize::from(tcount)] == tables[..usize::from(tcount)]
-                {
-                    for a in &way.args[..usize::from(way.arg_len)] {
-                        unsafe { self.sent.set(list, compute, a.param, a.arg, a.val) };
-                    }
-                    set.mru = way_idx as u8;
-                    return Some(way.srv_shifts);
-                }
-            }
-        }
-
-        let mut recorded = [PromotedCachedArg::default(); PROMOTED_STAGE_MAX_ARGS];
-        let mut rec_len = 0usize;
-        let mut steady = tables_snap.is_some();
-        let mut record_arg = |sent: &mut Sent, steady: &mut bool, param: u32, arg: Arg, val: u64| {
-            unsafe { sent.set(list, compute, param, arg, val) };
-            if rec_len < PROMOTED_STAGE_MAX_ARGS {
-                recorded[rec_len] = PromotedCachedArg { param, arg, val };
-                rec_len += 1;
-            } else {
-                *steady = false;
-            }
-        };
-
-        let mut srv_shifts = 0u32;
-
-        for &(table_slot, entry, param) in &stage.promoted_cbvs {
-            let addr_size = self
-                .roots_ref(compute)
-                .get(usize::from(table_slot))
-                .and_then(|r| match *r {
-                    Root::Table(t) => crate::descriptor::view(t.wrapping_add(u64::from(entry) * 32)),
-                    _ => None,
-                })
-                .and_then(|v| match v {
-                    View::Constant(a, s) => Some((a, s)),
-                    _ => None,
-                });
-            let gpu = addr_size.and_then(|(address, size)| {
-                let block = self
-                    .upload_view(list, address)
-                    .map(|(_, _, gpu, _)| gpu)
-                    .filter(|gpu| gpu % 256 == 0);
-                if block.is_some() {
-                    steady = false;
-                }
-                block.or_else(|| root_view(list, &mut self.memo, address, u64::from(size)))
-            });
-            if let Some(gpu) = gpu {
-                record_arg(&mut self.sent, &mut steady, param, Arg::Cbv, gpu);
-            } else {
-                steady = false;
-                if !root_at(&mut self.sent, list, Arg::Cbv, None, param, compute) {
-                    return None;
-                }
-            }
-        }
-
-        for &(srv_idx, table_slot, entry, max_bytes, param) in &stage.promoted_srvs {
-            let addr_size = self
-                .roots_ref(compute)
-                .get(usize::from(table_slot))
-                .and_then(|r| match *r {
-                    Root::Table(t) => crate::descriptor::view(t.wrapping_add(u64::from(entry) * 32)),
-                    _ => None,
-                })
-                .and_then(|v| match v {
-                    View::Constant(a, s) => Some((a, s.min(max_bytes))),
-                    _ => None,
-                });
-            let gpu = addr_size.and_then(|(address, size)| {
-                let g = self.root_srv(list, address, u64::from(size), true);
-                if g.is_some() {
-                    let shift = ((address & 15) >> 2) as u32;
-                    srv_shifts |= (shift & 3) << (u32::from(srv_idx) * 2);
-                }
-                g
-            });
-            if let Some(gpu) = gpu {
-                record_arg(&mut self.sent, &mut steady, param, Arg::Srv, gpu);
-            } else {
-                steady = false;
-                if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
-                    return None;
-                }
-            }
-        }
-
-        let needs_table_views = !stage.promoted_table_srvs.is_empty()
-            || stage.promoted_bundle.is_some()
-            || !stage.promoted_table_uavs.is_empty()
-            || stage.promoted_uav_bundle.is_some();
-
-        if needs_table_views {
-            let Some((_, view_heap)) = view_heap_pair else {
-                return None;
-            };
-            let Some(host_heap) = view_heap.host() else {
-                return None;
-            };
-            let staged_here = if self.staged_here_cache.0 == heap_key && heap_key != 0 {
-                self.staged_here_cache.1
-            } else {
-                let v = crate::descriptor::stage::region_in(&host_heap.heap);
-                self.staged_here_cache = (heap_key, v);
-                v
-            };
-            let raw_uav_base = stage.translated().host.raw_uav_shift_base;
-
-            let write_null = |state: &mut Self, dst: Option<u32>, kind: ResourceType, shape: u8| -> Option<u32> {
-                let slot = match dst {
-                    Some(s) => s,
-                    None => state.single(heap_key, host_heap)?,
-                };
-                match kind {
-                    ResourceType::Srv => host_heap.null_srv_of_shape(slot, shape),
-                    ResourceType::Uav => host_heap.null_uav_of_shape(slot, shape),
-                    _ => host_heap.make_null(slot),
-                }
-                Some(slot)
-            };
-
-            let resolve_view = |state: &mut Self,
-                                table_slot: u8,
-                                entry: u32,
-                                kind: ResourceType,
-                                shape: u8,
-                                into_slot: Option<u32>,
-                                steady_flag: &mut bool|
-             -> Option<(u32, u32)> {
-                let Some(&Root::Table(table)) = state.roots_ref(compute).get(usize::from(table_slot)) else {
-                    *steady_flag = false;
-                    let slot = write_null(state, into_slot, kind, shape)?;
-                    return Some((slot, 0));
-                };
-                let handle = table.wrapping_add(u64::from(entry) * 32);
-                let Some(title) = view_heap.index(handle).filter(|&i| i < host_heap.count()) else {
-                    *steady_flag = false;
-                    let slot = write_null(state, into_slot, kind, shape)?;
-                    return Some((slot, 0));
-                };
-                if let Some(View::Constant(address, size)) = crate::descriptor::view(handle) {
-                    *steady_flag = false;
-                    let slot = match into_slot {
-                        Some(s) => s,
-                        None => state.single(heap_key, host_heap)?,
-                    };
-                    match table_constants(list, host_heap, &mut state.memo, address, size) {
-                        Some(Constants::InHeap(_)) => {
-                            if let Some((buffer, from, _)) = crate::heapfeed::card_buffer()
-                                && address >= from
-                            {
-                                host_heap.raw_at(slot, &buffer, address - from, u64::from(size));
-                                state.held.push(HeldResource(buffer));
-                                return Some((slot, 0));
-                            }
-                        }
-                        Some(Constants::At(buffer, offset)) => {
-                            host_heap.raw_at(slot, &buffer, offset, u64::from(size));
-                            state.held.push(HeldResource(buffer));
-                            return Some((slot, 0));
-                        }
-                        None => {}
-                    }
-                    host_heap.null_srv_of_shape(slot, shape);
-                    return Some((slot, 0));
-                }
-                if let Some(r) = crate::descriptor::staged_record(handle)
-                    && let Some((at, len)) = crate::descriptor::stage::carried_bytes(&r)
-                    && let Some(shadow) = crate::heapfeed::copy_holding(at, u64::from(len))
-                {
-                    *steady_flag = false;
-                    shadow.refresh(
-                        list,
-                        at,
-                        u64::from(len),
-                        crate::askwhy::Ask::sized(crate::askwhy::Who::TableSrv, u64::from(len)),
-                    );
-                    let offset = shadow.offset(at);
-                    let shift = (offset & 15) as u32;
-                    let slot = match into_slot {
-                        Some(s) => s,
-                        None => state.single(heap_key, host_heap)?,
-                    };
-                    host_heap.raw_at(slot, &shadow.buffer, offset - u64::from(shift), u64::from(len) + u64::from(shift));
-                    state.held.push(HeldResource(shadow.buffer.clone()));
-                    return Some((slot, shift));
-                }
-                if let Some(dst) = into_slot {
-                    *steady_flag = false;
-                    if let Some(view) = crate::descriptor::view(handle) {
-                        if let Some(resource) = host_heap.make_held(dst, &view) {
-                            state.held.push(HeldResource(resource));
-                        } else if shape != 0 {
-                            match kind {
-                                ResourceType::Srv => host_heap.null_srv_of_shape(dst, shape),
-                                ResourceType::Uav => host_heap.null_uav_of_shape(dst, shape),
-                                _ => {}
-                            }
-                            return Some((dst, 0));
-                        }
-                        readable(list, kind, &view, None);
-                        return Some((dst, host_heap.slot_shift(dst)));
-                    }
-                    let slot = write_null(state, Some(dst), kind, shape)?;
-                    return Some((slot, 0));
-                }
-                let Some(e) = state.list_entry(
-                    list,
-                    Some(title),
-                    host_heap,
-                    heap_key,
-                    staged_here,
-                    handle,
-                    kind,
-                    true,
-                    None,
-                ) else {
-                    *steady_flag = false;
-                    let slot = write_null(state, None, kind, shape)?;
-                    return Some((slot, 0));
-                };
-                if (e.word & (larp_shader::emit::CONSTANTS_IN_HEAP | larp_shader::emit::BYTES_IN_HEAP)) != 0
-                    || e.word == host_heap.title_null()
-                {
-                    *steady_flag = false;
-                    let slot = write_null(state, None, kind, shape)?;
-                    return Some((slot, 0));
-                }
-                let slot = e.word & 0x00FF_FFFF;
-                if slot >= host_heap.count() {
-                    *steady_flag = false;
-                }
-                Some((slot, host_heap.slot_shift(slot)))
-            };
-
-            for &(raw_idx, table_slot, entry, shape, param) in &stage.promoted_table_srvs {
-                let (slot, shift) = resolve_view(self, table_slot, entry, ResourceType::Srv, shape, None, &mut steady)?;
-                if raw_idx < 16 {
-                    let field = 15 - u32::from(raw_idx);
-                    srv_shifts |= ((shift >> 2) & 3) << (field * 2);
-                }
-                let ptr = host_heap.gpu_handle(slot).ptr;
-                record_arg(&mut self.sent, &mut steady, param, Arg::Table, ptr);
-            }
-
-            if let Some(bundle) = &stage.promoted_bundle {
-                let base = host_heap.dynamic(u32::from(bundle.count))?;
-                self.dynamic.push((heap_key, base, u32::from(bundle.count)));
-                steady = false;
-                for &(offset, raw_idx, table_slot, entry, shape) in &bundle.views {
-                    let (_slot, shift) = resolve_view(
-                        self,
-                        table_slot,
-                        entry,
-                        ResourceType::Srv,
-                        shape,
-                        Some(base + u32::from(offset)),
-                        &mut steady,
-                    )?;
-                    if raw_idx < 16 {
-                        let field = 15 - u32::from(raw_idx);
-                        srv_shifts |= ((shift >> 2) & 3) << (field * 2);
-                    }
-                }
-                let ptr = host_heap.gpu_handle(base).ptr;
-                record_arg(&mut self.sent, &mut steady, bundle.param, Arg::Table, ptr);
-            }
-
-            for &(raw_idx, table_slot, entry, shape, param) in &stage.promoted_table_uavs {
-                let (slot, shift) = resolve_view(self, table_slot, entry, ResourceType::Uav, shape, None, &mut steady)?;
-                if raw_idx < 16 {
-                    let field = 15u32.saturating_sub(u32::from(raw_uav_base) + u32::from(raw_idx));
-                    srv_shifts |= ((shift >> 2) & 3) << (field * 2);
-                }
-                let ptr = host_heap.gpu_handle(slot).ptr;
-                record_arg(&mut self.sent, &mut steady, param, Arg::Table, ptr);
-            }
-
-            if let Some(bundle) = &stage.promoted_uav_bundle {
-                let base = host_heap.dynamic(u32::from(bundle.count))?;
-                self.dynamic.push((heap_key, base, u32::from(bundle.count)));
-                steady = false;
-                for &(offset, raw_idx, table_slot, entry, shape) in &bundle.views {
-                    let (_slot, shift) = resolve_view(
-                        self,
-                        table_slot,
-                        entry,
-                        ResourceType::Uav,
-                        shape,
-                        Some(base + u32::from(offset)),
-                        &mut steady,
-                    )?;
-                    if raw_idx < 16 {
-                        let field = 15u32.saturating_sub(u32::from(raw_uav_base) + u32::from(raw_idx));
-                        srv_shifts |= ((shift >> 2) & 3) << (field * 2);
-                    }
-                }
-                let ptr = host_heap.gpu_handle(base).ptr;
-                record_arg(&mut self.sent, &mut steady, bundle.param, Arg::Table, ptr);
-            }
-        }
-
-        let epoch_unchanged = self.live.serial() == epoch.live_serial
-            && self.seen.opened == epoch.seen_opened
-            && self.seen.textures_emptied == epoch.texture_writes
-            && self.seen.objects_emptied == epoch.objects_emptied
-            && crate::descriptor::stage::seq() == epoch.stage_seq
-            && crate::descriptor::stage::moved() == epoch.stage_moved;
-        if should_cache_promoted_stage(cache_on, steady, epoch_unchanged, tables_snap.is_some())
-            && let Some((tables, tcount)) = tables_snap
-        {
-            let sets = self
-                .promoted_stage_cache
-                .sets
-                .get_or_insert_with(|| vec![PromotedStageSet::default(); PROMOTED_STAGE_SETS].into_boxed_slice());
-            let set = &mut sets[promoted_stage_set(stage_ptr)];
-            let evict = usize::from(set.mru ^ 1);
-            set.ways[evict] = PromotedStageEntry {
-                stage_ptr,
-                epoch,
-                tables,
-                table_count: tcount,
-                args: recorded,
-                arg_len: rec_len as u8,
-                srv_shifts,
-            };
-            set.mru = evict as u8;
-        }
-
-        Some(srv_shifts)
-    }
-}
-
-#[inline]
-fn select_view_heap(heaps: &[usize; 2]) -> Option<(usize, &'static crate::descriptor::Heap)> {
-    heaps
-        .iter()
-        .copied()
-        .filter(|&h| h != 0)
-        .map(|h| (h, crate::descriptor::heap(h as This)))
-        .find(|(_, h)| !h.samplers())
-}
-
-#[inline]
-fn should_cache_promoted_stage(
-    cache_on: bool,
-    steady: bool,
-    epoch_unchanged: bool,
-    has_tables: bool,
-) -> bool {
-    cache_on && steady && epoch_unchanged && has_tables
+    pick_pair(color_srvs, color_uavs)
 }
 
 #[cfg(test)]
-mod promoted_stage_cache_tests {
-    use super::{
-        Described, PromotedStageEpoch, Root, SlotTable, select_view_heap, should_cache_promoted_stage,
-        snapshot_table_slot,
-    };
+mod spatial_filter_target_tests {
+    use super::pick_spatial_color_pair;
 
     #[test]
-    fn transient_table_snapshot_tracks_root_table_epoch_on_same_address() {
-        let addr = 0x1000_2000u64;
-        let roots = vec![Root::Table(addr)];
-        let slots = vec![SlotTable {
-            table: addr,
-            described: Described::Transient(7),
-            used: true,
-            ..Default::default()
-        }];
-        let mut epochs = [0u64; 64];
-        epochs[0] = 11;
-        let snap1 = snapshot_table_slot(&roots, &slots, &epochs, 0).expect("snap1");
-        assert_eq!(snap1.version, 11);
-        epochs[0] = 12;
-        let snap2 = snapshot_table_slot(&roots, &slots, &epochs, 0).expect("snap2");
-        assert_eq!(snap2.version, 12);
-        assert_ne!(snap1, snap2);
-    }
-
-    #[test]
-    fn promoted_stage_epoch_distinguishes_live_serial_and_seen_opened() {
-        let base = PromotedStageEpoch::default();
-        assert_ne!(PromotedStageEpoch { live_serial: 1, ..base }, base);
-        assert_ne!(PromotedStageEpoch { seen_opened: 1, ..base }, base);
-    }
-
-    #[test]
-    fn promoted_stage_cache_never_caches_unsteady_dynamic_slots_and_distinguishes_list_id() {
-        assert!(!should_cache_promoted_stage(true, false, true, true));
-        assert!(!should_cache_promoted_stage(true, true, false, true));
-        assert!(!should_cache_promoted_stage(false, true, true, true));
-        assert!(should_cache_promoted_stage(true, true, true, true));
-
-        let base = PromotedStageEpoch::default();
-        assert_ne!(PromotedStageEpoch { list_id: 2, ..base }, base);
-        assert_ne!(PromotedStageEpoch { indirect_epoch: 1, ..base }, base);
-    }
-
-    #[test]
-    fn select_view_heap_skips_zero_and_sampler_heaps() {
-        assert!(select_view_heap(&[0, 0]).is_none());
-        let view_heap = crate::descriptor::test_view_heap();
-        let ptr = std::ptr::from_ref(view_heap.as_ref()) as usize;
-        let found = select_view_heap(&[0, ptr]).expect("view heap in slot 1");
-        assert_eq!(found.0, ptr);
+    fn semantic_1_72_target_overrides_heuristic_and_excludes_1_80() {
+        let srvs = [0xAAusize];
+        let uavs = [0xBBusize, 0xCCusize];
+        let pair = pick_spatial_color_pair(&srvs, &uavs, Some(0xBB), |s, u| {
+            assert_eq!(u, &[0xBB]);
+            Some((s[0], u[0]))
+        });
+        assert_eq!(pair, Some((0xAA, 0xBB)));
     }
 }

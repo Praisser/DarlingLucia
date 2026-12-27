@@ -1794,7 +1794,10 @@ void comp_main()
                                                 uint _11640 = asuint(_11637.x);
                                                 uint _11650 = min((_193 + _11640), 999999u);
                                                 uint _11655 = min((asuint(_11637.y) + (_11603 & 65535u)), 2147483584u) >> 2u;
-                                                float3 _11665 = asfloat(rt_pool.Load3(rq1_tri + 12u));
+                                                uint _11657 = rt_pool.Load(rq1_tri + 12u);
+                                                uint _11660 = rt_pool.Load(rq1_tri + 12u + 4u);
+                                                uint _11663 = rt_pool.Load(rq1_tri + 12u + 8u);
+                                                float3 _11665 = asfloat(uint3(_11657, _11660, _11663));
                                                 float _11666 = _11665.x;
                                                 float _11668 = _11665.y;
                                                 float _11670 = _11665.z;
@@ -1805,7 +1808,10 @@ void comp_main()
                                                 uint _11697 = asuint(_11694.x);
                                                 uint _11707 = min((_193 + _11697), 999999u);
                                                 uint _11712 = min((asuint(_11694.y) + (_11612 & 65535u)), 2147483584u) >> 2u;
-                                                float3 _11722 = asfloat(rt_pool.Load3(rq1_tri + 0u));
+                                                uint _11714 = rt_pool.Load(rq1_tri + 0u);
+                                                uint _11717 = rt_pool.Load(rq1_tri + 0u + 4u);
+                                                uint _11720 = rt_pool.Load(rq1_tri + 0u + 8u);
+                                                float3 _11722 = asfloat(uint3(_11714, _11717, _11720));
                                                 float _11723 = _11722.x;
                                                 float _11725 = _11722.y;
                                                 float _11727 = _11722.z;
@@ -3449,7 +3455,10 @@ void comp_main()
                                                 uint _6041 = asuint(_6038.x);
                                                 uint _6051 = min((_193 + _6041), 999999u);
                                                 uint _6056 = min((asuint(_6038.y) + (_6004 & 65535u)), 2147483584u) >> 2u;
-                                                float3 _6066 = asfloat(rt_pool.Load3(rq2_tri + 12u));
+                                                uint _6058 = rt_pool.Load(rq2_tri + 12u);
+                                                uint _6061 = rt_pool.Load(rq2_tri + 12u + 4u);
+                                                uint _6064 = rt_pool.Load(rq2_tri + 12u + 8u);
+                                                float3 _6066 = asfloat(uint3(_6058, _6061, _6064));
                                                 float _6067 = _6066.x;
                                                 float _6069 = _6066.y;
                                                 float _6071 = _6066.z;
@@ -3460,7 +3469,10 @@ void comp_main()
                                                 uint _6098 = asuint(_6095.x);
                                                 uint _6108 = min((_193 + _6098), 999999u);
                                                 uint _6113 = min((asuint(_6095.y) + (_6013 & 65535u)), 2147483584u) >> 2u;
-                                                float3 _6123 = asfloat(rt_pool.Load3(rq2_tri + 0u));
+                                                uint _6115 = rt_pool.Load(rq2_tri + 0u);
+                                                uint _6118 = rt_pool.Load(rq2_tri + 0u + 4u);
+                                                uint _6121 = rt_pool.Load(rq2_tri + 0u + 8u);
+                                                float3 _6123 = asfloat(uint3(_6115, _6118, _6121));
                                                 float _6124 = _6123.x;
                                                 float _6126 = _6123.y;
                                                 float _6128 = _6123.z;

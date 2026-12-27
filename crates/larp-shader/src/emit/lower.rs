@@ -2971,36 +2971,6 @@ pub(crate) fn env_switch_on(name: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-thread_local! {
-    static PROMOTE_CBVS_DISABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Runs `f` with promoted CBV/table bindings temporarily disabled for unpromoted translation.
-pub fn with_promote_cbvs_disabled<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            PROMOTE_CBVS_DISABLED.with(|c| c.set(self.0));
-        }
-    }
-    let prev = PROMOTE_CBVS_DISABLED.with(|c| c.replace(true));
-    let _reset = Reset(prev);
-    f()
-}
-
-/// Master kill switch for promoted direct root-signature bindings (`LARP_PROMOTE_BINDINGS`, default ON).
-pub fn promote_bindings_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let base = *ON.get_or_init(|| env_switch_on("LARP_PROMOTE_BINDINGS"));
-    base && !PROMOTE_CBVS_DISABLED.with(std::cell::Cell::get)
-}
-
-/// `LARP_ROOT_BUDGET_GUARD` (default ON): caps per-stage root-signature DWORDs when promoted bindings are used.
-pub fn root_budget_guard() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_ROOT_BUDGET_GUARD"))
-}
-
 /// `LARP_PLAIN_INTS`: bit fields, 24-bit multiply-adds and high products as shifts, masks and
 /// 64-bit multiplies (as larp writes them), not as `Ubfe`, `Ibfe`, `UMad`, `IMad`, `UMul`
 /// and `IMul`: with those, `amdxc64` crashed compiling the ray tracing resolve programs

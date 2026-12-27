@@ -364,16 +364,3 @@ Keep the save, route, camera, weather and time fixed. Compare LOD 0.5 with 1.0 f
 | `LARP_RR_MIP_BIAS` | `1` / `0` | `1` | Apply the NVIDIA DLSS `auto` mip-bias curve (`log2 - ramp * 0.95`, clamped `[-3.0, 0.0]`) under Ray Reconstruction to keep road textures sharp (`0` disables). |
 | `LARP_RR_SANITIZE_COLOR` | `1` / `0` | `1` | Clamp `NaN`/`Inf`/negative HDR values to `0` and cap luminance at `65000` before DLSS-RR evaluation (`0` disables). |
 | `LARP_UPSCALER_MASKS` | `1` / `0` | `1` | Enable 3x3 spatial-contrast firefly & reactive mask generation for DLSS-RR (`0` disables). |
-| `LARP_PROMOTE_BINDINGS` | `1` / `0` | `1` | Promote static CBVs, constant-offset raw SRVs, and 1-DWORD descriptor-table SRVs/UAVs (`space2`) to direct root parameters (`0` disables). |
-| `LARP_ROOT_BUDGET_GUARD` | `1` / `0` | `1` | Enable two-pass 64-DWORD root signature budget guard with shrink and unpromoted fallback (`0` disables). |
-| `LARP_REPLACE_TSRV_BUNDLE` | `1` / `0` | `0` | Bundle consecutive `t0..tN` replacement table SRVs into a single descriptor table (`1` forces bundling even below 64 DWORDs). |
-| `LARP_PROMOTED_STAGE_CACHE` | `1` / `0` | `1` | Enable the 128x2 MRU cache for promoted-binding stage root arguments (`0` disables). |
-| `LARP_LEAN_SHADERS` | `<hash>,...` | unset | Comma/whitespace-separated 16-hex shader hashes forced onto unpromoted (`lean`) bindings without HLSL replacement. |
-| `LARP_WATER_REDIRECT` | `1` / `0` | `1` | Redirect half-res water temporal resolve indirect dispatches to the `-64` byte full-resolution record when extents match (`0` disables). |
-| `LARP_RT_OPAQUE` | `1` / `0` | `1` | Add `RAY_FLAG_CULL_NON_OPAQUE` to bodyless `while (Proceed())` ray queries (`0` disables). |
-| `LARP_WAVEC_BARRIERS` | `1` / `0` | `1` | Enable wave-coalesced barrier placement in translated shaders (`0` disables). |
-| `LARP_W32_CBV_REMAT` | `1` / `0` | `1` | Enable Wave32 CBV rematerialization in translated shaders (`0` disables). |
-| `LARP_LOOP_GUARD_BREAK` | `1` / `0` | `1` | Enable loop-guard break transformation in translated shaders (`0` disables). |
-| `LARP_WRITE_ONLY_LDS_STRIP` | `1` / `0` | `1` | Strip write-only LDS stores in translated shaders (`0` disables). |
-| `LARP_FIXED_LDS_STORES` | `1` / `0` | `1` | Enable fixed-offset LDS store optimization in translated shaders (`0` disables). |
-| `LARP_SHADER_D2` | `1` / `0` | `1` | Enable D2 shader optimization pass (`0` disables). |

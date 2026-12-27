@@ -38,32 +38,6 @@ use crate::native::RootType;
 /// triangle-only traversal fast path.
 const RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 
-const RAY_QUERY_PROCEED_CAP: u32 = 4095;
-const RAY_FLAG_CULL_NON_OPAQUE: u32 = 0x80;
-const OPACITY_FLAGS: u32 = 0x1 | 0x2 | 0x40 | RAY_FLAG_CULL_NON_OPAQUE;
-
-fn opaque_query_flags(site: &sites::Site, cull: bool) -> u32 {
-    query_flags_of(site.flags, site.body.is_some(), false, cull)
-}
-
-fn query_flags_of(flags: u32, body: bool, lane_flags: bool, cull: bool) -> u32 {
-    let flags = flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES;
-    if cull && !body && !lane_flags && flags & OPACITY_FLAGS == 0 {
-        flags | RAY_FLAG_CULL_NON_OPAQUE
-    } else {
-        flags
-    }
-}
-
-fn proceed_at_cap(s: &mut Shader, block: usize, count: V) -> V {
-    let cap = s.m.i32(RAY_QUERY_PROCEED_CAP);
-    s.m.cmp(block, pred::IUGE, count, cap)
-}
-
-fn abort_query(s: &mut Shader, block: usize, rq: V) {
-    s.op(block, "rayQuery_Abort", Attr::NoUnwind, s.t.void, 181, &[rq]);
-}
-
 /// What [`Lower::ray_query`] gives.
 struct Traced {
     /// Whether it hit (false in lanes it does not run).
@@ -164,8 +138,7 @@ impl<'a> Lower<'a> {
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
-        let cull = super::super::by_hash::rt_opaque_enabled();
-        let flags = self.s.m.i32(opaque_query_flags(site, cull));
+        let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
@@ -175,19 +148,9 @@ impl<'a> Lower<'a> {
         args.push(tmax);
         self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
         self.s.m.terminate(trace, Term::Br(walk));
-        let (step, next, abort) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-        let count = self.s.m.phi(walk, i32t);
-        let at_cap = proceed_at_cap(&mut self.s, walk, count);
-        self.s.m.terminate(walk, Term::CondBr(at_cap, abort, step));
-        abort_query(&mut self.s, abort, rq);
-        self.s.m.terminate(abort, Term::Br(done));
-        let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
-        self.s.m.terminate(step, Term::CondBr(more, next, done));
-        let one_step = self.s.m.i32(1);
-        let incremented = self.s.m.bin(next, Bin::Add, count, one_step);
-        self.s.m.terminate(next, Term::Br(walk));
-        let zero = self.s.m.i32(0);
-        self.s.m.set_phi(count, vec![(zero, trace), (incremented, next)]);
+        // Every candidate is an opaque triangle: nothing to decide between the steps.
+        let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
+        self.s.m.terminate(walk, Term::CondBr(more, walk, done));
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);

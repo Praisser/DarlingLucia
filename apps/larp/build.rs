@@ -276,10 +276,7 @@ fn replacements() {
             ) else {
                 continue;
             };
-            if !matches!(
-                kind,
-                "hlsl" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs"
-            ) {
+            if !matches!(kind, "hlsl" | "views" | "interface") {
                 continue;
             }
             let Some(profile) = profile(name) else {

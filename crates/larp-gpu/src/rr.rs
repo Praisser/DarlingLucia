@@ -549,6 +549,22 @@ pub(crate) fn release_guides() {
 }
 
 pub(crate) fn eval_failed(code: u32) {
+    const NGX_INVALID_PARAM: u32 = 0xBAD0_000A;
+    if code == NGX_INVALID_PARAM && preset() < 6 {
+        let prev = preset_letter();
+        set_preset(6);
+        FAILED_IN_A_ROW.store(0, Relaxed);
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            tracing::warn!(
+                from = prev,
+                to = "F",
+                code = format_args!("{code:#x}"),
+                "Ray Reconstruction: EvaluateFeature returned 0xbad0000a on non-default preset; falling back to Preset F"
+            );
+        }
+        return;
+    }
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
         tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run");
@@ -924,5 +940,16 @@ mod tests {
         release_guides();
         assert!(HIT.lock().unwrap().is_none());
         assert!(VIEW.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn eval_failed_0xbad0000a_on_preset_d_falls_back_to_preset_f_without_latch() {
+        set_preset(4);
+        FAILED_IN_A_ROW.store(0, Relaxed);
+        GIVEN_UP.store(false, Relaxed);
+        eval_failed(0xBAD0_000A);
+        assert_eq!(preset(), 6);
+        assert_eq!(FAILED_IN_A_ROW.load(Relaxed), 0);
+        assert!(!GIVEN_UP.load(Relaxed));
     }
 }

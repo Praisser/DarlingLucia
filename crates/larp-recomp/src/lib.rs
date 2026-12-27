@@ -498,7 +498,7 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> usize {
         tracing::warn!(hash, "larp-recomp: title hash mismatch, skipping detours");
         return 0;
     }
-    let total = alloc::targets().len()
+    let mut total = alloc::targets().len()
         + lod::targets().len()
         + lookup::targets().len()
         + occlusion::targets().len()
@@ -525,25 +525,39 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> usize {
         let (occ_installed, occ_isa) = unsafe { occlusion::apply(base, size, &mut pool) };
         installed += occ_installed;
         if env_default_on("LARP_RECOMP_TABLES") {
-            installed += unsafe { tables::apply(base, size, &mut pool) };
+            let n = unsafe { tables::apply(base, size, &mut pool) };
+            installed += n;
+            total += n;
         }
         if env_default_on("LARP_RECOMP_RING") {
-            installed += unsafe { ring::apply(base, size, 1, &mut pool) };
+            let n = unsafe { ring::apply(base, size, 1, &mut pool) };
+            installed += n;
+            total += n;
         }
         if env_default_on("LARP_RECOMP_RENDER") {
-            installed += unsafe { render::apply(base, size, &mut pool) };
+            let n = unsafe { render::apply(base, size, &mut pool) };
+            installed += n;
+            total += n;
         }
         if env_default_on("LARP_RECOMP_JOBS") {
-            installed += unsafe { jobs::apply(base, size, &mut pool) };
+            let n = unsafe { jobs::apply(base, size, &mut pool) };
+            installed += n;
+            total += n;
         }
         if env_default_on("LARP_RECOMP_MEM") {
-            installed += unsafe { mem::apply(base, size, &mut pool) };
+            let n = unsafe { mem::apply(base, size, &mut pool) };
+            installed += n;
+            total += n;
         }
         if env_default_on("LARP_RECOMP_STREAM_GC") {
-            installed += unsafe { stream_gc::apply(base, size, &mut pool) };
+            let n = unsafe { stream_gc::apply(base, size, &mut pool) };
+            installed += n;
+            total += n;
         }
         if env_default_on("LARP_RECOMP_CORE_RT") {
-            installed += unsafe { core_rt::apply(base, size, &mut pool) };
+            let n = unsafe { core_rt::apply(base, size, &mut pool) };
+            installed += n;
+            total += n;
         }
         tracing::debug!(occ_installed, occ_isa, "larp-recomp: occlusion pass complete");
         pool.flush_all();

@@ -4,8 +4,6 @@
 //!
 //! - `Title_SetTlsBitsetPlaneFlags` (`+0x12ec180`, 3,423 xrefs): collapses 4
 //!   nested calls + duplicated `Title_GetArrayElementPtr` into 1 leaf.
-//! - `Title_PushAndCopyFivePlaneBitset` (`+0x1c86590`, 2,075 xrefs): collapses
-//!   5 redundant array lookups + `VZEROUPPER` calls into 1 lookup + 5 384B copies.
 //! - `Title_ClearFivePlaneBitsetArray` (`+0x1c864b0`, 1,299 xrefs): collapses
 //!   5 array lookups + 5 `memset(0x180)` calls into 1 `write_bytes(0x780)`.
 //! - `Title_SetTlsSecondaryBitsetFlags` (`+0x12ec470`, 865 xrefs): inlines
@@ -31,7 +29,6 @@ use std::sync::atomic::{
 use super::{FunctionTarget, RecompStatus};
 
 pub const SET_TLS_BITSET_PLANE_FLAGS_RVA: usize = 0x12e_c180;
-pub const PUSH_AND_COPY_FIVE_PLANE_BITSET_RVA: usize = 0x1c8_6590;
 pub const CLEAR_FIVE_PLANE_BITSET_ARRAY_RVA: usize = 0x1c8_64b0;
 pub const SET_TLS_SECONDARY_BITSET_FLAGS_RVA: usize = 0x12e_c470;
 pub const COPY_CSTRING_BOUNDED_RVA: usize = 0x4da_c8f0;
@@ -44,9 +41,6 @@ pub const ADD_WEAK_REF_NODE_TO_OBJECT_RVA: usize = 0x50c_af90;
 
 const TLS_BITSET_CTX_OFFSET: usize = 0x128;
 const PLANE_GUARD_MASKS_RVA: usize = 0x764_a8c0;
-const PUSH_BITSET_FRAME_RVA: usize = 0x258_d750;
-const ENGINE_ALLOC_RVA: usize = 0x4d9_c140;
-const ENGINE_FREE_RVA: usize = 0x4d9_c130;
 const ACTIVE_TASK_BANK_RVA: usize = 0x7c3_4258;
 const ACTIVE_TASK_BITSET_RVA: usize = 0xa95_5010;
 const ANIM_CLIP_ID_CHECK_RVA: usize = 0x4f9_82e0;
@@ -64,11 +58,6 @@ static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 pub(crate) const SET_TLS_BITSET_PLANE_FLAGS_PROLOGUE: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
     0x44, 0x89, 0xc3, 0x89,
-];
-
-pub(crate) const PUSH_AND_COPY_FIVE_PLANE_BITSET_PROLOGUE: &[u8] = &[
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
-    0x48, 0x83, 0xec, 0x58,
 ];
 
 pub(crate) const CLEAR_FIVE_PLANE_BITSET_ARRAY_PROLOGUE: &[u8] = &[
@@ -200,64 +189,6 @@ pub extern "win64" fn recomp_set_tls_bitset_plane_flags(bit_idx: i16, flag_a: u8
         let plane_mask = (elem.add(0xf20) as *const u64).read();
         let guards = (base + PLANE_GUARD_MASKS_RVA) as *const u64;
         update_five_plane_bitset_mask(elem, bit_idx, flag_a, flag_b, plane_mask, guards);
-    }
-}
-
-type PushBitsetFrameFn = unsafe extern "win64" fn(*mut u8, *const [u8; 32], u32) -> *mut u8;
-type EngineAllocFn = unsafe extern "win64" fn(u32, u32) -> *mut usize;
-type EngineFreeFn = unsafe extern "win64" fn(*mut usize);
-
-/// Replacement for `Title_PushAndCopyFivePlaneBitset` (`+0x1c86590`, 2,075 xrefs).
-pub extern "win64" fn recomp_push_and_copy_five_plane_bitset(
-    desc: *const [u8; 32],
-    arg2: u32,
-    extra_item: usize,
-) -> *mut u8 {
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: verified instruction-by-instruction against `+0x1c86590`.
-    unsafe {
-        let ctx = tls_bitset_ctx();
-        let local_desc = desc.read();
-        let push_frame: PushBitsetFrameFn = std::mem::transmute(base + PUSH_BITSET_FRAME_RVA);
-        let new_frame = push_frame(ctx, &local_desc, arg2);
-
-        if extra_item != 0 {
-            let top = top_bitset_frame(ctx);
-            let elem = frame_bitset_element(top);
-            let len_ptr = elem.add(0xf08) as *mut u16;
-            let cap_ptr = elem.add(0xf0a) as *mut u16;
-            let buf_ptr = elem.add(0xf00) as *mut *mut usize;
-            let mut len = len_ptr.read();
-            let cap = cap_ptr.read();
-            let mut buf = buf_ptr.read();
-            if len == cap {
-                let alloc_fn: EngineAllocFn = std::mem::transmute(base + ENGINE_ALLOC_RVA);
-                let new_buf = alloc_fn(8, u32::from(len) * 8 + 0x20);
-                if len != 0 {
-                    std::ptr::copy_nonoverlapping(buf, new_buf, usize::from(len));
-                }
-                if !buf.is_null() {
-                    let free_fn: EngineFreeFn = std::mem::transmute(base + ENGINE_FREE_RVA);
-                    free_fn(buf);
-                }
-                cap_ptr.write(len.wrapping_add(4));
-                buf_ptr.write(new_buf);
-                buf = new_buf;
-                len = len_ptr.read();
-            }
-            len_ptr.write(len.wrapping_add(1));
-            buf.add(usize::from(len)).write(extra_item);
-            top.add(0xf6).write(1);
-        }
-
-        (new_frame.add(0xd8) as *mut u32).write((ctx.add(0x120) as *const u32).read());
-        let dst = frame_bitset_element(new_frame);
-        let src = ctx.add(0x128);
-        for p in 0..5usize {
-            std::ptr::copy_nonoverlapping(src, dst.add(p * 0x180), 0x180);
-        }
-        (ctx.add(0x478) as *mut u16).write(0);
-        new_frame
     }
 }
 
@@ -672,12 +603,6 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             replacement: recomp_set_tls_bitset_plane_flags as *const () as usize,
         },
         FunctionTarget {
-            name: "Title_PushAndCopyFivePlaneBitset",
-            offset: PUSH_AND_COPY_FIVE_PLANE_BITSET_RVA,
-            prologue: PUSH_AND_COPY_FIVE_PLANE_BITSET_PROLOGUE,
-            replacement: recomp_push_and_copy_five_plane_bitset as *const () as usize,
-        },
-        FunctionTarget {
             name: "Title_ClearFivePlaneBitsetArray",
             offset: CLEAR_FIVE_PLANE_BITSET_ARRAY_RVA,
             prologue: CLEAR_FIVE_PLANE_BITSET_ARRAY_PROLOGUE,
@@ -838,5 +763,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clashing_push_five_plane_bitset_rva_is_excluded() {
+        let active_rvas = [
+            SET_TLS_BITSET_PLANE_FLAGS_RVA,
+            CLEAR_FIVE_PLANE_BITSET_ARRAY_RVA,
+            SET_TLS_SECONDARY_BITSET_FLAGS_RVA,
+            COPY_CSTRING_BOUNDED_RVA,
+            PED_FIND_ACTIVE_TASK_IN_TREE_RVA,
+            AI_SEARCH_TASK_TREE_DFS_RVA,
+            ANIM_CHECK_CLIP_ACTIVE_DISPATCH_RVA,
+            ANIM_CHECK_CLIP_ACTIVE_BASE_RVA,
+            UNLINK_POOL_LIST_NODE_RVA,
+            ADD_WEAK_REF_NODE_TO_OBJECT_RVA,
+        ];
+        assert!(!active_rvas.contains(&0x1c8_6590));
     }
 }

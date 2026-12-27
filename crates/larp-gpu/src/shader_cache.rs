@@ -87,8 +87,6 @@ struct BuildInputs<'a> {
     heap_nonuniform: &'a str,
     switches: &'a [(&'a str, Option<&'a [u8]>)],
     shader_opt: u32,
-    promote_bindings: bool,
-    root_budget_guard: bool,
 }
 
 fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
@@ -143,10 +141,6 @@ fn build_key(inputs: &BuildInputs<'_>) -> [u8; 32] {
     }
     // And which clean-up passes ran over the translated code.
     hash.update(&inputs.shader_opt.to_le_bytes());
-    hash.update(&[
-        u8::from(inputs.promote_bindings),
-        u8::from(inputs.root_budget_guard),
-    ]);
     *hash.finalize().as_bytes()
 }
 
@@ -198,8 +192,6 @@ fn build_with(sources: &[&str], encode_version: u32, epoch: u32) -> [u8; 32] {
         heap_nonuniform: &nonuniform,
         switches: &switches,
         shader_opt: larp_shader::emit::shader_opt(),
-        promote_bindings: crate::pipeline::promote_bindings_enabled(),
-        root_budget_guard: crate::pipeline::root_budget_guard_enabled(),
     })
 }
 
@@ -517,41 +509,6 @@ fn encode(s: &HostShader) -> Vec<u8> {
     word(&mut out, u32::from(s.ms_prune_eligible));
     word(&mut out, u32::from(s.wave32_split));
     word(&mut out, u32::from(s.early_depth));
-    word(&mut out, s.promoted_cbvs.len() as u32);
-    for &(b_reg, slot, entry) in &s.promoted_cbvs {
-        word(&mut out, u32::from(b_reg));
-        word(&mut out, u32::from(slot));
-        word(&mut out, entry);
-    }
-    word(&mut out, s.promoted_srvs.len() as u32);
-    for &(t_reg, slot, entry, max_bytes) in &s.promoted_srvs {
-        word(&mut out, u32::from(t_reg));
-        word(&mut out, u32::from(slot));
-        word(&mut out, entry);
-        word(&mut out, max_bytes);
-    }
-    word(&mut out, s.promoted_table_srvs.len() as u32);
-    for &(t_reg, slot, entry, shape) in &s.promoted_table_srvs {
-        word(&mut out, u32::from(t_reg));
-        word(&mut out, u32::from(slot));
-        word(&mut out, entry);
-        word(&mut out, u32::from(shape));
-    }
-    word(&mut out, u32::from(s.promoted_bundle));
-    word(&mut out, s.promoted_samplers.len() as u32);
-    for &(s_reg, slot, entry, count) in &s.promoted_samplers {
-        word(&mut out, u32::from(s_reg));
-        word(&mut out, u32::from(slot));
-        word(&mut out, entry);
-        word(&mut out, u32::from(count));
-    }
-    word(&mut out, s.promoted_table_uavs.len() as u32);
-    for &(u_reg, slot, entry, shape) in &s.promoted_table_uavs {
-        word(&mut out, u32::from(u_reg));
-        word(&mut out, u32::from(slot));
-        word(&mut out, entry);
-        word(&mut out, u32::from(shape));
-    }
     out
 }
 
@@ -649,52 +606,6 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let ms_prune_eligible = r.word()? != 0;
     let wave32_split = r.word()? != 0;
     let early_depth = r.word()? != 0;
-    let n_pcbv = r.word()? as usize;
-    let mut promoted_cbvs = Vec::with_capacity(n_pcbv);
-    for _ in 0..n_pcbv {
-        promoted_cbvs.push((u8::try_from(r.word()?).ok()?, u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let n_psrv = r.word()? as usize;
-    let mut promoted_srvs = Vec::with_capacity(n_psrv);
-    for _ in 0..n_psrv {
-        promoted_srvs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            r.word()?,
-        ));
-    }
-    let n_ptsrv = r.word()? as usize;
-    let mut promoted_table_srvs = Vec::with_capacity(n_ptsrv);
-    for _ in 0..n_ptsrv {
-        promoted_table_srvs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            u8::try_from(r.word()?).ok()?,
-        ));
-    }
-    let promoted_bundle = u8::try_from(r.word()?).ok()?;
-    let n_psamp = r.word()? as usize;
-    let mut promoted_samplers = Vec::with_capacity(n_psamp);
-    for _ in 0..n_psamp {
-        promoted_samplers.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            u8::try_from(r.word()?).ok()?,
-        ));
-    }
-    let n_ptuav = r.word()? as usize;
-    let mut promoted_table_uavs = Vec::with_capacity(n_ptuav);
-    for _ in 0..n_ptuav {
-        promoted_table_uavs.push((
-            u8::try_from(r.word()?).ok()?,
-            u8::try_from(r.word()?).ok()?,
-            r.word()?,
-            u8::try_from(r.word()?).ok()?,
-        ));
-    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -719,14 +630,6 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         ms_prune_eligible,
         wave32_split,
         early_depth,
-        promoted_cbvs,
-        promoted_srvs,
-        promoted_table_srvs,
-        promoted_bundle,
-        promoted_samplers,
-        promoted_table_uavs,
-        raw_uav_shift_base: 0,
-        packed_shifts: false,
     })
 }
 
@@ -763,8 +666,6 @@ mod tests {
             heap_nonuniform: "none",
             switches,
             shader_opt: 0x7f,
-            promote_bindings: true,
-            root_budget_guard: true,
         }
     }
 
@@ -900,14 +801,6 @@ mod tests {
             ms_prune_eligible: false,
             wave32_split: true,
             early_depth: true,
-            promoted_cbvs: Vec::new(),
-            promoted_srvs: Vec::new(),
-            promoted_table_srvs: Vec::new(),
-            promoted_bundle: 0,
-            promoted_samplers: Vec::new(),
-            promoted_table_uavs: Vec::new(),
-            raw_uav_shift_base: 0,
-            packed_shifts: false,
         }
     }
 

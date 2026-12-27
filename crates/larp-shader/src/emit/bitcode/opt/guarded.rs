@@ -97,15 +97,15 @@ impl Module {
         {
             return;
         }
+        if self.pixel_stage && !pixel_wave_skip_enabled() {
+            return;
+        }
         // `dx.op.waveAnyTrue` excludes pixel helper lanes, which can corrupt
         // downstream screen-space derivatives or quad ops; disallow dynamic
         // wave skipping in pixel stages until helper-independent demand is proven.
-        let uniform_strict = super::wave_uniform_opt() && crate::emit::lower::host_nvidia();
-        if self.pixel_stage && !uniform_strict && !pixel_wave_skip_enabled() {
-            return;
-        }
         let allow_wave_skip = wave_fast_skip_enabled() && !self.pixel_stage;
         let allow_loops = loop_lighting_gates_enabled();
+        let uniform_strict = super::wave_uniform_opt() && crate::emit::lower::host_nvidia();
         if !uniform_strict && !allow_wave_skip {
             return;
         }

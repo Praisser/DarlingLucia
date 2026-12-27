@@ -55,16 +55,6 @@
     (0x3711fdad456538a1, OptProfile::RematOnly),
     (0xea2eadde55090b27, OptProfile::RematOnly),
 
-    // --- Wave32 Foliage / Terrain / Glass / SSR Remat Profiles ---
-    (0x89a622617919c92a, OptProfile::BalancedRemat),
-    (0xdf4b2c7798c14c90, OptProfile::RematOnly),
-    (0x56a84ca73fca9a9c, OptProfile::NoFixedRemat),
-    (0x5630e9f88a7bf24d, OptProfile::BalancedSinkRemat),
-    (0xbb85ae39b74872a7, OptProfile::RematOnly),
-    (0x4be59685cba35bdf, OptProfile::RematOnly),
-    (0xa6478bc7f3711c07, OptProfile::RematOnly),
-    (0x7168dd781ca7efb9, OptProfile::RematOnly),
-
     // --- Explicit Standard Pins (prevent Auto Balanced heuristic from hurting hot-loop shaders) ---
     (0xbad01f53f53248e5, OptProfile::Standard),
     (0x117143a278e9a631, OptProfile::Standard),

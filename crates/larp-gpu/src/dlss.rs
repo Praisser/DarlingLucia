@@ -1561,14 +1561,15 @@ pub fn title_masks_active() -> bool {
 }
 
 /// Exposure contract for NGX SR vs RR: RR must never set `DLSS_AUTO_EXPOSURE`
-/// simultaneously with `ExposureTexture`.
+/// simultaneously with `ExposureTexture`, but keeps `auto_exposure = true` when
+/// no exposure texture is provided.
 pub(crate) fn resolve_exposure_contract(
     rr: bool,
     ctx_auto_exposure: bool,
     exposure_given: bool,
 ) -> (bool, bool) {
     if rr {
-        (false, exposure_given)
+        (!exposure_given, exposure_given)
     } else {
         (ctx_auto_exposure || !exposure_given, exposure_given)
     }
@@ -2623,9 +2624,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_exposure_contract_never_sets_auto_exposure_for_rr() {
+    fn resolve_exposure_contract_never_sets_auto_exposure_with_texture_for_rr() {
         assert_eq!(resolve_exposure_contract(true, true, true), (false, true));
-        assert_eq!(resolve_exposure_contract(true, true, false), (false, false));
+        assert_eq!(resolve_exposure_contract(true, true, false), (true, false));
+        assert_eq!(resolve_exposure_contract(true, false, false), (true, false));
         assert_eq!(resolve_exposure_contract(true, false, true), (false, true));
         assert_eq!(resolve_exposure_contract(false, true, true), (true, true));
         assert_eq!(resolve_exposure_contract(false, false, false), (true, false));
