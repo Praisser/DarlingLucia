@@ -4311,6 +4311,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, writes);
+        // SAFETY: an open list; wait for the position-copy dispatches to finish
+        // writing `ready.copies.pool` before acceleration-structure builds read from it.
+        unsafe { l4.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool)]) };
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
