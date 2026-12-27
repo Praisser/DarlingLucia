@@ -459,6 +459,229 @@ pub(super) fn even_waits_on() -> bool {
     *ON.get_or_init(|| on_unless_off("LARP_EVEN_WAITS"))
 }
 
+/// Optimization profile selected for a single program by hash (`PROFILES` or
+/// `LARP_SHADER_PROFILES`), trading cross-block CSE, hoisting, and
+/// rematerialization against Wave32 register pressure and occupancy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum OptProfile {
+    #[default]
+    Auto,
+    Standard,
+    Balanced,
+    Aggressive,
+    NoFixed,
+    NoHoist,
+    RematOnly,
+    BalancedRemat,
+    BalancedSinkRemat,
+    AggressiveRemat,
+    AggressiveSinkRemat,
+    NoHoistRemat,
+    NoFixedRemat,
+    WideLoads,
+    BalancedWide,
+    BalancedRematWide,
+    BalancedSinkRematWide,
+    NoHoistWide,
+    AggressiveSinkRematWide,
+    LoopOnlyDesc,
+    LoopOnlyDescWide,
+}
+
+impl OptProfile {
+    fn tag(self) -> u64 {
+        match self {
+            Self::Auto => 0,
+            Self::Standard => 1,
+            Self::Balanced => 2,
+            Self::Aggressive => 3,
+            Self::NoFixed => 4,
+            Self::NoHoist => 5,
+            Self::RematOnly => 6,
+            Self::BalancedRemat => 7,
+            Self::BalancedSinkRemat => 8,
+            Self::AggressiveRemat => 9,
+            Self::AggressiveSinkRemat => 10,
+            Self::NoHoistRemat => 11,
+            Self::NoFixedRemat => 12,
+            Self::WideLoads => 13,
+            Self::BalancedWide => 14,
+            Self::BalancedRematWide => 15,
+            Self::BalancedSinkRematWide => 16,
+            Self::NoHoistWide => 17,
+            Self::AggressiveSinkRematWide => 18,
+            Self::LoopOnlyDesc => 19,
+            Self::LoopOnlyDescWide => 20,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "standard" | "std" | "baseline" => Some(Self::Standard),
+            "balanced" | "bal" => Some(Self::Balanced),
+            "aggressive" | "agg" => Some(Self::Aggressive),
+            "nofixed" | "no_fixed" => Some(Self::NoFixed),
+            "nohoist" | "no_hoist" => Some(Self::NoHoist),
+            "rematonly" | "remat_only" | "remat" => Some(Self::RematOnly),
+            "balancedremat" | "balanced_remat" | "balremat" => Some(Self::BalancedRemat),
+            "balancedsinkremat" | "balanced_sink_remat" | "balsink" => {
+                Some(Self::BalancedSinkRemat)
+            }
+            "aggressiveremat" | "aggressive_remat" | "aggremat" => Some(Self::AggressiveRemat),
+            "aggressivesinkremat" | "aggressive_sink_remat" | "aggsink" => {
+                Some(Self::AggressiveSinkRemat)
+            }
+            "nohoistremat" | "nohoist_remat" | "no_hoist_remat" => Some(Self::NoHoistRemat),
+            "nofixedremat" | "nofixed_remat" | "no_fixed_remat" => Some(Self::NoFixedRemat),
+            "wideloads" | "wide_loads" | "load4" => Some(Self::WideLoads),
+            "balancedwide" | "balanced_wide" => Some(Self::BalancedWide),
+            "balancedrematwide" | "balanced_remat_wide" => Some(Self::BalancedRematWide),
+            "balancedsinkrematwide" | "balanced_sink_remat_wide" => {
+                Some(Self::BalancedSinkRematWide)
+            }
+            "nohoistwide" | "no_hoist_wide" => Some(Self::NoHoistWide),
+            "aggressivesinkrematwide" | "aggressive_sink_remat_wide" => {
+                Some(Self::AggressiveSinkRematWide)
+            }
+            "looponlydesc" | "loop_only_desc" => Some(Self::LoopOnlyDesc),
+            "looponlydescwide" | "loop_only_desc_wide" => Some(Self::LoopOnlyDescWide),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn allows_dom_loads(self) -> bool {
+        !matches!(
+            self,
+            Self::Balanced
+                | Self::BalancedRemat
+                | Self::BalancedSinkRemat
+                | Self::BalancedWide
+                | Self::BalancedRematWide
+                | Self::BalancedSinkRematWide
+                | Self::Aggressive
+                | Self::AggressiveRemat
+                | Self::AggressiveSinkRemat
+                | Self::AggressiveSinkRematWide
+                | Self::NoFixed
+                | Self::NoFixedRemat
+        )
+    }
+
+    pub(crate) fn allows_fixed(self) -> bool {
+        !matches!(self, Self::NoFixed | Self::NoFixedRemat)
+    }
+
+    pub(crate) fn allows_hoist_heap(self) -> bool {
+        matches!(
+            self,
+            Self::Auto
+                | Self::Standard
+                | Self::RematOnly
+                | Self::WideLoads
+                | Self::LoopOnlyDesc
+                | Self::LoopOnlyDescWide
+        )
+    }
+
+    pub(crate) fn allows_licm(self) -> bool {
+        !matches!(
+            self,
+            Self::Aggressive
+                | Self::AggressiveRemat
+                | Self::AggressiveSinkRemat
+                | Self::AggressiveSinkRematWide
+                | Self::NoHoist
+                | Self::NoHoistWide
+                | Self::NoHoistRemat
+        )
+    }
+
+    pub(crate) fn allows_place_descriptors(self) -> bool {
+        !matches!(
+            self,
+            Self::Aggressive
+                | Self::AggressiveRemat
+                | Self::AggressiveSinkRemat
+                | Self::AggressiveSinkRematWide
+                | Self::NoFixed
+                | Self::NoFixedRemat
+                | Self::NoHoist
+                | Self::NoHoistWide
+                | Self::NoHoistRemat
+        )
+    }
+
+    pub(crate) fn wants_remat(self) -> bool {
+        matches!(
+            self,
+            Self::RematOnly
+                | Self::BalancedRemat
+                | Self::BalancedSinkRemat
+                | Self::AggressiveRemat
+                | Self::AggressiveSinkRemat
+                | Self::NoHoistRemat
+                | Self::NoFixedRemat
+                | Self::BalancedRematWide
+                | Self::BalancedSinkRematWide
+                | Self::AggressiveSinkRematWide
+        )
+    }
+}
+
+const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
+
+struct EnvProfiles {
+    map: std::collections::HashMap<u64, OptProfile>,
+    wildcard: Option<OptProfile>,
+}
+
+fn env_profiles() -> &'static EnvProfiles {
+    static ENV: std::sync::OnceLock<EnvProfiles> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        let mut wildcard = None;
+        if let Ok(val) = std::env::var("LARP_SHADER_PROFILES") {
+            for token in val.split([',', ';', '\n']) {
+                let token = token.split('#').next().unwrap_or("").trim();
+                let Some((lhs, rhs)) = token.split_once('=') else { continue };
+                let Some(prof) = OptProfile::parse(rhs) else { continue };
+                let key = lhs.trim();
+                if key == "*" {
+                    wildcard = Some(prof);
+                } else {
+                    let hex = key
+                        .strip_prefix("0x")
+                        .or_else(|| key.strip_prefix("0X"))
+                        .unwrap_or(key);
+                    if let Ok(h) = u64::from_str_radix(hex, 16) {
+                        map.insert(h, prof);
+                    }
+                }
+            }
+        }
+        EnvProfiles { map, wildcard }
+    })
+}
+
+pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
+    let env = env_profiles();
+    if let Some(&p) = env.map.get(&h) {
+        return p;
+    }
+    if let Some(p) = env.wildcard {
+        return p;
+    }
+    PROFILES
+        .iter()
+        .find(|&&(id, _)| id == h)
+        .map_or(OptProfile::Auto, |&(_, p)| p)
+}
+
+pub(crate) fn current_opt_profile() -> OptProfile {
+    opt_profile_of(current_hash())
+}
+
 /// Programs whose `v_mul_legacy_f32` keeps `0 x anything = 0` for every factor. Elsewhere the
 /// product is a plain one unless a factor plainly may be infinite, which a texture's sample is
 /// not taken to be (`Module::may_be_non_finite`).
@@ -468,6 +691,56 @@ const SOUND_MULS: &[u64] = include!("by_hash/sound_muls.rs");
 fn sound_muls_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on_unless_off("LARP_SOUND_MULS"))
+}
+
+/// Four cull compute programs whose writes/atomics into view dword `1480` must
+/// stay at or above `16 MiB` (`LARP_CULL_FLOOR`, on; `=0` disables).
+const CULL_FLOORED: [u64; 4] = [
+    0x17af_15c4_015c_b4b6,
+    0x5567_9a05_4764_9d0b,
+    0x89d0_8e56_1897_d4e5,
+    0xfdd5_6d97_a806_bcca,
+];
+
+pub(super) const CULL_VIEW_DWORD: u32 = 1480;
+pub(super) const CULL_FLOOR: u32 = 16 << 20;
+
+fn cull_floor_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_CULL_FLOOR"))
+}
+
+fn cull_floor_of(h: u64) -> bool {
+    CULL_FLOORED.contains(&h) && cull_floor_on()
+}
+
+/// Lamp shadow mask compute shaders that need per-access group-memory fences
+/// (`LARP_LAMP_SHADOW_FENCE`, on; `=0` disables for these three hashes even
+/// when `LARP_GROUP_FENCES=1`).
+const LAMP_SHADOWS: [u64; 3] = [0x5cf0_0dc3_9042_edaf, 0x208e_39fa_fbdf_639d, 0x4760_8b6c_1315_2cd1];
+
+fn lamp_shadow_fence_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_LAMP_SHADOW_FENCE"))
+}
+
+/// Wave32 compute programs where the two host halves must synchronize at a
+/// specific instruction offset (`LARP_HALVES_MEET`, on; `=0` disables).
+const HALVES_MEET: [(u64, &[usize]); 2] = [
+    (0x038b_dace_6570_bb21, &[0x20d4]),
+    (0x508b_d37c_5156_bbe2, &[0x20d4]),
+];
+
+fn halves_meet_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_HALVES_MEET"))
+}
+
+fn halves_meet_of(h: u64) -> &'static [usize] {
+    HALVES_MEET
+        .iter()
+        .find(|e| e.0 == h && super::host_uses_wave32() && halves_meet_on())
+        .map_or(&[], |e| e.1)
 }
 
 /// Whether `switch` is anything but a plain no.
@@ -576,6 +849,10 @@ pub(super) struct Lowering {
     pub group_fences: bool,
     /// [`SOUND_MULS`].
     pub sound_muls: bool,
+    /// [`CULL_FLOORED`].
+    pub cull_floor: bool,
+    /// [`HALVES_MEET`].
+    pub halves_meet: &'static [usize],
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -599,8 +876,12 @@ fn lowering_of(h: u64) -> Lowering {
         cube_arrays: CUBE_ARRAYS.contains(&h) && cube_arrays_on(),
         window_far: h == WINDOW_CULL && window_far_on(),
         water_ray_check: h == WATER_RESOLVE && water_ray_check_on(),
-        group_fences: GROUP_FENCES.contains(&h) && group_fences_on(),
+        group_fences: GROUP_FENCES.contains(&h)
+            && group_fences_on()
+            && (!LAMP_SHADOWS.contains(&h) || lamp_shadow_fence_on()),
         sound_muls: SOUND_MULS.contains(&h) && sound_muls_on(),
+        cull_floor: cull_floor_of(h),
+        halves_meet: halves_meet_of(h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
@@ -635,6 +916,8 @@ thread_local! {
             water_ray_check: false,
             group_fences: false,
             sound_muls: false,
+            cull_floor: false,
+            halves_meet: &[],
             uint_buffer: None,
         }) };
 }
@@ -812,7 +1095,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, cube_arrays, window_far, water_ray_check, group_fences, sound_muls, uint_buffer,
+            bounded_scalar_reads, cube_arrays, window_far, water_ray_check, group_fences, sound_muls,
+            cull_floor, halves_meet, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -859,6 +1143,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if sound_muls {
             f.u64(17);
         }
+        if cull_floor {
+            f.u64(18);
+            f.u32(CULL_VIEW_DWORD);
+            f.u32(CULL_FLOOR);
+        }
+        if !halves_meet.is_empty() {
+            f.u64(19);
+            f.list(halves_meet, |f, &offset| f.usize(offset));
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -875,6 +1168,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if lanes > 1 {
         f.u64(12);
         f.usize(lanes);
+        any = true;
+    }
+    let profile = opt_profile_of(h);
+    if profile != OptProfile::Auto {
+        f.u64(20);
+        f.u64(profile.tag());
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -1037,6 +1336,44 @@ mod loops_open_tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+    #[test]
+    fn cull_floor_names_four_cull_shaders() {
+        for h in CULL_FLOORED {
+            assert!(lowering_of(h).cull_floor, "{h:016x}");
+        }
+        assert_eq!(CULL_FLOOR, 0x0100_0000);
+        assert_eq!(CULL_VIEW_DWORD, 1480);
+    }
+
+    #[test]
+    fn halves_meet_names_exact_offsets() {
+        for (h, at) in HALVES_MEET {
+            assert_eq!(at, &[0x20d4], "{h:016x}");
+        }
+    }
+
+    #[test]
+    fn lamp_shadows_are_inside_group_fences() {
+        for h in LAMP_SHADOWS {
+            assert!(GROUP_FENCES.contains(&h), "{h:016x}");
+        }
+    }
+
+    #[test]
+    fn profiles_have_unique_hashes_and_expected_counts() {
+        let mut seen = std::collections::HashSet::new();
+        let mut standard = 0usize;
+        for &(h, p) in PROFILES {
+            assert!(seen.insert(h), "duplicate profile hash {h:016x}");
+            if p == OptProfile::Standard {
+                standard += 1;
+            }
+        }
+        assert_eq!(PROFILES.len(), 53);
+        assert_eq!(standard, 7);
+        assert_eq!(opt_profile_of(0x922e1d0ee1e19a85), OptProfile::NoHoist);
+        assert_eq!(opt_profile_of(0xbad01f53f53248e5), OptProfile::Standard);
     }
 }
 

@@ -714,6 +714,14 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        let profile = crate::emit::by_hash::current_opt_profile();
+        let mut passes = passes;
+        if !profile.allows_dom_loads() {
+            passes &= !DOM_LOADS;
+        }
+        if !profile.allows_fixed() {
+            passes &= !FIXED;
+        }
         if passes & (MODULE & !DEAD & !WIDE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -751,8 +759,12 @@ impl Module {
                     changed |= self.coalesce_raw_loads();
                 }
                 if passes & REUSE != 0 {
-                    changed |= self.hoist_loop_invariant();
-                    changed |= self.hoist_heap_handles();
+                    if profile.allows_licm() {
+                        changed |= self.hoist_loop_invariant();
+                    }
+                    if profile.allows_hoist_heap() {
+                        changed |= self.hoist_heap_handles();
+                    }
                 }
                 if passes & FOLD != 0 {
                     changed |= self.fold_uniform_wave_reads();
@@ -779,7 +791,7 @@ impl Module {
                 self.merge(passes);
             }
         }
-        if passes & FIXED != 0 && !self.blocks.is_empty() {
+        if passes & FIXED != 0 && profile.allows_place_descriptors() && !self.blocks.is_empty() {
             self.place_descriptors();
         }
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
@@ -826,6 +838,213 @@ impl Module {
         }
         if passes != 0 && self.pixel_stage && road::road_gradients_on() {
             self.road_normal_gradients();
+        }
+        if passes != 0 && self.pixel_stage && Self::input_casts_on() {
+            self.delay_input_casts();
+        }
+        if passes != 0 && (Self::shadow_cs_relief() || profile.wants_remat()) {
+            self.relieve_pressure(true, true);
+        }
+    }
+
+    fn input_casts_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_INPUT_CASTS"))
+    }
+
+    fn shadow_cs_relief() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        crate::emit::by_hash::current_hash() == 0x922e1d0ee1e19a85
+            && *ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_SHADOW_CS_RELIEF"))
+    }
+
+    fn cheap_integer(&self, id: u32) -> bool {
+        let inst = &self.insts[id as usize];
+        match inst.op {
+            Op::Bin(
+                Bin::Add | Bin::Sub | Bin::Or | Bin::And | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
+                ..,
+            ) => self.int_bits(inst.ty) == Some(32),
+            Op::Cmp(_, a, _) => {
+                let ty = match a {
+                    V::Inst(i) => self.insts[i as usize].ty,
+                    V::Const(i) => self.consts[i as usize].0,
+                    _ => return false,
+                };
+                self.int_bits(ty) == Some(32)
+            }
+            _ => false,
+        }
+    }
+
+    fn relieve_pressure(&mut self, remat: bool, schedule: bool) {
+        let tree = self.dominator_tree();
+        for &b in &tree.order {
+            if self.blocks[b].body.len() < 12 {
+                continue;
+            }
+            if remat {
+                self.split_integer_lifetime(b, 24);
+            }
+            if schedule {
+                self.schedule_reads(b);
+            }
+        }
+    }
+
+    fn split_integer_lifetime(&mut self, b: usize, min_gap: usize) {
+        let body = std::mem::take(&mut self.blocks[b].body);
+        let mut last = FxHashMap::default();
+        let mut pinned = HashSet::new();
+        let mut out = Vec::with_capacity(body.len());
+        for (pos, &id) in body.iter().enumerate() {
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                last.insert(v, pos);
+            });
+        }
+        let mut previous = FxHashMap::default();
+        for (pos, id) in body.into_iter().enumerate() {
+            let mut operands = Vec::new();
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                if let V::Inst(_) = v {
+                    operands.push(v);
+                }
+            });
+            for v in operands {
+                let V::Inst(src) = v else { continue };
+                let Some(prev) = previous.insert(v, pos) else {
+                    continue;
+                };
+                if pos - prev < min_gap
+                    || last[&v] != pos
+                    || pinned.contains(&v)
+                    || !self.cheap_integer(src)
+                {
+                    continue;
+                }
+                let mut live = true;
+                for_each_operand(&self.insts[src as usize].op, |input| {
+                    if matches!(input, V::Inst(_)) {
+                        live &= last.get(&input).is_some_and(|&end| end > pos);
+                        pinned.insert(input);
+                    }
+                });
+                if !live {
+                    continue;
+                }
+                let copy = self.insts.len() as u32;
+                self.insts.push(self.insts[src as usize].clone());
+                out.push(copy);
+                map_operands(&mut self.insts[id as usize].op, |x| {
+                    if x == v { V::Inst(copy) } else { x }
+                });
+            }
+            out.push(id);
+        }
+        self.blocks[b].body = out;
+    }
+
+    fn schedule_reads(&mut self, b: usize) {
+        self.schedule_read_window(b, 12);
+    }
+
+    fn schedule_read_window(&mut self, b: usize, window: usize) {
+        let mut body = std::mem::take(&mut self.blocks[b].body);
+        let mut floor = 0;
+        for end in 1..body.len() {
+            let id = body[end];
+            let Op::Call(f, args) = &self.insts[id as usize].op else {
+                continue;
+            };
+            let name = &self.funcs[*f as usize].name;
+            if self.raw_srv_load(id).is_none() && !name.starts_with("dx.op.textureLoad.") {
+                continue;
+            }
+            let mut begin = end;
+            while begin > floor.max(end.saturating_sub(window)) {
+                let prior = body[begin - 1];
+                if args.contains(&V::Inst(prior))
+                    || !matches!(
+                        self.insts[prior as usize].op,
+                        Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..)
+                    )
+                {
+                    break;
+                }
+                begin -= 1;
+            }
+            body[begin..=end].rotate_right(1);
+            floor = end + 1;
+        }
+        self.blocks[b].body = body;
+    }
+
+    fn delay_input_casts(&mut self) {
+        if !self.funcs.iter().any(|f| f.name.starts_with("dx.op.loadInput.")) {
+            return;
+        }
+        let effects = self.effects();
+        for b in 0..self.blocks.len() {
+            if self.blocks[b].body.len() < 12 {
+                continue;
+            }
+            let mut reads = FxHashMap::default();
+            for &id in &self.blocks[b].body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op
+                    && self.funcs[*f as usize].name.starts_with("dx.op.loadInput.")
+                    && args.iter().all(|v| matches!(v, V::Const(_)))
+                {
+                    reads.insert(id, 0usize);
+                }
+            }
+            if reads.is_empty() {
+                continue;
+            }
+            let mut casts: FxHashMap<u32, (u32, usize, usize)> = FxHashMap::default();
+            let mut pending: FxHashMap<u32, (u32, u32)> = FxHashMap::default();
+            let mut epoch = 0usize;
+            for (at, &id) in self.blocks[b].body.iter().enumerate() {
+                let op = &self.insts[id as usize].op;
+                for_each_operand(op, |v| {
+                    let V::Inst(src) = v else { return };
+                    if let Some(count) = reads.get_mut(&src) {
+                        *count += 1;
+                    }
+                    if let Some((input, start, segment)) = casts.remove(&src)
+                        && epoch == segment
+                        && at >= start + 8
+                        && !matches!(self.insts[id as usize].op, Op::Phi(..))
+                    {
+                        pending.insert(src, (input, id));
+                    }
+                });
+                if let Op::Cast(Cast::Bitcast | Cast::ZExt, V::Inst(input)) = *op
+                    && reads.contains_key(&input)
+                {
+                    casts.insert(id, (input, at, epoch));
+                }
+                if matches!(self.class(&effects, id), Effect::Writes | Effect::Lanes) {
+                    epoch += 1;
+                }
+            }
+            pending.retain(|_, (input, _)| reads[input] == 1);
+            if pending.is_empty() {
+                continue;
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut before: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+            let mut out = Vec::with_capacity(body.len());
+            for id in body {
+                if let Some((_, first)) = pending.get(&id) {
+                    before.entry(*first).or_default().push(id);
+                } else {
+                    if let Some(ids) = before.remove(&id) {
+                        out.extend(ids);
+                    }
+                    out.push(id);
+                }
+            }
+            self.blocks[b].body = out;
         }
     }
 
