@@ -546,10 +546,10 @@ fn burst_max_for(
     explicit_override: bool,
     burst_enabled: bool,
 ) -> usize {
-    if explicit_override || !burst_enabled {
+    if explicit_override || !burst_enabled || parallelism <= 12 {
         return base_workers;
     }
-    if parallelism >= 16 && ideal_cpus >= 4 {
+    if ideal_cpus >= 4 {
         (base_workers + 2).min(4).max(base_workers)
     } else {
         (base_workers + 1).min(ideal_cpus.max(base_workers)).max(base_workers)
@@ -2964,8 +2964,8 @@ mod queue_tests {
 
     #[test]
     fn burst_controller_wake_park_hysteresis_and_clean_parked_shutdown() {
-        // On 6C/12T (3 tail SMT siblings [7, 9, 11]), cap strictly at 3 total workers.
-        assert_eq!(burst_max_for(2, 12, 3, false, true), 3);
+        // On <=12T (e.g. 6C/12T), cap burst_max at base_workers (2) to avoid storm oversubscription.
+        assert_eq!(burst_max_for(2, 12, 3, false, true), 2);
         assert_eq!(burst_max_for(2, 16, 4, false, true), 4);
         assert_eq!(burst_max_for(2, 12, 3, true, true), 2);
         assert_eq!(burst_max_for(2, 12, 3, false, false), 2);

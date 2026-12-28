@@ -595,7 +595,7 @@ struct Views {
     evict_cursor: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
@@ -802,7 +802,7 @@ fn shape_number(shape: &Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(*shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(*shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -1036,7 +1036,7 @@ fn words_for(view: &View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1050,7 +1050,7 @@ fn words_for(view: &View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1537,7 +1537,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1573,7 +1573,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -2249,5 +2249,25 @@ mod tests {
         assert_eq!(super::effective_view_cap(262_144, 0), 262_144);
         assert_eq!(super::effective_view_cap(262_144, 2 << 20), 262_144);
         assert_eq!(super::effective_view_cap(262_144, 65_536), 65_536);
+    }
+
+    #[test]
+    fn views_rwlock_supports_concurrent_reads_and_write_consistency() {
+        let idx = {
+            let mut w = super::VIEWS.write().unwrap();
+            let i = w.list.len() as u32;
+            w.list.push((super::View::Sampler([0; 13]), 1));
+            i
+        };
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let r = super::VIEWS.read().unwrap();
+                    assert_eq!(r.list.get(idx as usize).map(|(_, g)| *g), Some(1));
+                });
+            }
+        });
+        let mut w = super::VIEWS.write().unwrap();
+        w.list.truncate(idx as usize);
     }
 }

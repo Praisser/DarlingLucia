@@ -416,6 +416,11 @@ fn lockfree_pool_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_APU_LOCKFREE_POOL").as_deref() != Ok("0"))
 }
 
+fn recv_spin_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_APU_RECV_SPIN").as_deref() != Ok("0"))
+}
+
 /// Bounded worker thread pool with deterministic per-stream sharding, lock-free
 /// submission (immutable senders + `None` shutdown sentinel), and FIFO drain.
 struct WorkerPool {
@@ -443,7 +448,36 @@ impl WorkerPool {
                 .spawn(move || {
                     super::placement::prefer_audio_ideal_core(i);
                     raise_priority();
-                    'outer: while let Ok(Some(mut job)) = rx.recv() {
+                    let recv_spin = recv_spin_on();
+                    'outer: loop {
+                        let mut job = match rx.try_recv() {
+                            Ok(Some(job)) => job,
+                            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'outer,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                let mut spun = None;
+                                if recv_spin {
+                                    for _ in 0..16 {
+                                        std::hint::spin_loop();
+                                        match rx.try_recv() {
+                                            Ok(Some(job)) => {
+                                                spun = Some(job);
+                                                break;
+                                            }
+                                            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'outer,
+                                            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                                        }
+                                    }
+                                }
+                                if let Some(job) = spun {
+                                    job
+                                } else {
+                                    match rx.recv() {
+                                        Ok(Some(job)) => job,
+                                        Ok(None) | Err(_) => break 'outer,
+                                    }
+                                }
+                            }
+                        };
                         loop {
                             run_job(job);
                             match rx.try_recv() {

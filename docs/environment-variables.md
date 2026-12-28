@@ -364,3 +364,11 @@ Keep the save, route, camera, weather and time fixed. Compare LOD 0.5 with 1.0 f
 | `LARP_RR_MIP_BIAS` | `1` / `0` | `1` | Apply the NVIDIA DLSS `auto` mip-bias curve (`log2 - ramp * 0.95`, clamped `[-3.0, 0.0]`) under Ray Reconstruction to keep road textures sharp (`0` disables). |
 | `LARP_RR_SANITIZE_COLOR` | `1` / `0` | `1` | Clamp `NaN`/`Inf`/negative HDR values to `0` and cap luminance at `65000` before DLSS-RR evaluation (`0` disables). |
 | `LARP_UPSCALER_MASKS` | `1` / `0` | `1` | Enable 3x3 spatial-contrast firefly & reactive mask generation for DLSS-RR (`0` disables). |
+| `LARP_STAGE_IDLE_ADAPTIVE` | `0`, `1` | `1` | Adaptive staged descriptor idle retention (`32` frames normal -> `8`/`4` under VRAM or staging-heap pressure; `0` fixes at `4`). |
+| `LARP_DESC_BATCH_32` | `0`, `1` | `1` | Batches 32-slot descriptor-record prefetches/reads in `State::stand` (`0` disables). |
+| `LARP_CONST_RAW_SRV_CACHE` | `0`, `1` | `1` | Per-list deduplication cache for constant-buffer raw SRVs (`0` disables). |
+| `LARP_INDIRECT_ARGS_PIN` | `0`, `1` | `1` | Pins resolved `Arc<Shadow>` across consecutive `ExecuteIndirect` calls on the same argument/count buffer (`0` disables). |
+| `LARP_THIN_DEMAND` | `0`, `1` | `1` | Demand-driven priority boost & `WORKER_QUANTUM=1` handoff for `larp-list-*` workers when a submitter blocks (`0` disables). |
+| `LARP_THIN_WAKE_COALESCE` | `0`, `1` | `1` | Avoids redundant `WORK.notify_one()` wakes when all `larp-list-*` workers are already active (`0` disables). |
+| `LARP_LASTING_CHANGED_PAGES` | `0`, `1` | `1` | Compares 4 KiB pages of lasting fed-heap `WriteBack` announcements and uploads only changed pages (`0` sends whole range). |
+| `LARP_APU_RECV_SPIN` | `0`, `1` | `1` | Brief 16-iteration `spin_loop()` `try_recv()` check on `larp-apu-*` workers before kernel wait (`0` disables). |

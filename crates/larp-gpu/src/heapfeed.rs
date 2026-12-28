@@ -1360,6 +1360,129 @@ fn outside_small(
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+mod lasting {
+    use std::sync::{Mutex, OnceLock};
+
+    use super::Event;
+
+    const LEAST: usize = 8 << 20;
+    const MOST: usize = 64 << 20;
+    const PAGE: usize = 4 << 10;
+    const AT_ONCE: usize = 16;
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            !std::env::var("LARP_LASTING_CHANGED_PAGES")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        })
+    }
+
+    pub(super) fn announced_whole(len: usize, event: Event) -> bool {
+        (LEAST..=MOST - PAGE).contains(&len) && event == Event::WriteBack
+    }
+
+    #[inline]
+    pub(super) fn alike(title: &[u8], held: &[u8]) -> bool {
+        let (title_chunks, title_end) = title.as_chunks::<8>();
+        let (held_chunks, held_end) = held.as_chunks::<8>();
+        let word = |bytes: &[u8; 8]| u64::from_ne_bytes(*bytes);
+        title_chunks
+            .iter()
+            .zip(held_chunks)
+            .fold(0u64, |unlike, (a, b)| unlike | (word(a) ^ word(b)))
+            == 0
+            && title_end == held_end
+    }
+
+    pub(super) struct Known {
+        range: (usize, usize),
+        wholes: u32,
+        held: Vec<u8>,
+        read: Vec<u8>,
+        pub(super) pieces: Vec<(usize, usize)>,
+    }
+
+    impl Known {
+        pub(super) const fn new() -> Self {
+            Self {
+                range: (0, 0),
+                wholes: 0,
+                held: Vec::new(),
+                read: Vec::new(),
+                pieces: Vec::new(),
+            }
+        }
+
+        fn pages(&self) -> usize {
+            self.range.1.div_ceil(PAGE) - self.range.0 / PAGE
+        }
+
+        fn page(&self, page: usize) -> usize {
+            ((self.range.0 / PAGE + page) * PAGE).clamp(self.range.0, self.range.1)
+        }
+
+        pub(super) fn begin(&mut self, range: (usize, usize)) -> bool {
+            if self.range != range {
+                self.range = range;
+                self.wholes = 2;
+                let len = range.1 - range.0;
+                if self.held.len() != len {
+                    self.held = vec![0; len];
+                }
+                self.read.resize(AT_ONCE * PAGE, 0);
+            }
+            let whole = self.wholes != 0;
+            self.wholes = self.wholes.saturating_sub(1);
+            whole
+        }
+
+        pub(super) fn compare(&mut self, whole: bool, mut read_fn: impl FnMut(usize, &mut [u8]) -> bool) {
+            self.pieces.clear();
+            let (start, pages) = (self.range.0, self.pages());
+            for first in (0..pages).step_by(AT_ONCE) {
+                let (from, to) = (self.page(first), self.page(first + AT_ONCE));
+                let span = to - from;
+                let readable = read_fn(from, &mut self.read[..span]);
+                for page in first..(first + AT_ONCE).min(pages) {
+                    let (at, end) = (self.page(page), self.page(page + 1));
+                    let held_slice = &mut self.held[at - start..end - start];
+                    if readable {
+                        let read_slice = &self.read[at - from..end - from];
+                        if !whole && alike(read_slice, held_slice) {
+                            continue;
+                        }
+                        held_slice.copy_from_slice(read_slice);
+                    }
+                    match self.pieces.last_mut() {
+                        Some(last) if last.1 == at => last.1 = end,
+                        _ => self.pieces.push((at, end)),
+                    }
+                }
+            }
+        }
+    }
+
+    static KNOWN: Mutex<Known> = Mutex::new(Known::new());
+
+    pub(super) fn sent(address: usize, len: usize, event: Event, mut send: impl FnMut(usize, usize)) -> bool {
+        if !announced_whole(len, event) || !enabled() {
+            return false;
+        }
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = known.begin((address, address + len));
+        known.compare(whole, |from, dst| {
+            crate::safecopy::copy_known(from as *const u8, dst.as_mut_ptr(), dst.len())
+        });
+        for i in 0..known.pieces.len() {
+            let (from, to) = known.pieces[i];
+            send(from, to);
+        }
+        true
+    }
+}
+
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -1370,6 +1493,20 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    if stop != 0
+        && address >= start
+        && end <= stop
+        && lasting::sent(address, len, event, |from, to| {
+            written_inner(from, to - from, event, start, stop);
+        })
+    {
+        return;
+    }
+    written_inner(address, len, event, start, stop);
+}
+
+fn written_inner(address: usize, len: usize, event: Event, start: usize, stop: usize) {
+    let end = address.saturating_add(len);
     if stop != 0
         && address >= start
         && end <= stop
@@ -3527,5 +3664,48 @@ mod coalesce_tests {
         replay_block(&blocks[1], &mut writes[1..2], &scratch, 0, dst1.as_mut_ptr(), &mut scratch_buf);
         assert_eq!(dst0, [0xAA; 8]);
         assert_eq!(dst1, [0xBB; 8]);
+    }
+
+    #[test]
+    fn lasting_changed_pages_tracks_dirty_and_clean_pages() {
+        assert!(lasting::announced_whole(16 << 20, Event::WriteBack));
+        assert!(!lasting::announced_whole(1 << 20, Event::WriteBack));
+        assert!(!lasting::announced_whole(16 << 20, Event::Flip));
+
+        let mut buf = vec![0x11u8; 8192];
+        let mut known = lasting::Known::new();
+        let w1 = known.begin((0, 8192));
+        assert!(w1);
+        known.compare(w1, |from, dst| {
+            dst.copy_from_slice(&buf[from..from + dst.len()]);
+            true
+        });
+        assert_eq!(known.pieces, vec![(0, 8192)]);
+
+        let w2 = known.begin((0, 8192));
+        assert!(w2);
+        known.compare(w2, |from, dst| {
+            dst.copy_from_slice(&buf[from..from + dst.len()]);
+            true
+        });
+        assert_eq!(known.pieces, vec![(0, 8192)]);
+
+        // Third call with no modifications skips both 4 KiB pages.
+        let w3 = known.begin((0, 8192));
+        assert!(!w3);
+        known.compare(w3, |from, dst| {
+            dst.copy_from_slice(&buf[from..from + dst.len()]);
+            true
+        });
+        assert!(known.pieces.is_empty());
+
+        // Dirtying only page 1 sends only [4096..8192].
+        buf[5000] = 0x22;
+        let w4 = known.begin((0, 8192));
+        known.compare(w4, |from, dst| {
+            dst.copy_from_slice(&buf[from..from + dst.len()]);
+            true
+        });
+        assert_eq!(known.pieces, vec![(4096, 8192)]);
     }
 }

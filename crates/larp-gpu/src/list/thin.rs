@@ -75,6 +75,206 @@ fn wake_coalesce_on() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_THIN_WAKE_COALESCE").as_deref() != Ok("0"))
 }
 
+const WORKER_QUANTUM: usize = 1;
+
+fn thin_demand_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_THIN_DEMAND")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn pack_owner(slot: usize, epoch: u64) -> u64 {
+    if slot >= 255 {
+        return 0;
+    }
+    ((slot as u64) + 1) | (epoch << 8)
+}
+
+#[inline]
+fn unpack_owner(packed: u64) -> Option<(usize, u64)> {
+    let tag = (packed & 0xff) as usize;
+    if tag == 0 {
+        return None;
+    }
+    Some((tag - 1, packed >> 8))
+}
+
+#[cfg(windows)]
+fn duplicate_current_thread_handle() -> usize {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, THREAD_SET_INFORMATION};
+    let mut handle: HANDLE = std::ptr::null_mut();
+    // SAFETY: pseudo-handles refer to the current process/thread; closed by `WorkerRegistration::drop`.
+    let ok = unsafe {
+        let proc = GetCurrentProcess();
+        DuplicateHandle(proc, GetCurrentThread(), proc, &raw mut handle, THREAD_SET_INFORMATION, 0, 0)
+    };
+    if ok != 0 {
+        return handle as usize;
+    }
+    let ok = unsafe {
+        let proc = GetCurrentProcess();
+        DuplicateHandle(proc, GetCurrentThread(), proc, &raw mut handle, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok != 0 { handle as usize } else { 0 }
+}
+
+#[cfg(not(windows))]
+fn duplicate_current_thread_handle() -> usize {
+    0
+}
+
+#[cfg(windows)]
+fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    let target: HANDLE = if handle != 0 {
+        handle as HANDLE
+    } else if is_self {
+        // SAFETY: pseudo-handle used synchronously on the calling thread.
+        unsafe { GetCurrentThread() }
+    } else {
+        return false;
+    };
+    // SAFETY: `target` is either this thread's pseudo-handle or a live worker handle.
+    unsafe { SetThreadPriority(target, level) != 0 }
+}
+
+#[cfg(not(windows))]
+fn set_thread_priority_os(_handle: usize, _is_self: bool, _above_normal: bool) -> bool {
+    false
+}
+
+struct WorkerRegistration<'a>(&'a WorkerSlot);
+
+impl Drop for WorkerRegistration<'_> {
+    fn drop(&mut self) {
+        let handle = std::mem::take(&mut held(&self.0.ctrl).handle);
+        #[cfg(windows)]
+        if handle != 0 {
+            // SAFETY: unique duplicate handle removed from the slot.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as _) };
+        }
+    }
+}
+
+struct WorkerCtrl {
+    handle: usize,
+    boosted: bool,
+}
+
+#[repr(align(64))]
+struct WorkerSlot {
+    epoch: AtomicU64,
+    boosted: AtomicBool,
+    ctrl: Mutex<WorkerCtrl>,
+}
+
+impl WorkerSlot {
+    const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            boosted: AtomicBool::new(false),
+            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false }),
+        }
+    }
+
+    fn register_current_thread(&self) -> WorkerRegistration<'_> {
+        let mut ctrl = held(&self.ctrl);
+        ctrl.handle = duplicate_current_thread_handle();
+        WorkerRegistration(self)
+    }
+
+    #[inline]
+    fn is_boosted(&self) -> bool {
+        self.boosted.load(Acquire)
+    }
+
+    #[inline]
+    fn begin_recording(&self) -> u64 {
+        let ep = self.epoch.fetch_add(1, SeqCst) + 1;
+        debug_assert!(ep & 1 == 1);
+        ep
+    }
+
+    #[inline]
+    fn end_recording(&self, expected_epoch: u64) {
+        let prev = self.epoch.fetch_add(1, SeqCst);
+        debug_assert_eq!(prev, expected_epoch);
+        if self.boosted.load(Acquire) {
+            self.ensure_normal();
+        }
+    }
+
+    fn boost_if_epoch(&self, expected_epoch: u64, is_self: bool) {
+        if self.epoch.load(SeqCst) != expected_epoch || self.boosted.load(Acquire) {
+            return;
+        }
+        let mut ctrl = held(&self.ctrl);
+        if self.epoch.load(SeqCst) != expected_epoch || ctrl.boosted {
+            return;
+        }
+        if set_thread_priority_os(ctrl.handle, is_self, true) {
+            ctrl.boosted = true;
+            self.boosted.store(true, Release);
+        }
+    }
+
+    fn ensure_normal(&self) {
+        if !self.boosted.load(Acquire) {
+            return;
+        }
+        let mut ctrl = held(&self.ctrl);
+        if ctrl.boosted {
+            let _ = set_thread_priority_os(ctrl.handle, true, false);
+            ctrl.boosted = false;
+            self.boosted.store(false, Release);
+        }
+    }
+}
+
+static WORKER_SLOTS: [WorkerSlot; 16] = [const { WorkerSlot::new() }; 16];
+
+struct OwnerGuard<'a> {
+    owner: &'a AtomicU64,
+    worker: &'a WorkerSlot,
+    token: u64,
+    epoch: u64,
+}
+
+impl Drop for OwnerGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.owner.compare_exchange(self.token, 0, AcqRel, Relaxed);
+        self.worker.end_recording(self.epoch);
+    }
+}
+
+struct SubmittingGuard;
+
+impl Drop for SubmittingGuard {
+    fn drop(&mut self) {
+        SUBMITTING.fetch_sub(1, Release);
+    }
+}
+
+fn handoff(ready: &mut VecDeque<Arc<Recording>>, current: &Arc<Recording>) -> Option<Arc<Recording>> {
+    let pos = ready
+        .iter()
+        .position(|r| r.required.load(Acquire) || r.critical.load(Acquire) != 0)?;
+    let next = ready.remove(pos)?;
+    ready.push_back(Arc::clone(current));
+    Some(next)
+}
+
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
 /// more share the last.
 const MOST_THREADS: usize = 32;
@@ -680,6 +880,8 @@ pub(crate) struct Recording {
     estimate_ns: AtomicU64,
     critical: AtomicU64,
     enqueued: AtomicU64,
+    required: AtomicBool,
+    owner: AtomicU64,
     kind: u32,
     inner: Mutex<Inner>,
     /// Translated to its end.
@@ -723,6 +925,8 @@ impl Recording {
             estimate_ns: AtomicU64::new(0),
             critical: AtomicU64::new(0),
             enqueued: AtomicU64::new(0),
+            required: AtomicBool::new(false),
+            owner: AtomicU64::new(0),
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
@@ -805,16 +1009,45 @@ impl Recording {
     }
 
     fn run_guarded(self: &Arc<Self>) {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())).is_err() {
-            crate::host::fail(format_args!("a thread that translates lists panicked"));
+        let _ = self.run_guarded_worker(None);
+    }
+
+    fn run_guarded_worker(self: &Arc<Self>, slot: Option<usize>) -> Option<Arc<Self>> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner(slot))) {
+            Ok(next) => next,
+            Err(_) => crate::host::fail(format_args!("a thread that translates lists panicked")),
         }
     }
 
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with popping the next chunk under a single `self.inner` lock.
-    fn run(self: &Arc<Self>) {
+    fn run_inner(self: &Arc<Self>, slot: Option<usize>) -> Option<Arc<Self>> {
         let cfg = w4::options();
         let worker = TRANSLATOR.get();
+        let demand_prio = thin_demand_on() && worker;
+        let active_epoch = if demand_prio {
+            slot.filter(|&s| s < WORKER_SLOTS.len()).map(|s| (s, WORKER_SLOTS[s].begin_recording()))
+        } else {
+            None
+        };
+        let _owner_guard = active_epoch.map(|(s, ep)| {
+            let token = pack_owner(s, ep);
+            self.owner.store(token, Release);
+            OwnerGuard {
+                owner: &self.owner,
+                worker: &WORKER_SLOTS[s],
+                token,
+                epoch: ep,
+            }
+        });
+        if demand_prio
+            && let Some((s, ep)) = active_epoch
+            && self.required.load(Acquire)
+            && SUBMITTING.load(Acquire) != 0
+        {
+            WORKER_SLOTS[s].boost_if_epoch(ep, true);
+        }
+        let mut completed = 0usize;
         let mut burst = 0;
         let mut previous = None;
         let mut prev: Option<(Vec<u64>, bool)> = None;
@@ -823,6 +1056,7 @@ impl Recording {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
+                    completed += 1;
                     inner.kept.push(done_chunk);
                     self.translated.fetch_add(1, Release);
                     let wake = self.waiters.load(Acquire) != 0;
@@ -845,10 +1079,21 @@ impl Recording {
                             self.moved.notify_all();
                         }
                         let Some(next_chunk) = next_chunk else {
-                            return;
+                            return None;
                         };
                         (next_chunk, false)
                     } else {
+                        if demand_prio
+                            && SUBMITTING.load(Acquire) != 0
+                            && completed.is_multiple_of(WORKER_QUANTUM)
+                            && !self.required.load(Acquire)
+                            && !inner.chunks.is_empty()
+                            && !wake
+                            && let Ok(mut ready) = READY.try_lock()
+                            && let Some(next) = handoff(&mut ready, self)
+                        {
+                            return Some(next);
+                        }
                         // Only hand off at a translated boundary. Keep scheduled
                         // true and the next chunk intact. Never block on READY
                         // while holding inner or yield a synchronous caller.
@@ -870,7 +1115,7 @@ impl Recording {
                                 if should_wake {
                                     WORK.notify_one();
                                 }
-                                return;
+                                return None;
                             }
                         }
                         let next_chunk = inner.chunks.pop_front();
@@ -880,7 +1125,7 @@ impl Recording {
                             if wake {
                                 self.moved.notify_all();
                             }
-                            return;
+                            return None;
                         }
                         (next_chunk.unwrap(), wake)
                     }
@@ -892,7 +1137,7 @@ impl Recording {
                         if wake {
                             self.moved.notify_all();
                         }
-                        return;
+                        return None;
                     };
                     if inner.back == 0 {
                         let b = back_list(self.kind) as usize;
@@ -905,6 +1150,18 @@ impl Recording {
             };
             if wake_done {
                 self.moved.notify_all();
+            }
+            if demand_prio && let Some((s, ep)) = active_epoch {
+                let slot = &WORKER_SLOTS[s];
+                let required = self.required.load(Acquire);
+                let waiting = self.waiters.load(Acquire) != 0;
+                if slot.is_boosted() {
+                    if !required && !waiting && SUBMITTING.load(Acquire) == 0 {
+                        slot.ensure_normal();
+                    }
+                } else if waiting || (required && SUBMITTING.load(Acquire) != 0) {
+                    slot.boost_if_epoch(ep, true);
+                }
             }
             // (A global table is read under [`reading`], at each draw.)
             let (chunk, queued) = chunk;
@@ -1069,6 +1326,8 @@ fn start() {
             }
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            let slot = (i < WORKER_SLOTS.len()).then_some(i);
+            let _reg = slot.map(|s| WORKER_SLOTS[s].register_current_thread());
             let cfg = w4::options();
             let mut streak = 0;
             loop {
@@ -1100,7 +1359,10 @@ fn start() {
                     w4::dispatch(i, recording.enqueued.load(Relaxed), recording.critical.load(Acquire),
                         recording.handed.load(Acquire).saturating_sub(recording.translated.load(Acquire)), idle_ns);
                 }
-                recording.run_guarded();
+                let mut next = recording.run_guarded_worker(slot);
+                while let Some(rec) = next {
+                    next = rec.run_guarded_worker(slot);
+                }
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("larp-list-{i}")).spawn(worker) {
@@ -1207,6 +1469,20 @@ impl SubmittedBatch {
         // Slots keep all recordings alive. No extra Arc owners or pending
         // allocation when workers have already finished the batch.
         let mut pending = stats.timed(meter::PENDING, || self.unfinished().collect::<Vec<_>>());
+        let _submitting_guard = if thin_demand_on() && !pending.is_empty() {
+            SUBMITTING.fetch_add(1, Release);
+            for r in &pending {
+                r.required.store(true, Release);
+                if let Some((slot, ep)) = unpack_owner(r.owner.load(Acquire))
+                    && slot < WORKER_SLOTS.len()
+                {
+                    WORKER_SLOTS[slot].boost_if_epoch(ep, false);
+                }
+            }
+            Some(SubmittingGuard)
+        } else {
+            None
+        };
         stats.events[meter::INCOMPLETE] = pending.len() as u64;
         stats.events[meter::FAST] = u64::from(pending.is_empty());
         let tail = if pending.is_empty() { None } else { meter::stamp() };
@@ -3444,5 +3720,38 @@ mod upload_tests {
         let p = super::thin::allocate_upload(f_box, 1024, 64);
         assert!(!p.is_null());
         super::thin::front(f_box).leave();
+    }
+
+    #[test]
+    fn thin_demand_handoff_and_owner_guard_cleanup() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::{Acquire, Release};
+
+        let current = Arc::new(super::thin::Recording::new(0));
+        let background = Arc::new(super::thin::Recording::new(0));
+        let required = Arc::new(super::thin::Recording::new(0));
+        required.required.store(true, Release);
+        let mut ready = VecDeque::from([background.clone(), required.clone()]);
+        let picked = super::thin::handoff(&mut ready, &current).expect("required recording must be handed off");
+        assert!(Arc::ptr_eq(&picked, &required));
+        assert_eq!(ready.len(), 2);
+        assert!(Arc::ptr_eq(ready.back().unwrap(), &current));
+
+        let slot = &super::thin::WORKER_SLOTS[15];
+        let ep = slot.begin_recording();
+        let token = super::thin::pack_owner(15, ep);
+        current.owner.store(token, Release);
+        {
+            let _guard = super::thin::OwnerGuard {
+                owner: &current.owner,
+                worker: slot,
+                token,
+                epoch: ep,
+            };
+            assert_eq!(super::thin::unpack_owner(current.owner.load(Acquire)), Some((15, ep)));
+        }
+        assert_eq!(current.owner.load(Acquire), 0);
+        assert_eq!(slot.epoch.load(Acquire) & 1, 0);
     }
 }

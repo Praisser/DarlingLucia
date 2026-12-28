@@ -575,6 +575,9 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, HostList::arguments_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// Pinned indirect argument / count shadows across consecutive indirect calls.
+    indirect_args_pin: Option<IndirectPin>,
+    indirect_count_pin: Option<IndirectPin>,
     /// Per-`State` cache for `memory::ready` keyed on `(list.id(), frame, memory_gen, addr_hash, const_hash)`.
     memory_ready_cache: Option<crate::memory::ReadyCache>,
     /// Host-side shadow of currently bound D3D12 vertex & index buffer views (cleared on `clear`/`set_again`/`cpu_rects`).
@@ -778,6 +781,36 @@ impl Memo {
     #[track_caller]
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
         self.resolve(address, len, asker, std::sync::Arc::clone, std::convert::identity)
+    }
+
+    #[inline]
+    #[track_caller]
+    fn take_indirect(
+        &mut self,
+        pin: &mut Option<IndirectPin>,
+        address: u64,
+        len: u64,
+        asker: Asker,
+    ) -> Option<IndirectShadow> {
+        if !indirect_args_pin_on() {
+            return self.find(address, len, asker).map(IndirectShadow::Owned);
+        }
+        let end = address.checked_add(len.max(1))?;
+        let seq = crate::descriptor::stage::buffer_seq();
+        let frame = crate::frame::current();
+        if let Some(p) = pin.as_ref()
+            && p.matches(seq, frame, address, end)
+        {
+            p.shadow.used_again();
+            return Some(IndirectShadow::Pinned(pin.take().unwrap()));
+        }
+        let shadow = self.find(address, len, asker)?;
+        let base = address.saturating_sub(shadow.offset(address));
+        let shadow_end = address.saturating_add(shadow.left(address));
+        if base <= address && end <= shadow_end {
+            return Some(IndirectShadow::Pinned(IndirectPin { seq, frame, base, end: shadow_end, shadow }));
+        }
+        Some(IndirectShadow::Owned(shadow))
     }
 
     #[inline]
@@ -1046,6 +1079,8 @@ impl State {
         self.host_ib = None;
         self.input_copies.clear();
         self.rect_indirect_cache = None;
+        self.indirect_args_pin = None;
+        self.indirect_count_pin = None;
         // The staged slots its lists named may be given back.
         self.live.end();
         self.staged_memo.invalidate();
@@ -1209,6 +1244,68 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+    /// Scratch buffer for 32-slot batched descriptor record reads (`LARP_DESC_BATCH_32`).
+    batch_records: Vec<Option<[u64; 4]>>,
+}
+
+#[derive(Clone)]
+struct IndirectPin {
+    seq: u64,
+    frame: u64,
+    base: u64,
+    end: u64,
+    shadow: std::sync::Arc<crate::shadow::Shadow>,
+}
+
+impl IndirectPin {
+    #[inline]
+    fn matches(&self, seq: u64, frame: u64, address: u64, end: u64) -> bool {
+        self.seq == seq && self.frame == frame && self.base <= address && end <= self.end
+    }
+}
+
+enum IndirectShadow {
+    Pinned(IndirectPin),
+    Owned(std::sync::Arc<crate::shadow::Shadow>),
+}
+
+impl std::ops::Deref for IndirectShadow {
+    type Target = std::sync::Arc<crate::shadow::Shadow>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Pinned(p) => &p.shadow,
+            Self::Owned(s) => s,
+        }
+    }
+}
+
+fn desc_batch_32_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DESC_BATCH_32")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn const_raw_srv_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_CONST_RAW_SRV_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn indirect_args_pin_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_INDIRECT_ARGS_PIN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -3620,6 +3717,8 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
+            indirect_args_pin,
+            indirect_count_pin,
             memory_ready_cache,
             host_vb,
             host_vb_valid,
@@ -3709,6 +3808,8 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *rect_indirect_cache = None;
+        *indirect_args_pin = None;
+        *indirect_count_pin = None;
         *memory_ready_cache = None;
         *host_vb = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         *host_vb_valid = 0;
@@ -6341,6 +6442,8 @@ impl State {
         self.try_denoise_post_pass(list, p);
         // It may have written the arguments of a draw to come.
         self.rect_indirect_cache = None;
+        self.indirect_args_pin = None;
+        self.indirect_count_pin = None;
         drop(record_time);
         if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
         #[cfg(feature = "diagnostics")]
@@ -9017,9 +9120,36 @@ impl State {
                 staged_here && *PREFETCH.get_or_init(|| std::env::var("LARP_STAND_PREFETCH").as_deref() != Ok("0"))
             };
             let single_read = stand_single_read_on();
+            let batch_32 = desc_batch_32_on() && built.entries.len() >= 32;
+            if batch_32 {
+                built.batch_records.resize(built.entries.len(), None);
+                for (chunk_idx, (entries_chunk, out_chunk)) in built
+                    .entries
+                    .chunks(32)
+                    .zip(built.batch_records.chunks_mut(32))
+                    .enumerate()
+                {
+                    if let Some(&next_e) = built.entries.get((chunk_idx + 1) * 32) {
+                        let next_k = next_e & tablefill::INDEX;
+                        if title(next_k).is_some() {
+                            #[cfg(target_arch = "x86_64")]
+                            unsafe {
+                                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                    handle(next_k) as *const i8,
+                                );
+                            }
+                        }
+                    }
+                    for (&entry, dst) in entries_chunk.iter().zip(out_chunk.iter_mut()) {
+                        let k = entry & tablefill::INDEX;
+                        *dst = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                    }
+                }
+            }
             for i in 0..built.entries.len() {
                 #[cfg(target_arch = "x86_64")]
-                if stand_prefetch
+                if !batch_32
+                    && stand_prefetch
                     && let Some(&ahead_e) = built.entries.get(i + 3)
                     && let ahead_k = ahead_e & tablefill::INDEX
                     && title(ahead_k).is_some()
@@ -9035,7 +9165,11 @@ impl State {
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                let record = if batch_32 {
+                    built.batch_records[i]
+                } else {
+                    title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() })
+                };
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
@@ -9746,18 +9880,24 @@ impl State {
                 }
                 Some(Constants::At(buffer, offset)) => {
                     let len = u64::from(size).next_multiple_of(256);
-                    let epoch = (list.refresh_key(), list.indirect_epoch());
-                    if self.table_const_raw_epoch != epoch {
-                        self.table_const_raw_epoch = epoch;
-                        self.table_const_raw_srv.clear();
-                    }
-                    let key = (heap_key, windows::core::Interface::as_raw(&buffer) as usize, offset, len);
-                    let (index, made) = if let Some(&slot) = self.table_const_raw_srv.get(&key) {
-                        (slot, false)
+                    let (index, made) = if const_raw_srv_cache_on() {
+                        let epoch = (list.refresh_key(), list.indirect_epoch());
+                        if self.table_const_raw_epoch != epoch {
+                            self.table_const_raw_epoch = epoch;
+                            self.table_const_raw_srv.clear();
+                        }
+                        let key = (heap_key, windows::core::Interface::as_raw(&buffer) as usize, offset, len);
+                        if let Some(&slot) = self.table_const_raw_srv.get(&key) {
+                            (slot, false)
+                        } else {
+                            let slot = self.single(heap_key, host)?;
+                            host.raw_at(slot, &buffer, offset, len);
+                            self.table_const_raw_srv.insert(key, slot);
+                            (slot, true)
+                        }
                     } else {
                         let slot = self.single(heap_key, host)?;
                         host.raw_at(slot, &buffer, offset, len);
-                        self.table_const_raw_srv.insert(key, slot);
                         (slot, true)
                     };
                     count(constant_kind);
@@ -10489,37 +10629,58 @@ impl State {
             why("unaligned count address");
             return false;
         }
-        let Some(args) = self.memo.find(arguments, u64::from(stride), Asker::Indirect) else {
+        let Some(args) = self.memo.take_indirect(&mut self.indirect_args_pin, arguments, u64::from(stride), Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
         };
+        let restore_args = |state: &mut Self, args: IndirectShadow| {
+            if let IndirectShadow::Pinned(pin) = args {
+                state.indirect_args_pin = Some(pin);
+            }
+        };
         let args_left = args.left(arguments);
         if args_left < u64::from(stride) {
+            restore_args(self, args);
             why("arguments shorter than one command");
             return false;
         }
         let max_fit = u32::try_from(args_left / u64::from(stride)).unwrap_or(u32::MAX);
         let max = max.min(max_fit);
         if max == 0 {
+            restore_args(self, args);
             return true;
         }
         let len = u64::from(stride) * u64::from(max);
         let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
+            Some(at) => match self.memo.take_indirect(&mut self.indirect_count_pin, at, 4, Asker::Indirect) {
                 Some(s) if s.left(at) >= 4 && s.offset(at).is_multiple_of(4) => Some((s, at)),
-                Some(_) => {
+                Some(s) => {
+                    if let IndirectShadow::Pinned(pin) = s {
+                        self.indirect_count_pin = Some(pin);
+                    }
+                    restore_args(self, args);
                     why("count shorter than 4 bytes or unaligned");
                     return false;
                 }
                 None => {
+                    restore_args(self, args);
                     why("count outside title buffers");
                     return false;
                 }
             },
             None => None,
         };
+        let restore_both = |state: &mut Self, args: IndirectShadow, counter: Option<(IndirectShadow, u64)>| {
+            if let Some((IndirectShadow::Pinned(pin), _)) = counter {
+                state.indirect_count_pin = Some(pin);
+            }
+            if let IndirectShadow::Pinned(pin) = args {
+                state.indirect_args_pin = Some(pin);
+            }
+        };
         let offset = args.offset(arguments);
         if !offset.is_multiple_of(4) {
+            restore_both(self, args, counter);
             why("unaligned arguments offset");
             return false;
         }
@@ -10527,6 +10688,7 @@ impl State {
             .then(|| host_signature(kind, stride))
             .flatten()
         else {
+            restore_both(self, args, counter);
             why("no host signature");
             return false;
         };
@@ -10614,6 +10776,7 @@ impl State {
                 Some((Some(args.buffer.clone()), offset, kind, stride))
             };
             let Some((Some(bounded), at, exec_kind, exec_stride)) = resolved else {
+                restore_both(self, args, counter);
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
@@ -10637,6 +10800,7 @@ impl State {
             .then_some(signature)
             .or_else(|| host_signature(exec_kind, exec_stride))
         else {
+            restore_both(self, args, counter);
             why("no host signature");
             return false;
         };
@@ -10649,8 +10813,11 @@ impl State {
         if ran && kind == DISPATCH {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
+        self.indirect_args_pin = None;
+        self.indirect_count_pin = None;
         }
         if !ran {
+            restore_both(self, args, counter);
             why("prepare failed");
             return false;
         }
@@ -10689,6 +10856,7 @@ impl State {
                 if let Some(pair)=n3 { for probe in pair.into_iter().flatten(){probe.finish(list);} }
                 #[cfg(feature = "diagnostics")]
                 crate::passrec::after(list, recorded);
+                restore_both(self, args, counter);
                 return true;
             }
         }
@@ -10744,6 +10912,7 @@ impl State {
         if kind == DISPATCH && (self.sky_gather_zero(list, p) || self.gloss(list, p).is_some()) {
             self.host_compute_lost();
         }
+        restore_both(self, args, counter);
         true
     }
 }
@@ -12507,5 +12676,20 @@ mod spatial_filter_target_tests {
             Some((s[0], u[0]))
         });
         assert_eq!(pair, Some((0xAA, 0xBB)));
+    }
+
+    #[test]
+    fn state_reset_clears_indirect_pins_and_raw_srv_cache() {
+        let mut state = super::State::default();
+        state.table_const_raw_srv.insert((1, 2, 0, 256), 7);
+        state.table_const_raw_epoch = ((1, 2), 3);
+        state.tables_done();
+        assert!(state.table_const_raw_srv.is_empty());
+        assert_eq!(state.table_const_raw_epoch, ((0, 0), 0));
+        assert!(state.indirect_args_pin.is_none());
+        assert!(state.indirect_count_pin.is_none());
+        let mut built = super::Built::default();
+        built.batch_records.push(Some([1, 2, 3, 4]));
+        assert_eq!(built.batch_records.len(), 1);
     }
 }

@@ -339,8 +339,12 @@ pub(super) fn compute_dynamic_target_for_ram(
     let (min_b, max_b) = ram_tier_bounds(total_ram_gib);
     let floor_384 = avail_phys >= 3 * GIB && avail_pagefile >= 2 * GIB;
     // Moderate commit band (1024..3072 MiB commit headroom while >= 3072 MiB physical RAM free):
-    // smoothly clamp to 384..512 MiB (within tier bounds) instead of collapsing to 128 MiB.
-    if avail_phys >= 3 * GIB && avail_pagefile >= GIB && avail_pagefile < 3 * GIB {
+    // only enter when below the 24 GB+ storm floor (avail_phys < 4 GiB or avail_pagefile < 2 GiB).
+    if avail_phys >= 3 * GIB
+        && avail_pagefile >= GIB
+        && avail_pagefile < 3 * GIB
+        && (avail_phys < 4 * GIB || avail_pagefile < 2 * GIB || !matches!(total_ram_gib, Some(20..)))
+    {
         let span = 2 * GIB;
         let frac_num = avail_pagefile.saturating_sub(GIB);
         let extra = ((128 * MIB) as u64 * frac_num / span) as usize;
@@ -349,7 +353,9 @@ pub(super) fn compute_dynamic_target_for_ram(
     let phys_headroom = avail_phys.saturating_sub(DYNAMIC_PHYS_RESERVE);
     let commit_headroom = avail_pagefile.saturating_sub(DYNAMIC_COMMIT_RESERVE);
     let raw = (phys_headroom.min(commit_headroom) / 4) as usize;
-    let effective_min = if floor_384 && matches!(total_ram_gib, Some(17..)) {
+    let effective_min = if avail_phys >= 4 * GIB && avail_pagefile >= 2 * GIB && matches!(total_ram_gib, Some(20..)) {
+        min_b.max(512 * MIB)
+    } else if floor_384 && matches!(total_ram_gib, Some(17..)) {
         min_b.max(384 * MIB)
     } else {
         min_b
@@ -677,15 +683,17 @@ mod tests {
             compute_dynamic_target_for_ram(Some(32), 24 * GIB, 24 * GIB),
             1024 * MIB
         );
-        // 24 GB RAM: 2.9 GiB -> 3.0 GiB -> 5.0 GiB pagefile never collapses below the 384 MiB floor.
+        // 24 GB RAM: 2.5 GiB -> 2.9 GiB -> 3.0 GiB -> 5.0 GiB pagefile with >= 4 GiB phys stays >= 512 MiB.
+        let p_2_5 = compute_dynamic_target_for_ram(Some(23), 8 * GIB, 2560 * (MIB as u64));
         let p_2_9 = compute_dynamic_target_for_ram(Some(24), 8 * GIB, (29 * GIB) / 10);
         let p_3_0 = compute_dynamic_target_for_ram(Some(24), 8 * GIB, 3 * GIB);
         let p_5_0 = compute_dynamic_target_for_ram(Some(24), 8 * GIB, 5 * GIB);
-        assert!(p_2_9 >= 384 * MIB, "2.9 GiB pagefile target={p_2_9}");
-        assert_eq!(p_3_0, 384 * MIB);
-        assert_eq!(p_5_0, 384 * MIB);
+        assert!(p_2_5 >= 512 * MIB, "2.5 GiB pagefile on 23 GiB RAM target={p_2_5}");
+        assert!(p_2_9 >= 512 * MIB, "2.9 GiB pagefile target={p_2_9}");
+        assert_eq!(p_3_0, 512 * MIB);
+        assert_eq!(p_5_0, 512 * MIB);
         assert!(p_3_0 <= p_5_0);
-        // Below 2 GiB pagefile, 24 GB RAM can still drop to 256 MiB.
+        // Below 2 GiB pagefile, 24 GB RAM can still shrink under real pressure.
         assert_eq!(compute_dynamic_target_for_ram(Some(24), 8 * GIB, GIB / 2), 256 * MIB);
     }
 
