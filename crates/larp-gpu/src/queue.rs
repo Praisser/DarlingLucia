@@ -751,7 +751,83 @@ fn drain_held(all: bool) {
 /// list's bottom-of-pipe write may be into a fence), never from inside
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
+const DRAIN_HELD_BACKPRESSURE_QUEUES: usize = 16;
+
+fn async_drain_held_from(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn async_drain_held_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| async_drain_held_from(std::env::var("LARP_ASYNC_DRAIN_HELD").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainRoute {
+    Empty,
+    Offload,
+    Sync,
+}
+
+fn drain_route_for(
+    async_on: bool,
+    all: bool,
+    by: Releaser,
+    waiting_len: usize,
+    backpressure_cap: usize,
+) -> DrainRoute {
+    if waiting_len == 0 {
+        return DrainRoute::Empty;
+    }
+    if async_on && !all && matches!(by, Releaser::Queue | Releaser::Helper) && waiting_len <= backpressure_cap {
+        DrainRoute::Offload
+    } else {
+        DrainRoute::Sync
+    }
+}
+
+static DRAIN_WORKER_STATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+fn ensure_drain_held_worker() -> bool {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("larp-drain-held".into())
+            .spawn(|| {
+                crate::host::frame_thread();
+                loop {
+                    {
+                        let mut pending = lock(&DRAIN_WORKER_STATE.0);
+                        while !*pending {
+                            pending = DRAIN_WORKER_STATE.1.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *pending = false;
+                    }
+                    release_held_sync(false, Releaser::Watcher);
+                }
+            })
+            .is_ok()
+    })
+}
+
 pub(crate) fn release_held(all: bool, by: Releaser) {
+    let waiting_len = lock(&WAITING).len();
+    match drain_route_for(async_drain_held_on(), all, by, waiting_len, DRAIN_HELD_BACKPRESSURE_QUEUES) {
+        DrainRoute::Empty => return,
+        DrainRoute::Offload if ensure_drain_held_worker() => {
+            let mut pending = lock(&DRAIN_WORKER_STATE.0);
+            *pending = true;
+            drop(pending);
+            DRAIN_WORKER_STATE.1.notify_one();
+            return;
+        }
+        DrainRoute::Offload | DrainRoute::Sync => {}
+    }
+    release_held_sync(all, by);
+}
+
+fn release_held_sync(all: bool, by: Releaser) {
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -1820,5 +1896,57 @@ mod tests {
 
         let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*fence).table().add(2)) };
         let _ = rel(fence);
+    }
+
+    #[test]
+    fn async_drain_held_routing_respects_toggle_backpressure_and_sync_releasers() {
+        use super::{DRAIN_HELD_BACKPRESSURE_QUEUES, DrainRoute, Releaser, async_drain_held_from, drain_route_for};
+
+        assert!(async_drain_held_from(None));
+        assert!(async_drain_held_from(Some("1")));
+        assert!(!async_drain_held_from(Some("0")));
+        assert!(!async_drain_held_from(Some("off")));
+
+        assert_eq!(
+            drain_route_for(true, false, Releaser::Queue, 0, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Empty
+        );
+        assert_eq!(
+            drain_route_for(true, false, Releaser::Queue, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Offload
+        );
+        assert_eq!(
+            drain_route_for(true, false, Releaser::Helper, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Offload
+        );
+        // Backpressure cap triggers synchronous drain.
+        assert_eq!(
+            drain_route_for(
+                true,
+                false,
+                Releaser::Queue,
+                DRAIN_HELD_BACKPRESSURE_QUEUES + 1,
+                DRAIN_HELD_BACKPRESSURE_QUEUES
+            ),
+            DrainRoute::Sync
+        );
+        // Fence, Present, Watcher, and `all == true` always stay synchronous.
+        assert_eq!(
+            drain_route_for(true, false, Releaser::Fence, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Sync
+        );
+        assert_eq!(
+            drain_route_for(true, false, Releaser::Present, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Sync
+        );
+        assert_eq!(
+            drain_route_for(true, true, Releaser::Queue, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Sync
+        );
+        // LARP_ASYNC_DRAIN_HELD=0 restores prior synchronous path.
+        assert_eq!(
+            drain_route_for(false, false, Releaser::Queue, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Sync
+        );
     }
 }

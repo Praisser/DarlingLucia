@@ -356,6 +356,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TABLE_LIST_CACHE",
     "LARP_INDIRECT_FAST_PATH",
     "LARP_HEAP_EVENTS_BATCH_READ",
+    "LARP_ASYNC_DRAIN_HELD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -1316,6 +1317,7 @@ mod tests {
             "LARP_TABLE_LIST_CACHE",
             "LARP_INDIRECT_FAST_PATH",
             "LARP_HEAP_EVENTS_BATCH_READ",
+            "LARP_ASYNC_DRAIN_HELD",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must not affect Parts::env");
         }
