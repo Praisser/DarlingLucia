@@ -126,7 +126,7 @@ pub(crate) fn latest_hit_resource() -> Option<usize> {
     fresh.contains(&frame).then_some(res)
 }
 
-pub(crate) fn ready() -> bool {
+pub fn ready() -> bool {
     asked()
         && crate::rt::active()
         && crate::dlss::upscaler() == crate::dlss::DLSS

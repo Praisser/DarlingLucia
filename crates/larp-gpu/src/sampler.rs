@@ -131,8 +131,15 @@ pub(crate) fn dlss_auto_mip_bias(render_w: u32, output_w: u32, rr_active: bool) 
     const DLAA_SCALE: f32 = 0.99;
     const FULL_BIAS_SCALE: f32 = 0.85;
     const SHARPEST_BIAS: f32 = -3.0;
-    if !rr_active || render_w == 0 || output_w == 0 {
+    if render_w == 0 || output_w == 0 {
         return 0.0;
+    }
+    if !rr_active {
+        return if render_w < output_w {
+            (render_w as f32 / output_w as f32).log2().clamp(SHARPEST_BIAS, 0.0)
+        } else {
+            0.0
+        };
     }
     let scale = (render_w as f32 / output_w as f32).clamp(0.1, 1.0);
     if scale >= DLAA_SCALE {
@@ -228,7 +235,8 @@ mod tests {
     #[test]
     fn dlss_auto_mip_bias_sharpens_rr_performance_without_overbias() {
         assert_eq!(dlss_auto_mip_bias(1920, 1920, true), 0.0);
-        assert_eq!(dlss_auto_mip_bias(960, 1920, false), 0.0);
+        assert_eq!(dlss_auto_mip_bias(1920, 1920, false), 0.0);
+        assert!((dlss_auto_mip_bias(960, 1920, false) - (-1.0)).abs() < 1e-6);
         let perf = dlss_auto_mip_bias(960, 1920, true);
         assert!((perf - (-1.95)).abs() < 0.01, "expected ~-1.95 at 0.5x, got {perf}");
         let ultra = dlss_auto_mip_bias(640, 1920, true);

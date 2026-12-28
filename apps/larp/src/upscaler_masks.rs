@@ -14,10 +14,14 @@ unsafe fn ask(renderer: usize, at: usize, read: bool) {
     unsafe { ((renderer + at) as *mut u8).write_volatile(u8::from(read)) };
 }
 
+fn rr_masks_active(masks_enabled: bool, rr_ready: bool) -> bool {
+    masks_enabled && rr_ready
+}
+
 extern "system" fn upscale(renderer: usize, result: usize, frame: usize) -> usize {
     let original: extern "system" fn(usize, usize, usize) -> usize =
         unsafe { std::mem::transmute(UPSCALE.load(Ordering::Acquire)) };
-    let read = larp_gpu::dlss::upscaler_masks_enabled();
+    let read = rr_masks_active(larp_gpu::dlss::upscaler_masks_enabled(), larp_gpu::rr::ready());
     larp_gpu::dlss::set_title_masks_active(read);
     unsafe { ask(renderer, ASKED.load(Ordering::Relaxed), read) };
     original(renderer, result, frame)
@@ -82,6 +86,14 @@ mod tests {
         for off in ["0", " OFF ", "False", "no"] {
             assert!(!wanted(Some(off)), "{off}");
         }
+    }
+
+    #[test]
+    fn upscaler_masks_gated_off_when_rr_not_ready() {
+        assert!(!rr_masks_active(true, false));
+        assert!(!rr_masks_active(false, true));
+        assert!(!rr_masks_active(false, false));
+        assert!(rr_masks_active(true, true));
     }
 
     #[test]
