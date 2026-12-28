@@ -326,7 +326,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_SUBRENDER_LPT` | `dynamic`, `all`, `top4`, `top6`, `off` | `dynamic` | Controls subrender worker-queue Longest-Processing-Time-First scheduling (`off` / `0` uses title FIFO). |
 | `LARP_RECOMP_TABLES` | `0`, `1` | `1` | Enables native Rust descriptor-table filler detours (`+0x4d9efd0`, `+0x4eec8e0`, `+0x4fd2b50`, `+0x4fd2bf0`, `+0x4fd2c60`; `0` disables). |
 | `LARP_RECOMP_RING` | `0`, `1` | `1` | Enables native Rust constant-ring allocator detours (`0` disables). |
-| `LARP_RECOMP_RENDER` | `0`, `1` | `1` | Enables native Rust render-thread binding and indirect-draw detours (`0` disables). |
+| `LARP_RECOMP_RENDER` | `0`, `1` | `0` | Enables native Rust render-thread binding and indirect-draw detours (`1` enables; off by default). |
 | `LARP_RECOMP_JOBS` | `0`, `1` | `1` | Enables native Rust job-dependency ring and lock-free enqueue detours (`+0x55ae4b0`, `+0x0054d50`; `0` disables). |
 | `LARP_RECOMP_MEM` | `0`, `1` | `1` | Enables native Rust Heap 0/2 resource allocator detours (`+0x2474690`, `+0x1086b0`; `0` disables). |
 | `LARP_RECOMP_STREAM_GC` | `0`, `1` | `1` | Enables native Rust streaming slot lookup and script GC handle release/flush detours (`+0x165d4b0`, `+0x0c18c80`, `+0x095df10`; `0` disables). |

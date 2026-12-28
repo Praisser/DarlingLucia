@@ -332,6 +332,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RECOMP_CORE_RT",
     "LARP_RECOMP_CLOCK",
     "LARP_RECOMP_JOB_PACKETS",
+    "LARP_D3D12_DRED",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -1244,5 +1245,10 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn dred_is_runtime_only_so_toggling_never_invalidates_warm_manifest() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_D3D12_DRED"));
     }
 }

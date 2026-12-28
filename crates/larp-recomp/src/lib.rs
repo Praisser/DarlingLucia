@@ -483,6 +483,13 @@ pub(crate) fn env_default_on(name: &str) -> bool {
     }
 }
 
+pub(crate) fn env_default_off(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"),
+        Err(_) => false,
+    }
+}
+
 /// Installs the prologue-verified native Rust/SIMD detours
 /// strictly for Xbox Series master build `b99f876b...` after `subrender::recording_threads`.
 ///
@@ -534,7 +541,7 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) -> usize {
             installed += n;
             total += n;
         }
-        if env_default_on("LARP_RECOMP_RENDER") {
+        if env_default_off("LARP_RECOMP_RENDER") {
             let n = unsafe { render::apply(base, size, &mut pool) };
             installed += n;
             total += n;
@@ -622,5 +629,10 @@ mod tests {
     fn hash_mismatch_skips_cleanly() {
         let installed = unsafe { install("0000", 0, 0) };
         assert_eq!(installed, 0);
+    }
+
+    #[test]
+    fn env_default_off_defaults_false_when_unset() {
+        assert!(!env_default_off("LARP_RECOMP_TEST_UNSET_FLAG"));
     }
 }

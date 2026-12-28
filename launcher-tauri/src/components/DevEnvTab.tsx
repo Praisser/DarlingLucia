@@ -129,7 +129,7 @@ const ENV_CATALOG: EnvEntry[] = [
   { key: 'LARP_SUBRENDER_LPT', category: 'CPU & Pacing', cache: 'NONE', description: 'Subrender worker-queue LPT scheduling mode (default dynamic, off disables).', placeholder: 'dynamic', options: ['', 'dynamic', 'all', 'top4', 'top6', 'off'] },
   { key: 'LARP_RECOMP_TABLES', category: 'CPU & Pacing', cache: 'NONE', description: 'Native Rust descriptor-table filler detours (default 1, 0 disables).', placeholder: '1', options: ['', '1', '0'] },
   { key: 'LARP_RECOMP_RING', category: 'CPU & Pacing', cache: 'NONE', description: 'Native Rust constant-ring allocator detours (default 1, 0 disables).', placeholder: '1', options: ['', '1', '0'] },
-  { key: 'LARP_RECOMP_RENDER', category: 'CPU & Pacing', cache: 'NONE', description: 'Native Rust render-thread binding and indirect-draw detours (default 1, 0 disables).', placeholder: '1', options: ['', '1', '0'] },
+  { key: 'LARP_RECOMP_RENDER', category: 'CPU & Pacing', cache: 'NONE', description: 'Native Rust render-thread binding and indirect-draw detours (default 0, 1 enables).', placeholder: '0', options: ['', '0', '1'] },
   { key: 'LARP_RECOMP_JOBS', category: 'CPU & Pacing', cache: 'NONE', description: 'Native Rust job-dependency ring and enqueue detours (default 1, 0 disables).', placeholder: '1', options: ['', '1', '0'] },
   { key: 'LARP_RECOMP_MEM', category: 'CPU & Pacing', cache: 'NONE', description: 'Native Rust Heap 0/2 resource allocator detours (default 1, 0 disables).', placeholder: '1', options: ['', '1', '0'] },
   { key: 'LARP_RECOMP_STREAM_GC', category: 'CPU & Pacing', cache: 'NONE', description: 'Native Rust streaming slot lookup and script GC detours (default 1, 0 disables).', placeholder: '1', options: ['', '1', '0'] },
