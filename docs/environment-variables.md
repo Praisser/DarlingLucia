@@ -217,6 +217,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_RECORD_PRIORITY` | `0`, `1`, `2` | `0` | Priority of the title's recording threads while they record: `1` above normal, `2` highest. Never lowers one. |
 | `LARP_OCCLUSION` | `0`, `1` | `1` | Three of the title's functions that sort and draw the shapes hiding others run in versions for AVX2 and FMA, with the same result to the bit. `0`: the title's own. |
 | `LARP_ALL_SPEAKERS` | `0`, `1` | `1` | An output with 5.1 or 7.1 speakers that the title takes for headphones plays on all of them. |
+| `LARP_ANTILAG2` | `0`, `1` | `1` on native Windows AMD GPUs, `0` under Wine/Proton | Enables AMD Anti-Lag 2 (`IAmdExtAntiLagApi`) when XeSS-FG / XeLL is not active. Disabled by default under Wine/Proton to avoid a pre-first-frame `vkd3d-proton` crash; set `1` to force. |
 | `LARP_TURNS` | `LARP_PHASE_ORDER`, `LARP_RECORD_PRIORITY` | unset | For measuring: that switch, which must be set as well, goes off for 64 frames, on for 128, off for 64 and so on in one run, and a log line says what a frame takes with and without it. |
 | `LARP_GLOBAL_TABLE_SPIN` | `0..=512` | `32` | Spin-check iterations on `GLOBAL_TABLE_LOCK` contention before blocking on the mutex. |
 | `LARP_BVH_FENCES` | `0`, `1` | `1` on AMD, `0` on NVIDIA | Shader translation: emits a UAV memory fence (`dx.op.barrier(2)`) before atomics in spilled BVH builders. Cached in shader key. |

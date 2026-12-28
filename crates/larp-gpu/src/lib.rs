@@ -46,6 +46,7 @@ mod drivercache;
 mod cacheprune;
 pub(crate) mod doctor;
 mod poolheap;
+mod precompiled;
 mod ownedslab;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
