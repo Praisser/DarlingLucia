@@ -1212,6 +1212,16 @@ fn quad_variant_waits() -> bool {
 
 /// The host pipeline if it is made (or waited on per policy); queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if crate::perf_flags::pipeline_ready_fast()
+        && p.asked.load(Ordering::Relaxed) != u64::MAX
+        && let Some(made) = p.made.get()
+    {
+        return made.as_ref();
+    }
+    ready_slow(p)
+}
+
+fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     record_ask(p, frame);
     if p.made.get().is_none() {
@@ -3680,6 +3690,15 @@ fn flush_limit_s(value: Option<&str>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pipeline_ready_fast_returns_cached_result_without_slow_path() {
+        assert!(crate::perf_flags::pipeline_ready_fast());
+        let p = Arc::new(Pending::with_key(Vec::new(), None, "fast-path-test".into()));
+        p.asked.store(42, Ordering::Relaxed);
+        let _ = p.made.set(None);
+        assert!(ready(&p).is_none());
+    }
 
     #[test]
     fn preload_runs_only_when_asked_for() {

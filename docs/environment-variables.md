@@ -314,6 +314,18 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_RECOMP_OCCLUSION` | `0`, `1` | `1` | Enables the AVX-512F / AVX2+FMA `CPreScanGraph` software occlusion rasterizer & triangle binner detours (`+0x4de9760`, `+0x4de98b0`, `+0x52836e0`, `+0x5283bf0`; runtime-dispatched to AVX2+FMA when AVX-512F is absent, `0` disables). |
 | `LARP_WORLD_LOADER_PRIORITY` | `-1`, `0`, `1`, `2`, `late` | `late` on `< 16T` CPUs, `-1` otherwise | Raises the world-loader thread priority to `NORMAL` (`0`) when a round exceeds 33 ms and restores it on rest (`-1` leaves title default). |
 | `LARP_RT_COLLECTOR_PREFETCH` | `0`, `1` | `1` | Inserts a lookahead `prefetcht0` stub ahead of each record load in the RT collector loop at `0x0326_2703` (`0` disables). |
+| `LARP_RT_TRACE_PREF` | `auto`, `0`, `1` | `auto` | Controls ray-tracing trace preference / fast-trace flags (`0` disables). |
+| `LARP_RT_TRANSIENT_POOL` | `0`, `1` | `1` | Enables pooled transient RT scratch/instance allocations (`0` disables). |
+| `LARP_RT_RECORD_SCRATCH` | `0`, `1` | `1` | Enables per-recorder RT scratch suballocation (`0` disables). |
+| `LARP_PIECES_READ_APART` | `0`, `1` | `1` | Tracks read and written marks separately per 64 KiB streamed piece (`0` disables). |
+| `LARP_PIPELINE_READY_FAST` | `0`, `1` | `1` | Uses the lock-free `OnceLock` fast path in `pipeline::make::ready()` once settled (`0` disables). |
+| `LARP_RECOMP_RING` | `0`, `1` | `1` | Enables native Rust constant-ring allocator detours (`0` disables). |
+| `LARP_RECOMP_JOBS` | `0`, `1` | `1` | Enables native Rust job-dependency ring and lock-free enqueue detours (`+0x55ae4b0`, `+0x0054d50`; `0` disables). |
+| `LARP_RECOMP_MEM` | `0`, `1` | `1` | Enables native Rust Heap 0/2 resource allocator detours (`+0x2474690`, `+0x1086b0`; `0` disables). |
+| `LARP_RECOMP_STREAM_GC` | `0`, `1` | `1` | Enables native Rust streaming slot lookup and script GC handle release/flush detours (`+0x165d4b0`, `+0x0c18c80`, `+0x095df10`; `0` disables). |
+| `LARP_RECOMP_CORE_RT` | `0`, `1` | `1` | Enables native Rust core runtime helper detours (`LARP_RECOMP_CORE_RT=0` disables). |
+| `LARP_RECOMP_CLOCK` | `0`, `1` | `1` | Enables title clock millisecond carry, step-floor following, and script-rate hooks (`0` disables). |
+| `LARP_RECOMP_JOB_PACKETS` | `0`, `1` | `1` | Enables batched 16-job priority ring publishing (`+0x04da4110`, `+0x052718e0`; `0` disables). |
 
 ### Streaming pressure and sign captures
 
@@ -345,3 +357,8 @@ Keep the save, route, camera, weather and time fixed. Compare LOD 0.5 with 1.0 f
 | `LARP_RR_MIP_BIAS` | `1` / `0` | `1` | Apply the NVIDIA DLSS `auto` mip-bias curve (`log2 - ramp * 0.95`, clamped `[-3.0, 0.0]`) under Ray Reconstruction to keep road textures sharp (`0` disables). |
 | `LARP_RR_SANITIZE_COLOR` | `1` / `0` | `1` | Clamp `NaN`/`Inf`/negative HDR values to `0` and cap luminance at `65000` before DLSS-RR evaluation (`0` disables). |
 | `LARP_UPSCALER_MASKS` | `1` / `0` | `1` | Enable 3x3 spatial-contrast firefly & reactive mask generation for DLSS-RR (`0` disables). |
+| `LARP_STAGE_IDLE_ADAPTIVE` | `0`, `1` | `1` | Adaptive staged descriptor idle retention (`32` frames normal -> `8`/`4` under VRAM or staging-heap pressure; `0` fixes at `4`). |
+| `LARP_DESC_BATCH_32` | `0`, `1` | `1` | Batches 32-slot descriptor-record prefetches/reads in `State::stand` (`0` disables). |
+| `LARP_CONST_RAW_SRV_CACHE` | `0`, `1` | `1` | Per-list deduplication cache for constant-buffer raw SRVs (`0` disables). |
+| `LARP_INDIRECT_ARGS_PIN` | `0`, `1` | `1` | Pins resolved `Arc<Shadow>` across consecutive `ExecuteIndirect` calls on the same argument/count buffer (`0` disables). |
+| `LARP_APU_RECV_SPIN` | `0`, `1` | `1` | Brief 16-iteration `spin_loop()` `try_recv()` check on `larp-apu-*` workers before kernel wait (`0` disables). |

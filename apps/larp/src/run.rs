@@ -238,6 +238,19 @@ pub fn run(
     unsafe { larp_recomp::install(&hash, image.base(), image.info().size_of_image as usize) };
     #[cfg(windows)]
     {
+        if hash.as_str() == larp_recomp::RETAIL_BUILD_HASH {
+            let size = image.info().size_of_image as usize;
+            if std::env::var("LARP_RECOMP_CLOCK").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+                // disabled
+            } else {
+                unsafe { crate::clock::apply(image.base(), size) };
+            }
+            if std::env::var("LARP_RECOMP_JOB_PACKETS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+                // disabled
+            } else {
+                unsafe { crate::job_packets::apply(image.base(), size) };
+            }
+        }
         crate::job_waits::install(&hash, image.base());
         crate::world_loader::install(&hash, image.base());
         crate::title_opt::install(&hash, image.base(), image.info());

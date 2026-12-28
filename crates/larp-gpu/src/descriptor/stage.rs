@@ -135,10 +135,67 @@ use crate::object::This;
 
 /// Slots a thread takes from the region at a time.
 const BLOCK: u32 = 256;
-/// Frames after its last use at which a kept view is let go, and how often
-/// the submitting thread looks.
-const IDLE_FRAMES: u64 = 4;
+/// Frames after its last use at which a kept view is let go when adaptive
+/// idle retention (`LARP_STAGE_IDLE_ADAPTIVE=1`) is enabled on an unpressed
+/// card, and how often the submitting thread looks.
+const IDLE_FRAMES: u64 = 32;
+const TIGHT_IDLE_FRAMES: u64 = 8;
+const PRESSED_IDLE_FRAMES: u64 = 4;
 const SWEEP_FRAMES: u64 = 4;
+
+fn stage_idle_adaptive_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_STAGE_IDLE_ADAPTIVE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn card_tight_budget(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.budget < (10u64 << 30))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardPressure {
+    pressed: bool,
+    tight: bool,
+}
+
+impl CardPressure {
+    fn of(figures: Option<crate::cardmem::Figures>, level: u32) -> Self {
+        let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.budget);
+        let near = figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
+        Self {
+            pressed: over || near || level > 0,
+            tight: card_tight_budget(figures),
+        }
+    }
+}
+
+fn heap_pressed(slots: u32, next: u32, back: impl FnOnce() -> usize) -> bool {
+    let untouched = slots.saturating_sub(next.min(slots));
+    if untouched >= slots / 4 {
+        return false;
+    }
+    (untouched as usize).saturating_add(back()) < (slots / 8) as usize
+}
+
+fn idle_now(heap: Option<&Heap>, adaptive: bool, card: CardPressure) -> u64 {
+    if !adaptive || card.pressed {
+        return PRESSED_IDLE_FRAMES;
+    }
+    if let Some(h) = heap
+        && heap_pressed(h.slots, h.next.load(Relaxed), || h.free.lock().unwrap_or_else(|e| e.into_inner()).len())
+    {
+        return PRESSED_IDLE_FRAMES;
+    }
+    if card.tight {
+        TIGHT_IDLE_FRAMES
+    } else {
+        IDLE_FRAMES
+    }
+}
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -2377,6 +2434,7 @@ fn sweep_table_incremental(
     let_go: N,
     cursor: &AtomicUsize,
     now: u64,
+    idle: u64,
     retired: &mut Vec<Ended>,
 ) -> usize {
     let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
@@ -2397,7 +2455,7 @@ fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            if key != 0 && (used + idle >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
             }
             if key != 0 {
@@ -2445,24 +2503,31 @@ pub(crate) fn sweep() {
         return;
     }
     let now = frame + 1;
+    let adaptive = stage_idle_adaptive_on();
+    let card = if adaptive {
+        CardPressure::of(crate::cardmem::figures(), crate::cardmem::pressure_level())
+    } else {
+        CardPressure::default()
+    };
+    let idle = idle_now(heap(), adaptive, card);
     let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
         (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
     ] {
-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+        sweep_table_incremental(table, ranged, let_go, cursor, now, idle, &mut retired);
     }
     for shared in &SHARED {
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            let idle: Vec<u64> = shared
+            let idle_keys: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                .filter(|(_, view)| view.used.load(Relaxed) + idle < now)
                 .map(|(key, _)| *key)
                 .collect();
-            gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+            gone.extend(idle_keys.iter().filter_map(|key| shared.remove(key)));
             if gone.iter().any(|view| view.range.is_some())
                 && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
             {
@@ -2922,7 +2987,7 @@ mod tests {
         let cursor = AtomicUsize::new(0);
 
         let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 0);
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, 4, &mut retired), 0);
         assert!(retired.is_empty());
 
         let pages = [0, 3, 7, 15, 31, 64, 512, PAGES - 1];
@@ -2935,7 +3000,7 @@ mod tests {
         let expected_batches = [[0, 3], [7, 15], [31, 64], [512, PAGES - 1]];
         for (step, expected) in expected_batches.iter().enumerate() {
             retired.clear();
-            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired);
+            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, 4, &mut retired);
             assert_eq!(swept, 2, "step {step} swept wrong page count");
             assert_eq!(retired.len(), 2, "step {step} retired wrong entries");
             for &p in expected {
@@ -2949,7 +3014,7 @@ mod tests {
         put_entry(&table, &ranged, 0, 10, 2, None);
         put_entry(&table, &ranged, (3 * PAGE) as u32, 10, 2, None);
         retired.clear();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 2);
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, 4, &mut retired), 2);
         assert_eq!(retired.len(), 2);
         assert_eq!(cursor.load(Relaxed), 4);
     }
@@ -2970,8 +3035,8 @@ mod tests {
 
         let _ranged_guard = ranged_a.lock().unwrap();
         let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, 100, &mut retired), 1);
-        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, 100, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, 100, 4, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, 100, 4, &mut retired), 1);
         drop(_ranged_guard);
 
         assert_eq!(retired.len(), 40);
@@ -3036,5 +3101,16 @@ mod tests {
         let e = table.entry(0).expect("entry 0");
         let _guard = e.kept.lock().unwrap();
         assert!(matches!(entry_turn(e, 1, None), EntryTurn::Busy));
+    }
+
+    #[test]
+    fn stage_idle_now_adaptive_tiers_32_8_4() {
+        assert_eq!(idle_now(None, false, CardPressure::default()), 4);
+        assert_eq!(idle_now(None, true, CardPressure { pressed: false, tight: false }), 32);
+        assert_eq!(idle_now(None, true, CardPressure { pressed: false, tight: true }), 8);
+        assert_eq!(idle_now(None, true, CardPressure { pressed: true, tight: false }), 4);
+        assert!(!heap_pressed(1024, 512, || 0));
+        assert!(heap_pressed(1024, 960, || 0));
+        assert!(!heap_pressed(1024, 960, || 200));
     }
 }
