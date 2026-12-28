@@ -669,8 +669,13 @@ pub(crate) fn disable_d3d_background_work(device: &ID3D12Device) {
             tracing::info!("host device: D3D12 background processing disabled (LARP_D3D_BG_WORK=1 to allow)");
         }
         Err(e) => {
-            if e.code() != windows::Win32::Graphics::Dxgi::DXGI_ERROR_SDK_COMPONENT_MISSING {
-                tracing::debug!(error = %e, "host device: SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK) declined");
+            if e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_SDK_COMPONENT_MISSING {
+                tracing::info!(
+                    "host device: Windows left the driver's own recompiling of programs on; it can be turned off \
+                     only with Windows Developer Mode on (Settings, System, For developers)"
+                );
+            } else {
+                tracing::info!(error = %e, "host device: the driver's own recompiling of programs stays on");
             }
         }
     }

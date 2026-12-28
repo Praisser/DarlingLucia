@@ -1348,6 +1348,8 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Struct
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
+    // What another list records after this rests on it.
+    crate::phaseorder::builds();
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);

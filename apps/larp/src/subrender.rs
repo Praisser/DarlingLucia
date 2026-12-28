@@ -73,6 +73,11 @@ pub fn more_threads() -> bool {
     MORE.load(Ordering::Acquire)
 }
 
+/// How many recording threads the title makes.
+pub fn threads() -> usize {
+    BUILT + LIVE.get().filter(|_| more_threads()).map_or(0, |live| live.added.len())
+}
+
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
 fn element(by: By, k: usize, index: u8) -> usize {
@@ -524,7 +529,10 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     crate::lighting_split::before_phases(list);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    let began = crate::phase_order::before_phases();
+    let result = original(list, b, c, d);
+    crate::phase_order::after_phases(began);
+    result
 }
 
 /// The function of `reset` as it was.

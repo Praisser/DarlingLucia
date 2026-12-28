@@ -1478,6 +1478,12 @@ fn mode(value: Option<&str>) -> Mode {
     }
 }
 
+/// Whether the switch asks for hooks, one of them where a recording thread
+/// runs a phase.
+pub fn asked() -> bool {
+    mode(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()) != Mode::Off
+}
+
 /// Places the hooks `LARP_LIGHTING_SPLIT` asks for in the title at `base`.
 ///
 /// # Safety

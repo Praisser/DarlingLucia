@@ -332,6 +332,25 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
     }
 }
 
+/// Whether [`current`] found versions but none whole: the slot is damaged for good, not held by
+/// another program.
+fn damaged(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::InvalidData
+}
+
+/// Renames a [`damaged`] slot to `<slot>.damaged<N>`, where the title no longer looks and nothing
+/// is removed. The title was told that the slot is empty, so what it saves next is whole; before,
+/// each save into the slot failed for good.
+fn set_aside(dir: &Path) -> std::io::Result<()> {
+    let aside = (1..1000u32)
+        .map(|n| dir.with_extension(format!("damaged{n}")))
+        .find(|p| !p.exists())
+        .ok_or(std::io::ErrorKind::AlreadyExists)?;
+    retry_transient_fs(|| std::fs::rename(dir, &aside))?;
+    tracing::warn!(kept = %aside.display(), "game save: a slot without one whole save was set aside");
+    Ok(())
+}
+
 /// A blob of a new version: new data, or the previous version's file.
 enum Source<'a> {
     Data(&'a [u8]),
@@ -582,6 +601,10 @@ impl Update {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if damaged(&e) => {
+                set_aside(&self.dir)?;
+                None
+            }
             Err(e) => return Err(e),
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
@@ -671,6 +694,45 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A slot without one whole save takes the next save, keeps the damaged files beside it, and can be
+/// deleted; a slot another program holds stays where it is.
+#[cfg(test)]
+#[test]
+fn a_damaged_slot_is_set_aside_and_takes_the_next_save() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-damaged-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    let save = |data: &[u8]| {
+        let changes = vec![("a".to_string(), Some(data.to_vec()))];
+        Update { dir: dir.clone(), name: "slot".into(), display: None, changes }.submit()
+    };
+    let c = Container { dir: dir.clone(), name: "slot".into() };
+    let damage = |n: u32| std::fs::write(dir.join(format!("v{n}")).join(MANIFEST), b"torn").unwrap();
+    assert_eq!(save(b"first"), S_OK);
+    damage(1);
+    assert_eq!(save(b"second"), S_OK);
+    assert_eq!(read(&c, None).unwrap()[0].1, b"second");
+    assert_eq!(std::fs::read(dir.with_extension("damaged1").join("v1/0")).unwrap(), b"first");
+    assert_eq!(containers(&root).len(), 1);
+    damage(1);
+    assert_eq!(delete(&root, "slot"), S_OK);
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read(dir.with_extension("damaged2").join("v1/0")).unwrap(), b"second");
+    assert!(containers(&root).is_empty());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        assert_eq!(save(b"third"), S_OK);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("v1").join(MANIFEST));
+        let held = held.unwrap();
+        assert_ne!(delete(&root, "slot"), S_OK);
+        drop(held);
+        assert_eq!(read(&c, None).unwrap()[0].1, b"third");
+        assert!(!dir.with_extension("damaged3").exists());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A blob of the old layout that cannot be read now (another program
 /// holds it open) stops the move: the old folder stays as it is, and the
 /// move is made whole at a later open. Before, the blob was left out of the
@@ -710,6 +772,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
+        Err(e) if damaged(&e) => return set_aside(&dir).map_or_else(|e| io_error(&dir, &e), |()| S_OK),
         Err(e) => return io_error(&dir, &e),
     }
     let gone = dir.with_extension("gone");

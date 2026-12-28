@@ -28,7 +28,7 @@ mod awake;
 mod band;
 mod feedback;
 mod feel;
-mod haptics;
+pub(crate) mod haptics;
 mod motors;
 pub mod mouse;
 mod taps;

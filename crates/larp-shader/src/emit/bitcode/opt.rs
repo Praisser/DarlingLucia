@@ -819,6 +819,9 @@ impl Module {
             }
             self.drop_dead();
             self.dedup_barriers();
+            if crate::emit::by_hash::fewer_waits() {
+                self.drop_idle_barriers();
+            }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
@@ -896,6 +899,116 @@ impl Module {
                 });
             }
             self.blocks[b].body = body;
+        }
+    }
+
+    /// Whether `ptr` points into the thread group's shared memory (`Some(true)`), a constant table
+    /// (`Some(false)`) or anything else.
+    fn group_shared(&self, mut ptr: V) -> Option<bool> {
+        for _ in 0..16 {
+            match ptr {
+                V::Inst(i) => match &self.insts[i as usize].op {
+                    Op::Gep(_, base, _) => ptr = *base,
+                    _ => return None,
+                },
+                V::Global(g) => {
+                    let global = &self.globals[g as usize];
+                    return if global.init.is_some() { Some(false) } else { (global.space == 3).then_some(true) };
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether a call of `f` only stores: to a buffer, a texture or an output.
+    fn only_stores(&self, f: u32) -> bool {
+        let name = self.funcs[f as usize].name.strip_prefix("dx.op.").unwrap_or_default();
+        ["storeOutput", "storeVertexOutput", "storePrimitiveOutput", "bufferStore", "rawBufferStore", "textureStore"]
+            .iter()
+            .any(|n| name.starts_with(n))
+            || name == "emitIndices"
+    }
+
+    /// Leaves out group waits for the group's shared memory alone (mode 9) that order nothing,
+    /// within a block:
+    ///
+    /// - one between two that cover it, where the threads only read that memory from the first of
+    ///   the three to the last: reads need no order;
+    /// - the same before the program's end in place of the last. Stores to buffers and outputs may
+    ///   follow it: all a thread did between the first wait and it was to read;
+    /// - one after which the program neither reads nor writes any memory until it ends.
+    fn drop_idle_barriers(&mut self) {
+        const GROUP: u32 = 1;
+        const SHARED: u32 = 8;
+        const BOTH: u32 = GROUP | SHARED;
+        let effects = self.effects();
+        for b in 0..self.blocks.len() {
+            let mut idle: Vec<usize> = Vec::new();
+            // since a wait of both kinds the block did nothing but read the shared memory
+            let mut since = false;
+            // the wait for the shared memory alone that came after that, and whether stores follow
+            let mut middle: Option<(usize, bool)> = None;
+            // a wait after which nothing touched memory
+            let mut tail: Option<usize> = None;
+            for (pos, &i) in self.blocks[b].body.iter().enumerate() {
+                if let Some(mode) = self.barrier_mode(i) {
+                    if mode & BOTH == BOTH {
+                        let stores = middle.is_some_and(|(_, stores)| stores);
+                        if let Some((at, false)) = middle {
+                            idle.push(at);
+                        }
+                        middle = (since && !stores && mode == BOTH).then_some((pos, false));
+                        since = true;
+                    } else {
+                        (since, middle) = (false, None);
+                    }
+                    tail = (mode & GROUP != 0 && mode & !BOTH == 0).then_some(pos);
+                    continue;
+                }
+                let reads_shared = match &self.insts[i as usize].op {
+                    Op::Load(ptr) => match self.group_shared(*ptr) {
+                        Some(shared) => shared,
+                        None => {
+                            (since, middle, tail) = (false, None, None);
+                            continue;
+                        }
+                    },
+                    Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                        (since, middle, tail) = (false, None, None);
+                        continue;
+                    }
+                    Op::Call(f, _) => {
+                        match self.class(&effects, i) {
+                            Effect::Pure | Effect::Lanes => {}
+                            Effect::Writes if self.only_stores(*f) => {
+                                tail = None;
+                                since = false;
+                                if let Some((_, stores)) = &mut middle {
+                                    *stores = true;
+                                }
+                            }
+                            Effect::Reads | Effect::Writes => (since, middle, tail) = (false, None, None),
+                        }
+                        false
+                    }
+                    _ => false,
+                };
+                if reads_shared {
+                    tail = None;
+                }
+            }
+            if matches!(self.blocks[b].term, Some(Term::Ret)) {
+                idle.extend(middle.map(|(at, _)| at));
+                idle.extend(tail);
+            }
+            if !idle.is_empty() {
+                let mut pos = 0;
+                self.blocks[b].body.retain(|_| {
+                    pos += 1;
+                    !idle.contains(&(pos - 1))
+                });
+            }
         }
     }
 
@@ -13831,6 +13944,111 @@ mod pr3145_tests {
             && let Ok(mut v) = Validator::load(Some(&path))
         {
             v.validate(&mut dxil).expect("dxil.dll validate sunk pixel stage input");
+        }
+    }
+}
+
+#[cfg(test)]
+mod idle_barrier_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    fn wait(s: &mut Shader, mode: u32) {
+        let (m, void, b) = (s.m.i32(mode), s.t.void, s.entry);
+        s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m]);
+    }
+
+    /// The waits that stay of a program of one block that `body` writes.
+    fn left(body: impl FnOnce(&mut Shader, V, V)) -> Vec<u32> {
+        let mut s = Shader::new(false);
+        s.lds_dwords = 4;
+        let b = s.entry;
+        let lds = s.lds();
+        let (zero, one) = (s.m.i32(0), s.m.i32(1));
+        let (p, q) = (s.m.element(b, lds, zero), s.m.element(b, lds, one));
+        body(&mut s, p, q);
+        s.m.terminate(b, Term::Ret);
+        s.m.drop_idle_barriers();
+        let body = &s.m.blocks[b].body;
+        body.iter().filter_map(|&i| s.m.barrier_mode(i)).collect()
+    }
+
+    fn store_out(s: &mut Shader, value: V) {
+        let uav = s.root_uav_handle(0);
+        let (zero, undef, mask, align) = (s.m.i32(0), s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+        let args = [uav, zero, undef, value, undef, undef, undef, mask, align];
+        let (void, b) = (s.t.void, s.entry);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    #[test]
+    fn a_wait_between_two_reads_goes_and_one_beside_a_write_stays() {
+        let reads = left(|s, p, q| {
+            let b = s.entry;
+            wait(s, 9);
+            let x = s.m.load(b, p);
+            wait(s, 9);
+            let y = s.m.load(b, q);
+            let sum = s.m.bin(b, Bin::Add, x, y);
+            wait(s, 9);
+            s.m.store(b, p, sum);
+        });
+        assert_eq!(reads, [9, 9], "the first, and the one before the write");
+        let written = left(|s, p, q| {
+            let b = s.entry;
+            wait(s, 9);
+            let x = s.m.load(b, p);
+            s.m.store(b, q, x);
+            wait(s, 9);
+            let y = s.m.load(b, q);
+            wait(s, 9);
+            s.m.store(b, p, y);
+        });
+        assert_eq!(written, [9, 9, 9]);
+    }
+
+    #[test]
+    fn the_last_wait_goes_only_where_nothing_but_reads_stood_before_it() {
+        // written, met, read, met, stored outside: the second orders nothing
+        let read = left(|s, p, _| {
+            let (b, one) = (s.entry, s.m.i32(1));
+            s.m.store(b, p, one);
+            wait(s, 9);
+            let x = s.m.load(b, p);
+            wait(s, 9);
+            store_out(s, x);
+        });
+        assert_eq!(read, [9]);
+        // a store outside stands before the wait: another thread's may be ordered by it
+        let stored = left(|s, p, _| {
+            let b = s.entry;
+            wait(s, 9);
+            let x = s.m.load(b, p);
+            store_out(s, x);
+            wait(s, 9);
+            store_out(s, x);
+        });
+        assert_eq!(stored, [9, 9]);
+        // nothing at all behind it
+        assert_eq!(left(|s, p, _| {
+            let (b, one) = (s.entry, s.m.i32(1));
+            s.m.store(b, p, one);
+            wait(s, 9);
+        }), [0u32; 0]);
+    }
+
+    #[test]
+    fn waits_for_more_than_the_groups_memory_stay() {
+        for mode in [2, 8, 10, 11, 15] {
+            let kept = left(|s, p, q| {
+                let b = s.entry;
+                wait(s, 11);
+                s.m.load(b, p);
+                wait(s, mode);
+                s.m.load(b, q);
+                wait(s, 11);
+            });
+            assert_eq!(kept, [11, mode, 11]);
         }
     }
 }

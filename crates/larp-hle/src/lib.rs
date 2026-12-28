@@ -38,6 +38,7 @@ mod host;
 pub mod mousehook;
 pub mod modules;
 mod registry;
+pub mod occlusion;
 pub mod population;
 pub mod rainrange;
 pub mod runtime;
@@ -45,6 +46,8 @@ pub mod mapmouse;
 pub mod modmenu;
 mod minigames;
 pub mod settings;
+#[cfg(windows)]
+pub mod surround;
 pub mod vehicle;
 pub mod water_order;
 pub mod weapon_equip;

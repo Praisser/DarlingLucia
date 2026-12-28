@@ -2735,7 +2735,12 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
 /// own dwords (`group_sync`) do not count.
-fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
+///
+/// With `fewer` ([`super::by_hash::fewer_waits`]) also the meeting of a write behind one like it,
+/// with nothing of the shared memory's between them, where the two give the same in either order:
+/// whole words of one constant ([`constant_words`]), or one atomic that returns nothing ([`Alike`]).
+/// The read after them still has its meeting.
+fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>, fewer: bool) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
@@ -2755,6 +2760,7 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             LaneExit::End | LaneExit::Indirect => Vec::new(),
         }
     };
+    let words = if fewer { constant_words(p, st) } else { HashMap::new() };
     // Through block `b` entered with `dirty` (a write may lie after the last meeting kept): the
     // state at its exit; with `left`, the meetings left out on the way are noted.
     let walk = |b: usize, mut dirty: bool, mut left: Option<&mut LdsLeft>| -> bool {
@@ -2765,9 +2771,25 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             }
             dirty = false;
         }
+        // the write right before, if it may trade places with one like it
+        let mut before: Option<Alike> = None;
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
-            match lds_use(inst) {
+            let used = lds_use(inst);
+            if used == LdsUse::None {
+                continue;
+            }
+            let alike = (fewer && used == LdsUse::Write && lowered && own(b))
+                .then(|| alike_write(b, inst, st.guards[b][i], &words))
+                .flatten();
+            if alike.is_some()
+                && alike == before
+                && let Some(l) = left.as_deref_mut()
+            {
+                l.reads.insert((b, i));
+            }
+            before = alike;
+            match used {
                 LdsUse::Write => dirty = true,
                 LdsUse::Read if lowered && own(b) => {
                     if !dirty && let Some(l) = left.as_deref_mut() {
@@ -2811,6 +2833,90 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
         walk(b, dirty_in[b], Some(&mut left));
     }
     left
+}
+
+/// A constant word, and the guard its register was written under (block and test): only lanes that
+/// passed it hold the word.
+type ConstantWord = (u32, Option<(usize, Bool)>);
+
+/// The registers' values that are one constant in every lane that wrote them: moves of a constant
+/// and moves of such a value.
+fn constant_words(p: &Program, st: &Structured) -> HashMap<Value, ConstantWord> {
+    let mut words: HashMap<Value, ConstantWord> = HashMap::new();
+    for b in crate::ir::reverse_postorder(&p.blocks) {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let from = match &inst.fields {
+                Fields::Sop { src, .. } if inst.name() == "s_mov_b32" => src.first(),
+                Fields::Valu(v)
+                    if inst.name() == "v_mov_b32"
+                        && v.dpp.is_none()
+                        && v.sdwa.is_none()
+                        && v.abs == 0
+                        && v.neg == 0
+                        && !v.clamp
+                        && v.omod == 0 =>
+                {
+                    v.src.first()
+                }
+                _ => None,
+            };
+            let under = st.guards[b][i].map(|g| (b, g));
+            let copied = |reg: Reg| {
+                let &(word, held) = words.get(&inst.read(reg)?)?;
+                (held.is_none() || held == under).then_some(word)
+            };
+            let word = from.and_then(|op| match *op {
+                Operand::Const(c) => crate::resource::inline(c),
+                Operand::Literal(k) => Some(k),
+                Operand::Scalar { code, dwords: 1 } if code != NULL => copied(Reg::S(code)),
+                Operand::Vector { reg, dwords: 1 } => copied(Reg::V(reg)),
+                _ => None,
+            });
+            if let Some(word) = word {
+                words.extend(
+                    inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_) | Reg::V(_))).map(|w| (w.1, (word, under))),
+                );
+            }
+        }
+    }
+    words
+}
+
+/// Two writes of LDS that are equal here give the same whichever the lanes do first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Alike {
+    /// Whole words, all this constant.
+    Word(u32),
+    /// This atomic, which returns nothing.
+    Atomic(&'static str),
+}
+
+fn alike_write(block: usize, inst: &Inst, guard: Option<Bool>, words: &HashMap<Value, ConstantWord>) -> Option<Alike> {
+    let Fields::Ds { gds: false, ref data, .. } = inst.fields else { return None };
+    match inst.name() {
+        "ds_write_b32" | "ds_write2_b32" | "ds_write_b64" | "ds_write2_b64" | "ds_write_b96" | "ds_write_b128" => {
+            let under = guard.map(|g| (block, g));
+            let mut all: Option<u32> = None;
+            for op in data {
+                let Operand::Vector { reg, dwords } = *op else { return None };
+                for k in 0..dwords {
+                    let &(word, held) = words.get(&inst.read(Reg::V(reg + k))?)?;
+                    if held.is_some() && held != under || all.is_some_and(|w| w != word) {
+                        return None;
+                    }
+                    all = Some(word);
+                }
+            }
+            all.map(Alike::Word)
+        }
+        name @ ("ds_add_u32" | "ds_min_i32" | "ds_max_i32" | "ds_min_u32" | "ds_max_u32" | "ds_and_b32" | "ds_or_b32"
+        | "ds_xor_b32")
+            if inst.writes.is_empty() =>
+        {
+            Some(Alike::Atomic(name))
+        }
+        _ => None,
+    }
 }
 
 /// The value of the lanes' numbers (0..63) in a console wave64 compute program whose thread
@@ -3798,7 +3904,7 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet);
+                                lds_left = lds_left_out(p, x.st, blocks, meet, super::by_hash::fewer_waits());
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -17491,5 +17597,75 @@ mod user_zero_tests {
         assert!(user_zero_for(true, HwStage::Vs));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+    }
+}
+
+#[cfg(test)]
+mod alike_write_tests {
+    use super::*;
+
+    /// The accesses of the group's memory in a program of one block that lose their wait, by
+    /// instruction, without and with `fewer`.
+    fn left(words: &[u32], guards: impl Fn(&mut Structured)) -> [Vec<usize>; 2] {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 8).expect("a program");
+        let mut st = crate::structure::structure(&p).expect("its structure");
+        guards(&mut st);
+        let all = vec![true; p.blocks.len()];
+        [false, true].map(|fewer| {
+            let mut at: Vec<_> = lds_left_out(&p, &st, &all, None, fewer).reads.into_iter().map(|r| r.1).collect();
+            at.sort_unstable();
+            at
+        })
+    }
+
+    const V4_0: u32 = 0x7E08_0280;
+    const V5_0: u32 = 0x7E0A_0280;
+    const V5_1: u32 = 0x7E0A_0281;
+    const V6_1: u32 = 0x7E0C_0281;
+    const END: u32 = 0xBF81_0000;
+    /// `ds_write2_b32 v4, v5, v5`, three times, and a read behind them.
+    const RUN: [u32; 11] = [
+        V4_0, V5_0, 0xD838_0100, 0x0005_0504, 0xD838_0302, 0x0005_0504, 0xD838_0504, 0x0005_0504, 0xD8D8_0000,
+        0x0600_0004, END,
+    ];
+
+    #[test]
+    fn a_run_of_writes_of_one_constant_waits_once() {
+        assert_eq!(left(&RUN, |_| ()), [vec![], vec![3, 4]]);
+        // two constants
+        let two = [V4_0, V5_0, V6_1, 0xD834_0000, 0x0000_0504, 0xD834_0004, 0x0000_0604, END];
+        assert_eq!(left(&two, |_| ()), [vec![], vec![]]);
+        // bytes: not whole words
+        let bytes = [V4_0, V5_0, 0xD878_0000, 0x0000_0504, 0xD878_0001, 0x0000_0504, END];
+        assert_eq!(left(&bytes, |_| ()), [vec![], vec![]]);
+    }
+
+    #[test]
+    fn a_constant_written_for_other_lanes_is_not_taken_for_one() {
+        let under = |guard: Option<Bool>, from: usize| {
+            move |st: &mut Structured| st.guards[0][from..].iter_mut().for_each(|g| *g = guard)
+        };
+        assert_eq!(left(&RUN, under(Some(Bool::TRUE), 0))[1], [3, 4]);
+        // the writes under another test than the move of their value
+        let mixed = left(&RUN, |st| {
+            under(Some(Bool::TRUE), 0)(st);
+            under(Some(Bool::FALSE), 2)(st);
+        });
+        assert_eq!(mixed[1], [0usize; 0]);
+    }
+
+    #[test]
+    fn a_run_of_one_atomic_waits_once_and_two_kinds_do_not_mix() {
+        // add, add, read
+        let adds = [
+            V4_0, V5_1, 0xD800_0000, 0x0000_0504, 0xD800_0004, 0x0000_0504, 0xD8D8_0000, 0x0600_0004, END,
+        ];
+        assert_eq!(left(&adds, |_| ()), [vec![], vec![3]]);
+        // add, max, max
+        let mixed = [
+            V4_0, V5_1, 0xD800_0000, 0x0000_0504, 0xD820_0000, 0x0000_0504, 0xD820_0004, 0x0000_0504, END,
+        ];
+        assert_eq!(left(&mixed, |_| ()), [vec![], vec![4]]);
     }
 }

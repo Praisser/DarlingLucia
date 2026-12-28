@@ -445,6 +445,17 @@ fn cube_arrays_on() -> bool {
 /// it may stand under a branch.
 const GROUP_FENCES: &[u64] = include!("by_hash/group_fences.rs");
 
+/// `LARP_FEWER_WAITS=0` keeps every wait the translation puts between the two halves of a console
+/// wave on a card of 32 lanes. On, those that order nothing are left out: between two reads of the
+/// group's memory, before the program's end, and in a run of writes of one constant or of one
+/// atomic whose order does not matter. The programs of [`GROUP_FENCES`] keep all of theirs.
+pub(super) fn fewer_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::lower::host_uses_wave32()
+        && !current_lowering().group_fences
+        && *ON.get_or_init(|| on_unless_off("LARP_FEWER_WAITS"))
+}
+
 /// `LARP_GROUP_FENCES=0` leaves [`GROUP_FENCES`] out, and the waits `lower` puts behind a branch
 /// that writes group memory (`one_wave_meetings`).
 pub(super) fn group_fences_on() -> bool {

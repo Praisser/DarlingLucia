@@ -246,6 +246,11 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    // SAFETY: the title of this hash, mapped here, and none of its code runs yet.
+    unsafe {
+        larp_hle::occlusion::install(&hash, image.base());
+        larp_hle::surround::install(&hash, image.base());
+    }
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -260,6 +265,9 @@ pub fn run(
     // The lighting recorded in three parts (LARP_LIGHTING_SPLIT, off by default).
     // SAFETY: the mapped title image, after its recording threads; no title thread runs yet.
     unsafe { crate::lighting_split::install(&hash, image.base()) };
+    // The longest render phases first, and room for all (LARP_PHASE_ORDER, LARP_PHASE_ROOM).
+    // SAFETY: the mapped title image, after its recording threads; no title thread runs yet.
+    unsafe { crate::phase_order::install(&hash, image.base()) };
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
     apply_denoiser_patches(&hash, image.base(), rr_at_start);

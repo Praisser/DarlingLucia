@@ -504,10 +504,12 @@ pub(crate) fn device_moved() {
 #[cfg(test)]
 #[test]
 fn device_on_another_card_turns_streamline_off() {
+    // (The first reason stays: another test may have given one.)
+    let first = WHY_NOT.get().is_none();
     SUPPORTED.store(true, Release);
     device_moved();
     assert!(!SUPPORTED.load(Acquire));
-    assert!(WHY_NOT.get().is_some_and(|why| why.contains("another card")));
+    assert!(WHY_NOT.get().is_some_and(|why| !first || why.contains("another card")));
 }
 
 /// The host device is made: it is handed to Streamline, and the direct

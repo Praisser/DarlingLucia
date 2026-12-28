@@ -1189,6 +1189,16 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
     }
 }
 
+/// Frees memory a COM call gave.
+///
+/// # Safety
+/// `pv` came from such a call and is not used again.
+#[cfg(windows)]
+pub(crate) unsafe fn free_com(pv: *const std::ffi::c_void) {
+    // SAFETY: by contract.
+    unsafe { player::co_task_mem_free(pv) };
+}
+
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
@@ -1243,7 +1253,7 @@ mod player {
         })
     }
 
-    unsafe fn co_task_mem_free(pv: *const std::ffi::c_void) {
+    pub(super) unsafe fn co_task_mem_free(pv: *const std::ffi::c_void) {
         if let Some(free) = co_task_mem_free_fn() {
             // SAFETY: `free` is `ole32!CoTaskMemFree` and `pv` came from `GetMixFormat`.
             unsafe { free(pv) };

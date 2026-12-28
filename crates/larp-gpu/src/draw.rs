@@ -2631,6 +2631,9 @@ mod heap_pass_pool_tests {
 struct HeapPass<'a> {
     claimed: &'a AtomicU64,
     stamp: u64,
+    /// Another list took it for this frame, one submitted later
+    /// (`crate::phaseorder`).
+    again: bool,
     _lock: std::sync::MutexGuard<'a, ()>,
 }
 
@@ -2638,18 +2641,42 @@ impl<'a> HeapPass<'a> {
     fn begin(claimed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
         let stamp = frame.saturating_add(1);
         let prev = claimed.load(Ordering::Acquire);
-        if prev >= stamp {
+        if Self::served(claimed, frame) {
             return None;
         }
         // First pass (`prev == 0`): block so no worker ever binds an uninitialized `strides_gpu()`.
         // Steady state (`prev > 0`): non-blocking `try_lock` so other workers skip `WaitOnAddress`
         // and use the previous frame's valid `strides_gpu()` snapshot.
-        let guard = if prev == 0 {
-            lock.lock().unwrap_or_else(|e| e.into_inner())
-        } else {
-            lock.try_lock().ok()?
+        // A list submitted before the one that has the pass now waits for it, and takes it again.
+        let mut tries = 0;
+        let guard = loop {
+            if prev == 0 || crate::phaseorder::asks() == Some(crate::phaseorder::Asks::Before) {
+                break lock.lock().unwrap_or_else(|e| e.into_inner());
+            }
+            match lock.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                // Who has it says so right after it took the lock.
+                Err(_) if tries < 1_000 && crate::phaseorder::asks() == Some(crate::phaseorder::Asks::Unsaid) => {
+                    tries += 1;
+                    std::thread::yield_now();
+                }
+                Err(_) => return None,
+            }
         };
-        (claimed.load(Ordering::Acquire) < stamp).then_some(Self { claimed, stamp, _lock: guard })
+        if Self::served(claimed, frame) {
+            return None;
+        }
+        let again = claimed.load(Ordering::Acquire) >= stamp;
+        crate::phaseorder::takes(again);
+        Some(Self { claimed, stamp, again, _lock: guard })
+    }
+
+    /// Whether `frame`'s pass is in a list submitted no later than the one
+    /// this thread records.
+    fn served(claimed: &AtomicU64, frame: u64) -> bool {
+        claimed.load(Ordering::Acquire) >= frame.saturating_add(1)
+            && crate::phaseorder::asks() != Some(crate::phaseorder::Asks::Before)
     }
 
     /// Publishes the stamp (never lowering it: out-of-order frames stay refused).
@@ -5660,7 +5687,7 @@ impl State {
         static CLAIMED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
-        if picks_incremental_on() && CLAIMED.load(Ordering::Acquire) >= frame.saturating_add(1) {
+        if picks_incremental_on() && HeapPass::served(&CLAIMED, frame) {
             return Some(gpu);
         }
         if !list.first_use(ONCE) {
@@ -6020,7 +6047,8 @@ impl State {
         for (shadow, from, to) in &spans {
             // At most one whole refresh of an unwatched copy a frame, by its
             // own stamp: a copy made where one let go was has never been refreshed.
-            if shadow.unwatched() && !shadow.whole_due(frame) {
+            // (Taken again, the turn went to a list submitted later.)
+            if shadow.unwatched() && !shadow.whole_due(frame) && !pass.again {
                 continue;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));

@@ -51,6 +51,7 @@ pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
+pub mod phaseorder;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
@@ -160,6 +161,7 @@ pub mod planes;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
+pub mod turns;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
