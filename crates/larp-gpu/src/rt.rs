@@ -165,6 +165,8 @@ struct Ready {
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    /// Layer-owned inert stand-in BLAS (one NaN-x inactive triangle) for PTLAS.
+    inert_blas: Option<(ID3D12Resource, u64)>,
     /// The sites' counters (`larp_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
@@ -186,6 +188,8 @@ struct Copies {
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
     instances: Pass,
+    /// [`ptlas::INSTANCES_PTLAS`], used when persistent TLAS is active.
+    instances_ptlas: Option<Pass>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
@@ -401,8 +405,20 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
+    let inert_blas = if ptlas::enabled() {
+        let built = ptlas::build_inert_blas(host, &device);
+        if built.is_none() {
+            tracing::warn!(
+                "host ray tracing: PTLAS inert stand-in BLAS could not be built; persistent TLAS disabled"
+            );
+        }
+        built
+    } else {
+        None
+    };
+    let ptlas_active = ptlas::can_activate(ptlas::enabled(), inert_blas.as_ref().map(|b| b.1));
     let size = pool_bytes();
-    let Some(copies) = make_copies(&host.device, size) else {
+    let Some(copies) = make_copies(&host.device, size, ptlas_active) else {
         tracing::warn!(
             mb = size >> 20,
             "host ray tracing: the positions' pool or passes could not be made (its size: LARP_RT_POSITIONS_MB)"
@@ -437,6 +453,7 @@ fn make_ready() -> Option<Ready> {
         positions,
         empty,
         empty_gpu,
+        inert_blas,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -451,10 +468,13 @@ fn make_ready() -> Option<Ready> {
 /// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
-fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
+fn make_copies(device: &ID3D12Device, size: u64, ptlas_active: bool) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let instances_ptlas = ptlas_active
+        .then(|| pass(device, "instances (ptlas)", ptlas::INSTANCES_PTLAS, &INSTANCES_PTLAS_ROOT))
+        .flatten();
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
@@ -471,7 +491,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     // SAFETY: a live buffer.
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { pool, gpu, triangles, copy, instances })
+    Some(Copies { pool, gpu, triangles, copy, instances, instances_ptlas })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -1360,6 +1380,9 @@ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
+    }
+    if old.as_ref().is_some_and(|s| s.top) {
+        ptlas::note(at, None);
     }
     old
 }
@@ -3086,9 +3109,12 @@ fn job_isolated(dest: u64, inputs: u64) -> Option<(Job, Vec<(Arc<crate::shadow::
 
 mod instance_index;
 mod prebuild;
+mod ptlas;
 mod scratch;
 mod trace_preference;
 mod transient_pool;
+
+pub(crate) use ptlas::invalidate_shadow_upload as ptlas_invalidate_shadow_upload;
 
 /// Whether TLAS/BLAS prebuild memoization is enabled (`LARP_RT_PREBUILD_MEMO`, default ON; `0` disables).
 fn prebuild_memo_on() -> bool {
@@ -3125,7 +3151,11 @@ fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
     if job.top {
         let instances = if job.count > 0 { stand_in } else { 0 };
-        let flags = job.flags & !0x20;
+        let flags = if ptlas::enabled() {
+            (job.flags & !0x20) | ptlas::ALLOW_UPDATE
+        } else {
+            job.flags & !0x20
+        };
         let inputs = host_inputs(true, flags, job.count, &[], instances);
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         job.info = unsafe { prebuild::prebuild_info(&ready.device, &inputs) };
@@ -3358,7 +3388,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let sized = header(inputs).and_then(|h| {
         if h.top {
             let instances = if h.count > 0 { stand_in } else { 0 };
-            let flags = h.flags & !0x20;
+            let flags = if ptlas::enabled() {
+                (h.flags & !0x20) | ptlas::ALLOW_UPDATE
+            } else {
+                h.flags & !0x20
+            };
             let inputs = host_inputs(true, flags, h.count, &[], instances);
             // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
             let info = unsafe { prebuild::prebuild_info(&ready.device, &inputs) };
@@ -3389,7 +3423,11 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
             let scratch = if result > 0 {
-                info.ScratchDataSizeInBytes.max(256)
+                if top_count.is_some() && ptlas::enabled() {
+                    info.ScratchDataSizeInBytes.max(info.UpdateScratchDataSizeInBytes).max(256)
+                } else {
+                    info.ScratchDataSizeInBytes.max(256)
+                }
             } else {
                 info.ScratchDataSizeInBytes
             };
@@ -3792,6 +3830,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     } else {
         None
     };
+    let inert_gpu = ready.inert_blas.as_ref().map(|b| b.1);
+    let ptlas_active = ptlas::can_activate(ptlas::enabled(), inert_gpu);
+    let use_ptlas_pass = ptlas_active && ready.copies.instances_ptlas.is_some();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3811,7 +3852,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let (table, holds) = (&live.table, live.holds.clone());
         let ranges = live.ranges.clone();
         if !tlas_bound {
-            ready.copies.instances.bind(l);
+            if let Some(ptlas_pass) = ready.copies.instances_ptlas.as_ref().filter(|_| use_ptlas_pass) {
+                ptlas_pass.bind(l);
+            } else {
+                ready.copies.instances.bind(l);
+            }
             tlas_bound = true;
         }
         l.hold(Box::new(array.clone()));
@@ -3820,8 +3865,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, group_mask];
-            l.raw().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            if use_ptlas_pass {
+                let inert = inert_gpu.unwrap_or(0);
+                let constants = [job.count, (table.len() / 2) as u32, bias, group_mask, inert as u32, (inert >> 32) as u32];
+                l.raw().SetComputeRoot32BitConstants(0, ptlas::INSTANCES_PTLAS_CONSTANTS, constants.as_ptr().cast(), 0);
+            } else {
+                let constants = [job.count, (table.len() / 2) as u32, bias, group_mask];
+                l.raw().SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            }
             l.raw().SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.raw().SetComputeRootShaderResourceView(2, table_gpu);
             l.raw().SetComputeRootShaderResourceView(3, offsets_gpu);
@@ -3938,7 +3989,50 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
-            let info = job.info;
+            let mut info = job.info;
+            let mut ptlas_updates: Option<u32> = None;
+            if job.top && ptlas_active {
+                let dest_size = job.block.as_ref().map(|_| {
+                    let span = job.span.as_ref().map(|s| s.1);
+                    span.map_or(job.dest_bytes, |s| job.dest_bytes.min(s))
+                });
+                let resident = mapped.as_ref().map(|s| ptlas::Resident {
+                    top: s.0,
+                    updatable: s.1,
+                    gpu: s.4,
+                    ready: true,
+                });
+                let sizes = ptlas::SizeBudget {
+                    dest_size,
+                    scratch_size: job.scratch.map(|(_, range)| range),
+                    result_bytes: info.ResultDataMaxSizeInBytes,
+                    build_scratch_bytes: info.ScratchDataSizeInBytes,
+                    update_scratch_bytes: info.UpdateScratchDataSizeInBytes,
+                };
+                match ptlas::decide(
+                    ptlas::get(job.dest),
+                    resident,
+                    job.count,
+                    flags,
+                    sizes,
+                    ptlas::rebuild_every(),
+                ) {
+                    ptlas::Decision::PerformUpdate { next_updates } => {
+                        flags = (flags & !0x20) | ptlas::ALLOW_UPDATE | ptlas::PERFORM_UPDATE;
+                        ptlas_updates = Some(next_updates);
+                    }
+                    ptlas::Decision::FullAllowUpdate(reason) => {
+                        flags = (flags & !0x20) | ptlas::ALLOW_UPDATE;
+                        ptlas_updates = Some(ptlas::initial_updates_since_rebuild(reason, ptlas::rebuild_every()));
+                    }
+                    ptlas::Decision::FallbackNormalFull => {
+                        flags &= !(ptlas::ALLOW_UPDATE | ptlas::PERFORM_UPDATE);
+                        let raw_inputs = host_inputs(true, flags, job.count, &[], instance_descs);
+                        // SAFETY: `raw_inputs` has no host pointers read by prebuild.
+                        info = unsafe { prebuild::prebuild_info(&ready.device, &raw_inputs) };
+                    }
+                }
+            }
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let updating = flags & 0x20 != 0;
             // An update leaves its structure as compactable as it was: a compacted one is not
@@ -4110,6 +4204,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             );
             drop(m_guard);
             drop(old);
+            if job.top {
+                let slot = ptlas_updates.map(|updates_since_rebuild| ptlas::Slot {
+                    num_descs: job.count,
+                    base_flags: flags & !ptlas::PERFORM_UPDATE,
+                    gpu,
+                    dest_bytes: size,
+                    updates_since_rebuild,
+                    record_id: 0,
+                });
+                ptlas::note(job.dest, slot);
+            }
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -4879,6 +4984,11 @@ const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), optional hash index (t3), the instance array (u2).
 const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 4, uavs: 3 };
+const INSTANCES_PTLAS_ROOT: RootShape = RootShape {
+    constants: ptlas::INSTANCES_PTLAS_CONSTANTS,
+    srvs: 4,
+    uavs: 3,
+};
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 

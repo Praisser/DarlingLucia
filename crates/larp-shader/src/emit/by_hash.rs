@@ -180,6 +180,15 @@ pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
     lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
 }
 
+pub(crate) fn rt_opaque_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_OPAQUE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -1370,7 +1379,7 @@ mod loops_open_tests {
                 standard += 1;
             }
         }
-        assert_eq!(PROFILES.len(), 53);
+        assert_eq!(PROFILES.len(), 61);
         assert_eq!(standard, 7);
         assert_eq!(opt_profile_of(0x922e1d0ee1e19a85), OptProfile::NoHoist);
         assert_eq!(opt_profile_of(0xbad01f53f53248e5), OptProfile::Standard);

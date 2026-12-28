@@ -1313,5 +1313,9 @@ mod tests {
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must not affect Parts::env");
         }
+        assert!(
+            affects_blobs(OsStr::new("LARP_RT_OPAQUE")),
+            "LARP_RT_OPAQUE is a shader switch and must affect Parts::env"
+        );
     }
 }
