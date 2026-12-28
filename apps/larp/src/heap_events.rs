@@ -1267,6 +1267,20 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// (the title's stores and loads keep their order on x86-64, and the entry
 /// is a locked instruction). Once per draw: a load per named handle when
 /// there is nothing to copy, the fence, and a load of the count.
+fn batch_read_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_HEAP_EVENTS_BATCH_READ")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+fn parse_material_header(hdr: &[u8], bind_root_at: usize, bind_view_at: usize, bind_textures_at: usize) -> (u8, u8, usize) {
+    (hdr[bind_root_at], hdr[bind_view_at], usize::from(hdr[bind_textures_at]))
+}
+
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
@@ -1280,8 +1294,18 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         // the handles it names (which the function stamps).
         unsafe {
             if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
-                let root: u8 = load(descriptor + m.bind_root_at);
-                let view: u8 = load(descriptor + m.bind_view_at);
+                let hdr_len = m.bind_root_at.max(m.bind_view_at).max(m.bind_textures_at) + 1;
+                let (root, view, textures) = if batch_read_on() && hdr_len <= 64 {
+                    let mut hdr = [0u8; 64];
+                    std::ptr::copy_nonoverlapping(descriptor as *const u8, hdr.as_mut_ptr(), hdr_len);
+                    parse_material_header(&hdr[..hdr_len], m.bind_root_at, m.bind_view_at, m.bind_textures_at)
+                } else {
+                    (
+                        load(descriptor + m.bind_root_at),
+                        load(descriptor + m.bind_view_at),
+                        usize::from(load::<u8>(descriptor + m.bind_textures_at)),
+                    )
+                };
                 if (root != m.no_root_constant || view != 0) && of.slots != 0 {
                     #[cfg(feature = "diagnostics")]
                     table_looked(larp_hle::tableslots::BIND, material, &of);
@@ -1289,13 +1313,23 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
                         table_written(t, &of);
                     }
                 }
-                let textures = usize::from(load::<u8>(descriptor + m.bind_textures_at));
                 let blocks_at = descriptor + m.bind_textures_at + 1 + textures;
                 let named = usize::from(load::<u8>(blocks_at));
-                for j in 0..named {
-                    let k = usize::from(load::<u8>(blocks_at + 1 + j));
-                    if k < of.blocks && stamp(t, &of, k) == 0 {
-                        block_written(t, &of, k);
+                if batch_read_on() && named > 0 && named <= 64 {
+                    let mut block_indices = [0u8; 64];
+                    std::ptr::copy_nonoverlapping((blocks_at + 1) as *const u8, block_indices.as_mut_ptr(), named);
+                    for &raw_k in &block_indices[..named] {
+                        let k = usize::from(raw_k);
+                        if k < of.blocks && stamp(t, &of, k) == 0 {
+                            block_written(t, &of, k);
+                        }
+                    }
+                } else {
+                    for j in 0..named {
+                        let k = usize::from(load::<u8>(blocks_at + 1 + j));
+                        if k < of.blocks && stamp(t, &of, k) == 0 {
+                            block_written(t, &of, k);
+                        }
                     }
                 }
             }
@@ -1929,5 +1963,25 @@ mod tests {
         job(&opens);
         assert_eq!(marks.job_end(1, HEAPS[1].0), Some(0x30_0200));
         assert_eq!(sent.get(), 3);
+    }
+
+    #[test]
+    fn material_binding_batch_read_matches_scalar_loads() {
+        let mut buf = [0u8; 64];
+        buf[4] = 0xAA;
+        buf[9] = 0x03;
+        buf[15] = 0x07;
+        let ptr = buf.as_ptr() as usize;
+        let scalar = unsafe {
+            (
+                load::<u8>(ptr + 4),
+                load::<u8>(ptr + 9),
+                usize::from(load::<u8>(ptr + 15)),
+            )
+        };
+        let mut hdr = [0u8; 64];
+        unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, hdr.as_mut_ptr(), 16) };
+        let batched = parse_material_header(&hdr[..16], 4, 9, 15);
+        assert_eq!(batched, scalar);
     }
 }

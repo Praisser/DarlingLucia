@@ -362,3 +362,6 @@ Keep the save, route, camera, weather and time fixed. Compare LOD 0.5 with 1.0 f
 | `LARP_CONST_RAW_SRV_CACHE` | `0`, `1` | `1` | Per-list deduplication cache for constant-buffer raw SRVs (`0` disables). |
 | `LARP_INDIRECT_ARGS_PIN` | `0`, `1` | `1` | Pins resolved `Arc<Shadow>` across consecutive `ExecuteIndirect` calls on the same argument/count buffer (`0` disables). |
 | `LARP_APU_RECV_SPIN` | `0`, `1` | `1` | Brief 16-iteration `spin_loop()` `try_recv()` check on `larp-apu-*` workers before kernel wait (`0` disables). |
+| `LARP_TABLE_LIST_CACHE` | `0`, `1` | `1` | Per-command-list read-only `table_lists` descriptor table cache (`0` disables). |
+| `LARP_INDIRECT_FAST_PATH` | `0`, `1` | `1` | Per-command-list delta fast-path for consecutive `ExecuteIndirect` draws sharing state (`0` disables). |
+| `LARP_HEAP_EVENTS_BATCH_READ` | `0`, `1` | `1` | Batches contiguous descriptor header reads in `heap_events::material_binding` (`0` disables). |

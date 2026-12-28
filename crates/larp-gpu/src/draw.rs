@@ -578,6 +578,12 @@ pub(crate) struct State {
     /// Pinned indirect argument / count shadows across consecutive indirect calls.
     indirect_args_pin: Option<IndirectPin>,
     indirect_count_pin: Option<IndirectPin>,
+    /// Per-list barrier/write epoch, incremented on UAV dispatches, target transitions, and foreign passes.
+    list_barrier_epoch: u64,
+    /// Per-list read-only `table_lists` cache (`LARP_TABLE_LIST_CACHE`).
+    table_list_cache: TableListCache,
+    /// Per-list delta `ExecuteIndirect` fast-path key (`LARP_INDIRECT_FAST_PATH`).
+    indirect_fast_key: Option<IndirectFastKey>,
     /// Per-`State` cache for `memory::ready` keyed on `(list.id(), frame, memory_gen, addr_hash, const_hash)`.
     memory_ready_cache: Option<crate::memory::ReadyCache>,
     /// Host-side shadow of currently bound D3D12 vertex & index buffer views (cleared on `clear`/`set_again`/`cpu_rects`).
@@ -1090,6 +1096,8 @@ impl State {
         self.last_bind = [None; 2];
         self.table_const_raw_srv.clear();
         self.table_const_raw_epoch = ((0, 0), 0);
+        self.table_list_cache.clear();
+        self.indirect_fast_key = None;
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -1308,6 +1316,114 @@ fn indirect_args_pin_on() -> bool {
     })
 }
 
+fn table_list_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_TABLE_LIST_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn indirect_fast_path_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_INDIRECT_FAST_PATH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+const TABLE_LIST_CACHE_SLOTS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TableListKey {
+    list_id: u64,
+    stage_id: u64,
+    view_heap: usize,
+    tables_hash: u64,
+    buffer_seq: u64,
+    texture_seq: u64,
+    stage_moved: u64,
+    list_barrier_epoch: u64,
+}
+
+#[derive(Clone, Copy)]
+struct TableListEntry {
+    key: TableListKey,
+    handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+    made: [(u8, u32); 4],
+    made_len: u8,
+    persist: [(u32, u64); 4],
+    persist_len: u8,
+}
+
+#[derive(Default)]
+struct TableListCache {
+    list_id: u64,
+    slots: Vec<Option<TableListEntry>>,
+}
+
+impl TableListCache {
+    fn clear(&mut self) {
+        self.list_id = 0;
+        self.slots.iter_mut().for_each(|s| *s = None);
+    }
+
+    #[inline]
+    fn slot_index(key: &TableListKey) -> usize {
+        let mut h = key.stage_id ^ key.tables_hash.rotate_left(17) ^ (key.view_heap as u64).rotate_left(31);
+        h ^= key.buffer_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= key.list_barrier_epoch;
+        (h as usize) & (TABLE_LIST_CACHE_SLOTS - 1)
+    }
+
+    fn get(&mut self, key: &TableListKey) -> Option<&TableListEntry> {
+        if self.list_id != key.list_id {
+            self.clear();
+            self.list_id = key.list_id;
+            return None;
+        }
+        let idx = Self::slot_index(key);
+        self.slots.get(idx)?.as_ref().filter(|e| &e.key == key)
+    }
+
+    fn insert(&mut self, entry: TableListEntry) {
+        if self.list_id != entry.key.list_id {
+            self.clear();
+            self.list_id = entry.key.list_id;
+        }
+        if self.slots.is_empty() {
+            self.slots.resize(TABLE_LIST_CACHE_SLOTS, None);
+        }
+        let idx = Self::slot_index(&entry.key);
+        self.slots[idx] = Some(entry);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IndirectFastKey {
+    list_id: u64,
+    host_pipeline: usize,
+    host_signature: usize,
+    kind: u32,
+    stride: u32,
+    buffer_seq: u64,
+    texture_seq: u64,
+    list_barrier_epoch: u64,
+    input_vertex: Option<InputKey>,
+    input_index: Option<InputKey>,
+}
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 /// The counts a list's entries were walked under ([`Built`]):
 /// `stage::moved`, and [`Seen`]'s of the bits of buffer views, of texture
 /// views and of buffer objects' views emptied.
@@ -1359,6 +1475,7 @@ impl Reads<'_> {
 struct SlotTable {
     table: u64,
     described: Described,
+    transient_epoch: u64,
     used: bool,
     built: Box<Built>,
 }
@@ -3719,6 +3836,9 @@ impl State {
             rect_indirect_cache,
             indirect_args_pin,
             indirect_count_pin,
+            list_barrier_epoch,
+            table_list_cache,
+            indirect_fast_key,
             memory_ready_cache,
             host_vb,
             host_vb_valid,
@@ -3810,6 +3930,9 @@ impl State {
         *rect_indirect_cache = None;
         *indirect_args_pin = None;
         *indirect_count_pin = None;
+        *list_barrier_epoch = 0;
+        table_list_cache.clear();
+        *indirect_fast_key = None;
         *memory_ready_cache = None;
         *host_vb = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
         *host_vb_valid = 0;
@@ -4170,9 +4293,11 @@ impl State {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            at.transient_epoch = at.transient_epoch.wrapping_add(1);
             changed = true;
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            at.transient_epoch = at.transient_epoch.wrapping_add(1);
             changed = true;
         }
         let root_changed = !matches!(self.roots_ref(compute).get(s), Some(&Root::Table(h)) if h == handle);
@@ -4478,6 +4603,8 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.last_bind[1] = None;
+        self.list_barrier_epoch = self.list_barrier_epoch.wrapping_add(1);
+        self.indirect_fast_key = None;
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -4511,6 +4638,8 @@ impl State {
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
+        self.list_barrier_epoch = self.list_barrier_epoch.wrapping_add(1);
+        self.indirect_fast_key = None;
         // A foreign pass can leave heaps bound even when the title
         // expects none. Force the next bind to restore the empty set too.
         self.bound_heaps([usize::MAX; 2]);
@@ -4894,6 +5023,8 @@ impl State {
             crate::list::uses(list, self.depth as This, depth_state);
         }
         self.targets_noted = Some((list.uses_key(), depth_state));
+        self.list_barrier_epoch = self.list_barrier_epoch.wrapping_add(1);
+        self.indirect_fast_key = None;
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::TARGETS_NOTED, 1);
     }
@@ -5102,28 +5233,76 @@ impl State {
                 None
             } else if plan.lists {
                 ran_table_lists = true;
-                let (list_view_opt, t_safe, t_persist, t_plen) =
-                    self.table_lists(list, t, plan, compute, &mut made);
-                if !t_safe {
-                    bind_eligible = false;
-                } else if bind_eligible {
-                    for &(id, w) in &t_persist[..t_plen as usize] {
-                        if !bind_persist[..bind_persist_len].iter().any(|&(e, _)| e == id) {
-                            if bind_persist_len < 8 {
-                                bind_persist[bind_persist_len] = (id, w);
-                                bind_persist_len += 1;
-                            } else {
-                                bind_eligible = false;
+                let cache_key = if !t.stores
+                    && stage.root_uavs.is_empty()
+                    && !self.tables_gone
+                    && self.upload_blocks.is_empty()
+                    && table_list_cache_on()
+                    && self.heaps[0] != 0
+                {
+                    self.table_list_key(list, &stage.shader.hash, plan, compute, self.heaps[0])
+                } else {
+                    None
+                };
+                if let Some(key) = cache_key
+                    && let Some(entry) = self.table_list_cache.get(&key).copied()
+                {
+                    made.extend_from_slice(&entry.made[..entry.made_len as usize]);
+                    if bind_eligible {
+                        for &(id, w) in &entry.persist[..entry.persist_len as usize] {
+                            if !bind_persist[..bind_persist_len].iter().any(|&(e, _)| e == id) {
+                                if bind_persist_len < 8 {
+                                    bind_persist[bind_persist_len] = (id, w);
+                                    bind_persist_len += 1;
+                                } else {
+                                    bind_eligible = false;
+                                }
                             }
                         }
                     }
-                }
-                match list_view_opt {
-                    Some(view) => Some(view),
-                    None => {
-                        made.clear();
-                        made.push((0, u32::MAX));
-                        None
+                    Some(entry.handle)
+                } else {
+                    let (list_view_opt, t_safe, t_persist, t_plen) =
+                        self.table_lists(list, t, plan, compute, &mut made);
+                    if !t_safe {
+                        bind_eligible = false;
+                    } else if bind_eligible {
+                        for &(id, w) in &t_persist[..t_plen as usize] {
+                            if !bind_persist[..bind_persist_len].iter().any(|&(e, _)| e == id) {
+                                if bind_persist_len < 8 {
+                                    bind_persist[bind_persist_len] = (id, w);
+                                    bind_persist_len += 1;
+                                } else {
+                                    bind_eligible = false;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(key) = cache_key
+                        && let Some(handle) = list_view_opt
+                        && t_safe
+                        && made.len() <= 4
+                    {
+                        let mut made_arr = [(0u8, 0u32); 4];
+                        for (i, &m) in made.iter().enumerate() {
+                            made_arr[i] = m;
+                        }
+                        self.table_list_cache.insert(TableListEntry {
+                            key,
+                            handle,
+                            made: made_arr,
+                            made_len: made.len() as u8,
+                            persist: t_persist,
+                            persist_len: t_plen,
+                        });
+                    }
+                    match list_view_opt {
+                        Some(view) => Some(view),
+                        None => {
+                            made.clear();
+                            made.push((0, u32::MAX));
+                            None
+                        }
                     }
                 }
             } else {
@@ -8401,6 +8580,56 @@ impl State {
     /// cannot run (no view heap, a table nothing described, no scratch
     /// memory, no single slot); `made` is then as it was. `plan`: the
     /// stage's tables, as its host pipeline laid them out.
+    fn table_list_key(
+        &self,
+        list: &HostList,
+        shader_hash: &str,
+        plan: &crate::pipeline::host::Plan,
+        compute: bool,
+        view_heap: usize,
+    ) -> Option<TableListKey> {
+        let mut tables_hash = 0xcbf2_9ce4_8422_2325u64;
+        for table_plan in &plan.tables {
+            if !table_plan.half_dwords.is_empty() {
+                return None;
+            }
+            let slot = table_plan.slot;
+            tables_hash ^= u64::from(slot);
+            tables_hash = tables_hash.wrapping_mul(0x0100_0000_01b3);
+            let table = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(t)) => t,
+                _ => 0,
+            };
+            tables_hash ^= table;
+            tables_hash = tables_hash.wrapping_mul(0x0100_0000_01b3);
+            let sub = if let Some(s) = self.table_slots[usize::from(compute)].get(usize::from(slot))
+                && s.table == table
+            {
+                match s.described {
+                    Described::Persistent(id) => crate::tablefill::writes(id) ^ (u64::from(id) << 40),
+                    Described::Transient(_) => s.transient_epoch,
+                    Described::None => return None,
+                }
+            } else {
+                0
+            };
+            tables_hash ^= sub;
+            tables_hash = tables_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let (u0, u1) = list.uses_key();
+        let (r0, r1) = list.refresh_key();
+        Some(TableListKey {
+            list_id: list.id(),
+            stage_id: fnv1a_bytes(shader_hash.as_bytes()) ^ u64::from(compute),
+            view_heap,
+            tables_hash,
+            buffer_seq: crate::descriptor::stage::buffer_seq(),
+            texture_seq: crate::descriptor::stage::seq(),
+            stage_moved: crate::descriptor::stage::moved(),
+            list_barrier_epoch: self.list_barrier_epoch ^ u0.rotate_left(13) ^ u1.rotate_left(23) ^ r0.rotate_left(29) ^ r1.rotate_left(41),
+        })
+    }
+
     fn table_lists(
         &mut self,
         list: &HostList,
@@ -10804,17 +11033,55 @@ impl State {
             why("no host signature");
             return false;
         };
-        let ran = match exec_kind {
-            DRAW | INDEXED => self.prepare_for_with(list, exec_kind == INDEXED && !expand_rects, false, p),
-            MESH => self.prepare_for_with(list, false, true, p),
-            DISPATCH => self.bind(list, p, true),
-            _ => false,
+        let can_fast_indirect = indirect_fast_path_on()
+            && exec_kind != DISPATCH
+            && !expand_rects
+            && parts.is_none()
+            && self.dirty_roots[0] == 0
+            && !self.input_has_uploaded
+            && self.host_pipeline == p.pso.as_raw() as usize
+            && p.stages.iter().all(|s| !s.translated().stores && s.root_uavs.is_empty());
+        let fast_key = can_fast_indirect.then(|| {
+            let (u0, u1) = list.uses_key();
+            let (r0, r1) = list.refresh_key();
+            IndirectFastKey {
+                list_id: list.id(),
+                host_pipeline: self.host_pipeline,
+                host_signature: windows::core::Interface::as_raw(&signature) as usize,
+                kind: exec_kind,
+                stride: exec_stride,
+                buffer_seq: crate::descriptor::stage::buffer_seq(),
+                texture_seq: crate::descriptor::stage::seq(),
+                list_barrier_epoch: self.list_barrier_epoch ^ u0.rotate_left(13) ^ u1.rotate_left(23) ^ r0.rotate_left(29) ^ r1.rotate_left(41),
+                input_vertex: self.input_vertex,
+                input_index: self.input_index,
+            }
+        });
+        let ran = if let Some(key) = fast_key
+            && self.indirect_fast_key == Some(key)
+        {
+            true
+        } else {
+            let ok = match exec_kind {
+                DRAW | INDEXED => self.prepare_for_with(list, exec_kind == INDEXED && !expand_rects, false, p),
+                MESH => self.prepare_for_with(list, false, true, p),
+                DISPATCH => self.bind(list, p, true),
+                _ => false,
+            };
+            if ok && let Some(key) = fast_key && self.dirty_roots[0] == 0 && !self.input_has_uploaded {
+                self.indirect_fast_key = Some(key);
+            } else if exec_kind != DISPATCH {
+                self.indirect_fast_key = None;
+            }
+            ok
         };
         if ran && kind == DISPATCH {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
-        self.indirect_args_pin = None;
-        self.indirect_count_pin = None;
+            self.indirect_args_pin = None;
+            self.indirect_count_pin = None;
+            self.list_barrier_epoch = self.list_barrier_epoch.wrapping_add(1);
+            self.indirect_fast_key = None;
         }
         if !ran {
             restore_both(self, args, counter);
@@ -12161,6 +12428,7 @@ mod ambient_draw_tests {
         let transient_slots = vec![SlotTable {
             table: 0xABCD,
             described: Described::Transient(1),
+            transient_epoch: 0,
             used: true,
             built: Box::new(make_built(42, Own::None, false, 0)),
         }];
@@ -12181,6 +12449,7 @@ mod ambient_draw_tests {
         let mut stale_slots = vec![SlotTable {
             table: 0xABCD,
             described: Described::Transient(1),
+            transient_epoch: 0,
             used: true,
             built: Box::new(make_built(42, Own::View, false, 0)),
         }];
@@ -12216,6 +12485,7 @@ mod ambient_draw_tests {
         let persistent_slots = vec![SlotTable {
             table: 0xABCD,
             described: Described::Persistent(5),
+            transient_epoch: 0,
             used: true,
             built: Box::default(),
         }];
@@ -12234,6 +12504,7 @@ mod ambient_draw_tests {
         let none_slots = vec![SlotTable {
             table: 0xABCD,
             described: Described::None,
+            transient_epoch: 0,
             used: false,
             built: Box::new(make_built(42, Own::None, false, 0)),
         }];
@@ -12691,5 +12962,56 @@ mod spatial_filter_target_tests {
         let mut built = super::Built::default();
         built.batch_records.push(Some([1, 2, 3, 4]));
         assert_eq!(built.batch_records.len(), 1);
+    }
+
+    #[test]
+    fn table_list_cache_keys_on_barrier_epoch_and_clears_on_reset() {
+        let mut cache = super::TableListCache::default();
+        let base_key = super::TableListKey {
+            list_id: 1,
+            stage_id: 0xABCD,
+            view_heap: 0x1000,
+            tables_hash: 0x5555,
+            buffer_seq: 1,
+            texture_seq: 1,
+            stage_moved: 0,
+            list_barrier_epoch: 0,
+        };
+        cache.insert(super::TableListEntry {
+            key: base_key,
+            handle: windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0xDEAD_BEEF },
+            made: [(0, 16), (0, 0), (0, 0), (0, 0)],
+            made_len: 1,
+            persist: [(0, 0); 4],
+            persist_len: 0,
+        });
+        assert_eq!(cache.get(&base_key).map(|e| e.handle.ptr), Some(0xDEAD_BEEF));
+
+        let bumped_barrier = super::TableListKey { list_barrier_epoch: 1, ..base_key };
+        assert!(cache.get(&bumped_barrier).is_none());
+        let bumped_buf = super::TableListKey { buffer_seq: 2, ..base_key };
+        assert!(cache.get(&bumped_buf).is_none());
+        let bumped_tex = super::TableListKey { texture_seq: 2, ..base_key };
+        assert!(cache.get(&bumped_tex).is_none());
+
+        cache.clear();
+        assert!(cache.get(&base_key).is_none());
+
+        let mut state = super::State::default();
+        state.indirect_fast_key = Some(super::IndirectFastKey {
+            list_id: 1,
+            host_pipeline: 2,
+            host_signature: 3,
+            kind: 4,
+            stride: 20,
+            buffer_seq: 1,
+            texture_seq: 1,
+            list_barrier_epoch: 0,
+            input_vertex: None,
+            input_index: None,
+        });
+        state.host_compute_lost();
+        assert!(state.indirect_fast_key.is_none());
+        assert_eq!(state.list_barrier_epoch, 1);
     }
 }

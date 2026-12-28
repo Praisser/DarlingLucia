@@ -353,6 +353,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CONST_RAW_SRV_CACHE",
     "LARP_INDIRECT_ARGS_PIN",
     "LARP_LASTING_CHANGED_PAGES",
+    "LARP_TABLE_LIST_CACHE",
+    "LARP_INDIRECT_FAST_PATH",
+    "LARP_HEAP_EVENTS_BATCH_READ",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -1310,6 +1313,9 @@ mod tests {
             "LARP_THIN_WAKE_COALESCE",
             "LARP_LASTING_CHANGED_PAGES",
             "LARP_APU_RECV_SPIN",
+            "LARP_TABLE_LIST_CACHE",
+            "LARP_INDIRECT_FAST_PATH",
+            "LARP_HEAP_EVENTS_BATCH_READ",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must not affect Parts::env");
         }
