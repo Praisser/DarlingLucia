@@ -23,7 +23,7 @@ pub(crate) const FLAG_RESET: u32 = 1 << 0;
 pub(crate) const FLAG_HAS_DEPTH: u32 = 1 << 1;
 pub(crate) const FLAG_HAS_HIT: u32 = 1 << 2;
 pub(crate) const FLAG_HAS_MV: u32 = 1 << 3;
-pub(crate) const FLAG_HAS_NORMALS: u32 = 1 << 4;
+pub(crate) const FLAG_HAS_NORMALS: u32 = 1 << 7;
 pub(crate) const FLAG_HAS_CAMERA: u32 = 1 << 4;
 pub(crate) const FLAG_DEPTH_INV: u32 = 1 << 5;
 pub(crate) const FLAG_IN_PLACE: u32 = 1 << 6;
@@ -865,6 +865,14 @@ pub(crate) fn uav_2d_desc(format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DE
         Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+    }
+}
+
+pub(crate) fn safe_hit_srv_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    match fmt.0 {
+        39..=41 => DXGI_FORMAT_R32_FLOAT,
+        53 | 54 => DXGI_FORMAT_R16_FLOAT,
+        _ => fmt,
     }
 }
 

@@ -25,6 +25,7 @@ mod shader;
 mod subrender;
 mod title_opt;
 mod translate;
+mod upscaler_masks;
 mod version;
 mod rain;
 mod weather;

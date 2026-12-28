@@ -40,7 +40,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float4 sp = spatial_in.Load(int3(px, 0));
     float4 tp = temporal_in.Load(int3(px, 0));
     float  hist_len = max(hist_norm_in.Load(int3(px, 0)).w, 1.0);
-    float  alpha_keep = (flags & FLAG_IN_PLACE) != 0u ? 1.0 : noisy_in.Load(int3(px, 0)).a;
+    float  alpha_keep = noisy_in.Load(int3(px, 0)).a;
 
     float3 s_rgb = sanitize(sp.rgb);
     float3 t_rgb = sanitize(tp.rgb);

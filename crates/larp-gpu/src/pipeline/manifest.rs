@@ -203,7 +203,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VSYNC",
     "LARP_PARALLEL_HEAP_PASS",
     "LARP_DESC_READ_YIELD",
-    "LARP_DSTORAGE_LOW_IO_PRIO",
     // Commit W6 (Cache: NONE)
     "LARP_POOLHEAP_ISOLATE_FMT26",
     "LARP_ALIAS_OVERLAP_LIMIT",
@@ -228,7 +227,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PANEL_POSITION",
     "LARP_MENU_SCALE",
     "LARP_OVERLAY_OPACITY",
-    "LARP_DSTORAGE_STORE_ZLIB",
     "LARP_HITCH_MS",
     "LARP_MFG_UNLOCK",
     "LARP_MFG_PATH",
@@ -242,7 +240,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRAFFIC_DENSITY",
     // Commit W11 (Cache: NONE)
     "LARP_BYTEVIEW_CACHE",
-    "LARP_ALLOW_TAA_OFF",
     "MIMALLOC_ALLOW_LARGE_OS_PAGES",
     "MIMALLOC_ARENA_EAGER_COMMIT",
     "LARP_DELTA_BIND",
@@ -255,7 +252,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_EI_COALESCE",
     // Commit W16 (Cache: NONE)
     "LARP_XMEM_JOIN_VIEWS",
-    "LARP_DSTORAGE_LOW_IO_PRIO",
     "LARP_DSTORAGE_THREADS",
     // Commit W17 (Cache: NONE)
     "LARP_PATCH_CLZERO",
@@ -308,6 +304,55 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RR_MIP_BIAS",
     "LARP_RR_SANITIZE_COLOR",
     "LARP_UPSCALER_MASKS",
+    "LARP_RECOMP_OCCLUSION",
+    "LARP_RT_COLLECTOR_PREFETCH",
+    "LARP_WORLD_LOADER_PRIORITY",
+    "LARP_SHADOW_FIRST",
+    "LARP_DS_TRIGGER_STRENGTH",
+    "LARP_DS_HAPTICS",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_MERGE_MAX_DRAWS",
+    // Commit 2 runtime-only toggles (Cache: NONE)
+    "LARP_PTLAS",
+    "LARP_PTLAS_REBUILD_EVERY",
+    "LARP_RT_TRACE_PREF",
+    "LARP_RT_TRANSIENT_POOL",
+    "LARP_RT_BUILD_OVERLAP",
+    "LARP_RT_COMPACTION",
+    "LARP_RT_RECORD_SCRATCH",
+    "LARP_PIECES_READ_APART",
+    "LARP_PIPELINE_READY_FAST",
+    "LARP_SUBRENDER_LPT",
+    "LARP_RECOMP_TABLES",
+    "LARP_RECOMP_RING",
+    "LARP_RECOMP_RENDER",
+    "LARP_RECOMP_JOBS",
+    "LARP_RECOMP_MEM",
+    "LARP_RECOMP_STREAM_GC",
+    "LARP_RECOMP_CORE_RT",
+    "LARP_RECOMP_CLOCK",
+    "LARP_RECOMP_JOB_PACKETS",
+    "LARP_D3D12_DRED",
+    // Storm tuning, larp-list / heapfeed cuts & retired/runtime-only vars (Cache: NONE)
+    "LARP_PROMOTED_STAGE_CACHE",
+    "LARP_RT_MAX_BATCH",
+    "LARP_RT_COMPACT_MOST",
+    "LARP_RT_OFF_GLOSS",
+    "LARP_ADAPTER",
+    "LARP_CALM_LIGHTS",
+    "LARP_CHILD_GUARD",
+    "LARP_DENORMALS",
+    "LARP_DS_TRIGGERS",
+    "LARP_FILLED_LEVELS",
+    "LARP_FOLD_SENDS",
+    "LARP_MOUSE_CAMERA",
+    "LARP_TITLE_MEMORY",
+    "LARP_TITLE_PRIORITY_MAX",
+    "LARP_STAGE_IDLE_ADAPTIVE",
+    "LARP_DESC_BATCH_32",
+    "LARP_CONST_RAW_SRV_CACHE",
+    "LARP_INDIRECT_ARGS_PIN",
+    "LARP_LASTING_CHANGED_PAGES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -330,6 +375,7 @@ const RUNTIME_ONLY_PREFIXES: &[&str] = &[
     "LARP_APU_",
     "LARP_DSP_",
     "LARP_AUDIO_",
+    "LARP_XMA_",
     "LARP_SKIP_",
     "LARP_DLSS",
     "LARP_FG_",
@@ -1219,6 +1265,53 @@ mod tests {
         // Not one of the words: warned of, and on.
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
+        }
+    }
+
+    #[test]
+    fn dred_is_runtime_only_so_toggling_never_invalidates_warm_manifest() {
+        assert!(RUNTIME_ONLY.contains(&"LARP_D3D12_DRED"));
+    }
+
+    #[test]
+    fn runtime_only_has_no_duplicates_and_excludes_all_new_and_retired_toggles_from_env_hash() {
+        let mut seen = std::collections::HashSet::new();
+        for &name in RUNTIME_ONLY {
+            assert!(seen.insert(name), "duplicate RUNTIME_ONLY entry: {name}");
+        }
+        for var in [
+            "LARP_PROMOTED_STAGE_CACHE",
+            "LARP_D3D12_DRED",
+            "LARP_RECOMP_RENDER",
+            "LARP_PTLAS",
+            "LARP_RT_MAX_BATCH",
+            "LARP_RT_COMPACT_MOST",
+            "LARP_RT_OFF_GLOSS",
+            "LARP_ADAPTER",
+            "LARP_CALM_LIGHTS",
+            "LARP_CHILD_GUARD",
+            "LARP_DENORMALS",
+            "LARP_DS_TRIGGERS",
+            "LARP_FILLED_LEVELS",
+            "LARP_FOLD_SENDS",
+            "LARP_MOUSE_CAMERA",
+            "LARP_TITLE_MEMORY",
+            "LARP_TITLE_PRIORITY_MAX",
+            "LARP_XMA_CARRY",
+            "LARP_XMA_HOLD_MS",
+            "LARP_XMA_KEEP_DRY",
+            "LARP_XMA_PRIORITY",
+            "LARP_XMA_REFILL",
+            "LARP_STAGE_IDLE_ADAPTIVE",
+            "LARP_DESC_BATCH_32",
+            "LARP_CONST_RAW_SRV_CACHE",
+            "LARP_INDIRECT_ARGS_PIN",
+            "LARP_THIN_DEMAND",
+            "LARP_THIN_WAKE_COALESCE",
+            "LARP_LASTING_CHANGED_PAGES",
+            "LARP_APU_RECV_SPIN",
+        ] {
+            assert!(!affects_blobs(OsStr::new(var)), "{var} must not affect Parts::env");
         }
     }
 }

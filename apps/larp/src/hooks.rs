@@ -2065,6 +2065,32 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     h
 }
 
+const SAMPLER_KEY_BIAS_RVA: usize = 0x12B_9680;
+const SAMPLER_KEY_BIAS_ENTRY: &[u8] = &[
+    0x80, 0x39, 0x00, 0x74, 0x14, 0xC5, 0xFA, 0x10, 0x05, 0x93, 0x9A, 0x2F, 0x06,
+];
+static SAMPLER_TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn upscaler_mip_bias_hook(render_w: u32, output_w: u32) -> f32 {
+    larp_gpu::sampler::upscaler_mip_bias(render_w, output_w)
+}
+
+unsafe extern "system" fn sampler_key_bias(key: *mut u8) {
+    let base = SAMPLER_TITLE_BASE.load(Ordering::Relaxed);
+    // SAFETY: the matched title function receives a writable 36-byte key,
+    // and the global flag at `base + 0x75B_311C` matches the original operand.
+    unsafe {
+        if key.read() == 0
+            || ((base + 0x75B_311C) as *const u8).read_volatile() == 1 && key.add(8).read() & 0x20 == 0
+        {
+            return;
+        }
+        let global = ((base + 0x75B_3120) as *const f32).read_volatile();
+        let secondary = key.add(4).cast::<f32>();
+        secondary.write_unaligned(larp_gpu::sampler::sampler_key_bias(secondary.read_unaligned(), global));
+    }
+}
+
 /// Detours the title's upscaler pick in the image at `base` so that the
 /// FidelityFX path is taken (`LARP_UPSCALER`), and that path's render size;
 /// false if not placed, which leaves the pick as it was. Call before the
@@ -2117,6 +2143,31 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
                     f.rva
                 ),
             }
+            let f = &mode.mip_bias;
+            let mip_hook = upscaler_mip_bias_hook as *const () as usize;
+            // SAFETY: exact build match at `base`, no title threads running yet.
+            match unsafe { larp_loader::replace(base + f.rva, f.entry, mip_hook) } {
+                Ok(()) => {
+                    tracing::info!(rva = f.rva, "upscaler mip bias: title function replaced");
+                    if f.rva == 0x28F_19D0 {
+                        SAMPLER_TITLE_BASE.store(base, Ordering::Relaxed);
+                        // SAFETY: verified build and entry bytes before title threads start.
+                        if let Err(error) = unsafe {
+                            larp_loader::replace(
+                                base + SAMPLER_KEY_BIAS_RVA,
+                                SAMPLER_KEY_BIAS_ENTRY,
+                                sampler_key_bias as *const () as usize,
+                            )
+                        } {
+                            tracing::warn!(%error, "upscaler mip bias: native sampler easing unavailable");
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(rva = f.rva, %error, "upscaler mip bias: title function not replaced");
+                }
+            }
+            crate::upscaler_masks::install(base, &mode.masks);
             true
         }
         Err(e) => {

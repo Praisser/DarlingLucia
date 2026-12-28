@@ -136,7 +136,7 @@ mod fp16_exports;
 mod rt;
 mod rt_shadow_denoise;
 mod prep_meter;
-mod sampler;
+pub mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;

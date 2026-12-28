@@ -22,12 +22,12 @@ use crate::barriers::{
 use crate::host::HostList;
 
 const GROUP: u32 = 8;
-const VIEWS: u32 = 9 + 6 + 6; // temporal (9) + atrous (6) + stabilize (6) — packed per slot
 const TEMPORAL_BASE: usize = 0;
 const ATROUS_BASE: usize = 9;
-const STABILIZE_BASE: usize = 15;
+const STABILIZE_BASE: usize = ATROUS_BASE + 3 * 6; // 27
 // We run 3 A-Trous iterations so give each iteration its own 6-view sub-slot!
 const VIEWS_PER_FRAME: u32 = 9 + 6 * 3 + 6;
+const _: () = assert!(STABILIZE_BASE + 6 <= VIEWS_PER_FRAME as usize);
 
 const HISTORY_FMT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
@@ -130,7 +130,6 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
     };
     let device = &host.device;
     let pipes = pipelines(device)?;
-    let _ = VIEWS;
 
     let [w, h] = inputs.size;
     let in_place = inputs.noisy.as_raw() == inputs.target.as_raw();
@@ -185,7 +184,7 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
     unsafe {
         let nr_fmt = inputs.normals_rough.GetDesc().Format;
         let depth_fmt = inputs.depth.map_or(DXGI_FORMAT_R32_FLOAT, |t| super::safe_depth_srv_format(t.GetDesc().Format));
-        let hit_fmt = inputs.hit.map_or(DXGI_FORMAT_R16_FLOAT, |t| t.GetDesc().Format);
+        let hit_fmt = inputs.hit.map_or(DXGI_FORMAT_R16_FLOAT, |t| super::safe_hit_srv_format(t.GetDesc().Format));
         let mv_fmt = inputs.mv.map_or(DXGI_FORMAT_R16G16_FLOAT, |t| t.GetDesc().Format);
 
         // Pass 1: Temporal (base = TEMPORAL_BASE, 7 SRV + 2 UAV)
@@ -365,4 +364,16 @@ pub(crate) fn record(list: &HostList, inputs: &PassInputs<'_>) -> Result<(), Str
     record_textures(&raw, &restore_ext);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stabilize_base_does_not_collide_with_atrous_slots() {
+        assert_eq!(STABILIZE_BASE, 27);
+        const { assert!(STABILIZE_BASE >= ATROUS_BASE + 3 * 6) };
+        assert!(STABILIZE_BASE + 6 <= VIEWS_PER_FRAME as usize);
+    }
 }

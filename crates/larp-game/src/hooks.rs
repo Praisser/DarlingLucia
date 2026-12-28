@@ -392,9 +392,33 @@ pub struct RangeAllocator {
     pub head_b: usize,
 }
 
+/// A short title instruction sequence replaced in place.
+#[derive(Debug, Clone, Copy)]
+pub struct PatchedLoad {
+    /// Its offset in the image.
+    pub rva: usize,
+    /// Original title bytes verified before patching.
+    pub old: &'static [u8],
+    /// Replacement bytes written in place.
+    pub new: &'static [u8],
+}
+
+/// Title reactive and transparency mask hooks for external upscalers.
+#[derive(Debug, Clone, Copy)]
+pub struct UpscalerMasks {
+    /// Branch that skips creating the title's mask textures when FidelityFX is active.
+    pub textures: PatchedLoad,
+    /// Function that runs the upscaler pass and reads `asked` on the renderer object.
+    pub upscale: Function,
+    /// Byte offset on the renderer object telling the title whether masks are read.
+    pub asked: usize,
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
+    /// `frame_upscaler_mip_bias(render_w, output_w) -> f32`.
+    pub mip_bias: Function,
     /// `frame_upscaler_pick_mode() -> u32`: 7 (FidelityFX) when the device
     /// class is 6 (a Series S) and the caps have 0x40, else 6 (the title's
     /// own temporal upscaler). It fills the caps on first use.
@@ -414,6 +438,8 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// Reactive and transparency mask hooks.
+    pub masks: UpscalerMasks,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -1823,6 +1849,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         head_b: 0x908_F032,
     }),
     upscaler_mode: Some(UpscalerMode {
+        mip_bias: Function {
+            rva: 0x28F_19D0,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC5, 0xFA, 0x2A, 0xC1],
+            rip_relative: &[],
+        },
         pick: Function {
             rva: 0x7E_93F0,
             // The frame's allocation and the compare of the caps' guard
@@ -1844,6 +1875,19 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
+        masks: UpscalerMasks {
+            textures: PatchedLoad {
+                rva: 0x28F_0955,
+                old: &[0x0F, 0x85, 0x5A, 0x01, 0x00, 0x00],
+                new: &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+            },
+            upscale: Function {
+                rva: 0x28E_F700,
+                entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+                rip_relative: &[],
+            },
+            asked: 0x98,
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
