@@ -145,6 +145,9 @@ pub struct Title {
     /// [`STREAMING_PAUSE`] is the one the loan goes by; 0: none known (no
     /// loan).
     pub pause: usize,
+    /// Where the title keeps the address of its watch over a starved pool
+    /// ([`relieve`]); 0: not known.
+    pub watch: usize,
 }
 
 /// The bit of `g_sys_pause_q` held while the title holds the game until
@@ -964,6 +967,81 @@ fn burst_budget(lowered: u64, own: u64, budget: u64, room: u64) -> u64 {
         return budget;
     }
     own.min(lowered.saturating_add(BURST)).min(budget.saturating_add(room)).max(budget) & !0xFFFF
+}
+
+/// In the title's watch over a starved pool: the last step it took (-1 for
+/// none, 5 the last), and how often it then found nothing left to let go.
+const WATCH_STEP: usize = 0xDFC;
+const WATCH_SPENT: usize = 0xDF0;
+/// The room given above the pool's use to a title that runs out ([`relieve`]).
+const RELIEF: u64 = 192 << 20;
+
+/// Whether the title is running out of ways to make room: past its first
+/// step, or with none left.
+fn runs_out(step: i32, spent: u32) -> bool {
+    step >= 1 || spent > 0
+}
+
+/// The budget of a pool with `used` in use whose title runs out: [`RELIEF`]
+/// above the use, at most the title's `own`, never under `budget`.
+fn relief(used: u64, budget: u64, own: u64) -> u64 {
+    budget.max(used.saturating_add(RELIEF).min(own) & !0xFFFF)
+}
+
+/// Before each of the title's in-game ticks: room for a starved pool.
+///
+/// While a hand-out is refused and there is nothing the title may let go, its
+/// watch takes a step a look, six in all; three looks later it empties what it
+/// can and, still refused, stops the game (an `int3`). With the budget lowered
+/// here ([`lower_budget`]) a title may come to that which has memory of its own
+/// left, so it is given some back once it is past its first step, held as a
+/// burst is ([`Locked::burst`]). The card's room is not asked: a card past its
+/// budget is slower, a stopped game is worse.
+///
+/// Adapted from another GPL-3.0-or-later build.
+pub fn relieve() {
+    let Some(t) = TITLE.get() else { return };
+    if t.watch == 0 || LOWERED.load(Relaxed) == 0 {
+        return;
+    }
+    // SAFETY: the title's global, eight aligned bytes in its image: null, or
+    // its watch, which lives as long as the title; both counts are four
+    // aligned bytes of it, written on the thread that calls this.
+    let (step, spent) = unsafe {
+        let watch = (t.watch as *const usize).read_volatile();
+        if watch == 0 {
+            return;
+        }
+        (((watch + WATCH_STEP) as *const i32).read_volatile(), ((watch + WATCH_SPENT) as *const u32).read_volatile())
+    };
+    if !runs_out(step, spent) {
+        return;
+    }
+    let (used, budget, to) = {
+        let t = Locked::take();
+        let (used, budget) = (t.used(), t.budget());
+        let to = relief(used, budget, OWN.load(Relaxed));
+        if to > budget {
+            t.set_budget(to);
+        }
+        BURST_UNTIL.store(burst_now() + BURST_HOLD_MS, Relaxed);
+        (used, budget, to)
+    };
+    if to > budget {
+        static TIMES: AtomicU64 = AtomicU64::new(0);
+        let times = TIMES.fetch_add(1, Relaxed) + 1;
+        if times <= 16 || times.is_power_of_two() {
+            tracing::info!(
+                step,
+                spent,
+                times,
+                used_mb = used >> 20,
+                "streamed memory: the title runs out of room in its pool and would stop: the budget goes from {} MB to {} MB",
+                budget >> 20,
+                to >> 20
+            );
+        }
+    }
 }
 
 /// Milliseconds on the bursts' clock, from 1.
@@ -2404,6 +2482,16 @@ mod tests {
     }
 
     #[test]
+    fn a_title_out_of_room_is_given_some_up_to_its_own() {
+        const MIB: u64 = 1 << 20;
+        let given = |used: u64, budget: u64| relief(used * MIB, budget * MIB, 3977 * MIB) / MIB;
+        assert_eq!(given(2641, 2641), 2833);
+        assert_eq!(given(3900, 3900), 3977);
+        assert_eq!(given(1000, 2641), 2641);
+        assert_eq!([runs_out(-1, 0), runs_out(0, 0), runs_out(1, 0), runs_out(5, 2)], [false, false, true, true]);
+    }
+
+    #[test]
     fn a_burst_stays_within_the_card_the_title_and_its_most() {
         assert_eq!(burst_budget(2741 * MIB, 3977 * MIB, 2741 * MIB, 1200 * MIB), 3253 * MIB);
         assert_eq!(burst_budget(2741 * MIB, 3977 * MIB, 2741 * MIB, 100 * MIB), 2841 * MIB);
@@ -2446,6 +2534,7 @@ mod tests {
             peak: PEAK.as_ptr() as usize,
             categories: CATEGORY_BUDGETS.as_ptr() as usize,
             pause: PAUSE.as_ptr() as usize,
+            watch: 0,
         });
         OWN.store(3977 * MIB, Relaxed);
         LOWERED.store(2000 * MIB, Relaxed);

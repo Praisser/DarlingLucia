@@ -6198,14 +6198,13 @@ impl State {
         stores
     }
 
-    /// Runs a dispatch on the host. `threads`: x, y and z count threads
-    /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
-    /// thread groups.
-    fn note_hair_tables(&self) {
+    /// Where `p` reads the hair's textures, says which they are ([`crate::hairtables`]).
+    fn note_hair_tables(&self, p: &HostPipeline) {
+        let Some(views) = p.stages.first().and_then(|s| crate::hairtables::views_at(&s.shader.hash)) else { return };
         if let Some(&Root::Table(first)) = self.compute.first() {
             crate::hairtables::note_with(|| {
-                crate::hairtables::VIEWS_AT.map(|at| {
-                    let handle = first.checked_add(at)?;
+                views.map(|at| {
+                    let handle = first.checked_add(at?)?;
                     self.heap_of(handle)?;
                     crate::descriptor::view(handle)
                 })
@@ -6213,6 +6212,9 @@ impl State {
         }
     }
 
+    /// Runs a dispatch on the host. `threads`: x, y and z count threads
+    /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
+    /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if x == 0 || y == 0 || z == 0 {
             return;
@@ -6260,9 +6262,7 @@ impl State {
         if self.sky_miss_left_out(p) {
             return;
         }
-        if p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
-            self.note_hair_tables();
-        }
+        self.note_hair_tables(p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -6270,6 +6270,11 @@ impl State {
         self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let [x, y, z] = if p.stages.first().is_some_and(|s| crate::indirect::capped(&s.shader.hash)) {
+            crate::indirect::cap_direct([x, y, z])
+        } else {
+            [x, y, z]
+        };
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -8278,7 +8283,7 @@ impl State {
             let validation = w6::span(2);
             let table_plan_ptr = std::ptr::from_ref(table_plan) as usize;
             // Plan::of grows slot_bits only to set a bit, and never clears one.
-            let takes_slots = table_plan.every_slot || if w6::options().tables {
+            let takes_slots = table_plan.every_slot || !table_plan.ended_bits.is_empty() || if w6::options().tables {
                 !table_plan.slot_bits.is_empty()
             } else {
                 table_plan.slot_bits.iter().any(|&w| w != 0)
@@ -8313,10 +8318,7 @@ impl State {
                 }
                 let needs_byte_views = takes_slots
                     && !built.bytes.is_empty()
-                    && built.bytes.iter().any(|&k| {
-                        let slot_bit = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                        (table_plan.every_slot || slot_bit) && reads.has(u32::from(k))
-                    });
+                    && built.bytes.iter().any(|&k| built.needs_view(table_plan, k) && reads.has(u32::from(k)));
                 Some((
                     built.chunk,
                     built.offset,
@@ -8425,10 +8427,7 @@ impl State {
                     built
                         .bytes
                         .iter()
-                        .filter(|&&k| {
-                            let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                            (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                        })
+                        .filter(|&&k| built.needs_view(table_plan, k) && reads.has(u32::from(k)))
                         .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?)))),
                 );
             }
@@ -10085,9 +10084,8 @@ impl State {
         let p = crate::pipeline::host_pipeline(self.pipeline as This);
         if kind == DISPATCH
             && let Some(pipe) = p
-            && pipe.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash))
         {
-            self.note_hair_tables();
+            self.note_hair_tables(pipe);
         }
         let ran = self.execute_indirect_with(list, (kind, stride, max), arguments, count, p);
         if kind != DISPATCH {
@@ -10296,7 +10294,9 @@ impl State {
                 ran_compute = true;
                 crate::indirect::bound_split(list, (&args.buffer, offset))
                     .map(|(b, o)| (Some(b), o, kind, stride))
-            } else if crate::indirect::guarded() {
+            } else if crate::indirect::guarded()
+                || (kind == DISPATCH && p.stages.first().is_some_and(|s| crate::indirect::capped(&s.shader.hash)))
+            {
                 let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_compute = true;
                 crate::indirect::bound(list, (&args.buffer, offset), count, (kind, stride, max))
@@ -10659,7 +10659,31 @@ fn walked(entry: u32, found: &Entry) -> u32 {
         | (found.lasts as u32) << LASTS_SHIFT
 }
 
+/// The longest view, in bytes, that is given its end for the reads past it
+/// (`crate::pipeline`, `ended_bits`): a few of their 64-byte records. The case
+/// they are for is a list of one record.
+const ENDED_MOST: u32 = 256;
+
 impl Built {
+    /// Whether a stage of `plan` reads slot `k`, whose word names bytes by
+    /// their place, through a view of its own: its program takes the word as a
+    /// slot alone, or may read past a view this short and counts on zeros.
+    fn needs_view(&self, plan: &crate::pipeline::host::TablePlan, k: TableSlot) -> bool {
+        let set = |bits: &[u64]| bits.get(usize::from(k) / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+        plan.every_slot || set(&plan.slot_bits) || (set(&plan.ended_bits) && self.is_short(k))
+    }
+
+    /// Whether the bytes slot `k` names are [`ENDED_MOST`] at most (a record
+    /// that does not say counts as short).
+    fn is_short(&self, k: TableSlot) -> bool {
+        self.at
+            .get(usize::from(k))
+            .and_then(|&at| self.records.get(usize::from(at).checked_sub(1)?).copied().flatten())
+            .and_then(|raw| crate::descriptor::staged_record_from_words(crate::descriptor::words_from_u64x4(raw)))
+            .and_then(|r| crate::descriptor::stage::carried_bytes(&r))
+            .is_none_or(|(_, len)| len <= ENDED_MOST)
+    }
+
     /// Sets `owed`, `lasts_mask`, and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();

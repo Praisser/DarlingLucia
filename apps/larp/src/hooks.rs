@@ -1219,6 +1219,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             peak: base + p.peak,
             categories: base + p.categories,
             pause: base + p.pause,
+            watch: base + p.watch,
         },
         larp_hle::modules::dstorage::destination_in_flight,
         budget,
@@ -1355,6 +1356,8 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     // A weapon wheel slot hotkey's equip, before the tick's simulation.
     larp_hle::weapon_equip::on_tick();
     larp_hle::vehicle::sync_control_scheme_on_tick();
+    // Room for the streaming pool, before the tick looks whether it is starved.
+    larp_hle::pager::relieve();
     let result = original(state);
     larp_hle::reflex::tick_end();
     result

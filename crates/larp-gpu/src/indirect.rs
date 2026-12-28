@@ -503,6 +503,25 @@ pub(crate) fn bound(
     clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
 }
 
+/// The particles' viewport sprites (`ptfx_CS_PreRenderViewportSprite`), whose group count
+/// comes from the card's own particle count: other builds' players had the card stop in it
+/// during large explosions, with either kind of dispatch. Its records are always bounded by
+/// the clamp ([`bound`]), its direct dispatches by [`cap_direct`].
+pub(crate) fn capped(hash: &str) -> bool {
+    hash == "186de5778eb555c8"
+}
+
+/// The most groups of one dispatch, as the clamp has it (`GROUPS` in [`SOURCE`]).
+const MOST_GROUPS: u64 = 1 << 20;
+
+/// What the clamp makes of a dispatch of `groups` recorded with its counts: at most [`PART`]
+/// a dimension, and none at all past [`MOST_GROUPS`].
+pub(crate) fn cap_direct(groups: [u32; 3]) -> [u32; 3] {
+    let groups = groups.map(|n| n.min(PART));
+    // (three counts of 16 bits: the product fits)
+    if groups.iter().map(|&n| u64::from(n)).product::<u64>() > MOST_GROUPS { [0; 3] } else { groups }
+}
+
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
 /// The check of a record executed as made ([`record_check`]).
@@ -865,6 +884,16 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 #[cfg(test)]
 mod over_tests {
     use super::*;
+
+    #[test]
+    fn a_direct_dispatch_of_the_viewport_sprites_is_bounded_as_the_clamp_bounds_it() {
+        assert!(capped("186de5778eb555c8") && !capped("0f303afc7d91c03a"));
+        assert_eq!(cap_direct([40, 1, 1]), [40, 1, 1]);
+        assert_eq!(cap_direct([70_000, 2, 1]), [PART, 2, 1]);
+        assert_eq!(cap_direct([1024, 1024, 1]), [1024, 1024, 1]);
+        assert_eq!(cap_direct([1024, 1024, 2]), [0; 3]);
+        assert_eq!(cap_direct([u32::MAX; 3]), [0; 3]);
+    }
 
     #[test]
     fn oversized_scattering_and_trail_passes_split_in_parts() {

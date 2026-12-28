@@ -1355,6 +1355,29 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Struct
     old
 }
 
+/// `list` built or copied a structure where `old` stood. A top level there was built over
+/// bottom levels that end with it, and a list recorded after this one may still run before it
+/// and trace the bytes of before: `list` keeps them until it has run.
+///
+/// Adapted from another GPL-3.0-or-later build.
+fn keep_replaced(list: &HostList, old: &Option<Structure>) {
+    if let Some(old) = old.as_ref().filter(|s| s.top) {
+        keep_span(list, &old.span);
+        if let Some(holds) = &old.holds {
+            keep_holds(list, holds);
+        }
+    }
+}
+
+/// Whether a build of `kind` waits for the build before it in its batch: one of the other kind.
+/// (A top level reads the bottom levels it names; the card may build them side by side.)
+fn waits_for_kind(
+    last: &mut Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE>,
+    kind: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE,
+) -> bool {
+    last.replace(kind).is_some_and(|before| before != kind)
+}
+
 /// Takes the structure mapped at `at` out.
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
@@ -2922,7 +2945,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         keep_span(l, &from_span);
         keep_span(l, &span);
         l.note_rt_write();
-        let _old = put(
+        let old = put(
             m,
             dest,
             Structure {
@@ -2944,6 +2967,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 geom_sig,
             },
         );
+        keep_replaced(l, &old);
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -4123,6 +4147,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 },
             );
             drop(m_guard);
+            keep_replaced(l, &old);
             drop(old);
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -4223,15 +4248,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
+        let mut last_kind = None;
         for ((desc, _, slot), &(at, need)) in descs.iter_mut().zip(&scratch_at) {
             let cur_start = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
             let cur_end = cur_start.saturating_add(need.max(1));
-            if active_scratch
-                .iter()
-                .any(|&(s, e)| s == cur_start || (s < cur_end && cur_start < e))
+            if waits_for_kind(&mut last_kind, desc.Inputs.Type)
+                || active_scratch
+                    .iter()
+                    .any(|&(s, e)| s == cur_start || (s < cur_end && cur_start < e))
             {
                 l4.ResourceBarrier(&[uav_barrier()]);
                 active_scratch.clear();
@@ -6494,6 +6521,17 @@ mod recorded_destination_tests {
         assert_eq!(k1, k1_again);
         assert_ne!(k1, k2, "transform presence must change key");
         assert_ne!(k1, k3, "flags must change key");
+    }
+
+    #[test]
+    fn a_top_level_waits_for_the_bottom_levels_of_its_batch() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL as BOTTOM,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL as TOP,
+        };
+        let mut last = None;
+        let waits = [BOTTOM, BOTTOM, TOP, TOP, BOTTOM].map(|kind| super::waits_for_kind(&mut last, kind));
+        assert_eq!(waits, [false, false, true, false, true]);
     }
 
     #[test]

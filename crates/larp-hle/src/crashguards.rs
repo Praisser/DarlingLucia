@@ -34,6 +34,10 @@
 //!   256 on its stack with no look at its end (`+0x51ece50`, `+0x51ecf79`), over
 //!   its way back. A list as long as that array takes is now thinned to its latest
 //!   places that differ before one is added.
+//! - `pieces`: a piece of the map takes a 192-byte record as its part of the map
+//!   is loaded, from a pool of 55,000 made at start; with none left the title
+//!   runs into an `int3` (`+0x5248f91`). A long drive uses more and more of them.
+//!   The pool is made twice as large, and the heap it lies in larger by as much.
 //! - `scripts`: see `larp_loader::script_guard`.
 //!
 //! `LARP_CRASH_GUARDS=0` turns all of them off; a list of names (`jobs,sets`)
@@ -71,7 +75,7 @@ const TYPE: usize = 3;
 const SEARCH: usize = 4;
 const SETS: usize = 6;
 const CARS: usize = 8;
-static GUARDS: [Guard; 9] = [
+static GUARDS: [Guard; 10] = [
     guard("elements", "a full pool gave no element", elements),
     guard("records", "all render records were in use; those draws may have lacked textures for a moment", records),
     guard("model", "\"no model\" was answered as not loaded", model),
@@ -81,6 +85,7 @@ static GUARDS: [Guard; 9] = [
     guard("sets", "a set of records was kept below 64 KB; its oldest may have been dropped", sets),
     guard("scripts", "", scripts),
     guard("cars", "a vehicle's list of places was full and was thinned to the latest", cars),
+    guard("pieces", "", pieces),
 ];
 
 fn met(guard: usize) {
@@ -604,6 +609,64 @@ unsafe fn cars(base: usize) -> Installed {
     }
 }
 
+// --- pieces ---
+
+/// The one call that looks up how many records the pool of map pieces gets, the
+/// name it looks up before it, and the size of one behind it.
+const PIECES_COUNT: usize = 0x05ab_b940;
+const PIECES_COUNT_CALL: [u8; 5] = [0xe8, 0xfb, 0x35, 0x61, 0xff];
+const PIECES_NAME: usize = 0x05ab_b92d;
+const PIECES_NAME_CODE: [u8; 6] = [0x41, 0xb8, 0xe3, 0x75, 0xfc, 0x1e];
+const PIECES_SIZE: usize = 0x05ab_b974;
+const PIECES_SIZE_CODE: [u8; 6] = [0x41, 0xb8, 0xc0, 0x00, 0x00, 0x00];
+/// A record, and its place in the pool's list of free ones.
+const PIECE_BYTES: u64 = 0xc0 + 4;
+/// The list numbers the records in 17 bits, of which 0x1fffe says "none left".
+const PIECES_MOST: u32 = 0x1_fff0;
+/// How many records are added, at most: what the title asks for itself.
+const PIECES_ADDED: u32 = 55_000;
+/// The size of the heap the pool is made in, for each console, in the title's
+/// table: on the smaller one the title leaves little of it free.
+const PIECES_HEAPS: [(usize, u64); 2] = [(0x0618_6280, 258 << 20), (0x0618_62d0, 596 << 20)];
+const PIECES_ROOM: u64 = 11 << 20;
+const _: () = assert!(PIECES_ADDED as u64 * PIECE_BYTES <= PIECES_ROOM);
+static PIECES_LOOK_UP: AtomicUsize = AtomicUsize::new(0);
+
+/// The count the pool is made with: twice the title's, within the room made.
+fn more_pieces(title: u32) -> u32 {
+    title.saturating_add(title.min(PIECES_ADDED)).min(PIECES_MOST).max(title)
+}
+
+extern "system" fn pieces_looked_up(table: usize, buckets: u32, name: u32, otherwise: u32) -> u32 {
+    // SAFETY: the title's own lookup, stored before the call was aimed here,
+    // with its own arguments.
+    let original: extern "system" fn(usize, u32, u32, u32) -> u32 =
+        unsafe { std::mem::transmute(PIECES_LOOK_UP.load(Ordering::Acquire)) };
+    let title = original(table, buckets, name, otherwise);
+    let made = more_pieces(title);
+    tracing::info!(title, made, "crash guards: the pool of the map pieces' records is made larger");
+    made
+}
+
+unsafe fn pieces(base: usize) -> Installed {
+    PIECES_LOOK_UP.store(base + JOBS_LOOKUP, Ordering::Release);
+    // SAFETY: `install`'s promise; as for `kind`. All is compared before the
+    // first write, and the heaps are larger before the pool is.
+    unsafe {
+        same(base + PIECES_NAME, &PIECES_NAME_CODE)?;
+        same(base + PIECES_COUNT, &PIECES_COUNT_CALL)?;
+        same(base + PIECES_SIZE, &PIECES_SIZE_CODE)?;
+        for (at, bytes) in PIECES_HEAPS {
+            same(base + at, &bytes.to_le_bytes())?;
+        }
+        for (at, bytes) in PIECES_HEAPS {
+            patch(base + at, &bytes.to_le_bytes(), &(bytes + PIECES_ROOM).to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        call_site(base + PIECES_COUNT, &PIECES_COUNT_CALL, pieces_looked_up as *const () as usize)
+            .map_err(|e| e.to_string())
+    }
+}
+
 // --- scripts ---
 
 unsafe fn scripts(base: usize) -> Installed {
@@ -723,6 +786,15 @@ mod tests {
         assert_eq!(more_jobs(1000, None), more_jobs(1000, Some(8)));
         assert_eq!(more_jobs(5000, Some(64)), 5000);
         assert_eq!(more_jobs(0, Some(64)), 0);
+    }
+
+    #[test]
+    fn the_pool_of_map_pieces_doubles_within_its_heap_and_its_numbers() {
+        assert_eq!(more_pieces(55_000), 110_000);
+        assert_eq!(more_pieces(0), 0);
+        assert_eq!(more_pieces(100_000), PIECES_MOST);
+        assert_eq!(more_pieces(PIECES_MOST + 5), PIECES_MOST + 5);
+        const { assert!(PIECES_MOST < 0x1_fffe) };
     }
 
     #[test]
