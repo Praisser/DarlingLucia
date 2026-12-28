@@ -366,3 +366,5 @@ Keep the save, route, camera, weather and time fixed. Compare LOD 0.5 with 1.0 f
 | `LARP_INDIRECT_FAST_PATH` | `0`, `1` | `1` | Per-command-list delta fast-path for consecutive `ExecuteIndirect` draws sharing state (`0` disables). |
 | `LARP_HEAP_EVENTS_BATCH_READ` | `0`, `1` | `1` | Batches contiguous descriptor header reads in `heap_events::material_binding` (`0` disables). |
 | `LARP_ASYNC_DRAIN_HELD` | `0`, `1` | `1` | Offloads speculative `queue::drain_held` work (`Releaser::Queue`/`Helper`) to `larp-drain-held` with bounded backpressure (`0` runs synchronously). |
+| `LARP_DSTORAGE_IC_ADMIT_2HIT` | `0`, `1` | `1` | 2-hit ghost-filter admission for `inflate_cache` so one-shot streaming reads do not evict hot downtown chunks (`0` admits on 1st miss). |
+| `LARP_DSTORAGE_STORE_DYNAMIC_AGAIN` | `0`, `1` | `1` | Admits non-manifest chunks seen `>= 2` times within 60 s (`again_in_a_minute`) to the persistent DirectStorage store while below `cap_gb` (`0` restricts to manifest). |

@@ -344,6 +344,37 @@ pub(crate) fn should_lock_hot_hash(
         || data_len >= cap.saturating_mul(98) / 100
 }
 
+fn store_dynamic_again_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_STORE_DYNAMIC_AGAIN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+pub(crate) fn should_admit_hot_write_with(
+    hot_key: Option<u128>,
+    manifest: Option<&super::hot_hash::HotManifest>,
+    writing: bool,
+    locked_ro: bool,
+    runtime_enabled: bool,
+    dynamic_again: bool,
+    under_cap: bool,
+) -> bool {
+    if !writing || locked_ro || !runtime_enabled {
+        return false;
+    }
+    match manifest {
+        Some(m) => {
+            hot_key.is_some_and(|hk| m.contains(hk)) || (dynamic_again && under_cap)
+        }
+        None => true,
+    }
+}
+
+#[cfg(test)]
 #[inline]
 pub(crate) fn should_admit_hot_write(
     hot_key: Option<u128>,
@@ -352,13 +383,15 @@ pub(crate) fn should_admit_hot_write(
     locked_ro: bool,
     runtime_enabled: bool,
 ) -> bool {
-    if !writing || locked_ro || !runtime_enabled {
-        return false;
-    }
-    match manifest {
-        Some(m) => hot_key.is_some_and(|hk| m.contains(hk)),
-        None => true,
-    }
+    should_admit_hot_write_with(
+        hot_key,
+        manifest,
+        writing,
+        locked_ro,
+        runtime_enabled,
+        false,
+        true,
+    )
 }
 
 fn check_and_lock_hot_hash(store: &Store, entries: u64, data_len: u64) -> bool {
@@ -1257,6 +1290,7 @@ pub(crate) struct Wanted<'a> {
     key: Key,
     hot_key: Option<u128>,
     file: &'a FileId,
+    dynamic_again: bool,
 }
 
 /// The store's interest in a request: a BCPack request (with or without
@@ -1290,10 +1324,14 @@ pub(crate) fn wanted<'a>(
         UNKNOWN_FILE.fetch_add(1, Relaxed);
         return None;
     };
+    let dynamic_again = store_dynamic_again_enabled()
+        && HOT_MANIFEST.get().is_some()
+        && super::work::seen_again_recently(request);
     Some(Wanted {
         key: Key::of(file, request),
         hot_key,
         file,
+        dynamic_again,
     })
 }
 
@@ -1479,12 +1517,17 @@ impl Wanted<'_> {
 
     #[inline]
     pub(crate) fn wants_write(&self) -> bool {
-        should_admit_hot_write(
+        let under_cap = STORE
+            .get()
+            .is_some_and(|s| DATA_END.load(Relaxed) < s.cap.saturating_mul(98) / 100);
+        should_admit_hot_write_with(
             self.hot_key,
             HOT_MANIFEST.get(),
             WRITING.load(Acquire),
             STORE_LOCKED_READ_ONLY.load(Acquire),
             RUNTIME_ENABLED.load(Acquire),
+            self.dynamic_again,
+            under_cap,
         ) && STATE.load(Acquire) != FAILED
     }
 
@@ -1629,6 +1672,43 @@ mod tests {
         assert!(after_spike_cap <= MAX_RETAINED_RECORD);
     }
 
+    #[test]
+    fn dynamic_again_admits_repeat_non_manifest_chunk_until_cap() {
+        let (raw, _) = super::super::hot_hash::encode_manifest(&[0x1111u128], 64 << 20, 4096);
+        let manifest = super::super::hot_hash::decode_manifest(&raw, PathBuf::from("test.bin")).unwrap();
+        let miss = Some(0x9999u128);
+        // 1st inflate (dynamic_again=false): non-manifest chunk is rejected.
+        assert!(!should_admit_hot_write_with(
+            miss,
+            Some(&manifest),
+            true,
+            false,
+            true,
+            false,
+            true,
+        ));
+        // 2nd inflate (dynamic_again=true) while under cap: admitted.
+        assert!(should_admit_hot_write_with(
+            miss,
+            Some(&manifest),
+            true,
+            false,
+            true,
+            true,
+            true,
+        ));
+        // 2nd inflate once cap is reached (under_cap=false): rejected.
+        assert!(!should_admit_hot_write_with(
+            miss,
+            Some(&manifest),
+            true,
+            false,
+            true,
+            true,
+            false,
+        ));
+    }
+
     fn store_in(dir: &Path, cap: u64) -> Store {
         Store {
             data: dir.join("data.bin"),
@@ -1680,7 +1760,7 @@ mod tests {
     }
 
     fn get_entry(store: &Store, file: &FileId, offset: u64, n: u32) -> Option<Vec<u8>> {
-        let wanted = Wanted { key: Key::of(file, &test_request(offset, n)), hot_key: None, file };
+        let wanted = Wanted { key: Key::of(file, &test_request(offset, n)), hot_key: None, file, dynamic_again: false };
         let loc = store.index.read().unwrap().get(&wanted.key.hash()).copied()?;
         let copied = wanted.read(store, loc).ok().map(|s| s.bytes().to_vec());
         let mut direct = vec![0xee; loc.decoded_len() + 3];

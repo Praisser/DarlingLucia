@@ -10,7 +10,7 @@
 //! `ullAvailPageFile >= 3 GiB`. Misses reuse worker-local `Spares` buffers so zero
 //! `to_vec()` clones occur.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -24,6 +24,7 @@ const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const GIB: u64 = 1 << 30;
 const MAX_ENTRIES_PER_SHARD: usize = 4096;
+const GHOST_CAP_PER_SHARD: usize = 4096;
 const MAX_RECORD_BYTES: usize = 16 * MIB;
 const MIN_RECORD_BYTES: usize = 512;
 
@@ -59,14 +60,65 @@ pub(super) struct Key {
     pub(super) size: u32,
 }
 
+#[inline]
+fn ghost_key_hash(key: &Key) -> u64 {
+    let mut h = u64::from(key.size).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    match key.source {
+        Source::File { generation, offset, bytes } => {
+            h ^= generation.wrapping_mul(0xd6e8_feb8_6659_fd93);
+            h ^= offset.rotate_left(17);
+            h ^= u64::from(bytes).wrapping_mul(0xa076_1d64_78bd_642f);
+        }
+        Source::Memory(bytes) => {
+            let a = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let b = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            h ^= a ^ b.rotate_left(23);
+        }
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+fn ic_admit_2hit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_IC_ADMIT_2HIT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 #[derive(Default)]
 struct Shard {
     used: usize,
     order: VecDeque<Key>,
     data: HashMap<Key, (Arc<Vec<u8>>, bool)>,
+    ghost_order: VecDeque<u64>,
+    ghost_set: HashSet<u64>,
 }
 
 impl Shard {
+    fn record_ghost_or_admit(&mut self, key: &Key) -> bool {
+        if self.data.contains_key(key) {
+            return false;
+        }
+        let h = ghost_key_hash(key);
+        if self.ghost_set.remove(&h) {
+            return true;
+        }
+        if self.ghost_order.len() >= GHOST_CAP_PER_SHARD
+            && let Some(old) = self.ghost_order.pop_front()
+        {
+            self.ghost_set.remove(&old);
+        }
+        if self.ghost_set.insert(h) {
+            self.ghost_order.push_back(h);
+        }
+        false
+    }
     fn get(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
         let (value, referenced) = self.data.get_mut(key)?;
         *referenced = true;
@@ -325,6 +377,7 @@ fn ensure_target_initialized() -> usize {
 pub(super) fn ram_tier_bounds(total_ram_gib: Option<u64>) -> (usize, usize) {
     match total_ram_gib {
         Some(g) if g > 28 => (384 * MIB, 1024 * MIB),
+        Some(g) if g >= 22 => (256 * MIB, 1024 * MIB),
         Some(g) if g >= 17 => (256 * MIB, 640 * MIB),
         _ => (64 * MIB, 256 * MIB),
     }
@@ -599,6 +652,14 @@ pub(super) fn insert_owned(key: Key, mut data: Vec<u8>, len: usize) {
         }
         return;
     }
+    if ic_admit_2hit_enabled() {
+        let mut guard = shard_for(&key).lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.record_ghost_or_admit(&key) {
+            drop(guard);
+            keep_spares(releases, std::iter::once(data));
+            return;
+        }
+    }
     let arc = Arc::new(data);
     let (before, after, retired, evicted) = {
         let mut guard = shard_for(&key).lock().unwrap_or_else(|e| e.into_inner());
@@ -669,7 +730,7 @@ mod tests {
     #[test]
     fn test_inflate_cache_ram_tiered_bands_16_24_32_gb() {
         assert_eq!(ram_tier_bounds(Some(16)), (64 * MIB, 256 * MIB));
-        assert_eq!(ram_tier_bounds(Some(24)), (256 * MIB, 640 * MIB));
+        assert_eq!(ram_tier_bounds(Some(24)), (256 * MIB, 1024 * MIB));
         assert_eq!(ram_tier_bounds(Some(32)), (384 * MIB, 1024 * MIB));
         assert_eq!(
             compute_dynamic_target_for_ram(Some(16), 12 * GIB, 12 * GIB),
@@ -677,7 +738,7 @@ mod tests {
         );
         assert_eq!(
             compute_dynamic_target_for_ram(Some(24), 16 * GIB, 16 * GIB),
-            640 * MIB
+            1024 * MIB
         );
         assert_eq!(
             compute_dynamic_target_for_ram(Some(32), 24 * GIB, 24 * GIB),
@@ -695,6 +756,25 @@ mod tests {
         assert!(p_3_0 <= p_5_0);
         // Below 2 GiB pagefile, 24 GB RAM can still shrink under real pressure.
         assert_eq!(compute_dynamic_target_for_ram(Some(24), 8 * GIB, GIB / 2), 256 * MIB);
+    }
+
+    #[test]
+    fn scan_resistance_2hit_ghost_keeps_hot_entries() {
+        let mut shard = Shard::default();
+        let hot = Key { source: Source::File { generation: 1, offset: 0, bytes: 10 }, size: 4096 };
+        // 1st miss: recorded in ghost, not admitted.
+        assert!(!shard.record_ghost_or_admit(&hot));
+        // 2nd miss: promoted from ghost and inserted into main cache.
+        assert!(shard.record_ghost_or_admit(&hot));
+        let _ = shard.insert(hot, Arc::new(vec![7u8; 4096]), 4096);
+        assert!(shard.get(&hot).is_some());
+
+        // Flood with 100 unique one-shot chunks: none pass 2-hit admission, so `hot` survives.
+        for i in 1..=100u64 {
+            let one_shot = Key { source: Source::File { generation: 1, offset: i * 4096, bytes: 10 }, size: 4096 };
+            assert!(!shard.record_ghost_or_admit(&one_shot), "one-shot chunk {i} must not bypass ghost");
+        }
+        assert!(shard.get(&hot).is_some(), "hot chunk must not be evicted by one-shot scan");
     }
 
     #[test]

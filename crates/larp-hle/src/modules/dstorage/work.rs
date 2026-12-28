@@ -49,6 +49,19 @@ fn met(slot: &AtomicU64, n: u64, now: u64) -> Option<u64> {
     (old & !SECOND == name).then(|| now.saturating_sub(old & SECOND))
 }
 
+static FIRST: OnceLock<Instant> = OnceLock::new();
+
+pub(super) fn seen_again_recently(request: &Request) -> bool {
+    let Some(file) = super::file_id(request) else {
+        return false;
+    };
+    let n = number(file.path_number(), request.offset);
+    let now = FIRST.get().map_or(0, |t| t.elapsed().as_secs()).min(SECOND);
+    let name = (n | (1 << SECOND_BITS)) & !SECOND;
+    let old = MET[n as usize & (SLOTS - 1)].load(Relaxed);
+    old & !SECOND == name && now.saturating_sub(old & SECOND) <= 60
+}
+
 fn note_again(request: &Request, now_ms: u64) {
     let Some(file) = super::file_id(request) else { return };
     let n = number(file.path_number(), request.offset);
@@ -96,7 +109,6 @@ fn kind(options: u64, served: Served) -> usize {
 }
 
 pub(super) fn finished(request: &Request, served: Served, started: Started) {
-    static FIRST: OnceLock<Instant> = OnceLock::new();
     let kind = kind(request.options, served);
     let sums = &SUMS[kind];
     let us = started.at.elapsed().as_micros() as u64;
