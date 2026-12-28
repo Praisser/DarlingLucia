@@ -65,6 +65,11 @@
     (0xa6478bc7f3711c07, OptProfile::RematOnly),
     (0x7168dd781ca7efb9, OptProfile::RematOnly),
 
+    // --- Wave 1 Heavy Compute Profiles (2fe07814, a53a7977, 87df9971) ---
+    (0x2fe078146e7045ff, OptProfile::BalancedSinkRematWide),
+    (0xa53a7977fe762268, OptProfile::BalancedSinkRematWide),
+    (0x87df99711607dd60, OptProfile::BalancedSinkRemat),
+
     // --- Explicit Standard Pins (prevent Auto Balanced heuristic from hurting hot-loop shaders) ---
     (0xbad01f53f53248e5, OptProfile::Standard),
     (0x117143a278e9a631, OptProfile::Standard),

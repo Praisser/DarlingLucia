@@ -1379,10 +1379,13 @@ mod loops_open_tests {
                 standard += 1;
             }
         }
-        assert_eq!(PROFILES.len(), 61);
+        assert_eq!(PROFILES.len(), 64);
         assert_eq!(standard, 7);
         assert_eq!(opt_profile_of(0x922e1d0ee1e19a85), OptProfile::NoHoist);
         assert_eq!(opt_profile_of(0xbad01f53f53248e5), OptProfile::Standard);
+        assert_eq!(opt_profile_of(0x2fe078146e7045ff), OptProfile::BalancedSinkRematWide);
+        assert_eq!(opt_profile_of(0xa53a7977fe762268), OptProfile::BalancedSinkRematWide);
+        assert_eq!(opt_profile_of(0x87df99711607dd60), OptProfile::BalancedSinkRemat);
     }
 }
 
