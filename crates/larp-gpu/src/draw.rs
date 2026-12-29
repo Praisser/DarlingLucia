@@ -9673,6 +9673,8 @@ impl State {
                 };
                 if let Some(dp) = delta_patch
                     && kept.is_none()
+                    && !emptied
+                    && !opened
                     && let Some(&(_, word)) = dp.unchanged.iter().find(|&&(s, _)| s == k)
                 {
                     built.words[k as usize] = word;

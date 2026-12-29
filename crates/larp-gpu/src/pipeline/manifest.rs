@@ -366,6 +366,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TABLEFILL_DELTA_PATCH",
     "LARP_GLOBAL_TABLE_LOCKFREE",
     "LARP_COPYBACK_FRAME_END",
+    "LARP_ONE_QUEUE",
     "LARP_ASYNC_DRAIN_HELD",
     // Wave 5A (Cache: NONE)
     "LARP_OPT_COPYBACK_COALESCE",
@@ -1342,6 +1343,7 @@ mod tests {
             "LARP_TABLEFILL_DELTA_PATCH",
             "LARP_GLOBAL_TABLE_LOCKFREE",
             "LARP_COPYBACK_FRAME_END",
+            "LARP_ONE_QUEUE",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must not affect Parts::env");
         }
