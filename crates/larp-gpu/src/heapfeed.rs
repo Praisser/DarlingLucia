@@ -2724,12 +2724,11 @@ fn merge_small_batches(
         prefix_writes = prefix_writes.saturating_add(bw.len());
         prefix_bytes = prefix_bytes.saturating_add(bs.len());
         let ooo = b_min < running_max;
-        if ooo && prefix_bytes <= u32::MAX as usize {
-            merge_upto = idx + 1;
-        } else if consecutive_open
-            && idx == merge_upto
-            && prefix_writes <= MAX_MERGED_SMALL_WRITES
-            && prefix_bytes <= MAX_MERGED_SMALL_BYTES
+        if (ooo && prefix_bytes <= u32::MAX as usize)
+            || (consecutive_open
+                && idx == merge_upto
+                && prefix_writes <= MAX_MERGED_SMALL_WRITES
+                && prefix_bytes <= MAX_MERGED_SMALL_BYTES)
         {
             merge_upto = idx + 1;
         } else {
