@@ -830,6 +830,7 @@ pub(crate) fn record_ram_miss_decode(
 /// Flushes the final `hot_hashes.bin` + `hot_hashes_report.txt` on shutdown
 /// cleanly and without deadlock.
 pub(crate) fn shutdown_and_flush() {
+    super::store::flush_meta_on_shutdown();
     if !is_capture_mode() {
         return;
     }

@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{BufWriter, Write};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
@@ -56,6 +57,35 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 const QUEUE_BYTES: u64 = 64 << 20;
 const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
 const DEFAULT_CAP_GB: u64 = 8;
+/// Sane hard bounds for `LARP_DSTORAGE_STORE_CAP_GB` / `LARP_DSTORAGE_CACHE_GB`
+/// (`0` / `off` / `false` / `no` still disable the store).
+const MIN_CAP_GB: u64 = 1;
+const MAX_CAP_GB: u64 = 128;
+/// Trigger atomic quiescent compaction once `data_len` reaches 95% of `cap`.
+const COMPACT_TRIGGER_PCT: u64 = 95;
+/// Compact down to ~75% of `cap`, keeping hot (`freq > 0`) + most recent entries.
+const COMPACT_TARGET_PCT: u64 = 75;
+/// Fixed SR-S3-FIFO metadata table: 524,288 x 1-byte slots = 512 KiB RAM total
+/// (2-bit saturating hit frequency + 6-bit non-wrapping recency epoch stamp).
+const META_SLOTS: usize = 1 << 19;
+const FREQ_MASK: u8 = 0x03;
+const STAMP_SHIFT: u32 = 2;
+const STAMP_MAX: u8 = 0x3F;
+const STAMP_HALVED_EPOCH: u8 = 32;
+const WATERMARK_STEP: u64 = 4096;
+const META_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+const META_MAGIC: &[u8; 16] = b"larp dsmeta\0\0\0\0\0";
+const META_VERSION: u32 = 1;
+const META_HEADER_BYTES: usize = 16 + 4 + HEADER as usize + 4;
+const META_FILE_BYTES: usize = META_HEADER_BYTES + META_SLOTS + 4;
+const COMMIT_MAGIC: &[u8; 8] = b"LDSCMT01";
+const COMMIT_BYTES: usize = 8 + 8 + 8 + 8 + 4;
+const DATA_TMP: &str = "data.tmp";
+const INDEX_TMP: &str = "index.tmp";
+const META_TMP: &str = "meta.tmp";
+const META_FILE: &str = "meta.bin";
+const COMMIT_TMP: &str = "compact.commit.tmp";
+const COMMIT_FILE: &str = "compact.commit";
 /// Minimum store cap required to enable multi-MiB hysteresis eviction windows
 /// (smaller caps in unit tests preserve exact single-record wrap semantics).
 const HYSTERESIS_MIN_CAP: u64 = 32 << 20;
@@ -68,6 +98,428 @@ const MIN_FREE: u64 = 20 << 30;
 const ROOM_EVERY: Duration = Duration::from_secs(5);
 /// Maximum retained thread-local record buffer size in [`Wanted::read`].
 const MAX_RETAINED_RECORD: usize = 4 << 20;
+
+fn parse_bool_default_on(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn compact_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bool_default_on(std::env::var("LARP_DSTORAGE_STORE_COMPACT").ok().as_deref()))
+}
+
+#[inline]
+fn should_compact(data_len: u64, cap: u64) -> bool {
+    cap > HEADER && data_len >= cap.saturating_mul(COMPACT_TRIGGER_PCT) / 100
+}
+
+#[inline]
+fn compact_target_bytes(cap: u64) -> u64 {
+    cap.saturating_mul(COMPACT_TARGET_PCT) / 100
+}
+
+/// Fixed-size SR-S3-FIFO metadata table (`512 KiB` RAM total regardless of cap):
+/// each `AtomicU8` slot packs a 2-bit saturating hit counter (`0..=3`, low bits)
+/// and a 6-bit monotonic recency epoch stamp (`0..=63`, high bits).
+struct SrS3FifoMeta {
+    slots: Box<[AtomicU8]>,
+    epoch: AtomicU8,
+    ops: AtomicU64,
+    dirty: AtomicBool,
+    age_lock: Mutex<()>,
+    flush_lock: Mutex<()>,
+}
+
+impl SrS3FifoMeta {
+    fn new() -> Self {
+        let slots: Vec<AtomicU8> = (0..META_SLOTS).map(|_| AtomicU8::new(0)).collect();
+        Self {
+            slots: slots.into_boxed_slice(),
+            epoch: AtomicU8::new(1),
+            ops: AtomicU64::new(0),
+            dirty: AtomicBool::new(false),
+            age_lock: Mutex::new(()),
+            flush_lock: Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn ram_bytes() -> usize {
+        std::mem::size_of::<Self>() + META_SLOTS * std::mem::size_of::<AtomicU8>()
+    }
+
+    #[inline]
+    fn slot_index(hash: u64) -> usize {
+        ((hash ^ (hash >> 32)) as usize) & (META_SLOTS - 1)
+    }
+
+    #[inline]
+    fn pack(freq: u8, stamp: u8) -> u8 {
+        ((stamp & STAMP_MAX) << STAMP_SHIFT) | (freq & FREQ_MASK)
+    }
+
+    #[inline]
+    fn unpack(val: u8) -> (u8, u8) {
+        (val & FREQ_MASK, val >> STAMP_SHIFT)
+    }
+
+    #[inline]
+    fn is_dirty(&self) -> bool {
+        self.dirty.load(Acquire)
+    }
+
+    #[inline]
+    fn current_epoch(&self) -> u8 {
+        self.epoch.load(Relaxed).clamp(1, STAMP_MAX)
+    }
+
+    #[inline]
+    fn entry_meta(&self, hash: u64) -> (u8, u8) {
+        Self::unpack(self.slots[Self::slot_index(hash)].load(Relaxed))
+    }
+
+    /// Records a newly appended entry: updates recency stamp while preserving
+    /// any existing `freq` (so cold inserts start at `freq == 0` unless hit).
+    fn record_insert(&self, hash: u64) {
+        let stamp = self.current_epoch();
+        let slot = &self.slots[Self::slot_index(hash)];
+        let _ = slot.fetch_update(Relaxed, Relaxed, |old| {
+            let (freq, old_stamp) = Self::unpack(old);
+            (old_stamp != stamp).then_some(Self::pack(freq, stamp))
+        });
+        self.dirty.store(true, Release);
+        self.maybe_advance_epoch();
+    }
+
+    /// Records a verified cache hit: increments 2-bit `freq` saturating at `3`
+    /// and stamps the slot with the current recency epoch.
+    fn record_hit(&self, hash: u64) {
+        let stamp = self.current_epoch();
+        let slot = &self.slots[Self::slot_index(hash)];
+        let _ = slot.fetch_update(Relaxed, Relaxed, |old| {
+            let (freq, old_stamp) = Self::unpack(old);
+            let next_freq = freq.saturating_add(1).min(FREQ_MASK);
+            (next_freq != freq || old_stamp != stamp).then_some(Self::pack(next_freq, stamp))
+        });
+        self.dirty.store(true, Release);
+        self.maybe_advance_epoch();
+    }
+
+    fn maybe_advance_epoch(&self) {
+        let ops = self.ops.fetch_add(1, Relaxed) + 1;
+        if !ops.is_multiple_of(WATERMARK_STEP) {
+            return;
+        }
+        let Ok(_guard) = self.age_lock.try_lock() else {
+            return;
+        };
+        let ep = self.current_epoch();
+        if ep < STAMP_MAX {
+            self.epoch.store(ep + 1, Release);
+            self.dirty.store(true, Release);
+            return;
+        }
+        // Monotonic halving avoids 6-bit stamp wrap aliasing while preserving relative recency.
+        for slot in &*self.slots {
+            let _ = slot.fetch_update(Relaxed, Relaxed, |old| {
+                let (freq, stamp) = Self::unpack(old);
+                let next_stamp = stamp >> 1;
+                (next_stamp != stamp).then_some(Self::pack(freq, next_stamp))
+            });
+        }
+        self.epoch.store(STAMP_HALVED_EPOCH, Release);
+        self.dirty.store(true, Release);
+    }
+
+    #[inline]
+    fn aged_slot(val: u8, cur_epoch: u8) -> u8 {
+        let (freq, stamp) = Self::unpack(val);
+        let next_freq = if stamp < cur_epoch {
+            freq.saturating_sub(1)
+        } else {
+            freq
+        };
+        let next_stamp = if cur_epoch >= STAMP_MAX {
+            stamp >> 1
+        } else {
+            stamp
+        };
+        Self::pack(next_freq, next_stamp)
+    }
+
+    #[inline]
+    fn next_epoch_after(cur_epoch: u8) -> u8 {
+        if cur_epoch >= STAMP_MAX {
+            STAMP_HALVED_EPOCH
+        } else {
+            cur_epoch.saturating_add(1)
+        }
+    }
+
+    /// Applies gentle epoch-based aging in RAM after a compacted snapshot has
+    /// been atomically committed to disk.
+    fn apply_compaction_aging(&self, cur_epoch: u8) {
+        let _guard = self.age_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in &*self.slots {
+            let _ = slot.fetch_update(Relaxed, Relaxed, |old| {
+                let next = Self::aged_slot(old, cur_epoch);
+                (next != old).then_some(next)
+            });
+        }
+        self.epoch.store(Self::next_epoch_after(cur_epoch), Release);
+        self.dirty.store(false, Release);
+    }
+
+    fn write_tmp(
+        &self,
+        dir: &Path,
+        header_id: &[u8; HEADER as usize],
+        aged_for_epoch: Option<u8>,
+    ) -> std::io::Result<u64> {
+        let tmp = dir.join(META_TMP);
+        let write_res = (|| -> std::io::Result<()> {
+            let file = std::fs::File::create(&tmp)?;
+            let mut w = BufWriter::with_capacity(64 * 1024, file);
+            let saved_epoch = aged_for_epoch.map_or_else(|| self.current_epoch(), Self::next_epoch_after);
+            let mut head = [0u8; META_HEADER_BYTES];
+            head[..16].copy_from_slice(META_MAGIC);
+            head[16..20].copy_from_slice(&META_VERSION.to_le_bytes());
+            head[20..20 + HEADER as usize].copy_from_slice(header_id);
+            head[20 + HEADER as usize] = saved_epoch;
+            let mut crc = zlib_rs::crc32::crc32(0, &head);
+            w.write_all(&head)?;
+
+            let mut chunk = [0u8; 8192];
+            for group in self.slots.chunks(chunk.len()) {
+                for (dst, slot) in chunk[..group.len()].iter_mut().zip(group) {
+                    let v = slot.load(Relaxed);
+                    *dst = aged_for_epoch.map_or(v, |ep| Self::aged_slot(v, ep));
+                }
+                let slice = &chunk[..group.len()];
+                crc = zlib_rs::crc32::crc32(crc, slice);
+                w.write_all(slice)?;
+            }
+            w.write_all(&crc.to_le_bytes())?;
+            w.flush()?;
+            w.get_ref().sync_all()
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(META_FILE_BYTES as u64)
+    }
+
+    fn save_to_dir(&self, dir: &Path, header_id: &[u8; HEADER as usize]) -> std::io::Result<()> {
+        let _flush = self.flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = dir.join(META_TMP);
+        let dst = dir.join(META_FILE);
+        self.write_tmp(dir, header_id, None)?;
+        if let Err(err) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        self.dirty.store(false, Release);
+        Ok(())
+    }
+
+    fn load_from_dir(&self, dir: &Path, header_id: &[u8; HEADER as usize]) -> bool {
+        let path = dir.join(META_FILE);
+        let Ok(file) = std::fs::File::open(&path) else {
+            return false;
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return false;
+        };
+        if len != META_FILE_BYTES as u64 {
+            return false;
+        }
+        let mut head = [0u8; META_HEADER_BYTES];
+        if read_all_at(&file, &mut head, 0).is_err() {
+            return false;
+        }
+        if &head[..16] != META_MAGIC
+            || u32::from_le_bytes(head[16..20].try_into().unwrap_or_default()) != META_VERSION
+            || &head[20..20 + HEADER as usize] != header_id
+        {
+            return false;
+        }
+        let loaded_epoch = head[20 + HEADER as usize].clamp(1, STAMP_MAX);
+        let mut crc = zlib_rs::crc32::crc32(0, &head);
+        let mut chunk = [0u8; 8192];
+        let mut pos = META_HEADER_BYTES as u64;
+        for group in self.slots.chunks(chunk.len()) {
+            let slice = &mut chunk[..group.len()];
+            if read_all_at(&file, slice, pos).is_err() {
+                return false;
+            }
+            crc = zlib_rs::crc32::crc32(crc, slice);
+            pos += slice.len() as u64;
+        }
+        let mut tail = [0u8; 4];
+        if read_all_at(&file, &mut tail, pos).is_err() || u32::from_le_bytes(tail) != crc {
+            return false;
+        }
+        // Second pass only after full CRC check passes so corrupt metadata never pollutes slots.
+        pos = META_HEADER_BYTES as u64;
+        for group in self.slots.chunks(chunk.len()) {
+            let slice = &mut chunk[..group.len()];
+            if read_all_at(&file, slice, pos).is_err() {
+                return false;
+            }
+            for (slot, &b) in group.iter().zip(slice.iter()) {
+                slot.store(b, Relaxed);
+            }
+            pos += slice.len() as u64;
+        }
+        self.epoch.store(loaded_epoch, Release);
+        self.dirty.store(false, Release);
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommitMarker {
+    data_len: u64,
+    index_len: u64,
+    meta_len: u64,
+}
+
+impl CommitMarker {
+    fn encode(self) -> [u8; COMMIT_BYTES] {
+        let mut out = [0u8; COMMIT_BYTES];
+        out[..8].copy_from_slice(COMMIT_MAGIC);
+        out[8..16].copy_from_slice(&self.data_len.to_le_bytes());
+        out[16..24].copy_from_slice(&self.index_len.to_le_bytes());
+        out[24..32].copy_from_slice(&self.meta_len.to_le_bytes());
+        let crc = zlib_rs::crc32::crc32(0, &out[..COMMIT_BYTES - 4]);
+        out[COMMIT_BYTES - 4..].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != COMMIT_BYTES || &bytes[..8] != COMMIT_MAGIC {
+            return None;
+        }
+        let stored_crc = u32::from_le_bytes(bytes[COMMIT_BYTES - 4..].try_into().ok()?);
+        if zlib_rs::crc32::crc32(0, &bytes[..COMMIT_BYTES - 4]) != stored_crc {
+            return None;
+        }
+        Some(Self {
+            data_len: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            index_len: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+            meta_len: u64::from_le_bytes(bytes[24..32].try_into().ok()?),
+        })
+    }
+
+    fn write_to_dir(self, dir: &Path) -> std::io::Result<()> {
+        let tmp = dir.join(COMMIT_TMP);
+        let dst = dir.join(COMMIT_FILE);
+        let res = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(&self.encode())?;
+            f.sync_all()
+        });
+        if let Err(err) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+fn file_len_if_exists(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|m| m.len())
+}
+
+fn cleanup_stray_compact_temps(dir: &Path) {
+    for name in [DATA_TMP, INDEX_TMP, META_TMP, COMMIT_TMP, COMMIT_FILE] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// Completes any two-file compaction interrupted after `compact.commit` was
+/// durably written, or discards stray `.tmp` files from an earlier aborted run.
+/// Must only run at a quiescent boundary (startup before workers open files).
+fn recover_pending_compact(dir: &Path) -> std::io::Result<()> {
+    let commit_path = dir.join(COMMIT_FILE);
+    let data_tmp = dir.join(DATA_TMP);
+    let index_tmp = dir.join(INDEX_TMP);
+    let meta_tmp = dir.join(META_TMP);
+    let data_live = dir.join("data.bin");
+    let index_live = dir.join("index.bin");
+    let meta_live = dir.join(META_FILE);
+
+    let marker = std::fs::read(&commit_path).ok().and_then(|b| CommitMarker::decode(&b));
+    let Some(commit) = marker else {
+        cleanup_stray_compact_temps(dir);
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(dir.join(COMMIT_TMP));
+
+    let data_tmp_ok = file_len_if_exists(&data_tmp) == Some(commit.data_len);
+    let index_tmp_ok = file_len_if_exists(&index_tmp) == Some(commit.index_len);
+    let data_live_ok = file_len_if_exists(&data_live) == Some(commit.data_len);
+    let index_live_ok = file_len_if_exists(&index_live) == Some(commit.index_len);
+
+    if data_tmp_ok && index_tmp_ok {
+        std::fs::rename(&data_tmp, &data_live)?;
+        std::fs::rename(&index_tmp, &index_live)?;
+    } else if !data_tmp_ok && index_tmp_ok && data_live_ok {
+        std::fs::rename(&index_tmp, &index_live)?;
+    } else if data_tmp_ok && !index_tmp_ok && index_live_ok {
+        std::fs::rename(&data_tmp, &data_live)?;
+    } else {
+        // Never apply a single mismatched half of a compaction pair.
+        cleanup_stray_compact_temps(dir);
+        return Ok(());
+    }
+
+    if commit.meta_len > 0 && file_len_if_exists(&meta_tmp) == Some(commit.meta_len) {
+        let _ = std::fs::rename(&meta_tmp, &meta_live);
+    } else {
+        let _ = std::fs::remove_file(&meta_tmp);
+    }
+    let _ = std::fs::remove_file(&commit_path);
+    tracing::info!(
+        dir = %dir.display(),
+        data_mb = commit.data_len >> 20,
+        "dstorage store: recovered pending atomic compaction cleanly"
+    );
+    Ok(())
+}
+
+/// Selects entries to survive compaction up to `target_bytes`:
+/// hot entries (`freq > 0`) first ordered by `(freq DESC, stamp DESC, offset DESC)`,
+/// then cold entries (`freq == 0`) ordered by `(stamp DESC, offset DESC)`.
+/// Returned survivors are sorted by original `offset ASC` for sequential disk reads.
+fn select_compaction_survivors(map: &IndexMap, meta: &SrS3FifoMeta, target_bytes: u64) -> Vec<(u64, Loc)> {
+    let mut ranked: Vec<(bool, u8, u8, u64, Loc)> = Vec::with_capacity(map.len());
+    for (&hash, &loc) in map {
+        let (freq, stamp) = meta.entry_meta(hash);
+        ranked.push((freq > 0, freq, stamp, hash, loc));
+    }
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.4.offset.cmp(&a.4.offset))
+    });
+    let mut used = HEADER;
+    let mut kept = Vec::with_capacity(ranked.len());
+    for (_, _, _, hash, loc) in ranked {
+        let len = loc.record_len();
+        if used.saturating_add(len) <= target_bytes {
+            used = used.saturating_add(len);
+            kept.push((hash, loc));
+        }
+    }
+    kept.sort_unstable_by_key(|(_, loc)| loc.offset);
+    kept
+}
 
 fn hysteresis_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -156,6 +608,8 @@ struct Store {
     cap: u64,
     /// By the hash of the key: where the entry's data record is.
     index: RwLock<IndexMap>,
+    /// Fixed 512 KiB SR-S3-FIFO hit-frequency + recency metadata table.
+    meta: SrS3FifoMeta,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -332,7 +786,34 @@ pub(crate) fn ui_state() -> DiskCacheUiState {
 }
 
 /// Evaluates whether a hot-hash store has written all manifest entries or
+/// crossed the 98% safety watermark and should permanently lock read-only.
+/// When `compact_enabled` is true, crossing 98% pauses writes without
+/// permanently locking so quiescent startup compaction can recover space; when
+/// `dynamic_again` is also true, exceeding `manifest_entries` likewise avoids
+/// permanently blocking compaction recovery.
+#[inline]
+pub(crate) fn should_lock_hot_hash_with(
+    stored_entries: u64,
+    manifest_entries: usize,
+    data_len: u64,
+    cap: u64,
+    compact_enabled: bool,
+    dynamic_again: bool,
+) -> bool {
+    if compact_enabled && dynamic_again {
+        return false;
+    }
+    let manifest_complete = manifest_entries > 0 && stored_entries >= manifest_entries as u64;
+    if compact_enabled {
+        manifest_complete
+    } else {
+        manifest_complete || data_len >= cap.saturating_mul(98) / 100
+    }
+}
+
+/// Evaluates whether a hot-hash store has written all manifest entries or
 /// crossed the 98% fixed-8 GiB safety watermark and should lock read-only.
+#[cfg(test)]
 #[inline]
 pub(crate) fn should_lock_hot_hash(
     stored_entries: u64,
@@ -340,8 +821,7 @@ pub(crate) fn should_lock_hot_hash(
     data_len: u64,
     cap: u64,
 ) -> bool {
-    (manifest_entries > 0 && stored_entries >= manifest_entries as u64)
-        || data_len >= cap.saturating_mul(98) / 100
+    should_lock_hot_hash_with(stored_entries, manifest_entries, data_len, cap, false, false)
 }
 
 fn store_dynamic_again_enabled() -> bool {
@@ -398,7 +878,14 @@ fn check_and_lock_hot_hash(store: &Store, entries: u64, data_len: u64) -> bool {
     let Some(manifest) = HOT_MANIFEST.get() else {
         return false;
     };
-    if !should_lock_hot_hash(entries, manifest.entry_count, data_len, store.cap) {
+    if !should_lock_hot_hash_with(
+        entries,
+        manifest.entry_count,
+        data_len,
+        store.cap,
+        compact_on(),
+        store_dynamic_again_enabled(),
+    ) {
         return false;
     }
     stop_writing_with(store, &WRITING);
@@ -409,7 +896,8 @@ fn check_and_lock_hot_hash(store: &Store, entries: u64, data_len: u64) -> bool {
             stored = entries,
             total = manifest.entry_count,
             mb = data_len >> 20,
-            "dstorage store: hot-hash 8 GB store complete — permanently locked read-only"
+            cap_gb = store.cap >> 30,
+            "dstorage store: hot-hash store complete — permanently locked read-only"
         );
     });
     true
@@ -427,8 +915,9 @@ fn store_zlib_enabled() -> bool {
     })
 }
 
-/// Parses `LARP_DSTORAGE_CACHE_GB` into a byte cap, or `None` when disabled
-/// (`0`, `off`, `false`, `no`, case-insensitive).
+/// Parses `LARP_DSTORAGE_STORE_CAP_GB` / `LARP_DSTORAGE_CACHE_GB` into a byte
+/// cap clamped to `1..=128 GiB`, or `None` when disabled (`0`, `off`, `false`,
+/// `no`, case-insensitive). Empty or unparseable values fall back to `8 GiB`.
 fn parse_cap_bytes(raw: Option<&str>) -> Option<u64> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Some(DEFAULT_CAP_GB << 30);
@@ -438,10 +927,36 @@ fn parse_cap_bytes(raw: Option<&str>) -> Option<u64> {
     }
     let gb = match trimmed.parse::<u64>() {
         Ok(0) => return None,
-        Ok(n) => n,
+        Ok(n) => n.clamp(MIN_CAP_GB, MAX_CAP_GB),
         Err(_) => DEFAULT_CAP_GB,
     };
-    Some(gb.saturating_mul(1 << 30))
+    Some(gb << 30)
+}
+
+fn configured_cap_bytes() -> Option<u64> {
+    let raw = std::env::var("LARP_DSTORAGE_STORE_CAP_GB")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("LARP_DSTORAGE_CACHE_GB").ok());
+    parse_cap_bytes(raw.as_deref())
+}
+
+/// Persists dirty SR-S3-FIFO hit-frequency metadata on clean shutdown so the
+/// next startup compaction retains hot entries across restarts.
+pub(crate) fn flush_meta_on_shutdown() {
+    if super::hot_hash::is_capture_mode() || !RUNTIME_ENABLED.load(Acquire) {
+        return;
+    }
+    let (Some(store), Some(dir)) = (STORE.get(), STORE_DIR.get()) else {
+        return;
+    };
+    if STATE.load(Acquire) != READY || !store.meta.is_dirty() {
+        return;
+    }
+    let hdr = header();
+    if let Err(error) = store.meta.save_to_dir(dir, &hdr) {
+        tracing::debug!(%error, "dstorage store: failed to persist SR-S3-FIFO metadata on shutdown");
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -533,10 +1048,7 @@ pub(crate) fn init_from_settings(saved: Option<&str>) {
         RUNTIME_ENABLED.store(false, Release);
         return;
     }
-    let raw_cap = std::env::var("LARP_DSTORAGE_STORE_CAP_GB")
-        .ok()
-        .or_else(|| std::env::var("LARP_DSTORAGE_CACHE_GB").ok());
-    if parse_cap_bytes(raw_cap.as_deref()).is_none() {
+    if configured_cap_bytes().is_none() {
         tracing::info!("dstorage store: disabled (LARP_DSTORAGE_STORE_CAP_GB / LARP_DSTORAGE_CACHE_GB)");
         RUNTIME_ENABLED.store(false, Release);
         return;
@@ -624,14 +1136,12 @@ fn spawn_store(dir: PathBuf, kind: StoreKind) {
     if THREAD_SPAWNED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
-    let raw = std::env::var("LARP_DSTORAGE_STORE_CAP_GB")
-        .ok()
-        .or_else(|| std::env::var("LARP_DSTORAGE_CACHE_GB").ok());
-    let cap = parse_cap_bytes(raw.as_deref()).unwrap_or(DEFAULT_CAP_GB << 30);
+    let cap = configured_cap_bytes().unwrap_or(DEFAULT_CAP_GB << 30);
     let store = Store {
         data: dir.join("data.bin"),
         cap,
         index: RwLock::new(IndexMap::default()),
+        meta: SrS3FifoMeta::new(),
         queue: Mutex::new(VecDeque::new()),
         wake: Condvar::new(),
     };
@@ -753,6 +1263,7 @@ fn identity_for(manifest_hash: Option<u128>) -> [u8; 32] {
 /// data records by their start.
 struct Files {
     dir: PathBuf,
+    header: [u8; HEADER as usize],
     data: std::fs::File,
     /// `None` after the index could not be opened again (nothing more is stored).
     index: Option<std::fs::File>,
@@ -769,6 +1280,10 @@ struct Files {
     last_rewrite: Option<Instant>,
     /// Reusable record header buffer avoiding per-write `Vec` heap allocations.
     head_buf: Vec<u8>,
+    #[cfg(test)]
+    bad_records: u64,
+    #[cfg(test)]
+    torn_index_bytes: u64,
 }
 
 impl Files {
@@ -843,14 +1358,25 @@ fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Opens the two files (emptied if another identity made them) and replays
-/// the index in order.
+/// Opens the two files (emptied if another identity made them), recovers any
+/// interrupted atomic compaction, replays the index in order, and compacts
+/// atomically at startup when `compact_enabled` and `data_len >= 95%` of `cap`.
 #[cfg(test)]
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
-    load_with(store, dir, header())
+    load_with_options(store, dir, header(), compact_on())
 }
 
 fn load_with(store: &Store, dir: &Path, header: [u8; HEADER as usize]) -> std::io::Result<Files> {
+    load_with_options(store, dir, header, compact_on())
+}
+
+fn load_with_options(
+    store: &Store,
+    dir: &Path,
+    header: [u8; HEADER as usize],
+    compact_enabled: bool,
+) -> std::io::Result<Files> {
+    recover_pending_compact(dir)?;
     let (data, index) = (open_file(&dir.join("data.bin"))?, open_file(&dir.join("index.bin"))?);
     let ours = |file: &std::fs::File| {
         let mut found = [0u8; HEADER as usize];
@@ -858,6 +1384,7 @@ fn load_with(store: &Store, dir: &Path, header: [u8; HEADER as usize]) -> std::i
     };
     let mut files = Files {
         dir: dir.to_path_buf(),
+        header,
         data,
         index: None,
         head: HEADER,
@@ -868,11 +1395,16 @@ fn load_with(store: &Store, dir: &Path, header: [u8; HEADER as usize]) -> std::i
         cleared_until: 0,
         last_rewrite: None,
         head_buf: Vec::new(),
+        #[cfg(test)]
+        bad_records: 0,
+        #[cfg(test)]
+        torn_index_bytes: 0,
     };
     if !(ours(&files.data) && ours(&index)) {
         let had = files.data.metadata()?.len();
         files.data.set_len(0)?;
         index.set_len(0)?;
+        let _ = std::fs::remove_file(dir.join(META_FILE));
         write_all_at(&files.data, &header, 0)?;
         write_all_at(&index, &header, 0)?;
         files.index = Some(index);
@@ -918,6 +1450,7 @@ fn load_with(store: &Store, dir: &Path, header: [u8; HEADER as usize]) -> std::i
     }
     EVICTED.store(0, Relaxed);
     files.index_end = HEADER + (whole * INDEX_RECORD) as u64;
+    let torn_index_bytes = index_len - files.index_end;
     if index_len > files.index_end {
         index.set_len(files.index_end)?;
     }
@@ -926,6 +1459,15 @@ fn load_with(store: &Store, dir: &Path, header: [u8; HEADER as usize]) -> std::i
         files.data.set_len(files.data_len)?;
     }
     files.index = Some(index);
+    #[cfg(test)]
+    {
+        files.bad_records = bad;
+        files.torn_index_bytes = torn_index_bytes;
+    }
+    let _ = store.meta.load_from_dir(dir, &header);
+    if compact_enabled && should_compact(files.data_len, store.cap) {
+        files = compact_on_load(store, files, &mut map, &header)?;
+    }
     ENTRIES.store(map.len() as u64, Relaxed);
     DATA_END.store(files.data_len, Relaxed);
     tracing::info!(
@@ -934,12 +1476,196 @@ fn load_with(store: &Store, dir: &Path, header: [u8; HEADER as usize]) -> std::i
         mb = files.data_len >> 20,
         cap_gb = store.cap >> 30,
         bad_records = bad,
-        torn_index_bytes = index_len - files.index_end,
-        unindexed_data_bytes = data_len - files.data_len,
+        torn_index_bytes,
+        unindexed_data_bytes = data_len.saturating_sub(files.data_len),
         "dstorage store: read"
     );
     *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
     Ok(files)
+}
+
+/// Atomically compacts `data.bin` + `index.bin` at the quiescent startup
+/// boundary (zero concurrent workers or thread-local readers open).
+/// Writes verified survivors to `.tmp` files, commits `compact.commit`, drops
+/// the live handles, swaps both files via rename, and never overwrites live
+/// offsets in place.
+fn compact_on_load(
+    store: &Store,
+    files: Files,
+    map: &mut IndexMap,
+    header: &[u8; HEADER as usize],
+) -> std::io::Result<Files> {
+    let target = compact_target_bytes(store.cap);
+    let safety = (1u64 << 30).min(store.cap);
+    let index_est = (map.len() as u64).saturating_mul(INDEX_RECORD as u64).saturating_add(HEADER);
+    let need = target.saturating_add(index_est).saturating_add(safety);
+    if let Some(free) = free_bytes(&files.dir)
+        && free < need
+    {
+        tracing::warn!(
+            dir = %files.dir.display(),
+            free_mb = free >> 20,
+            need_mb = need >> 20,
+            "dstorage store: skipping startup compaction (insufficient free disk space)"
+        );
+        return Ok(files);
+    }
+    let before_entries = map.len();
+    let before_bytes = files.data_len;
+    let survivors = select_compaction_survivors(map, &store.meta, target);
+    let data_tmp = files.dir.join(DATA_TMP);
+    let index_tmp = files.dir.join(INDEX_TMP);
+    let meta_tmp = files.dir.join(META_TMP);
+    let cur_epoch = store.meta.current_epoch();
+
+    let mut new_map = IndexMap::with_capacity_and_hasher(survivors.len(), Default::default());
+    let mut new_by_off = BTreeMap::new();
+    let mut new_data_len = HEADER;
+    let mut new_index_len = HEADER;
+    let mut skipped_bad = 0u64;
+
+    let write_pair = (|| -> std::io::Result<()> {
+        let mut dw = BufWriter::with_capacity(1 << 20, std::fs::File::create(&data_tmp)?);
+        let mut iw = BufWriter::with_capacity(256 * 1024, std::fs::File::create(&index_tmp)?);
+        dw.write_all(header)?;
+        iw.write_all(header)?;
+        let mut scratch = Vec::new();
+        for &(hash, loc) in &survivors {
+            let rec_len = loc.record_len() as usize;
+            let head_len = RECORD_HEAD + loc.path_len as usize;
+            if scratch.len() < rec_len {
+                scratch.resize(rec_len, 0);
+            }
+            let buf = &mut scratch[..rec_len];
+            if read_all_at(&files.data, buf, loc.offset).is_err()
+                || buf[..4] != RECORD_MAGIC.to_le_bytes()
+                || buf[4..8] != loc.path_len.to_le_bytes()
+                || buf[8..RECORD_HEAD] != loc.key.0
+                || zlib_rs::crc32::crc32(0, &buf[head_len..rec_len]) != loc.crc
+            {
+                skipped_bad += 1;
+                continue;
+            }
+            let new_loc = Loc {
+                offset: new_data_len,
+                ..loc
+            };
+            dw.write_all(buf)?;
+            iw.write_all(&new_loc.index_record())?;
+            new_data_len = new_data_len.saturating_add(rec_len as u64);
+            new_index_len = new_index_len.saturating_add(INDEX_RECORD as u64);
+            new_map.insert(hash, new_loc);
+            new_by_off.insert(new_loc.offset, hash);
+        }
+        dw.flush()?;
+        dw.get_ref().sync_all()?;
+        iw.flush()?;
+        iw.get_ref().sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(error) = write_pair {
+        cleanup_stray_compact_temps(&files.dir);
+        tracing::warn!(%error, "dstorage store: compaction write failed; keeping original store untouched");
+        return Ok(files);
+    }
+
+    if new_map.len() == before_entries && new_data_len >= before_bytes {
+        cleanup_stray_compact_temps(&files.dir);
+        return Ok(files);
+    }
+
+    let meta_len = store.meta.write_tmp(&files.dir, header, Some(cur_epoch)).unwrap_or(0);
+    let commit = CommitMarker {
+        data_len: new_data_len,
+        index_len: new_index_len,
+        meta_len,
+    };
+    if let Err(error) = commit.write_to_dir(&files.dir) {
+        cleanup_stray_compact_temps(&files.dir);
+        tracing::warn!(%error, "dstorage store: failed to write compact.commit; keeping original store untouched");
+        return Ok(files);
+    }
+
+    // Close live handles cleanly before replacing them on Windows.
+    let dir = files.dir;
+    let file_header = files.header;
+    let room = files.room;
+    let last_rewrite = files.last_rewrite;
+    let head_buf = files.head_buf;
+    let old_head = files.head;
+    let old_data_len = files.data_len;
+    let old_index_end = files.index_end;
+    let old_by_off = files.by_off;
+    let old_cleared_until = files.cleared_until;
+    #[cfg(test)]
+    let (old_bad, old_torn) = (files.bad_records, files.torn_index_bytes);
+    drop(files.data);
+    drop(files.index);
+
+    let data_live = dir.join("data.bin");
+    let index_live = dir.join("index.bin");
+    if let Err(error) = std::fs::rename(&data_tmp, &data_live) {
+        cleanup_stray_compact_temps(&dir);
+        tracing::warn!(%error, "dstorage store: data.tmp rename failed; keeping original store untouched");
+        return Ok(Files {
+            dir,
+            header: file_header,
+            data: open_file(&data_live)?,
+            index: Some(open_file(&index_live)?),
+            head: old_head,
+            data_len: old_data_len,
+            index_end: old_index_end,
+            by_off: old_by_off,
+            room,
+            cleared_until: old_cleared_until,
+            last_rewrite,
+            head_buf,
+            #[cfg(test)]
+            bad_records: old_bad,
+            #[cfg(test)]
+            torn_index_bytes: old_torn,
+        });
+    }
+    // Past this point `data.bin` is compacted: keep `compact.commit` + `index.tmp` on error
+    // so the next startup finishes the rename rather than serving mismatched files.
+    std::fs::rename(&index_tmp, &index_live)?;
+    if meta_len > 0 {
+        let _ = std::fs::rename(&meta_tmp, dir.join(META_FILE));
+    }
+    let _ = std::fs::remove_file(dir.join(COMMIT_FILE));
+    store.meta.apply_compaction_aging(cur_epoch);
+
+    let new_files = Files {
+        dir,
+        header: file_header,
+        data: open_file(&data_live)?,
+        index: Some(open_file(&index_live)?),
+        head: new_data_len,
+        data_len: new_data_len,
+        index_end: new_index_len,
+        by_off: new_by_off,
+        room,
+        cleared_until: 0,
+        last_rewrite,
+        head_buf,
+        #[cfg(test)]
+        bad_records: 0,
+        #[cfg(test)]
+        torn_index_bytes: 0,
+    };
+    *map = new_map;
+    tracing::info!(
+        dir = %new_files.dir.display(),
+        before_entries,
+        after_entries = map.len(),
+        before_mb = before_bytes >> 20,
+        after_mb = new_data_len >> 20,
+        target_mb = target >> 20,
+        skipped_bad,
+        "dstorage store: compacted atomically at startup"
+    );
+    Ok(new_files)
 }
 
 /// Where a store that only grows writes next: past all its entries. The last
@@ -1030,6 +1756,7 @@ impl HotFillStormThrottle {
 fn write(store: &Store, mut files: Files) {
     let mut batch: Vec<Entry> = Vec::with_capacity(16);
     let mut storm = HotFillStormThrottle::new(Instant::now());
+    let mut last_meta_flush = Instant::now();
     loop {
         batch.clear();
         {
@@ -1045,7 +1772,29 @@ fn write(store: &Store, mut files: Files) {
                     }
                     break;
                 }
-                queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+                if !WRITING.load(Acquire) {
+                    if store.meta.is_dirty() {
+                        let _ = store.meta.save_to_dir(&files.dir, &files.header);
+                    }
+                    return;
+                }
+                let (next_q, timeout) = store
+                    .wake
+                    .wait_timeout(queue, META_FLUSH_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner());
+                queue = next_q;
+                if timeout.timed_out()
+                    && queue.is_empty()
+                    && store.meta.is_dirty()
+                    && last_meta_flush.elapsed() >= META_FLUSH_INTERVAL
+                {
+                    drop(queue);
+                    if let Err(error) = store.meta.save_to_dir(&files.dir, &files.header) {
+                        tracing::debug!(%error, "dstorage store: periodic SR-S3-FIFO metadata flush failed");
+                    }
+                    last_meta_flush = Instant::now();
+                    queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+                }
             }
         }
         if throttle_on()
@@ -1067,14 +1816,29 @@ fn write(store: &Store, mut files: Files) {
             if let Err(error) = write_one_with(store, &mut files, entry, mode) {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
                 stop_writing_with(store, &WRITING);
+                if store.meta.is_dirty() {
+                    let _ = store.meta.save_to_dir(&files.dir, &files.header);
+                }
                 return;
             }
             if check_and_lock_hot_hash(store, ENTRIES.load(Relaxed), files.data_len) {
+                if store.meta.is_dirty() {
+                    let _ = store.meta.save_to_dir(&files.dir, &files.header);
+                }
                 return;
             }
             if !WRITING.load(Acquire) {
+                if store.meta.is_dirty() {
+                    let _ = store.meta.save_to_dir(&files.dir, &files.header);
+                }
                 return;
             }
+        }
+        if store.meta.is_dirty() && last_meta_flush.elapsed() >= META_FLUSH_INTERVAL {
+            if let Err(error) = store.meta.save_to_dir(&files.dir, &files.header) {
+                tracing::debug!(%error, "dstorage store: periodic SR-S3-FIFO metadata flush failed");
+            }
+            last_meta_flush = Instant::now();
         }
     }
 }
@@ -1180,6 +1944,7 @@ fn write_one_with(
         index.insert(hash, loc);
         index.len()
     };
+    store.meta.record_insert(hash);
     STORED.fetch_add(1, Relaxed);
     STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
     ENTRIES.store(entries as u64, Relaxed);
@@ -1431,6 +2196,7 @@ impl Wanted<'_> {
     fn counted<T>(&self, store: &Store, loc: Loc, read: Result<T, Unread>) -> Option<T> {
         match read {
             Ok(t) => {
+                store.meta.record_hit(self.key.hash());
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
                 Some(t)
@@ -1714,6 +2480,7 @@ mod tests {
             data: dir.join("data.bin"),
             cap,
             index: RwLock::new(IndexMap::default()),
+            meta: SrS3FifoMeta::new(),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         }
@@ -1868,7 +2635,10 @@ mod tests {
 
         assert_eq!(parse_cap_bytes(Some("1")), Some(1 << 30));
         assert_eq!(parse_cap_bytes(Some(" 16 ")), Some(16 << 30));
-        assert_eq!(parse_cap_bytes(Some(&u64::MAX.to_string())), Some(u64::MAX));
+        assert_eq!(parse_cap_bytes(Some("128")), Some(MAX_CAP_GB << 30));
+        assert_eq!(parse_cap_bytes(Some("256")), Some(MAX_CAP_GB << 30));
+        assert_eq!(parse_cap_bytes(Some("-4")), Some(DEFAULT_CAP_GB << 30));
+        assert_eq!(parse_cap_bytes(Some(&u64::MAX.to_string())), Some(MAX_CAP_GB << 30));
     }
 
     #[test]
@@ -1895,6 +2665,7 @@ mod tests {
             data: PathBuf::from("data.bin"),
             cap: 64 << 20,
             index: RwLock::new(IndexMap::default()),
+            meta: SrS3FifoMeta::new(),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         };
@@ -1929,6 +2700,7 @@ mod tests {
             data: PathBuf::from("data.bin"),
             cap: 64 << 20,
             index: RwLock::new(IndexMap::default()),
+            meta: SrS3FifoMeta::new(),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         };
@@ -2121,5 +2893,277 @@ mod tests {
         let t2 = t1 + Duration::from_secs(1);
         assert!(storm.allow_write(t2, 3 * (1 << 20)));
         assert!(!storm.allow_write(t2, 2 * (1 << 20)), "exceeding 4 MiB/s must be throttled");
+    }
+
+    #[test]
+    fn compaction_drops_cold_and_retains_hot_up_to_target() {
+        let dir = test_dir("compact-hot");
+        let f = test_file();
+        let n = 4096usize;
+        let rec_len = Loc {
+            key: Key::of(&f, &test_request(0, n as u32)),
+            offset: 0,
+            path_len: f.path.len() as u32,
+            len: n as u32,
+            crc: 0,
+        }
+        .record_len();
+        // 20 records fills ~99.9% (>= 95% trigger); 75% target fits HEADER + 15 records cleanly.
+        let cap = 20 * rec_len + 2 * HEADER;
+        let payloads: Vec<Vec<u8>> = (0..20).map(|i| test_bytes(i as u64 + 1, n)).collect();
+        let hdr = header_for(None);
+        {
+            let store = store_in(&dir, cap);
+            let mut files = load_with_options(&store, &dir, hdr, false).unwrap();
+            for (i, data) in payloads.iter().enumerate() {
+                PENDING.fetch_add(data.len() as u64, Relaxed);
+                let entry = Entry {
+                    key: Key::of(&f, &test_request(i as u64 * 4096, n as u32)),
+                    path: f.path.clone(),
+                    bytes: Kept(data.clone()),
+                };
+                write_one_with(&store, &mut files, &entry, WriteMode::GrowOnly).unwrap();
+            }
+            assert_eq!(store.index.read().unwrap().len(), 20);
+            assert!(should_compact(files.data_len, cap));
+            // Mark oldest entries 0..4 as hot (multi-hit freq = 2..=3); leave 4..20 cold (freq = 0).
+            for i in 0..4u64 {
+                let h = Key::of(&f, &test_request(i * 4096, n as u32)).hash();
+                store.meta.record_hit(h);
+                store.meta.record_hit(h);
+                if i == 0 {
+                    store.meta.record_hit(h);
+                }
+                assert!(store.meta.entry_meta(h).0 >= 2);
+            }
+            store.meta.save_to_dir(&dir, &hdr).unwrap();
+        }
+
+        let store = store_in(&dir, cap);
+        let files = load_with_options(&store, &dir, hdr, true).unwrap();
+        assert_eq!(files.bad_records, 0);
+        assert_eq!(files.torn_index_bytes, 0);
+        assert!(files.data_len <= compact_target_bytes(cap), "compacted data must stay within 75% target");
+        assert_eq!(store.index.read().unwrap().len(), 15);
+        // All hot multi-hit entries survive despite being the oldest offsets.
+        for (i, expected) in payloads.iter().enumerate().take(4) {
+            assert_eq!(
+                get_entry(&store, &f, i as u64 * 4096, n as u32).as_deref(),
+                Some(expected.as_slice()),
+                "hot entry {i} must survive compaction"
+            );
+        }
+        // Oldest cold entries (4..9) were evicted; newest 11 cold entries (9..20) remain.
+        for i in 4..9usize {
+            assert_eq!(
+                get_entry(&store, &f, i as u64 * 4096, n as u32),
+                None,
+                "cold old entry {i} should be dropped"
+            );
+        }
+        for (i, expected) in payloads.iter().enumerate().skip(9) {
+            assert_eq!(
+                get_entry(&store, &f, i as u64 * 4096, n as u32).as_deref(),
+                Some(expected.as_slice()),
+                "recent cold entry {i} should fill remaining 75% slack"
+            );
+        }
+        drop((store, files));
+        // Reopening a compacted store reports bad_records=0 and torn_index_bytes=0.
+        let store = store_in(&dir, cap);
+        let files = load_with_options(&store, &dir, hdr, true).unwrap();
+        assert_eq!(files.bad_records, 0);
+        assert_eq!(files.torn_index_bytes, 0);
+        assert_eq!(store.index.read().unwrap().len(), 15);
+        drop((store, files));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_survives_interrupted_tmp_crash_cleanly() {
+        let dir = test_dir("compact-crash");
+        let f = test_file();
+        let n = 1024usize;
+        let hdr = header_for(None);
+        let payloads: Vec<Vec<u8>> = (0..3).map(|i| test_bytes(i + 21, n)).collect();
+        {
+            let store = store_in(&dir, 1 << 20);
+            let mut files = load_with_options(&store, &dir, hdr, false).unwrap();
+            for (i, data) in payloads.iter().enumerate() {
+                put_entry(&store, &mut files, &f, i as u64 * 4096, data);
+            }
+        }
+
+        // Case A: crash before compact.commit exists (stray partial .tmp files).
+        std::fs::write(dir.join(DATA_TMP), b"partial data").unwrap();
+        std::fs::write(dir.join(INDEX_TMP), b"partial idx").unwrap();
+        std::fs::write(dir.join(META_TMP), b"partial meta").unwrap();
+        std::fs::write(dir.join(COMMIT_TMP), b"partial commit").unwrap();
+        {
+            let store = store_in(&dir, 1 << 20);
+            let files = load_with_options(&store, &dir, hdr, true).unwrap();
+            assert_eq!(files.bad_records, 0);
+            assert_eq!(files.torn_index_bytes, 0);
+            assert_eq!(store.index.read().unwrap().len(), 3);
+            for (i, expected) in payloads.iter().enumerate() {
+                assert_eq!(get_entry(&store, &f, i as u64 * 4096, n as u32).as_deref(), Some(expected.as_slice()));
+            }
+            for stray in [DATA_TMP, INDEX_TMP, META_TMP, COMMIT_TMP, COMMIT_FILE] {
+                assert!(!dir.join(stray).exists(), "{stray} must be removed on recovery");
+            }
+        }
+
+        // Case B: corrupt compact.commit marker is ignored without touching live store.
+        std::fs::write(dir.join(COMMIT_FILE), b"corrupt marker bytes").unwrap();
+        std::fs::write(dir.join(INDEX_TMP), b"wrong index").unwrap();
+        {
+            let store = store_in(&dir, 1 << 20);
+            let files = load_with_options(&store, &dir, hdr, true).unwrap();
+            assert_eq!(files.bad_records, 0);
+            assert_eq!(files.torn_index_bytes, 0);
+            assert_eq!(store.index.read().unwrap().len(), 3);
+            assert!(!dir.join(COMMIT_FILE).exists());
+            assert!(!dir.join(INDEX_TMP).exists());
+        }
+
+        // Case C: crash after data.tmp -> data.bin rename, before index.tmp -> index.bin rename.
+        // Use a fresh directory because Case A's get_entry() keeps a thread-local READER handle
+        // open on `dir/data.bin` for the lifetime of this test thread.
+        let crash_c_dir = test_dir("compact-crash-c");
+        {
+            let store = store_in(&crash_c_dir, 1 << 20);
+            let mut files = load_with_options(&store, &crash_c_dir, hdr, false).unwrap();
+            for (i, data) in payloads.iter().enumerate() {
+                put_entry(&store, &mut files, &f, i as u64 * 4096, data);
+            }
+        }
+        let staged_dir = test_dir("compact-crash-staged");
+        let kept = test_bytes(99, n);
+        let (staged_data_len, staged_index_len) = {
+            let store = store_in(&staged_dir, 1 << 20);
+            let mut files = load_with_options(&store, &staged_dir, hdr, false).unwrap();
+            put_entry(&store, &mut files, &f, 7 * 4096, &kept);
+            (files.data_len, files.index_end)
+        };
+        std::fs::rename(staged_dir.join("data.bin"), crash_c_dir.join("data.bin")).unwrap();
+        std::fs::rename(staged_dir.join("index.bin"), crash_c_dir.join(INDEX_TMP)).unwrap();
+        CommitMarker {
+            data_len: staged_data_len,
+            index_len: staged_index_len,
+            meta_len: 0,
+        }
+        .write_to_dir(&crash_c_dir)
+        .unwrap();
+        {
+            let store = store_in(&crash_c_dir, 1 << 20);
+            let files = load_with_options(&store, &crash_c_dir, hdr, true).unwrap();
+            assert_eq!(files.bad_records, 0);
+            assert_eq!(files.torn_index_bytes, 0);
+            assert_eq!(store.index.read().unwrap().len(), 1);
+            assert_eq!(get_entry(&store, &f, 7 * 4096, n as u32).as_deref(), Some(kept.as_slice()));
+            assert!(!crash_c_dir.join(COMMIT_FILE).exists());
+            assert!(!crash_c_dir.join(INDEX_TMP).exists());
+        }
+        let _ = std::fs::remove_dir_all(&staged_dir);
+        let _ = std::fs::remove_dir_all(&crash_c_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_respects_compact_disabled_and_hot_lock_recovery() {
+        assert!(parse_bool_default_on(None));
+        for on in ["1", "on", "true", "yes"] {
+            assert!(parse_bool_default_on(Some(on)), "{on}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!parse_bool_default_on(Some(off)), "{off}");
+        }
+
+        // Compaction enabled must not permanently lock on 98% watermark (or manifest count with dynamic_again).
+        assert!(should_lock_hot_hash_with(10, 10, 99, 100, false, false));
+        assert!(should_lock_hot_hash_with(5, 10, 98, 100, false, false));
+        assert!(!should_lock_hot_hash_with(5, 10, 98, 100, true, false));
+        assert!(should_lock_hot_hash_with(10, 10, 50, 100, true, false));
+        assert!(!should_lock_hot_hash_with(15, 10, 99, 100, true, true));
+
+        let dir = test_dir("compact-disabled");
+        let f = test_file();
+        let n = 2048usize;
+        let rec_len = Loc {
+            key: Key::of(&f, &test_request(0, n as u32)),
+            offset: 0,
+            path_len: f.path.len() as u32,
+            len: n as u32,
+            crc: 0,
+        }
+        .record_len();
+        let cap = HEADER + 10 * rec_len;
+        let hdr = header_for(None);
+        let before_len = {
+            let store = store_in(&dir, cap);
+            let mut files = load_with_options(&store, &dir, hdr, false).unwrap();
+            for i in 0..10u64 {
+                put_entry(&store, &mut files, &f, i * 4096, &test_bytes(i + 1, n));
+            }
+            files.data_len
+        };
+        let store = store_in(&dir, cap);
+        let files = load_with_options(&store, &dir, hdr, false).unwrap();
+        assert_eq!(files.data_len, before_len, "LARP_DSTORAGE_STORE_COMPACT=0 must skip compaction");
+        assert_eq!(store.index.read().unwrap().len(), 10);
+        assert_eq!(files.bad_records, 0);
+        assert_eq!(files.torn_index_bytes, 0);
+        drop((store, files));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sr_s3_fifo_meta_footprint_roundtrip_and_aging() {
+        assert!(SrS3FifoMeta::ram_bytes() < (1 << 20), "SR-S3-FIFO metadata must stay under 1 MiB RAM");
+        let dir = test_dir("meta-roundtrip");
+        let hdr = header_for(None);
+        let other_hdr = header_for(Some(0xDEAD_BEEF));
+        let h_hot = fnv(b"hot-entry");
+        let h_cold = fnv(b"cold-entry");
+
+        let meta = SrS3FifoMeta::new();
+        meta.record_insert(h_cold);
+        assert_eq!(meta.entry_meta(h_cold).0, 0, "fresh insert stays freq=0");
+        meta.record_hit(h_hot);
+        meta.record_hit(h_hot);
+        meta.record_hit(h_hot);
+        meta.record_hit(h_hot);
+        assert_eq!(meta.entry_meta(h_hot).0, 3, "2-bit freq saturates at 3");
+        meta.save_to_dir(&dir, &hdr).unwrap();
+
+        let reloaded = SrS3FifoMeta::new();
+        assert!(!reloaded.load_from_dir(&dir, &other_hdr), "mismatched header must reject stale meta.bin");
+        assert!(reloaded.load_from_dir(&dir, &hdr));
+        assert_eq!(reloaded.entry_meta(h_hot).0, 3);
+        assert_eq!(reloaded.entry_meta(h_cold).0, 0);
+
+        // Epoch aging: entries from current epoch keep freq; older epoch decays by 1 after advance.
+        let ep1 = reloaded.current_epoch();
+        reloaded.apply_compaction_aging(ep1);
+        assert_eq!(reloaded.current_epoch(), ep1 + 1);
+        assert_eq!(reloaded.entry_meta(h_hot).0, 3);
+        let ep2 = reloaded.current_epoch();
+        reloaded.apply_compaction_aging(ep2);
+        assert_eq!(reloaded.entry_meta(h_hot).0, 2);
+
+        // Halving at STAMP_MAX avoids wrap aliasing.
+        reloaded.epoch.store(STAMP_MAX, Release);
+        reloaded.slots[SrS3FifoMeta::slot_index(h_hot)].store(SrS3FifoMeta::pack(2, STAMP_MAX), Relaxed);
+        reloaded.apply_compaction_aging(STAMP_MAX);
+        assert_eq!(reloaded.current_epoch(), STAMP_HALVED_EPOCH);
+        assert_eq!(reloaded.entry_meta(h_hot), (2, STAMP_MAX >> 1));
+
+        // Corrupt CRC must be rejected cleanly.
+        let mut raw = std::fs::read(dir.join(META_FILE)).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        std::fs::write(dir.join(META_FILE), raw).unwrap();
+        assert!(!SrS3FifoMeta::new().load_from_dir(&dir, &hdr));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
