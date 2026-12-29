@@ -1419,8 +1419,32 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const GLOBAL_TABLE_SHARDS: usize = 64;
+#[repr(align(64))]
+struct GlobalTableShard(std::sync::Mutex<()>);
+static GLOBAL_TABLE_LOCKS: [GlobalTableShard; GLOBAL_TABLE_SHARDS] =
+    [const { GlobalTableShard(std::sync::Mutex::new(())) }; GLOBAL_TABLE_SHARDS];
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[inline]
+fn parse_global_table_lockfree(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[inline]
+fn global_table_lockfree_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_global_table_lockfree(std::env::var("LARP_GLOBAL_TABLE_LOCKFREE").ok().as_deref()))
+}
+
+#[inline]
+fn global_table_lock_for(index: usize, sharded: bool) -> &'static std::sync::Mutex<()> {
+    let shard = if sharded { index & (GLOBAL_TABLE_SHARDS - 1) } else { 0 };
+    &GLOBAL_TABLE_LOCKS[shard].0
+}
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
@@ -1477,7 +1501,8 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     }
     // A part of a split lighting may leave the block to an earlier one; not with the lock held.
     crate::lighting_split::before_first_bind(index);
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+    let shard_lock = global_table_lock_for(index, global_table_lockfree_on());
+    let held = match shard_lock.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1495,7 +1520,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            shard_lock.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
     if is_block_written(index) {
@@ -3261,7 +3286,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::fence_reached;
+    use super::{fence_reached, global_table_lock_for, parse_global_table_lockfree};
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3269,5 +3294,32 @@ mod tests {
         assert!(!fence_reached(41, 42));
         assert!(fence_reached(1, u64::MAX - 1));
         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn global_table_lock_sharding_isolates_blocks_and_serializes_same_block() {
+        assert!(parse_global_table_lockfree(None));
+        assert!(!parse_global_table_lockfree(Some("0")));
+        assert!(!parse_global_table_lockfree(Some("off")));
+        assert!(std::ptr::eq(global_table_lock_for(1, false), global_table_lock_for(2, false)));
+        assert!(!std::ptr::eq(global_table_lock_for(1, true), global_table_lock_for(2, true)));
+        assert!(std::ptr::eq(global_table_lock_for(5, true), global_table_lock_for(69, true)));
+
+        let shared = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let shared = std::sync::Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..64usize {
+                    let _g = global_table_lock_for(t, true).lock().unwrap();
+                    shared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _same = (iter & 1) == 0;
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Relaxed), 256);
     }
 }

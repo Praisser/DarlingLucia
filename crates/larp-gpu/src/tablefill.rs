@@ -99,6 +99,27 @@ pub(crate) fn tablefill_inplace_reuse_on() -> bool {
     })
 }
 
+/// `LARP_TABLEFILL_DELTA_PATCH=0|off|false|no` disables static-mask dirty-slot
+/// delta patching for transient descriptor tables (default ON).
+#[inline]
+pub(crate) fn tablefill_delta_patch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_TABLEFILL_DELTA_PATCH")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Result of a static-mask dirty-slot delta comparison against a prior fill.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DeltaPatchResult {
+    /// `(slot, resolved_host_word)` pairs for unchanged masked slots.
+    pub unchanged: Vec<(u32, u32)>,
+    /// Masked slot indices whose 32-byte guest descriptor words changed.
+    pub dirty_slots: Vec<u32>,
+}
+
 /// Scope and epoch guard for transient table in-place reuse. Zero cross-list
 /// or cross-frame reuse is possible: any field change invalidates the slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +152,9 @@ struct InPlaceEntry {
     /// Raw 8-dword (32 B) descriptor record for each set bit of `slot_mask`,
     /// stored in ascending slot-index order.
     masked_words: Vec<[u32; 8]>,
+    /// Resolved host descriptor words for each set bit of `slot_mask`,
+    /// stored in ascending slot-index order (used by `LARP_TABLEFILL_DELTA_PATCH`).
+    resolved_words: Vec<u32>,
     placement: InPlacePlacement,
 }
 
@@ -201,9 +225,112 @@ impl InPlaceReuse {
             count,
             slot_mask: slot_mask.to_vec(),
             masked_words,
+            resolved_words: Vec::new(),
             placement,
         });
         true
+    }
+
+    /// Stores the resolved host descriptor words for each set bit of `slot_mask`
+    /// on the most recently recorded entry for `root_slot` (matching `scope` and `layout`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_resolved_with(
+        &mut self,
+        enabled: bool,
+        scope: InPlaceScope,
+        root_slot: u32,
+        layout: u64,
+        count: u32,
+        every_slot: bool,
+        slot_mask: &[u64],
+        mut read_resolved: impl FnMut(u32) -> Option<u32>,
+    ) -> bool {
+        if !enabled || every_slot || layout == 0 {
+            return false;
+        }
+        let Some(entry) = self.entries.get_mut(root_slot as usize).and_then(Option::as_mut) else {
+            return false;
+        };
+        if entry.scope != scope
+            || entry.root_slot != root_slot
+            || entry.layout != layout
+            || entry.count != count
+            || entry.slot_mask.as_slice() != slot_mask
+        {
+            return false;
+        }
+        let mut resolved_words = Vec::with_capacity(entry.masked_words.len());
+        for (word_idx, &bits) in slot_mask.iter().enumerate() {
+            let mut rem = bits;
+            while rem != 0 {
+                let bit = rem.trailing_zeros();
+                rem &= rem - 1;
+                let slot = (word_idx as u32) * 64 + bit;
+                let Some(word) = read_resolved(slot) else {
+                    entry.resolved_words.clear();
+                    return false;
+                };
+                resolved_words.push(word);
+            }
+        }
+        if resolved_words.len() != entry.masked_words.len() {
+            entry.resolved_words.clear();
+            return false;
+        }
+        entry.resolved_words = resolved_words;
+        true
+    }
+
+    /// Compares masked guest descriptor words against the prior fill at `root_slot`.
+    /// Returns `Some(DeltaPatchResult)` only when `scope`, `layout`, `count`,
+    /// `slot_mask` match identically, `!every_slot`, and resolved host words are present.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_delta_with(
+        &self,
+        enabled: bool,
+        scope: InPlaceScope,
+        root_slot: u32,
+        layout: u64,
+        count: u32,
+        every_slot: bool,
+        slot_mask: &[u64],
+        mut read_slot: impl FnMut(u32) -> Option<[u32; 8]>,
+    ) -> Option<DeltaPatchResult> {
+        if !enabled || every_slot || layout == 0 || !slot_mask.iter().any(|&w| w != 0) {
+            return None;
+        }
+        let entry = self.entries.get(root_slot as usize)?.as_ref()?;
+        if entry.scope != scope
+            || entry.root_slot != root_slot
+            || entry.layout != layout
+            || entry.count != count
+            || entry.slot_mask.as_slice() != slot_mask
+            || entry.resolved_words.len() != entry.masked_words.len()
+        {
+            return None;
+        }
+        let mut unchanged = Vec::with_capacity(entry.masked_words.len());
+        let mut dirty_slots = Vec::new();
+        let mut idx = 0usize;
+        for (word_idx, &bits) in slot_mask.iter().enumerate() {
+            let mut rem = bits;
+            while rem != 0 {
+                let bit = rem.trailing_zeros();
+                rem &= rem - 1;
+                let slot = (word_idx as u32) * 64 + bit;
+                if slot >= count {
+                    return None;
+                }
+                let cur = read_slot(slot)?;
+                if entry.masked_words.get(idx)? == &cur {
+                    unchanged.push((slot, *entry.resolved_words.get(idx)?));
+                } else {
+                    dirty_slots.push(slot);
+                }
+                idx += 1;
+            }
+        }
+        (idx == entry.masked_words.len()).then_some(DeltaPatchResult { unchanged, dirty_slots })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -907,5 +1034,36 @@ mod tests {
             cache.try_reuse_with(true, base_scope, 2, 0x5000, 8, false, &mask, |s| table.get(s as usize).copied()),
             None
         );
+
+        // Delta patch hits on unchanged masked slots while isolating the single dirty slot.
+        table[3][7] ^= 1;
+        assert!(cache.record_resolved_with(
+            true,
+            base_scope,
+            2,
+            0x5000,
+            8,
+            false,
+            &mask,
+            |s| Some(1000 + s),
+        ));
+        table[3][7] ^= 1;
+        let delta = cache
+            .try_delta_with(true, base_scope, 2, 0x5000, 8, false, &mask, |s| table.get(s as usize).copied())
+            .expect("delta patch hits with single dirty slot");
+        assert!(delta.dirty_slots.contains(&3));
+        assert!(!delta.unchanged.is_empty());
+        assert!(delta.unchanged.iter().all(|&(s, w)| s != 3 && w == 1000 + s));
+        // Unconditional bypass for bindless (`every_slot == true`), epoch bump, and disabled switch.
+        assert!(cache
+            .try_delta_with(true, base_scope, 2, 0x5000, 8, true, &mask, |s| table.get(s as usize).copied())
+            .is_none());
+        let bumped = InPlaceScope { buffer_seq: base_scope.buffer_seq + 1, ..base_scope };
+        assert!(cache
+            .try_delta_with(true, bumped, 2, 0x5000, 8, false, &mask, |s| table.get(s as usize).copied())
+            .is_none());
+        assert!(cache
+            .try_delta_with(false, base_scope, 2, 0x5000, 8, false, &mask, |s| table.get(s as usize).copied())
+            .is_none());
     }
 }

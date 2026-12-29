@@ -363,6 +363,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INDIRECT_FAST_PATH",
     "LARP_HEAP_EVENTS_BATCH_READ",
     "LARP_TABLEFILL_INPLACE_REUSE",
+    "LARP_TABLEFILL_DELTA_PATCH",
+    "LARP_GLOBAL_TABLE_LOCKFREE",
+    "LARP_COPYBACK_FRAME_END",
     "LARP_ASYNC_DRAIN_HELD",
     // Wave 5A (Cache: NONE)
     "LARP_OPT_COPYBACK_COALESCE",
@@ -1336,6 +1339,9 @@ mod tests {
             "LARP_DSTORAGE_STORE_DYNAMIC_AGAIN",
             "LARP_STAGE_RETIRE_BATCH",
             "LARP_READABLE_EPOCH_SKIP",
+            "LARP_TABLEFILL_DELTA_PATCH",
+            "LARP_GLOBAL_TABLE_LOCKFREE",
+            "LARP_COPYBACK_FRAME_END",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must not affect Parts::env");
         }

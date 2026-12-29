@@ -9193,13 +9193,42 @@ impl State {
                 crate::tablefill::add(crate::tablefill::N::CarriesInPlace, 1);
                 starts.push(Placed { slot, source: Source::Table(at), len: hit.len, chunk: hit.chunk, offset: hit.offset });
             } else {
+            let delta_patch = if inplace_static_ok && reach <= inplace_count && crate::tablefill::tablefill_delta_patch_on() {
+                self.inplace_reuse[usize::from(compute)].try_delta_with(
+                    true,
+                    inplace_scope,
+                    u32::from(slot),
+                    inplace_layout,
+                    inplace_count,
+                    table_plan.every_slot,
+                    &table_plan.named_bits,
+                    |k| {
+                        (k < in_heap_reuse).then(|| unsafe {
+                            ((table + u64::from(k) * 32) as *const [u32; 8]).read_unaligned()
+                        })
+                    },
+                )
+            } else {
+                None
+            };
             let _table = match described {
                 Described::Persistent(i) => crate::list::table_reading(i),
                 _ => None,
             };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = self.stand(
+                list,
+                host,
+                heap,
+                heap_key,
+                staged_here,
+                (table, first, described),
+                now,
+                reads,
+                delta_patch.as_ref(),
+                &mut built,
+            );
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             if stood.is_none() {
                 self.inplace_reuse[usize::from(compute)].invalidate_slot(u32::from(slot));
@@ -9259,6 +9288,24 @@ impl State {
                             })
                         },
                     );
+                    if crate::tablefill::tablefill_delta_patch_on() {
+                        let built_words = &self.built_ref(compute, at).words;
+                        let delta_slot = u32::from(slot);
+                        let delta_ok = built_words.len() >= inplace_count as usize;
+                        if delta_ok {
+                            let words_snapshot = built_words.clone();
+                            self.inplace_reuse[usize::from(compute)].record_resolved_with(
+                                true,
+                                inplace_scope,
+                                delta_slot,
+                                inplace_layout,
+                                built_count,
+                                table_plan.every_slot,
+                                &table_plan.named_bits,
+                                |k| words_snapshot.get(k as usize).copied(),
+                            );
+                        }
+                    }
                 } else {
                     self.inplace_reuse[usize::from(compute)].invalidate_slot(u32::from(slot));
                 }
@@ -9465,6 +9512,7 @@ impl State {
         (table, first, described): (u64, u32, Described),
         now: Counts,
         reads: Reads<'_>,
+        delta_patch: Option<&crate::tablefill::DeltaPatchResult>,
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
@@ -9623,6 +9671,18 @@ impl State {
                     Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
                     _ => None,
                 };
+                if let Some(dp) = delta_patch
+                    && kept.is_none()
+                    && let Some(&(_, word)) = dp.unchanged.iter().find(|&&(s, _)| s == k)
+                {
+                    built.words[k as usize] = word;
+                    built.records[i] = record;
+                    if from_before {
+                        built.found[k as usize / 64] |= 1 << (k % 64);
+                    }
+                    carried += 1;
+                    continue;
+                }
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
