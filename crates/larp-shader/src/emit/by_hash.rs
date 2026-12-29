@@ -673,6 +673,16 @@ fn env_profiles() -> &'static EnvProfiles {
     })
 }
 
+/// Per-shader `PROFILES` tag for a 16-hex shader hash, or `None` when the
+/// shader uses `OptProfile::Auto`. Used by `larp-gpu` pipeline keys so adding
+/// or updating an entry in `by_hash/profiles.rs` invalidates ONLY pipelines
+/// referencing that shader hash.
+pub fn per_shader_profile_tag(hash_hex: &str) -> Option<u64> {
+    let h = u64::from_str_radix(hash_hex, 16).ok()?;
+    let p = opt_profile_of(h);
+    (p != OptProfile::Auto).then_some(p.tag())
+}
+
 pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     let env = env_profiles();
     if let Some(&p) = env.map.get(&h) {
@@ -1391,6 +1401,8 @@ mod loops_open_tests {
         assert_eq!(opt_profile_of(0x3b8e20bfbc47af72), OptProfile::BalancedSinkRematWide);
         assert_eq!(opt_profile_of(0xdbbc6ccc56963935), OptProfile::BalancedRematWide);
         assert_eq!(opt_profile_of(0x674e860f9713b8ce), OptProfile::BalancedRematWide);
+        assert_eq!(per_shader_profile_tag("fb93cb23cbe58dc0"), Some(OptProfile::BalancedSinkRematWide.tag()));
+        assert_eq!(per_shader_profile_tag("0000000000000000"), None);
     }
 }
 

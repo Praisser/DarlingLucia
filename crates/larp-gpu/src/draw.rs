@@ -1940,6 +1940,7 @@ impl ReadDedup {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn get_with_epochs(
         &mut self,

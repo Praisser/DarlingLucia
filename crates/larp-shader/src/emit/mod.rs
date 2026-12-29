@@ -102,7 +102,7 @@ pub(crate) mod bitcode;
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, packs_halves, rules_for};
+pub use by_hash::{code_key, packs_halves, per_shader_profile_tag, rules_for};
 pub mod sites;
 mod container;
 mod counted;

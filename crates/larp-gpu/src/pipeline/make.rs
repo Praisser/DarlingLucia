@@ -460,6 +460,9 @@ pub(crate) fn key_of_described<'a>(
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
+        if let Some(tag) = larp_shader::emit::per_shader_profile_tag(hash) {
+            key.update(&tag.to_le_bytes());
+        }
     }
     key.update(described.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
@@ -476,6 +479,9 @@ pub(crate) fn key_of_hashed<'a>(
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
+        if let Some(tag) = larp_shader::emit::per_shader_profile_tag(hash) {
+            key.update(&tag.to_le_bytes());
+        }
     }
     if let Some(g) = graphics {
         g.hash_description(&mut key);
@@ -4409,6 +4415,18 @@ mod tests {
         assert_eq!(
             key_of_described(shaders.iter().copied(), &g.describe()),
             legacy(&shaders, Some(&g))
+        );
+    }
+
+    #[test]
+    fn per_hash_profile_invalidates_only_matching_shader_pipeline_key() {
+        let base_a = key_of_hashed([("pixel", "0000000000000001")].into_iter(), None);
+        let prof_a = key_of_hashed([("pixel", "fb93cb23cbe58dc0")].into_iter(), None);
+        let unchanged_b = key_of_hashed([("pixel", "0000000000000002")].into_iter(), None);
+        assert_ne!(base_a, prof_a);
+        assert_eq!(
+            unchanged_b,
+            key_of_hashed([("pixel", "0000000000000002")].into_iter(), None)
         );
     }
 

@@ -564,9 +564,71 @@ fn coalesce_held_runs_with(
     merged
 }
 
+fn extract_ready_held(held: &mut std::collections::VecDeque<Held>, all: bool, ready: &mut Vec<Held>) -> bool {
+    let mut at_value = false;
+    loop {
+        let met = match held.front() {
+            None => break,
+            Some(Held::Wait(fence, value)) if !all && crate::fence::value(fence.as_this()) < *value => {
+                break;
+            }
+            Some(Held::Value(wait)) => match value_met(wait) {
+                None if !all => {
+                    at_value = true;
+                    break;
+                }
+                met => met,
+            },
+            Some(_) => None,
+        };
+        let mut item = held.pop_front().unwrap();
+        match &mut item {
+            Held::Wait(..) => {}
+            Held::Value(wait) => {
+                if let Some(after) = met
+                    && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                {
+                    for (b, a) in behind.iter_mut().zip(after) {
+                        *b = (*b).max(a);
+                    }
+                }
+                if all && met.is_none() {
+                    static SEEN: AtomicU64 = AtomicU64::new(0);
+                    if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            ?wait,
+                            "queues: a wait for a memory value was not met at a present; the queue runs on"
+                        );
+                    }
+                }
+            }
+            Held::Run(lists, order, after) => {
+                coalesce_held_runs_with(held, lists, order, after, all, queue_coalesce_on(), |h| match h {
+                    Held::Wait(fence, value) => {
+                        if crate::fence::value(fence.as_this()) >= *value {
+                            WaitCheck::Met([0; 2])
+                        } else {
+                            WaitCheck::Unmet
+                        }
+                    }
+                    Held::Value(wait) => match value_met(wait) {
+                        Some(val_after) => WaitCheck::Met(val_after),
+                        None => WaitCheck::Unmet,
+                    },
+                    _ => WaitCheck::NotWait,
+                });
+            }
+            Held::Signal(..) => {}
+        }
+        ready.push(item);
+    }
+    at_value
+}
+
 fn drain_held(all: bool) {
     thread_local! {
         static QUEUES_TLS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        static READY_TLS: std::cell::RefCell<Vec<Held>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
@@ -582,155 +644,87 @@ fn drain_held(all: bool) {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let held_mutex = unsafe { &(*(q as *const Queue)).held };
             // SAFETY: a live queue, as above.
             let to = crate::queues::for_kind(unsafe { (*(q as *const Queue)).kind });
-            // Parts taken off this line and not sent yet: none is left
-            // when the line is let go.
-            let mut together = join::Together::default();
-            loop {
-                let met = match held.front() {
-                    None => break,
-                    // Looked at again once what is before it is sent: a
-                    // flight's write may meet it, a part not sent is none.
-                    Some(Held::Value(wait)) if !together.is_empty() && !wait.met() => {
-                        together.send(to, join::Why::Value);
-                        continue;
-                    }
-                    Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
-                    {
-                        break;
-                    }
-                    Some(Held::Value(wait)) => match value_met(wait) {
-                        None if !all => {
-                            at_value = true;
-                            break;
-                        }
-                        met => met,
-                    },
-                    Some(_) => None,
-                };
-                match held.pop_front().unwrap() {
-                    Held::Wait(..) => {}
-                    Held::Value(wait) => {
-                        // The part behind the wait goes behind the write
-                        // that meets it, on whichever host queue.
-                        if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
-                        {
-                            for (b, a) in behind.iter_mut().zip(after) {
-                                *b = (*b).max(a);
-                            }
-                        }
-                        // Passed at a present without being met: what the
-                        // queue stood at.
-                        if all && met.is_none() {
-                            static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                tracing::warn!(
-                                    queue = format_args!("{q:#x}"),
-                                    ?wait,
-                                    "queues: a wait for a memory value was not met at a present; the queue runs on"
-                                );
-                            }
-                        }
-                    }
-                    Held::Run(mut lists, mut order, mut after) => {
-                        coalesce_held_runs_with(&mut held, &mut lists, &mut order, &mut after, all, queue_coalesce_on(), |h| {
-                            match h {
-                                Held::Wait(fence, value) => {
-                                    if crate::fence::value(fence.as_this()) >= *value {
-                                        WaitCheck::Met([0; 2])
-                                    } else {
-                                        WaitCheck::Unmet
-                                    }
-                                }
-                                Held::Value(wait) => match value_met(wait) {
-                                    Some(val_after) => WaitCheck::Met(val_after),
-                                    None => WaitCheck::Unmet,
-                                },
-                                _ => WaitCheck::NotWait,
-                            }
-                        });
-                        // Diagnostics: the fed heap's check names the
-                        // lists a released part (`crate::heapfeed::Released`).
-                        #[cfg(feature = "diagnostics")]
-                        let _released = crate::heapfeed::Released::part();
-                        #[cfg(feature = "diagnostics")]
-                        crate::capture::op(q, || {
-                            format!(
-                                "RUN held submission of {} lists (forced {all})",
-                                order.len()
-                            )
-                        });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
-                        if joining {
-                            together.add(lists, order, after, to);
-                        } else if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            host.execute_late(lists, order, to, after);
-                        } else {
-                            let _ = after;
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle(lists, &order);
-                            }
-                        }
-                        if all {
+            let mut ready = READY_TLS.with(|cell| cell.take());
+            ready.clear();
+            let (q_at_value, now_empty) = {
+                let mut held = lock(held_mutex);
+                let q_at_value = extract_ready_held(&mut held, all, &mut ready);
+                let now_empty = held.is_empty();
+                (q_at_value, now_empty)
+            };
+            // `held_mutex` is dropped BEFORE any `host.execute`, `late_signal`,
+            // `fence::set`, or `Held` `Drop` runs, so `queue::signal` -> `hold()`
+            // on the serial submit thread never contends with `larp-drain-held`.
+            if now_empty {
+                lock(&WAITING).retain(|&w| w != q);
+            }
+            if q_at_value {
+                at_value = true;
+            }
+            if !ready.is_empty() {
+                moved = true;
+                let mut together = join::Together::default();
+                for item in ready.drain(..) {
+                    match item {
+                        Held::Wait(..) | Held::Value(..) => {}
+                        Held::Run(lists, order, after) => {
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
-                            static ONCE: AtomicBool = AtomicBool::new(false);
-                            if !ONCE.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    "queues: a queue still held a submission at a present; its fence was not reached"
-                                );
+                            let _released = crate::heapfeed::Released::part();
+                            #[cfg(feature = "diagnostics")]
+                            crate::capture::op(q, || {
+                                format!(
+                                    "RUN held submission of {} lists (forced {all})",
+                                    order.len()
+                                )
+                            });
+                            if joining {
+                                together.add(lists, order, after, to);
+                            } else if crate::host::late()
+                                && let Some(host) = crate::host::host()
+                            {
+                                host.execute_late(lists, order, to, after);
+                            } else {
+                                let _ = after;
+                                let ran = {
+                                    let runs: Vec<&crate::host::HostList> =
+                                        order.iter().map(|&i| lists[i].host()).collect();
+                                    match crate::host::host() {
+                                        Some(host) => {
+                                            host.execute(&runs);
+                                            true
+                                        }
+                                        None => false,
+                                    }
+                                };
+                                if ran {
+                                    crate::list::recycle(lists, &order);
+                                }
+                            }
+                            if all {
+                                #[cfg(feature = "diagnostics")]
+                                crate::copystat::add(crate::copystat::C::Forced, 1);
+                                static ONCE: AtomicBool = AtomicBool::new(false);
+                                if !ONCE.swap(true, Ordering::Relaxed) {
+                                    tracing::warn!(
+                                        "queues: a queue still held a submission at a present; its fence was not reached"
+                                    );
+                                }
                             }
                         }
-                    }
-                    // Behind what was sent to the card and not waited
-                    // for, if anything was.
-                    Held::Signal(fence, value) => {
-                        together.send(to, join::Why::Signal);
-                        if !crate::host::late_signal(fence.as_this(), value) {
-                            crate::fence::set(fence.as_this(), value);
+                        Held::Signal(fence, value) => {
+                            together.send(to, join::Why::Signal);
+                            if !crate::host::late_signal(fence.as_this(), value) {
+                                crate::fence::set(fence.as_this(), value);
+                            }
                         }
                     }
                 }
-                moved = true;
+                together.send(to, if q_at_value { join::Why::Value } else { join::Why::End });
             }
-            together.send(to, join::Why::End);
-            if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
-            }
+            READY_TLS.with(|cell| *cell.borrow_mut() = ready);
         }
         QUEUES_TLS.with(|cell| {
             let mut slot = cell.borrow_mut();
@@ -1821,6 +1815,50 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn extract_ready_held_leaves_unmet_tail_and_releases_queue_lock() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let gate = make_fence(0);
+        let sig = make_fence(0);
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Held::Signal(crate::fence::FenceRef::retain(sig), 1));
+        q.push_back(Held::Wait(crate::fence::FenceRef::retain(gate), 1));
+        q.push_back(Held::Signal(crate::fence::FenceRef::retain(sig), 2));
+
+        let mut ready = Vec::new();
+        assert!(!extract_ready_held(&mut q, false, &mut ready));
+        assert_eq!(ready.len(), 1, "only ready prefix before unmet wait is extracted");
+        assert_eq!(q.len(), 2, "unmet wait and trailing signal remain queued");
+        drop(ready);
+        crate::fence::set(gate, 1);
+
+        let mut ready2 = Vec::new();
+        assert!(!extract_ready_held(&mut q, false, &mut ready2));
+        assert_eq!(ready2.len(), 2);
+        assert!(q.is_empty());
+        drop(ready2);
+        assert_eq!(release_com(gate), 0);
+        assert_eq!(release_com(sig), 0);
     }
 
     /// Suspend returns only once what was sent to the card has landed: with
