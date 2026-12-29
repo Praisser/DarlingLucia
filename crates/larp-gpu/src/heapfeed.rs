@@ -271,8 +271,11 @@ struct Heap {
 const SMALL_MAX: usize = 4096;
 /// Default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
-/// sequential staging write and `CopyBufferRegion`.
-const COALESCE_GAP: u64 = 512;
+/// sequential staging write and `CopyBufferRegion` when `LARP_HEAP_COALESCE_DEDUP`
+/// is enabled.
+const COALESCE_GAP: u64 = 2048;
+/// Legacy default gap retained for `LARP_HEAP_COALESCE_DEDUP=0` rollback.
+const LEGACY_COALESCE_GAP: u64 = 512;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
@@ -286,6 +289,19 @@ const MAX_PENDING_WRITES: usize = 8192;
 const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
 const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
+/// Per-block bridged-gap amplification cap when `LARP_HEAP_COALESCE_DEDUP` is
+/// enabled: a coalesced block may bridge at most
+/// `covered_bytes * MAX_GAP_AMPLIFICATION + MAX_BLOCK_GAP_SLACK` gap bytes.
+/// Lets nearby struct/constant updates (`<= 2048 B` apart) coalesce cleanly
+/// while blocking sparse 1-byte writes from bloating upload-ring churn.
+const MAX_GAP_AMPLIFICATION: u64 = 16;
+const MAX_BLOCK_GAP_SLACK: u64 = 512;
+/// Caps for merging consecutive in-order `PendingBatch::Small` batches inside
+/// one `drain_for_send` flush when `LARP_HEAP_COALESCE_DEDUP` is enabled
+/// (out-of-order `seq` batches still merge unconditionally up to `u32::MAX`
+/// bytes so cross-batch `seq` ordering stays byte-exact).
+const MAX_MERGED_SMALL_WRITES: usize = 32_768;
+const MAX_MERGED_SMALL_BYTES: usize = 8 << 20;
 
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -296,19 +312,40 @@ fn coalesce_on() -> bool {
     })
 }
 
+/// `LARP_HEAP_COALESCE_DEDUP` (default `1`): enables sequence-preserving
+/// overlap dedup across consecutive `PendingBatch::Small` batches, bounded
+/// per-block gap-amplification capping, and the `2048 B` default coalesce gap
+/// (explicit `LARP_HEAP_COALESCE_GAP` always overrides the default).
+fn coalesce_dedup_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_HEAP_COALESCE_DEDUP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn parse_coalesce_gap(raw: Option<&str>, dedup_on: bool) -> u64 {
+    let default = if dedup_on { COALESCE_GAP } else { LEGACY_COALESCE_GAP };
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, |g| g.min(4096))
+}
+
 /// `LARP_HEAP_COALESCE_GAP`: the widest gap, in bytes, bridged between two
-/// small writes (default [`COALESCE_GAP`], at most 4096; `0` merges only
-/// overlapping and touching writes, with no read of title memory at the
-/// flush).
+/// small writes (default [`COALESCE_GAP`] = 2048 when `LARP_HEAP_COALESCE_DEDUP`
+/// is on, [`LEGACY_COALESCE_GAP`] = 512 when off; at most 4096; `0` merges only
+/// overlapping and touching writes, with no read of title memory at the flush).
 fn coalesce_gap() -> u64 {
     static GAP: OnceLock<u64> = OnceLock::new();
     *GAP.get_or_init(|| {
-        let gap = std::env::var("LARP_HEAP_COALESCE_GAP")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(COALESCE_GAP, |g| g.min(4096));
+        let dedup = coalesce_dedup_on();
+        let raw = std::env::var("LARP_HEAP_COALESCE_GAP").ok();
+        let gap = parse_coalesce_gap(raw.as_deref(), dedup);
         if coalesce_on() {
-            tracing::info!(gap, "fed graphics heap: small writes coalesced before upload (LARP_HEAP_COALESCE, LARP_HEAP_COALESCE_GAP)");
+            tracing::info!(
+                gap,
+                dedup,
+                "fed graphics heap: small writes coalesced before upload (LARP_HEAP_COALESCE, LARP_HEAP_COALESCE_GAP, LARP_HEAP_COALESCE_DEDUP)"
+            );
         }
         gap
     })
@@ -433,38 +470,36 @@ fn intersects_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
 }
 
 /// Groups `writes` in-place into strictly disjoint coalesced `[start, end)`
-/// blocks appended to `out`.
-///
-/// Strictly overlapping writes (`w.at < last.end`) always merge into the active
-/// block so adjacent emitted blocks never overlap (preserving chronological
-/// last-writer-wins across `copy_runs`). Touching writes merge while the span
-/// stays within `max_span`. Gaps up to `max_gap` merge when `max_gap > 0`, the
-/// title-memory gap `[heap_start + last.end, heap_start + w.at)` does not
-/// intersect `cards_own`, the resulting span stays within `max_span`, and
-/// cumulative bridged gap bytes stay within `max_total_gap` (reserving 25% of
-/// `max_total_gap` for narrow `<= 64` B gaps so high-address pools are not
-/// starved under large `max_gap`).
-fn coalesce_spans_into(
+/// blocks appended to `out`, enforcing an optional per-block gap-amplification
+/// cap (`new_bridged <= new_covered * max_gap_amp + gap_slack` when
+/// `max_gap_amp > 0`). Uses stable sorting so equal-`(at, seq)` entries retain
+/// arrival order.
+fn coalesce_spans_into_bounded(
     writes: &mut [SmallWrite],
     heap_start: usize,
     cards_own: &[(usize, usize)],
     max_gap: u64,
     max_span: u64,
     max_total_gap: u64,
+    max_gap_amp: u64,
+    gap_slack: u64,
     out: &mut Vec<CoalescedBlock>,
 ) {
     out.clear();
     if writes.is_empty() {
         return;
     }
-    writes.sort_unstable_by_key(|w| (w.at, w.seq, w.scratch_off));
+    writes.sort_by_key(|w| (w.at, w.seq, w.scratch_off));
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
+    let mut last_covered: u64 = 0;
+    let mut last_bridged: u64 = 0;
     for (idx, &w) in writes.iter().enumerate() {
         let w_end = w.at + u64::from(w.len);
         let merged = if let Some(last) = out.last_mut() {
             if w.at < last.end {
                 if w_end > last.end {
+                    last_covered = last_covered.saturating_add(w_end - last.end);
                     last.end = w_end;
                 }
                 last.count += 1;
@@ -472,6 +507,7 @@ fn coalesce_spans_into(
                 true
             } else if w.at == last.end {
                 if w_end - last.start <= max_span {
+                    last_covered = last_covered.saturating_add(u64::from(w.len));
                     last.end = w_end;
                     last.count += 1;
                     true
@@ -481,15 +517,22 @@ fn coalesce_spans_into(
             } else {
                 let gap = w.at - last.end;
                 let gap_cap = if gap <= 64 { max_total_gap } else { large_gap_budget };
+                let new_bridged = last_bridged.saturating_add(gap);
+                let new_covered = last_covered.saturating_add(u64::from(w.len));
+                let amp_ok = max_gap_amp == 0
+                    || new_bridged <= new_covered.saturating_mul(max_gap_amp).saturating_add(gap_slack);
                 if max_gap > 0
                     && gap <= max_gap
                     && w_end - last.start <= max_span
                     && bridged_gap_total.saturating_add(gap) <= gap_cap
+                    && amp_ok
                 {
                     let gap_from = heap_start.saturating_add(last.end as usize);
                     let gap_to = heap_start.saturating_add(w.at as usize);
                     if !intersects_sorted(gap_from, gap_to, cards_own) {
                         bridged_gap_total += gap;
+                        last_bridged = new_bridged;
+                        last_covered = new_covered;
                         last.end = w_end;
                         last.count += 1;
                         true
@@ -504,6 +547,8 @@ fn coalesce_spans_into(
             false
         };
         if !merged {
+            last_covered = u64::from(w.len);
+            last_bridged = 0;
             out.push(CoalescedBlock { start: w.at, end: w_end, first: idx, count: 1, has_overlap: false });
         }
     }
@@ -535,6 +580,29 @@ fn coalesce_spans_into(
     }
 }
 
+#[cfg(test)]
+fn coalesce_spans_into(
+    writes: &mut [SmallWrite],
+    heap_start: usize,
+    cards_own: &[(usize, usize)],
+    max_gap: u64,
+    max_span: u64,
+    max_total_gap: u64,
+    out: &mut Vec<CoalescedBlock>,
+) {
+    coalesce_spans_into_bounded(
+        writes,
+        heap_start,
+        cards_own,
+        max_gap,
+        max_span,
+        max_total_gap,
+        MAX_GAP_AMPLIFICATION,
+        MAX_BLOCK_GAP_SLACK,
+        out,
+    );
+}
+
 /// Assembles the exact bytes for coalesced block `[span_start, span_end)` into
 /// `out`: scans `group` to fill uncovered gaps via `read_gap(heap_offset, dst)`
 /// (only called for gaps verified outside `cards_own`, where title memory is
@@ -552,7 +620,7 @@ fn assemble_block(
     let block_len = (span_end - span_start) as usize;
     out.resize(block_len, 0);
     if group.len() > 1 && !group.is_sorted_by_key(|w| w.at) {
-        group.sort_unstable_by_key(|w| w.at);
+        group.sort_by_key(|w| w.at);
     }
     let mut cursor = span_start;
     for w in group.iter() {
@@ -576,7 +644,7 @@ fn assemble_block(
         read_gap(cursor, &mut out[dst_off..dst_off + gap_len]);
     }
     if group.len() > 1 {
-        group.sort_unstable_by_key(|w| w.seq);
+        group.sort_by_key(|w| w.seq);
     }
     for w in group.iter() {
         let a = w.at.max(span_start);
@@ -599,7 +667,7 @@ fn compact_pending_writes(pending: &mut [SmallWrite], scratch: &mut Vec<u8>) {
         scratch.clear();
         return;
     }
-    pending.sort_unstable_by_key(|w| w.scratch_off);
+    pending.sort_by_key(|w| w.scratch_off);
     let mut new_off = 0usize;
     for w in pending.iter_mut() {
         let old_off = w.scratch_off as usize;
@@ -2631,16 +2699,20 @@ fn requeue_remaining_batches(
     QUEUED.store(!guard.ready_batches.is_empty() || !guard.pending_small.is_empty(), Ordering::Release);
 }
 
-fn merge_out_of_order_small_batches(
+fn merge_small_batches(
     batches: &mut std::collections::VecDeque<PendingBatch>,
     writes: &mut Vec<SmallWrite>,
     scratch: &mut Vec<u8>,
     recycled_small: &mut Vec<(Vec<SmallWrite>, Vec<u8>)>,
+    merge_consecutive: bool,
 ) {
     let mut running_max = writes.iter().map(|w| w.seq).max().unwrap_or(0);
+    let mut prefix_writes = writes.len();
+    let mut prefix_bytes = scratch.len();
     let mut merge_upto = 0usize;
+    let mut consecutive_open = merge_consecutive;
     for (idx, b) in batches.iter().enumerate() {
-        let PendingBatch::Small { writes: bw, .. } = b else {
+        let PendingBatch::Small { writes: bw, scratch: bs } = b else {
             break;
         };
         let mut b_min = u64::MAX;
@@ -2649,13 +2721,25 @@ fn merge_out_of_order_small_batches(
             b_min = b_min.min(w.seq);
             b_max = b_max.max(w.seq);
         }
-        if b_min < running_max {
+        prefix_writes = prefix_writes.saturating_add(bw.len());
+        prefix_bytes = prefix_bytes.saturating_add(bs.len());
+        let ooo = b_min < running_max;
+        if ooo && prefix_bytes <= u32::MAX as usize {
             merge_upto = idx + 1;
+        } else if consecutive_open
+            && idx == merge_upto
+            && prefix_writes <= MAX_MERGED_SMALL_WRITES
+            && prefix_bytes <= MAX_MERGED_SMALL_BYTES
+        {
+            merge_upto = idx + 1;
+        } else {
+            consecutive_open = false;
         }
         running_max = running_max.max(b_max);
     }
     for _ in 0..merge_upto {
         if let Some(PendingBatch::Small { writes: mut nw, scratch: mut ns }) = batches.pop_front() {
+            debug_assert!(u32::try_from(scratch.len()).is_ok());
             let base_off = scratch.len() as u32;
             scratch.extend_from_slice(&ns);
             writes.reserve(nw.len());
@@ -2675,6 +2759,16 @@ fn merge_out_of_order_small_batches(
             }
         }
     }
+}
+
+#[cfg(test)]
+fn merge_out_of_order_small_batches(
+    batches: &mut std::collections::VecDeque<PendingBatch>,
+    writes: &mut Vec<SmallWrite>,
+    scratch: &mut Vec<u8>,
+    recycled_small: &mut Vec<(Vec<SmallWrite>, Vec<u8>)>,
+) {
+    merge_small_batches(batches, writes, scratch, recycled_small, false);
 }
 
 /// Drains sealed/pending batches unlocked (allocating upload memory and running
@@ -2738,7 +2832,13 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
     let cards_slice = cards_own.as_deref().unwrap_or(&[]);
+    let dedup_on = coalesce_dedup_on();
     let max_gap = if cards_slice.is_empty() || check_active { 0 } else { coalesce_gap() };
+    let (max_gap_amp, gap_slack) = if dedup_on {
+        (MAX_GAP_AMPLIFICATION, MAX_BLOCK_GAP_SLACK)
+    } else {
+        (0, 0)
+    };
     let mut made: Option<Made> = None;
     let mut out_queued: Vec<Queued> = Vec::new();
     let mut recycled_small: Vec<(Vec<SmallWrite>, Vec<u8>)> = Vec::new();
@@ -2749,15 +2849,23 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             match batch {
                 PendingBatch::Large(q) => out_queued.push(q),
                 PendingBatch::Small { mut writes, mut scratch } => {
-                    merge_out_of_order_small_batches(&mut batches, &mut writes, &mut scratch, &mut recycled_small);
+                    merge_small_batches(
+                        &mut batches,
+                        &mut writes,
+                        &mut scratch,
+                        &mut recycled_small,
+                        dedup_on,
+                    );
                     blocks.clear();
-                    coalesce_spans_into(
+                    coalesce_spans_into_bounded(
                         &mut writes,
                         heap_start,
                         cards_slice,
                         max_gap,
                         MAX_SPAN_BYTES,
                         MAX_BRIDGED_GAP_BYTES,
+                        max_gap_amp,
+                        gap_slack,
                         blocks,
                     );
                     let mut oom = false;
@@ -2796,7 +2904,11 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                     }
                     let piece_count = pieces.len();
                     if !pieces.is_empty() {
-                        if !oom && should_split_replay(total_bytes, pieces.len()) {
+                        // Oversized overlap chains split into multiple blocks sharing
+                        // `(first, count)` must stay on the serial path so workers never
+                        // slice past `writes` or race sorting the same `group`.
+                        let has_shared_group = blocks.windows(2).any(|w| w[0].first == w[1].first);
+                        if !oom && !has_shared_group && should_split_replay(total_bytes, pieces.len()) {
                             let mut jobs: Vec<(&CoalescedBlock, &mut [SmallWrite], SendPtr)> =
                                 Vec::with_capacity(pieces.len());
                             let mut rem_writes = writes.as_mut_slice();
@@ -3527,5 +3639,192 @@ mod coalesce_tests {
         replay_block(&blocks[1], &mut writes[1..2], &scratch, 0, dst1.as_mut_ptr(), &mut scratch_buf);
         assert_eq!(dst0, [0xAA; 8]);
         assert_eq!(dst1, [0xBB; 8]);
+    }
+
+    #[test]
+    fn wave3b_default_gap_and_override_parsing() {
+        assert_eq!(COALESCE_GAP, 2048);
+        assert_eq!(LEGACY_COALESCE_GAP, 512);
+        assert_eq!(parse_coalesce_gap(None, true), 2048);
+        assert_eq!(parse_coalesce_gap(None, false), 512);
+        assert_eq!(parse_coalesce_gap(Some("0"), true), 0);
+        assert_eq!(parse_coalesce_gap(Some("512"), true), 512);
+        assert_eq!(parse_coalesce_gap(Some("1024"), false), 1024);
+        assert_eq!(parse_coalesce_gap(Some(" 3072 "), true), 3072);
+        assert_eq!(parse_coalesce_gap(Some("4096"), true), 4096);
+        assert_eq!(parse_coalesce_gap(Some("99999"), true), 4096);
+        assert_eq!(parse_coalesce_gap(Some("bogus"), true), 2048);
+        assert_eq!(parse_coalesce_gap(Some("bogus"), false), 512);
+    }
+
+    #[test]
+    fn wave3b_seq_preserving_overlap_and_out_of_order_last_write_wins() {
+        let heap_start = 0x9000_0000usize;
+        let mut scratch = Vec::new();
+        let mut push = |at: u64, bytes: &[u8], seq: u64| -> SmallWrite {
+            let off = scratch.len() as u32;
+            scratch.extend_from_slice(bytes);
+            SmallWrite { at, scratch_off: off, len: bytes.len() as u32, seq }
+        };
+        // Deliberately scrambled arrival order across overlapping offsets,
+        // plus an equal-seq pair verifying stable ordering.
+        let mut writes = vec![
+            push(0, &[0xAA; 16], 10),
+            push(8, &[0xBB; 16], 5),
+            push(4, &[0xCC; 8], 7),
+            push(4, &[0xDD; 8], 7),
+            push(12, &[0xEE; 12], 12),
+            push(16, &[0x11; 4], 9),
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into_bounded(
+            &mut writes,
+            heap_start,
+            &[],
+            COALESCE_GAP,
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            MAX_GAP_AMPLIFICATION,
+            MAX_BLOCK_GAP_SLACK,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (0, 24, true));
+        let mut out = Vec::new();
+        let group = &mut writes[blocks[0].first..blocks[0].first + blocks[0].count];
+        assemble_block(blocks[0].start, blocks[0].end, group, &scratch, &mut out, |_, _| unreachable!());
+        let mut expected = [0u8; 24];
+        expected[8..24].fill(0xBB); // seq 5
+        expected[4..12].fill(0xCC); // seq 7 first
+        expected[4..12].fill(0xDD); // seq 7 second (stable tie wins)
+        expected[16..20].fill(0x11); // seq 9
+        expected[0..16].fill(0xAA); // seq 10
+        expected[12..24].fill(0xEE); // seq 12
+        assert_eq!(out.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn wave3b_coalesces_2048_gap_and_splits_above_2048() {
+        let heap_start = 0xA000_0000usize;
+        // 128 B writes separated by exactly 2048 B -> merges (covered=256, cap=256*16+512=4608).
+        let mut within = vec![
+            SmallWrite { at: 0, scratch_off: 0, len: 128, seq: 1 },
+            SmallWrite { at: 128 + 2048, scratch_off: 128, len: 128, seq: 2 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut within, heap_start, &[], COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].start, blocks[0].end), (0, 2304));
+
+        // 2049 B gap -> strictly exceeds 2048 B and stays separate.
+        let mut over = vec![
+            SmallWrite { at: 0, scratch_off: 0, len: 128, seq: 1 },
+            SmallWrite { at: 128 + 2049, scratch_off: 128, len: 128, seq: 2 },
+        ];
+        coalesce_spans_into(&mut over, heap_start, &[], COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!((blocks[0].start, blocks[0].end), (0, 128));
+        assert_eq!((blocks[1].start, blocks[1].end), (2177, 2305));
+
+        // cards_own inside the 2048 B gap blocks bridging even when gap <= 2048.
+        let cards_own = vec![(heap_start + 512, heap_start + 516)];
+        coalesce_spans_into(&mut within, heap_start, &cards_own, COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 2);
+    }
+
+    #[test]
+    fn wave3b_span_and_gap_amplification_caps_block_unsafe_merges() {
+        let heap_start = 0xB000_0000usize;
+        let mut blocks = Vec::new();
+
+        // Sparse 1-byte writes 2048 B apart: gap amplification cap stops EVERY merge
+        // (new_bridged=2048 > new_covered(2)*16 + 512 = 544).
+        let mut sparse: Vec<SmallWrite> = (0..16u32)
+            .map(|i| SmallWrite { at: u64::from(i) * (COALESCE_GAP + 1), scratch_off: i, len: 1, seq: u64::from(i) + 1 })
+            .collect();
+        coalesce_spans_into(&mut sparse, heap_start, &[], COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), sparse.len(), "sparse 1-byte writes 2048 B apart must not bridge");
+
+        // Repeated overlapping 64 B writes at offset 0 must not inflate `covered`
+        // to bypass the gap-amplification cap for a 2048 B gap to a 1 B write.
+        let mut overlap_then_gap: Vec<SmallWrite> = (0..16u32)
+            .map(|i| SmallWrite { at: 0, scratch_off: i * 64, len: 64, seq: u64::from(i) + 1 })
+            .collect();
+        overlap_then_gap.push(SmallWrite { at: 64 + 2048, scratch_off: 1024, len: 1, seq: 17 });
+        coalesce_spans_into(
+            &mut overlap_then_gap,
+            heap_start,
+            &[],
+            COALESCE_GAP,
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        // unique covered = 65 B -> 65*16 + 512 = 1552 < 2048 -> must stay split.
+        assert_eq!(blocks.len(), 2, "repeated overlaps must not inflate covered bytes for bridging");
+
+        // Dense 2048 B writes touching back-to-back must split at MAX_SPAN_BYTES (256 KiB).
+        let mut dense: Vec<SmallWrite> = (0..150u32)
+            .map(|i| SmallWrite { at: u64::from(i) * 2048, scratch_off: i, len: 2048, seq: u64::from(i) + 1 })
+            .collect();
+        coalesce_spans_into(&mut dense, heap_start, &[], COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks.iter().all(|b| b.end - b.start <= MAX_SPAN_BYTES));
+    }
+
+    #[test]
+    fn wave3b_consecutive_small_batches_merge_up_to_caps() {
+        let mut writes = vec![SmallWrite { at: 0, scratch_off: 0, len: 16, seq: 1 }];
+        let mut scratch = vec![0x11u8; 16];
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(PendingBatch::Small {
+            writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 16, seq: 2 }],
+            scratch: vec![0x22; 16],
+        });
+        q.push_back(PendingBatch::Small {
+            writes: vec![SmallWrite { at: 1024, scratch_off: 0, len: 128, seq: 3 }],
+            scratch: vec![0x33; 128],
+        });
+        let mut recycled = Vec::new();
+        // Rollback mode (merge_consecutive = false) leaves in-order batches separate.
+        merge_small_batches(&mut q, &mut writes, &mut scratch, &mut recycled, false);
+        assert_eq!(q.len(), 2);
+        assert_eq!(writes.len(), 1);
+
+        // Dedup mode merges consecutive Small batches, then coalesce_spans_into
+        // dedups [0..16) (seq=2 wins over seq=1) and bridges 1008 B gap to [1024..1152).
+        merge_small_batches(&mut q, &mut writes, &mut scratch, &mut recycled, true);
+        assert!(q.is_empty());
+        assert_eq!(writes.len(), 3);
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, 0xC000_0000, &[], COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (0, 1152, true));
+        let mut out = Vec::new();
+        let group = &mut writes[blocks[0].first..blocks[0].first + blocks[0].count];
+        assemble_block(blocks[0].start, blocks[0].end, group, &scratch, &mut out, |_, dst| dst.fill(0x77));
+        assert_eq!(&out[0..16], &[0x22; 16], "later seq=2 from second batch must win over seq=1");
+        assert_eq!(&out[16..1024], &[0x77; 1008]);
+        assert_eq!(&out[1024..1152], &[0x33; 128]);
+
+        // Exceeding MAX_MERGED_SMALL_BYTES stops in-order merging cleanly.
+        let mut big_w = vec![SmallWrite { at: 0, scratch_off: 0, len: 16, seq: 1 }];
+        let mut big_s = vec![0u8; MAX_MERGED_SMALL_BYTES - 8];
+        let mut q2 = std::collections::VecDeque::new();
+        q2.push_back(PendingBatch::Small {
+            writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 16, seq: 2 }],
+            scratch: vec![0u8; 16],
+        });
+        merge_small_batches(&mut q2, &mut big_w, &mut big_s, &mut recycled, true);
+        assert_eq!(q2.len(), 1, "in-order merge must stop once MAX_MERGED_SMALL_BYTES would be exceeded");
+
+        // Out-of-order seq still merges even past MAX_MERGED_SMALL_BYTES so later seq wins.
+        let mut q3 = std::collections::VecDeque::new();
+        q3.push_back(PendingBatch::Small {
+            writes: vec![SmallWrite { at: 0, scratch_off: 0, len: 16, seq: 0 }],
+            scratch: vec![0u8; 16],
+        });
+        merge_small_batches(&mut q3, &mut big_w, &mut big_s, &mut recycled, true);
+        assert!(q3.is_empty(), "out-of-order seq batch must still merge for byte-exact ordering");
     }
 }
