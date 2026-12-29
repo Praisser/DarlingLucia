@@ -509,13 +509,16 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
                             },
                         })
                         .collect();
-                    list.ResourceBarrier(&barriers);
+                    crate::barriers::record_legacy_barriers(list, &barriers);
                 }
                 None => {
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        ..Default::default()
-                    }]);
+                    crate::barriers::record_legacy_barriers(
+                        list,
+                        &[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            ..Default::default()
+                        }],
+                    );
                 }
             }
         } else if fold && copies.len() <= 16 {
@@ -540,10 +543,16 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
                 });
             }
             if !barriers.is_empty() {
-                list.ResourceBarrier(&barriers);
+                crate::barriers::record_legacy_barriers(list, &barriers);
             }
         } else {
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+            crate::barriers::record_legacy_barriers(
+                list,
+                &[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }],
+            );
         }
         for c in copies {
             for &(from, to) in &c.ranges {

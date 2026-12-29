@@ -476,7 +476,7 @@ impl HostList {
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        unsafe { crate::barriers::record_legacy_barriers(&self.list, &[barrier]) };
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -497,7 +497,7 @@ impl HostList {
             .collect();
         if !barriers.is_empty() {
             // SAFETY: an open list and live textures (`away`).
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            unsafe { crate::barriers::record_legacy_barriers(&self.list, &barriers) };
         }
     }
 
@@ -734,7 +734,7 @@ impl HostList {
                     .iter()
                     .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
                     .collect();
-                list.ResourceBarrier(&read);
+                crate::barriers::record_legacy_barriers(list, &read);
                 crate::cardzones::layer_close(list);
                 list.Close()
             })
@@ -1024,15 +1024,21 @@ impl HostList {
                 }
             };
             if *readable {
-                self.list.ResourceBarrier(&[
-                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                    uav,
-                ]);
+                crate::barriers::record_legacy_barriers(
+                    &self.list,
+                    &[
+                        transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
+                        uav,
+                    ],
+                );
             } else {
-                self.list.ResourceBarrier(&[uav]);
+                crate::barriers::record_legacy_barriers(&self.list, &[uav]);
             }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::barriers::record_legacy_barriers(
+                &self.list,
+                &[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)],
+            );
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
@@ -1458,17 +1464,23 @@ impl HostList {
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
+            crate::barriers::record_legacy_barriers(
+                &self.list,
+                &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )],
+            );
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            crate::barriers::record_legacy_barriers(
+                &self.list,
+                &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )],
+            );
         }
     }
 
@@ -1487,18 +1499,24 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            crate::barriers::record_legacy_barriers(
+                &self.list,
+                &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )],
+            );
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
             self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            crate::barriers::record_legacy_barriers(
+                &self.list,
+                &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )],
+            );
         }
     }
 

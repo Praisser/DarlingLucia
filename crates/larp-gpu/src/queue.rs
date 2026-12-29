@@ -1257,6 +1257,34 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     S_OK
 }
 
+fn parse_queue_wait_dedup(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// `LARP_QUEUE_WAIT_DEDUP=0|off|false|no` disables monotonic redundant
+/// `Wait` deduplication in `queue::wait_now` (default ON).
+fn queue_wait_dedup_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_queue_wait_dedup(std::env::var("LARP_QUEUE_WAIT_DEDUP").ok().as_deref()))
+}
+
+/// Strictly monotonic wait check for one `(dst_queue, src_fence)` pair:
+/// skips only when the live fence has already reached `value` (`now >= value`)
+/// or a queued wait in `held` already waits for `>= value`. Never skips when
+/// `value` exceeds both `now` and `existing_max_for_fence`.
+#[inline]
+fn should_skip_queued_wait(
+    dedup_on: bool,
+    now: u64,
+    value: u64,
+    existing_max_for_fence: Option<u64>,
+) -> bool {
+    dedup_on && (now >= value || existing_max_for_fence.is_some_and(|waited| value <= waited))
+}
+
 fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
@@ -1269,13 +1297,28 @@ fn wait_now(this: This, fence: This, value: u64) {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
+        let dedup_on = queue_wait_dedup_on();
         let behind = {
             let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+            let existing_max = dedup_on
+                .then(|| {
+                    held.iter()
+                        .filter_map(|item| match item {
+                            Held::Wait(f, v) if f.as_this() == fence => Some(*v),
+                            _ => None,
+                        })
+                        .max()
+                })
+                .flatten();
+            if should_skip_queued_wait(dedup_on, now, value, existing_max) {
+                false
+            } else {
+                let behind = !held.is_empty() || now < value;
+                if behind {
+                    held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                }
+                behind
             }
-            behind
         };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -1986,5 +2029,53 @@ mod tests {
             drain_route_for(false, false, Releaser::Queue, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
             DrainRoute::Sync
         );
+    }
+
+    #[test]
+    fn queue_wait_dedup_is_strictly_monotonic_and_resets_when_queue_clears() {
+        use super::{Held, parse_queue_wait_dedup, should_skip_queued_wait};
+
+        assert!(parse_queue_wait_dedup(None));
+        assert!(parse_queue_wait_dedup(Some("1")));
+        assert!(!parse_queue_wait_dedup(Some("0")));
+        assert!(!parse_queue_wait_dedup(Some("off")));
+
+        // Monotonicity: skip <= already waited or <= live completed value, never > both.
+        assert!(!should_skip_queued_wait(true, 0, 1, None));
+        assert!(should_skip_queued_wait(true, 10, 10, None));
+        assert!(should_skip_queued_wait(true, 10, 5, None));
+        assert!(!should_skip_queued_wait(true, 10, 11, None));
+        assert!(should_skip_queued_wait(true, 0, 8, Some(10)));
+        assert!(should_skip_queued_wait(true, 0, 10, Some(10)));
+        assert!(!should_skip_queued_wait(true, 0, 11, Some(10)));
+        // Disabled switch never skips via dedup.
+        assert!(!should_skip_queued_wait(false, 10, 5, Some(10)));
+
+        // Live Held queue: distinct fences stay independent; higher value is never skipped;
+        // clearing held (queue reset/release) drops prior wait watermark.
+        let mut f1: This = std::ptr::null_mut();
+        let mut f2: This = std::ptr::null_mut();
+        assert_eq!(crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f1), S_OK);
+        assert_eq!(crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f2), S_OK);
+        let mut held = std::collections::VecDeque::new();
+        held.push_back(Held::Wait(crate::fence::FenceRef::retain(f1), 10));
+        let max_for = |q: &std::collections::VecDeque<Held>, target: This| {
+            q.iter()
+                .filter_map(|item| match item {
+                    Held::Wait(f, v) if f.as_this() == target => Some(*v),
+                    _ => None,
+                })
+                .max()
+        };
+        assert!(should_skip_queued_wait(true, 0, 9, max_for(&held, f1)));
+        assert!(!should_skip_queued_wait(true, 0, 11, max_for(&held, f1)));
+        assert!(!should_skip_queued_wait(true, 0, 1, max_for(&held, f2)));
+        held.clear();
+        assert!(!should_skip_queued_wait(true, 0, 9, max_for(&held, f1)));
+
+        let rel1: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*f1).table().add(2)) };
+        let rel2: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*f2).table().add(2)) };
+        let _ = rel1(f1);
+        let _ = rel2(f2);
     }
 }

@@ -521,6 +521,145 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
 }
 
+fn parse_barrier_redundant_fold(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// `LARP_BARRIER_REDUNDANT_FOLD=0|off|false|no` disables folding of no-op
+/// `StateBefore == StateAfter` transitions and back-to-back identical UAV
+/// barriers inside the legacy `ResourceBarrier` emitter (default ON).
+/// Strictly legacy-only: never mixes Enhanced Barriers onto legacy resources.
+pub(crate) fn barrier_redundant_fold_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_barrier_redundant_fold(std::env::var("LARP_BARRIER_REDUNDANT_FOLD").ok().as_deref())
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyBarrierOp {
+    Transition { before: u32, after: u32, flags: u32 },
+    Uav { resource: usize },
+    Other,
+}
+
+/// Returns indices of legacy barriers to keep after folding no-op
+/// `before == after` transitions (`flags == 0`) and back-to-back identical
+/// UAV barriers (or a UAV barrier immediately following a global `NULL` UAV
+/// barrier). Any non-UAV transition or `Other` (draw/dispatch/copy/aliasing)
+/// breaks the UAV run so separated UAV barriers are never folded.
+pub(crate) fn fold_legacy_ops(ops: &[LegacyBarrierOp], enabled: bool) -> Vec<usize> {
+    if !enabled {
+        return (0..ops.len()).collect();
+    }
+    let mut kept = Vec::with_capacity(ops.len());
+    let mut prev_uav: Option<usize> = None;
+    for (i, &op) in ops.iter().enumerate() {
+        match op {
+            LegacyBarrierOp::Transition { before, after, flags } => {
+                if flags == 0 && before == after {
+                    continue;
+                }
+                prev_uav = None;
+                kept.push(i);
+            }
+            LegacyBarrierOp::Uav { resource } => {
+                if prev_uav == Some(0) || prev_uav == Some(resource) {
+                    continue;
+                }
+                prev_uav = Some(resource);
+                kept.push(i);
+            }
+            LegacyBarrierOp::Other => {
+                prev_uav = None;
+                kept.push(i);
+            }
+        }
+    }
+    kept
+}
+
+fn legacy_barrier_op(
+    b: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER,
+) -> LegacyBarrierOp {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    };
+    if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+        // SAFETY: `b.Type == TRANSITION` selects the `Transition` union arm.
+        let t = unsafe { &b.Anonymous.Transition };
+        LegacyBarrierOp::Transition {
+            before: t.StateBefore.0 as u32,
+            after: t.StateAfter.0 as u32,
+            flags: b.Flags.0 as u32,
+        }
+    } else if b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
+        // SAFETY: `b.Type == UAV` selects the `UAV` union arm.
+        let u = unsafe { &b.Anonymous.UAV };
+        let resource = u.pResource.as_ref().map_or(0usize, |r| r.as_raw() as usize);
+        LegacyBarrierOp::Uav { resource }
+    } else {
+        LegacyBarrierOp::Other
+    }
+}
+
+/// Emits legacy `D3D12_RESOURCE_BARRIER`s via `list.ResourceBarrier` after
+/// folding no-op transitions and back-to-back identical UAV barriers (when
+/// `LARP_BARRIER_REDUNDANT_FOLD` is enabled). Never emits Enhanced Barriers
+/// on legacy resources.
+pub(crate) unsafe fn record_legacy_barriers(
+    list: &ID3D12GraphicsCommandList,
+    barriers: &[windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER],
+) {
+    if barriers.is_empty() {
+        return;
+    }
+    if !barrier_redundant_fold_on() {
+        unsafe { list.ResourceBarrier(barriers) };
+        return;
+    }
+    let mut prev_uav: Option<usize> = None;
+    let mut any_dropped = false;
+    for b in barriers {
+        match legacy_barrier_op(b) {
+            LegacyBarrierOp::Transition { before, after, flags } => {
+                if flags == 0 && before == after {
+                    any_dropped = true;
+                } else {
+                    prev_uav = None;
+                }
+            }
+            LegacyBarrierOp::Uav { resource } => {
+                if prev_uav == Some(0) || prev_uav == Some(resource) {
+                    any_dropped = true;
+                } else {
+                    prev_uav = Some(resource);
+                }
+            }
+            LegacyBarrierOp::Other => prev_uav = None,
+        }
+    }
+    if !any_dropped {
+        unsafe { list.ResourceBarrier(barriers) };
+        return;
+    }
+    let ops: Vec<LegacyBarrierOp> = barriers.iter().map(legacy_barrier_op).collect();
+    let kept_idx = fold_legacy_ops(&ops, true);
+    if kept_idx.is_empty() {
+        return;
+    }
+    // SAFETY: `D3D12_RESOURCE_BARRIER` union arms are `ManuallyDrop` and borrow
+    // `pResource` without altering refcounts; caller keeps resources live.
+    let folded: Vec<_> = kept_idx
+        .into_iter()
+        .map(|i| unsafe { std::ptr::read(&barriers[i]) })
+        .collect();
+    unsafe { list.ResourceBarrier(&folded) };
+}
+
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
@@ -4803,5 +4942,44 @@ mod sync_access_tests {
             classify_depth_twin_write([LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON], 0, false),
             Some((DepthWriteKind::Common, true))
         );
+    }
+
+    #[test]
+    fn legacy_barrier_fold_drops_noops_and_back_to_back_uavs_but_preserves_separated() {
+        assert!(parse_barrier_redundant_fold(None));
+        assert!(parse_barrier_redundant_fold(Some("1")));
+        assert!(!parse_barrier_redundant_fold(Some("0")));
+        assert!(!parse_barrier_redundant_fold(Some("off")));
+
+        // No-op transitions (flags == 0) drop; split barriers (flags != 0) stay.
+        let ops = [
+            LegacyBarrierOp::Transition { before: 8, after: 8, flags: 0 },
+            LegacyBarrierOp::Transition { before: 8, after: 8, flags: 1 },
+            LegacyBarrierOp::Transition { before: 0, after: 0x400, flags: 0 },
+        ];
+        assert_eq!(fold_legacy_ops(&ops, true), vec![1, 2]);
+        assert_eq!(fold_legacy_ops(&ops, false), vec![0, 1, 2]);
+
+        // Back-to-back identical UAV barriers and UAV after global NULL fold.
+        let uavs = [
+            LegacyBarrierOp::Uav { resource: 0xA },
+            LegacyBarrierOp::Uav { resource: 0xA },
+            LegacyBarrierOp::Uav { resource: 0xB },
+            LegacyBarrierOp::Uav { resource: 0 },
+            LegacyBarrierOp::Uav { resource: 0xB },
+            LegacyBarrierOp::Uav { resource: 0 },
+        ];
+        assert_eq!(fold_legacy_ops(&uavs, true), vec![0, 2, 3]);
+
+        // UAV barriers separated by a draw, dispatch, copy (Other) or real transition
+        // are NEVER folded.
+        let separated = [
+            LegacyBarrierOp::Uav { resource: 0xA },
+            LegacyBarrierOp::Other, // draw / dispatch / copy
+            LegacyBarrierOp::Uav { resource: 0xA },
+            LegacyBarrierOp::Transition { before: 0x400, after: 0x80, flags: 0 },
+            LegacyBarrierOp::Uav { resource: 0xA },
+        ];
+        assert_eq!(fold_legacy_ops(&separated, true), vec![0, 1, 2, 3, 4]);
     }
 }
