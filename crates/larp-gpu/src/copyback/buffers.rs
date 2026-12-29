@@ -225,6 +225,9 @@ struct Kepts {
     /// ask), or owed a copy that no list could take: copied once behind
     /// the next submission.
     first: Vec<(Arc<Kept>, Arc<HostTexture>)>,
+    /// Fence-free `Case::ReadMap` targets deferred to frame-end / present
+    /// (`LARP_COPYBACK_FRAME_END=1`), deduplicated per `Arc<Kept>`.
+    deferred_readmaps: Vec<(Arc<Kept>, Arc<HostTexture>)>,
     /// The blocks of live items, by address.
     items: HashMap<usize, ItemBlock>,
 }
@@ -486,6 +489,7 @@ pub(crate) fn forget(resource: usize) {
         #[cfg(feature = "diagnostics")]
         kepts.by_data.remove(&k.data);
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
+        kepts.deferred_readmaps.retain(|(f, _)| !Arc::ptr_eq(f, &k));
         k
     };
     let block = match Arc::try_unwrap(k) {
@@ -495,11 +499,42 @@ pub(crate) fn forget(resource: usize) {
     release(block);
 }
 
+#[inline]
+fn should_defer_case(case: Case, defer_readmap: bool) -> bool {
+    defer_readmap && case == Case::ReadMap
+}
+
+static DEFERRED_READMAPS_EVER: AtomicU64 = AtomicU64::new(0);
+static FLUSHED_READMAPS_EVER: AtomicU64 = AtomicU64::new(0);
+
+/// Moves any deferred `Case::ReadMap` copy-backs into `first` so the next
+/// submission (or frame-end present) copies each dirty target once.
+pub(super) fn flush_deferred_readmaps() {
+    if KEPT_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    let mut kepts = kept_mut();
+    if kepts.deferred_readmaps.is_empty() {
+        return;
+    }
+    let flushed = std::mem::take(&mut kepts.deferred_readmaps);
+    let n = flushed.len() as u64;
+    FLUSHED_READMAPS_EVER.fetch_add(n, Relaxed);
+    for (k, copy) in flushed {
+        if !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, &k)) {
+            kepts.first.push((k, copy));
+        }
+    }
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
-/// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
+/// submission with a host copy already made. When `defer_readmap` is true,
+/// fence-free `Case::ReadMap` writes coalesce in `deferred_readmaps` until
+/// `flush_deferred_readmaps()` while `QueryTarget`/`WaterTarget` stay immediate.
+pub(super) fn written(runs: &[&HostList], defer_readmap: bool) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
+    let mut deferred_now: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
     if KEPT_COUNT.load(Relaxed) == 0 {
         return work;
     }
@@ -510,21 +545,55 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         }
         for run in runs {
             run.visit_wrote(|resource, copy| {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy.clone()));
+                if let Some(k) = kepts.by_resource.get(&resource) {
+                    if should_defer_case(k.case, defer_readmap) {
+                        if !deferred_now.iter().any(|(d, _)| Arc::ptr_eq(d, k)) {
+                            deferred_now.push((k.clone(), copy.clone()));
+                        }
+                    } else if !work.iter().any(|(w, _)| Arc::ptr_eq(w, k)) {
+                        work.push((k.clone(), copy.clone()));
+                    }
                 }
             });
         }
         !kepts.first.is_empty()
     };
+    if !deferred_now.is_empty() {
+        let mut kepts = kept_mut();
+        for (k, copy) in deferred_now {
+            if !kepts.deferred_readmaps.iter().any(|(d, _)| Arc::ptr_eq(d, &k)) {
+                DEFERRED_READMAPS_EVER.fetch_add(1, Relaxed);
+                kepts.deferred_readmaps.push((k, copy));
+            }
+        }
+    }
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
         if !first.is_empty() {
             first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
             add(FIRST_COPIES, first.len() as u64);
             work.extend(first);
+        }
+    }
+    static CARD_TIMES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *CARD_TIMES_ON.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    }) {
+        static REPORT_AT: AtomicU64 = AtomicU64::new(0);
+        let d = DEFERRED_READMAPS_EVER.load(Relaxed);
+        let f = FLUSHED_READMAPS_EVER.load(Relaxed);
+        let last = REPORT_AT.load(Relaxed);
+        if d.saturating_sub(last) >= 512 && REPORT_AT.compare_exchange(last, d, Relaxed, Relaxed).is_ok() {
+            tracing::debug!(
+                deferred_readmaps = d,
+                flushed_readmaps = f,
+                query = EVER[COPIES_BY + Case::QueryTarget as usize].load(Relaxed),
+                water = EVER[COPIES_BY + Case::WaterTarget as usize].load(Relaxed),
+                readmap = EVER[COPIES_BY + Case::ReadMap as usize].load(Relaxed),
+                "copyback: frame-end ReadMap deferral counts (LARP_COPYBACK_FRAME_END)"
+            );
         }
     }
     work
@@ -1023,5 +1092,15 @@ mod tests {
         let mut huge_fp = placed_footprint(256, 1024);
         assert_eq!(apply_item_pitch(&mut huge_fp, 0x1000_0000, 1024, 0xFFFF_FF00), None);
         assert_eq!(huge_fp.Footprint.RowPitch, 256);
+    }
+
+    #[test]
+    fn should_defer_case_only_defers_readmap_when_enabled() {
+        assert!(super::should_defer_case(Case::ReadMap, true));
+        assert!(!super::should_defer_case(Case::ReadMap, false));
+        assert!(!super::should_defer_case(Case::QueryTarget, true));
+        assert!(!super::should_defer_case(Case::WaterTarget, true));
+        assert!(!super::should_defer_case(Case::RegionMap, true));
+        assert!(!super::should_defer_case(Case::Item, true));
     }
 }

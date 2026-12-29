@@ -1526,6 +1526,25 @@ fn ensure_feature(
         let _held = lock();
         make_feature(ngx, ctx.flags, raw, request)
     };
+    if made.is_some() {
+        static LAST_FEATURE_STATE: Mutex<Option<(u32, u32, u32, u32, bool)>> = Mutex::new(None);
+        let state = (request.render[0], request.render[1], request.output[0], request.output[1], request.rr_preset != 0);
+        let mut last = LAST_FEATURE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *last;
+        *last = Some(state);
+        drop(last);
+        if prev != Some(state) {
+            tracing::info!(
+                render = format_args!("{}x{}", request.render[0], request.render[1]),
+                output = format_args!("{}x{}", request.output[0], request.output[1]),
+                preset = preset_name(request.rr_preset),
+                rr_active = request.rr_preset != 0,
+                auto_exposure = request.auto_exposure,
+                recreated = prev.is_some(),
+                "DLSS: feature state changed/created"
+            );
+        }
+    }
     slot.refused = made.is_none().then_some(request);
     let feature = made.map(Arc::new);
     let old = std::mem::replace(&mut slot.feature, feature.clone());

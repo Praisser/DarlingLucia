@@ -92,6 +92,28 @@ pub(super) fn copyback_coalesce_on() -> bool {
     *ON.get_or_init(|| parse_copyback_coalesce(std::env::var("LARP_OPT_COPYBACK_COALESCE").ok().as_deref()))
 }
 
+fn parse_copyback_frame_end(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// `LARP_COPYBACK_FRAME_END=0|off|false|no` restores immediate post-submission
+/// `Case::ReadMap` copy-backs on every submission (default ON: defers
+/// fence-free `ReadMap` targets until frame-end / present or before any
+/// subsequent `ReadMap` CPU read, while keeping `QueryTarget` immediate).
+pub(super) fn copyback_frame_end_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_copyback_frame_end(std::env::var("LARP_COPYBACK_FRAME_END").ok().as_deref()))
+}
+
+/// Flushes any deferred `Case::ReadMap` texture copy-backs into the pending
+/// copy-back queue so the next submission (or present) executes them once.
+pub(crate) fn flush_frame_end() {
+    buffers::flush_deferred_readmaps();
+}
+
 /// Whether host state `state` writes the texture: render target,
 /// unordered access, depth write, copy or resolve destination.
 pub(crate) fn writes(state: u32) -> bool {
@@ -227,6 +249,7 @@ pub(crate) fn mapped(
     }
     match buffers::texture_buffer(resource as usize, buffers::Case::ReadMap) {
         Ok(address) => {
+            buffers::flush_deferred_readmaps();
             add(MAP_BUFFER, 1);
             #[cfg(feature = "diagnostics")]
             buffers::judge_read(address);
@@ -264,7 +287,7 @@ pub(crate) fn behind(
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    let kept = buffers::written(runs, copyback_frame_end_on());
     // The readback objects the runs' lists wrote, and the check's compares.
     let mut buffer_copies = readbacks::copies(host, runs, number);
     let coalesce = copyback_coalesce_on();
@@ -449,6 +472,15 @@ mod source_dedup_tests {
         assert!(first_pointer(&items, 0, pointer));
         assert!(first_pointer(&items, 1, pointer));
         assert!(!first_pointer(&items, 2, pointer));
+    }
+
+    #[test]
+    fn copyback_frame_end_defaults_on_and_disables_cleanly() {
+        assert!(super::parse_copyback_frame_end(None));
+        assert!(super::parse_copyback_frame_end(Some("1")));
+        assert!(!super::parse_copyback_frame_end(Some("0")));
+        assert!(!super::parse_copyback_frame_end(Some("off")));
+        assert!(!super::parse_copyback_frame_end(Some("FALSE")));
     }
 
     #[test]

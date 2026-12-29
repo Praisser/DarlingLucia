@@ -1494,6 +1494,7 @@ extern "system" fn present(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::submitahead::drain(crate::submitahead::Drain::Present);
+    crate::copyback::flush_frame_end();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
