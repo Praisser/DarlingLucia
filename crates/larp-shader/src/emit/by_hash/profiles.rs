@@ -77,6 +77,16 @@
     (0xdbbc6ccc56963935, OptProfile::BalancedRematWide),
     (0x674e860f9713b8ce, OptProfile::BalancedRematWide),
 
+    // --- Wave 3 Heavy Downtown Loop-Free Pixel Profiles (2af15279, 11f05e25, 8866d7d1, 4b3d2c8f) ---
+    // Measured via DXIL live-value sweep (`back=0`, `raw(f)` unchanged across all 4):
+    // `NoHoistRemat` drops avg live SSA values by 8.1-10.7 and peak by 5 with zero loop penalty.
+    // (`48e74d16cbfa45e3` stays `BalancedRematWide` above to keep `raw_i32=0` out of its nested loop;
+    // `2edbd011d7110758` stays `Auto` — identical 3,755 B / 71-inst SV_Depth DXIL in all profiles.)
+    (0x2af15279e972b948, OptProfile::NoHoistRemat),
+    (0x11f05e25425baf60, OptProfile::NoHoistRemat),
+    (0x8866d7d19733564c, OptProfile::NoHoistRemat),
+    (0x4b3d2c8f7a15e7a1, OptProfile::NoHoistRemat),
+
     // --- Explicit Standard Pins (prevent Auto Balanced heuristic from hurting hot-loop shaders) ---
     (0xbad01f53f53248e5, OptProfile::Standard),
     (0x117143a278e9a631, OptProfile::Standard),
