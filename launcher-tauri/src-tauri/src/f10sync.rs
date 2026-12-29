@@ -1098,7 +1098,7 @@ mod tests_catalog {
         for item in F10_SCHEMA {
             assert!(keys.insert(item.key), "duplicate F10 key: {}", item.key);
         }
-        assert_eq!(F10_SCHEMA.len(), 131);
+        assert_eq!(F10_SCHEMA.len(), 139);
     }
 }
 
