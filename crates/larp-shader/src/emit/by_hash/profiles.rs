@@ -22,7 +22,7 @@
     (0x9938c251a313fe28, OptProfile::LoopOnlyDescWide),
     (0xab5455fc6abb804f, OptProfile::NoFixed),
     (0x9c15f00bc28065f6, OptProfile::AggressiveSinkRematWide),
-    (0x5a51983c7d66607b, OptProfile::WideLoads),
+    (0x5a51983c7d66607b, OptProfile::NoHoistRemat),
     (0xd6dba265fd10bc2b, OptProfile::AggressiveSinkRematWide),
     (0x7a071f906f98311b, OptProfile::WideLoads),
     (0x407e2119439e40e1, OptProfile::WideLoads),
@@ -86,6 +86,17 @@
     (0x11f05e25425baf60, OptProfile::NoHoistRemat),
     (0x8866d7d19733564c, OptProfile::NoHoistRemat),
     (0x4b3d2c8f7a15e7a1, OptProfile::NoHoistRemat),
+
+    // --- Wave 4 Heavy Compute Profiles (776d835d, 5a51983c, 2bf91065) ---
+    // Measured via DXIL live-value sweep (`raw(f)` & `lpR(f)` unchanged across all 3):
+    // - `776d835da5ffa646`: peak 305->214 (-91), avg 187.1->128.8 (-58.3)
+    // - `5a51983c7d66607b`: peak 309->251 (-58), avg 195.9->143.0 (-52.9) (updated from WideLoads above)
+    // - `2bf91065944bcff4`: peak 373->300 (-73), avg 187.2->151.2 (-36.0)
+    // (`922e1d0ee1e19a85` stays `NoHoist` above, asserted in `by_hash.rs`;
+    // `f64bac83df2ea939` stays `Auto`, already peak=78/avg=46.0 texture-bound;
+    // `811d22a5c9d794db` replaced via Strategy A `shaders/replace/811d22a5c9d794db.compute.hlsl`.)
+    (0x776d835da5ffa646, OptProfile::NoHoistRemat),
+    (0x2bf91065944bcff4, OptProfile::NoHoistRemat),
 
     // --- Explicit Standard Pins (prevent Auto Balanced heuristic from hurting hot-loop shaders) ---
     (0xbad01f53f53248e5, OptProfile::Standard),
