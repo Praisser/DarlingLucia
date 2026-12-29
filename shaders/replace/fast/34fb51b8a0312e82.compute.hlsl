@@ -60,8 +60,13 @@ SamplerState softSamp : register(s1, space0);
 // The rule drops to a frame or two where the bounced light is marked as changing or the open sky
 // above differs, and the next frame's few rays then show as a flash: a lamp-lit wall at night.
 // A real change of the light takes this many frames longer to show.
+// Default hold applies only to foliage (kind == 3u) so moving vehicles do not leave GI trails.
+// Define LIGHT_HOLD 0 to disable hold everywhere, or LIGHT_HOLD_ALL 1 to hold all surfaces.
 #ifndef LIGHT_HOLD
 #define LIGHT_HOLD 8
+#endif
+#ifndef LIGHT_HOLD_ALL
+#define LIGHT_HOLD_ALL 0
 #endif
 
 #define NOTHING float4(0.0, 0.0, 0.0, 0.0)
@@ -323,7 +328,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
         float shots = mad(part.y, seen.y, mad(part.x, seen.x, mad(part.z, seen.z, part.w * seen.w)));
         count = int(mad(shots, per, 0.5)) + 1;
         fade = 0.0 < whole ? (fade * per) * alike : 1.0;
-        int kept = min(count, int(float(LIGHT_HOLD) * saturate(fade)));
+        bool holdSurface = (LIGHT_HOLD_ALL != 0) || (kind == 3u);
+        int kept = (holdSurface && (LIGHT_HOLD > 0)) ? min(count, int(float(LIGHT_HOLD) * saturate(fade))) : 0;
         share = part * per;
         float3 past = pastExposure * Blend(before, share);
 
@@ -351,11 +357,11 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
             steady = mad(Gather(25).y, 1.0 - steady, steady);
         float pace = Gather(30).z;
         count = max(kept, min(int(max(1.0, pace * ((16.0 * fade) * steady))), count));
-        // The rays' directions repeat after 32 frames. A mean of at most 16 never holds the whole
-        // pattern, and what is left of it moves on screen as grain. Past 7 frames the past counts
-        // for more: 8 for 8, 40 for 12, 72 for 16. The title's own cap (1 on a camera cut) comes first.
+        // Amplify settled history only on held foliage surfaces so non-leaf geometry stays
+        // responsive behind fast-moving vehicles and characters.
         int frames = min(int(lent ? gatherCb.RowBits(8).z : gatherCb.RowBits(8).y), count);
-        amount = 1.0 - 1.0 / float(max(frames, (frames - 7) << 3));
+        int weightFrames = (holdSurface && (LIGHT_HOLD > 0)) ? max(frames, (frames - 7) << 3) : frames;
+        amount = 1.0 - 1.0 / float(weightFrames);
         hold = pace * steady;
         light = float3(Follow(past.x, light.x, amount), Follow(past.y, light.y, amount), Follow(past.z, light.z, amount));
         deepest = -max(max(max(was.w, was.z), was.x), was.y);

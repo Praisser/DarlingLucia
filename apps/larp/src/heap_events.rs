@@ -786,6 +786,44 @@ struct Held {
 /// page's mark until the page is released.
 static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
 
+/// `LARP_COMPUTE_PAGES` (read once), on unless turned off: a compute batch's
+/// enqueue sends the pages its context retired and still holds too, as the
+/// graphics queue's does ([`enqueue_pages`]); off: only the freed ones.
+fn compute_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_COMPUTE_PAGES").ok().is_none_or(|v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
+        })
+    })
+}
+
+/// The page the context at `cmdbuf` kept at its kick before, with its cursor
+/// there, if it has left that page since. What it keeps now (`now`, the same
+/// two) takes its place.
+fn left_since(cmdbuf: usize, now: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = match now {
+        Some(now) => last.insert(cmdbuf, now),
+        None => last.remove(&cmdbuf),
+    };
+    before.filter(|b| now.is_none_or(|n| n.0 != b.0))
+}
+
+/// What a context wrote after a kick in a page it has left since (`left`: the
+/// page's memory and the cursor at that kick): the bytes below that cursor, if
+/// the page is not released (its mark is still that cursor).
+fn send_left(t: &HeapEvents, image: usize, left: Option<(usize, usize)>) {
+    if let Some((memory, cursor)) = left
+        && cursor > memory
+        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
+        && mark.load(Ordering::Acquire) == cursor
+    {
+        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+    }
+}
+
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
 /// retired and still holds: a context changes page when the current one is
@@ -937,13 +975,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     }
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
-    if let Some((memory, cursor)) = held.left
-        && cursor > memory
-        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
-        && mark.load(Ordering::Acquire) == cursor
-    {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
-    }
+    send_left(t, image, held.left);
 }
 
 /// One released page at `memory`, `page` bytes.
@@ -1149,7 +1181,12 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
 }
 
 /// In place of `frame_gpuqueue_enqueue_batch(queue, batch, ...)`: the
-/// batch's freed pages are final; then the function.
+/// batch's freed pages are final, and so are the pages its context retired
+/// and still holds: an async kick releases none of them, and the batch's
+/// lists read their constants there (stale constants from an earlier lifetime
+/// corrupt lighting/post-processing or hang the GPU). The page the context
+/// keeps is among them and goes up whole; what it writes there later goes up
+/// at its next kick or release. Then the function.
 extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_BATCH) };
@@ -1158,7 +1195,13 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { release_freed(t, *image, batch) };
+        unsafe {
+            if compute_pages() {
+                enqueue_pages(t, *image, batch, Held::default());
+            } else {
+                release_freed(t, *image, batch);
+            }
+        }
     }
     original(queue, batch, c)
 }
@@ -1238,6 +1281,9 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
     // SAFETY: the context's page state the title passed, alive for this
     // call and after it (its context's).
     let entry = unsafe { kept(t, *image, cmdbuf) };
+    if compute_pages() {
+        send_left(t, *image, left_since(cmdbuf, entry.map(|e| (e.memory, e.cursor))));
+    }
     let result = original(cmdbuf, token, cctx);
     if let Some(entry) = entry {
         // SAFETY: as above.
@@ -1247,6 +1293,9 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
             heapfeed::written(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
             if let Some(mark) = MARKS.pool(t, *image).and_then(|p| p.mark(entry.memory)) {
                 mark.store(now.cursor, Ordering::Release);
+            }
+            if compute_pages() {
+                left_since(cmdbuf, Some((entry.memory, now.cursor)));
             }
             seen(ASYNC_KICK_ALLOCATED, (expected - now.cursor) as u64);
         }

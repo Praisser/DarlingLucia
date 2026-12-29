@@ -45,6 +45,8 @@
 //! Its parameter maps are a C++ interface, called through its table of
 //! virtual functions, whose layout is checked at start ([`Layout`]).
 
+pub(crate) mod sanitize;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -408,6 +410,7 @@ pub fn resetting() {
         // Only a DLSS dispatch would release Ray Reconstruction guides, and none comes now.
         crate::rr::release_guides();
     }
+    sanitize::clear();
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -1285,8 +1288,10 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // As FSR: 8 times the ratio of pixel areas, with a 16-phase minimum floor
+            // (32 for Ray Reconstruction) so DLSS temporal stability does not degrade.
+            let floor = if RR_ASKED.load(Relaxed) { 32 } else { 16 };
+            let count = ((8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32).max(floor);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2258,14 +2263,31 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::neon::guides(list,id,title_depth,title_vectors);
             if crate::shader_replace::neon()[9] || crate::neon::signs() { crate::neon::record(list, title_color, id, false, render); }
         }
+        let mv_grid = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
+        let sanitized = sanitize::record_pair(
+            list,
+            crate::resource::host_resource(title_color),
+            crate::resource::host_resource(title_vectors),
+            render,
+            mv_grid,
+        );
+        let sr_color = sanitized
+            .as_ref()
+            .and_then(|s| s.color.as_ref())
+            .map_or(color, Interface::as_raw);
+        let sr_vectors = sanitized
+            .as_ref()
+            .and_then(|s| s.vectors.as_ref())
+            .map_or(vectors, Interface::as_raw);
+        let clean_vectors = sanitized.as_ref().and_then(|s| s.vectors.as_ref());
         let sr_reset = reset || crate::rr::switching(crate::rr::Denoiser::Sr);
         let (result, sr_reset) = {
             let _held = lock();
             let sr_reset = feature.needs_reset(dispatch_id, sr_reset);
-            map.set_resource(c"Color", color);
+            map.set_resource(c"Color", sr_color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
-            map.set_resource(c"MotionVectors", vectors);
+            map.set_resource(c"MotionVectors", sr_vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
             map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
@@ -2303,8 +2325,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 state,
                 out,
                 &crate::calm::Vectors {
-                    texture: vectors,
-                    grid: if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render },
+                    texture: sr_vectors,
+                    grid: mv_grid,
                     scale: safe_scale,
                     jittered: ctx.flags & FFX_MV_JITTERED != 0,
                 },
@@ -2314,7 +2336,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
-            crate::dlssfg::dispatched(
+            crate::dlssfg::dispatched_with_vectors(
                 list,
                 title_list,
                 &crate::dlssfg::Dispatched {
@@ -2331,6 +2353,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
+                clean_vectors,
             );
         } else {
             once_failed("evaluating", result);

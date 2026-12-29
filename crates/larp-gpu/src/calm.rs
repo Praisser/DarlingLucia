@@ -62,12 +62,16 @@ fn give_up(why: String) {
     }
 }
 
-/// `LARP_CALM_LIGHTS`: off, on (unset), or on with what it acts on painted (`show`).
+/// `LARP_CALM_LIGHTS`: off by default (opt-in `1`/`on`/`true`/`yes`, or `show` to paint).
 fn asked() -> Option<u32> {
     static ASKED: OnceLock<Option<u32>> = OnceLock::new();
     *ASKED.get_or_init(|| {
-        let show = std::env::var("LARP_CALM_LIGHTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("show"));
-        crate::switch_on("LARP_CALM_LIGHTS").then_some(if show { SHOW } else { 0 })
+        let raw = std::env::var("LARP_CALM_LIGHTS").ok()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "show" => Some(SHOW),
+            "1" | "on" | "true" | "yes" => Some(0),
+            _ => None,
+        }
     })
 }
 
