@@ -2731,11 +2731,45 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         return None;
     };
     let view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
-    let earlier = {
+    let now = Instant::now();
+    static STREAMLINE_TIMING: Mutex<(Option<Instant>, Option<Duration>)> = Mutex::new((None, None));
+    let gap_reset = {
+        let mut t = held(&STREAMLINE_TIMING);
+        if let Some(last) = t.0.replace(now) {
+            let step = now.duration_since(last);
+            let is_long = step > Duration::from_millis(100)
+                || t.1.is_some_and(|u| step > u.saturating_mul(3) && step > Duration::from_millis(45));
+            if is_long {
+                t.1 = None;
+            } else {
+                let clamped = step.clamp(Duration::from_millis(4), Duration::from_millis(100));
+                t.1 = Some(t.1.map_or(clamped, |u| (u * 3 + clamped) / 4));
+            }
+            is_long
+        } else {
+            false
+        }
+    };
+    let (earlier, cut_reset) = {
         let mut slot = held(&STREAMLINE_EARLIER);
-        let prev = if inputs.reset { None } else { *slot };
+        let cut = match (*slot, view) {
+            (Some(a), Some(b)) => {
+                let ap = [a.to_world[3][0], a.to_world[3][1], a.to_world[3][2]];
+                let bp = [b.to_world[3][0], b.to_world[3][1], b.to_world[3][2]];
+                let dist_sq = (bp[0] - ap[0]).powi(2) + (bp[1] - ap[1]).powi(2) + (bp[2] - ap[2]).powi(2);
+                let dot_z = a.to_world[2][0] * b.to_world[2][0]
+                    + a.to_world[2][1] * b.to_world[2][1]
+                    + a.to_world[2][2] * b.to_world[2][2];
+                dist_sq > 25.0 * 25.0
+                    || dot_z < 0.5
+                    || (a.fov > 0.0 && ((b.fov - a.fov).abs() / a.fov) > 0.25)
+            }
+            _ => false,
+        };
+        let reset_now = inputs.reset || gap_reset || cut;
+        let prev = if reset_now { None } else { *slot };
         *slot = view;
-        prev
+        (prev, reset_now)
     };
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
@@ -2748,7 +2782,7 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         earlier,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset,
+        reset: cut_reset,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),

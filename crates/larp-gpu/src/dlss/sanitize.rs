@@ -52,14 +52,11 @@ Texture2D<float4> mv_in : register(t1);
 RWTexture2D<float4> color_out : register(u0);
 RWTexture2D<float4> mv_out : register(u1);
 
+static const float MAX_HDR_RADIANCE = 1024.0;
+
 bool is_nonfinite_f32(float v)
 {
     return (asuint(v) & 0x7f800000u) == 0x7f800000u;
-}
-
-bool is_pos_inf_f32(float v)
-{
-    return asuint(v) == 0x7f800000u;
 }
 
 bool all_finite3(float3 v)
@@ -83,7 +80,7 @@ float3 neighbor_mean(int2 at, int2 size)
             float3 s = color_in.Load(int3(q, 0)).rgb;
             if (all_finite3(s))
             {
-                sum += clamp(s, 0.0, 64512.0);
+                sum += clamp(s, 0.0, MAX_HDR_RADIANCE);
                 count += 1.0;
             }
         }
@@ -94,8 +91,8 @@ float3 neighbor_mean(int2 at, int2 size)
 float clean_color_comp(float v, float fallback)
 {
     if (is_nonfinite_f32(v))
-        return is_pos_inf_f32(v) ? 64512.0 : fallback;
-    return v < 0.0 ? 0.0 : min(v, 64512.0);
+        return fallback;
+    return v < 0.0 ? 0.0 : min(v, MAX_HDR_RADIANCE);
 }
 
 float clean_mv_comp(float v)
@@ -109,7 +106,7 @@ void main(uint3 id : SV_DispatchThreadID)
     if ((flags & FLAG_CLEAN_COLOR) != 0u && id.x < color_w && id.y < color_h)
     {
         float4 c = color_in.Load(int3(id.xy, 0));
-        [branch] if (!all_finite3(c.rgb) || any(c.rgb < 0.0) || any(c.rgb > 64512.0))
+        [branch] if (!all_finite3(c.rgb) || any(c.rgb < 0.0) || any(c.rgb > MAX_HDR_RADIANCE))
         {
             float3 fill = all_finite3(c.rgb) ? float3(0.0, 0.0, 0.0) : neighbor_mean(int2(id.xy), int2(color_w, color_h));
             c.r = clean_color_comp(c.r, fill.r);
