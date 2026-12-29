@@ -389,7 +389,7 @@ const fn version<T>() -> u32 {
 }
 
 /// `NV_LATENCY_MARKER_TYPE`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Kind {
     SimulationStart = 0,
@@ -909,48 +909,116 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
-    if ticked {
-        OF_A_TICK.fetch_add(1, Relaxed);
-        // Transitioning back from loading/menu unticked presents resets driver sleep cadence.
-        if IN_LIGHT_STRETCH.load(Relaxed) && !LIFT.load(Relaxed) {
-            reset_after_menu_or_load();
+/// Tracks Reflex present-path markers for one title present so `SubmitEnd`
+/// fires when GPU submission finishes and `PresentStart`/`PresentEnd` wrap
+/// `swap_chain.Present` *after* `slfg::before_present` tags the frame.
+pub(crate) struct Present {
+    frame: u64,
+    submit_ended: bool,
+    present_started: bool,
+    present_ended: bool,
+}
+
+impl Present {
+    pub(crate) const fn inactive() -> Self {
+        Self {
+            frame: 0,
+            submit_ended: false,
+            present_started: false,
+            present_ended: false,
         }
-    } else {
-        OF_THEIR_OWN.fetch_add(1, Relaxed);
-        IN_LIGHT_STRETCH.store(true, Relaxed);
     }
-    *PRESENT_START_AT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
-    PRESENTING.store(frame, Relaxed);
-    frame
-}
 
-/// The number of the frame being presented (0: none, Reflex inactive), for
-/// Streamline's tags of it (`crate::slfg`).
-static PRESENTING: AtomicU64 = AtomicU64::new(0);
+    pub(crate) const fn is_active(&self) -> bool {
+        self.frame != 0
+    }
 
-pub(crate) fn presenting() -> u64 {
-    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
-}
+    fn mark_submit_end(&mut self) -> Option<Kind> {
+        if self.frame != 0 && !self.submit_ended {
+            self.submit_ended = true;
+            Some(Kind::SubmitEnd)
+        } else {
+            None
+        }
+    }
 
-/// The present [`present_begin`] opened has been made.
-pub(crate) fn present_end(frame: u64) {
-    let present_us = PRESENT_START_AT
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-        .map_or(0, |t| t.elapsed().as_micros() as u64);
-    if frame != 0
-        && let Some(api) = api()
-    {
-        mark(api, frame, Kind::PresentEnd);
-        if !api.streamline && cpu_sleep_policy() == CpuSleepPolicy::Auto {
+    fn mark_swap_start(&mut self) -> ([Option<Kind>; 2], usize) {
+        if self.frame == 0 || self.present_started {
+            return ([None, None], 0);
+        }
+        let mut kinds = [None, None];
+        let mut len = 0;
+        if let Some(kind) = self.mark_submit_end() {
+            kinds[len] = Some(kind);
+            len += 1;
+        }
+        self.present_started = true;
+        kinds[len] = Some(Kind::PresentStart);
+        len += 1;
+        (kinds, len)
+    }
+
+    fn mark_swap_end(&mut self) -> Option<Kind> {
+        if self.frame != 0 && self.present_started && !self.present_ended {
+            self.present_ended = true;
+            Some(Kind::PresentEnd)
+        } else {
+            None
+        }
+    }
+
+    fn finish_markers(&mut self) -> Option<Kind> {
+        if self.present_started {
+            self.mark_swap_end()
+        } else {
+            self.mark_submit_end()
+        }
+    }
+
+    pub(crate) fn submit_end(&mut self) {
+        if let Some(kind) = self.mark_submit_end()
+            && let Some(api) = api()
+        {
+            mark(api, self.frame, kind);
+        }
+    }
+
+    pub(crate) fn swap_start(&mut self) {
+        let (kinds, len) = self.mark_swap_start();
+        if len != 0
+            && let Some(api) = api()
+        {
+            for kind in kinds[..len].iter().flatten() {
+                mark(api, self.frame, *kind);
+            }
+        }
+    }
+
+    pub(crate) fn swap_end(&mut self) {
+        if let Some(kind) = self.mark_swap_end()
+            && let Some(api) = api()
+        {
+            mark(api, self.frame, kind);
+        }
+    }
+
+    pub(crate) fn finish(mut self) {
+        let present_us = PRESENT_START_AT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .map_or(0, |t| t.elapsed().as_micros() as u64);
+        let frame = self.frame;
+        if let Some(kind) = self.finish_markers()
+            && let Some(api) = api()
+        {
+            mark(api, frame, kind);
+        }
+        if frame != 0
+            && let Some(api) = api()
+            && !api.streamline
+            && cpu_sleep_policy() == CpuSleepPolicy::Auto
+        {
             let fg_held = crate::dlssfg::running().is_some()
                 || (crate::slfg::live() && crate::dlssfg::asked_count() != 0);
             let mut watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
@@ -974,6 +1042,43 @@ pub(crate) fn present_end(frame: u64) {
             }
         }
     }
+}
+
+/// The title presents: pops the frame number and publishes [`presenting`] so
+/// `crate::slfg::before_present` tags the right frame, while deferring
+/// `SubmitEnd` until copy submission and `PresentStart`/`PresentEnd` around
+/// `swap_chain.Present`.
+pub(crate) fn present_begin() -> Present {
+    if api().is_none() {
+        return Present::inactive();
+    }
+    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    if ticked {
+        OF_A_TICK.fetch_add(1, Relaxed);
+        // Transitioning back from loading/menu unticked presents resets driver sleep cadence.
+        if IN_LIGHT_STRETCH.load(Relaxed) && !LIFT.load(Relaxed) {
+            reset_after_menu_or_load();
+        }
+    } else {
+        OF_THEIR_OWN.fetch_add(1, Relaxed);
+        IN_LIGHT_STRETCH.store(true, Relaxed);
+    }
+    *PRESENT_START_AT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    PRESENTING.store(frame, Relaxed);
+    Present {
+        frame,
+        submit_ended: false,
+        present_started: false,
+        present_ended: false,
+    }
+}
+
+/// The number of the frame being presented (0: none, Reflex inactive), for
+/// Streamline's tags of it (`crate::slfg`).
+static PRESENTING: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn presenting() -> u64 {
+    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
 }
 
 /// The log's line of what was counted since the last, while the mode is on.
@@ -1058,5 +1163,50 @@ mod tests {
         assert_eq!(super::parse_cpu_sleep_policy(Some("auto")), super::CpuSleepPolicy::Auto);
         assert_eq!(super::parse_cpu_sleep_policy(Some("always")), super::CpuSleepPolicy::Always);
         assert_eq!(super::parse_cpu_sleep_policy(Some("never")), super::CpuSleepPolicy::Never);
+    }
+
+    #[test]
+    fn present_markers_split_submit_end_from_swap_chain_and_skip_when_inactive() {
+        let mut inactive = super::Present::inactive();
+        assert!(!inactive.is_active());
+        assert_eq!(inactive.mark_submit_end(), None);
+        assert_eq!(inactive.mark_swap_start(), ([None, None], 0));
+        assert_eq!(inactive.mark_swap_end(), None);
+        assert_eq!(inactive.finish_markers(), None);
+
+        let mut normal = super::Present {
+            frame: 42,
+            submit_ended: false,
+            present_started: false,
+            present_ended: false,
+        };
+        assert!(normal.is_active());
+        let mut seq = Vec::new();
+        if let Some(k) = normal.mark_submit_end() {
+            seq.push(k);
+        }
+        let (starts, len) = normal.mark_swap_start();
+        for k in starts[..len].iter().flatten() {
+            seq.push(*k);
+        }
+        if let Some(k) = normal.mark_swap_end() {
+            seq.push(k);
+        }
+        if let Some(k) = normal.finish_markers() {
+            seq.push(k);
+        }
+        assert_eq!(
+            seq,
+            vec![super::Kind::SubmitEnd, super::Kind::PresentStart, super::Kind::PresentEnd]
+        );
+
+        let mut early = super::Present {
+            frame: 43,
+            submit_ended: false,
+            present_started: false,
+            present_ended: false,
+        };
+        assert_eq!(early.finish_markers(), Some(super::Kind::SubmitEnd));
+        assert_eq!(early.finish_markers(), None);
     }
 }

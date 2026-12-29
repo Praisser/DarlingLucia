@@ -97,6 +97,7 @@ pub(super) fn report(frame: u64, previous: Option<Instant>, timing: Timing, now:
 impl Presenter {
     pub(super) fn swap_and_time(
         &mut self, owner: presenter::Owner, size: [u32; 2], flown: u64, air: u64,
+        reflex: &mut crate::reflex::Present,
     ) -> Timing {
         let _zone = larp_tracy::zone!("swap chain Present");
         crate::cardawake::frame_from_total(crate::draw::drawn());
@@ -116,10 +117,12 @@ impl Presenter {
         let (base, flags) = vblanks::present_params(present_flags());
         let held = vblanks::present_vblanks(self.hwnd, base, flags, active);
         let sync_interval = vblanks::effective_sync(base, held);
+        reflex.swap_start();
         let start = Instant::now();
         // SAFETY: the presenter owns the live swap chain for the duration of the call.
         let hr = unsafe { self.swap_chain.Present(sync_interval, flags) };
         let end = Instant::now();
+        reflex.swap_end();
         presented(hr);
         if held > 1 && hr.0 == 0 && !crate::frame::adaptive_holding() {
             vblanks::drain_flips(&self.swap_chain, held);

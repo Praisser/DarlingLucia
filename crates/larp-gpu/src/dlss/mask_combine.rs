@@ -380,9 +380,9 @@ pub(crate) fn record_sr(
     reactive: (This, u32),
     transparency: (This, u32),
     render: [u32; 2],
-) -> (*mut c_void, *mut c_void) {
+) -> *mut c_void {
     if !super::upscaler_masks_enabled() || render.contains(&0) {
-        return (std::ptr::null_mut(), std::ptr::null_mut());
+        return std::ptr::null_mut();
     }
     let same = !reactive.0.is_null() && reactive.0 == transparency.0;
     let masks = [reactive, if same { (std::ptr::null_mut(), 0) } else { transparency }];
@@ -399,7 +399,6 @@ pub(crate) fn record_sr(
 
     let r_tex = (!masks[0].0.is_null()).then(|| super::input_resource(list, masks[0].0).cloned()).flatten();
     let t_tex = (!masks[1].0.is_null()).then(|| super::input_resource(list, masks[1].0).cloned()).flatten();
-    let transparency_raw = t_tex.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw);
 
     let bias_raw = record_combined(list, r_tex.as_ref(), t_tex.as_ref(), None, render, false)
         .map_or(std::ptr::null_mut(), |tex| {
@@ -425,7 +424,7 @@ pub(crate) fn record_sr(
         );
     }
 
-    (bias_raw, transparency_raw)
+    bias_raw
 }
 
 /// Core compute dispatch shared by SR (binary) and RR (continuous + 3x3 firefly guard).

@@ -1611,18 +1611,19 @@ pub fn title_masks_active() -> bool {
     TITLE_MASKS_ACTIVE.load(Relaxed)
 }
 
-/// Exposure contract for NGX SR vs RR: RR must never set `DLSS_AUTO_EXPOSURE`
-/// simultaneously with `ExposureTexture`, but keeps `auto_exposure = true` when
-/// no exposure texture is provided.
+/// Exposure contract for NGX SR and RR: never set `DLSS_AUTO_EXPOSURE`
+/// simultaneously with `ExposureTexture`; use `DLSS_AUTO_EXPOSURE` whenever
+/// the title asked for auto-exposure without an explicit exposure texture, or
+/// when no exposure texture is available.
 pub(crate) fn resolve_exposure_contract(
-    rr: bool,
+    _rr: bool,
     ctx_auto_exposure: bool,
     exposure_given: bool,
 ) -> (bool, bool) {
-    if rr {
-        (!exposure_given, exposure_given)
+    if exposure_given {
+        (false, true)
     } else {
-        (ctx_auto_exposure || !exposure_given, exposure_given)
+        (ctx_auto_exposure || !exposure_given, false)
     }
 }
 
@@ -2120,7 +2121,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let safe_jitter = sanitize_jitter(jitter);
         let safe_scale = sanitize_mv_scale(scale);
         let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
-        let scene_exposure_res = if title_exposure.is_none() && (ctx.flags & FFX_HDR != 0) {
+        let scene_exposure_res = if title_exposure.is_none()
+            && (ctx.flags & FFX_AUTO_EXPOSURE == 0)
+            && (ctx.flags & FFX_HDR != 0)
+        {
             clean_color_res
                 .as_ref()
                 .or(color_res.as_ref())
@@ -2134,7 +2138,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let raw = list.raw().as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
-        let (sr_auto_exposure, _) =
+        let (sr_auto_exposure, sr_bind_exposure) =
             resolve_exposure_contract(false, ctx.flags & FFX_AUTO_EXPOSURE != 0, exposure.is_some());
         let (rr_auto_exposure, rr_bind_exposure) =
             resolve_exposure_contract(true, ctx.flags & FFX_AUTO_EXPOSURE != 0, exposure.is_some());
@@ -2337,7 +2341,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        let (sr_bias_mask, sr_transparency_mask) = mask_combine::record_sr(
+        let sr_bias_mask = mask_combine::record_sr(
             list,
             (reactive, reactive_state),
             (transparency, transparency_state),
@@ -2360,9 +2364,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", clean_vectors);
-            map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            map.set_resource(c"ExposureTexture", if sr_bind_exposure { exposure.unwrap_or(std::ptr::null_mut()) } else { std::ptr::null_mut() });
             map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_bias_mask);
-            map.set_resource(c"TransparencyMask", sr_transparency_mask);
+            map.set_resource(c"TransparencyMask", std::ptr::null_mut());
             map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
             map.set_f32(c"MV.Scale.X", safe_scale[0]);
@@ -2752,12 +2756,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_exposure_contract_never_sets_auto_exposure_with_texture_for_rr() {
+    fn resolve_exposure_contract_never_sets_auto_exposure_with_texture() {
         assert_eq!(resolve_exposure_contract(true, true, true), (false, true));
         assert_eq!(resolve_exposure_contract(true, true, false), (true, false));
         assert_eq!(resolve_exposure_contract(true, false, false), (true, false));
         assert_eq!(resolve_exposure_contract(true, false, true), (false, true));
-        assert_eq!(resolve_exposure_contract(false, true, true), (true, true));
+        assert_eq!(resolve_exposure_contract(false, true, true), (false, true));
+        assert_eq!(resolve_exposure_contract(false, true, false), (true, false));
         assert_eq!(resolve_exposure_contract(false, false, false), (true, false));
     }
 

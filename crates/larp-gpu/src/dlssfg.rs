@@ -1604,7 +1604,7 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
+    fn show(&mut self, host: &Host, shown: Shown, reflex: Option<&mut crate::reflex::Present>) {
         let Some(pictures) = self.pictures.clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1661,14 +1661,20 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(reflex);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, mut reflex: Option<&mut crate::reflex::Present>) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        if let Some(r) = reflex.as_deref_mut() {
+            r.swap_start();
+        }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        if let Some(r) = reflex {
+            r.swap_end();
+        }
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1684,7 +1690,7 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    self.show(host, Shown::Kept, None);
                 }
             }
         }
@@ -2061,6 +2067,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    reflex: &mut crate::reflex::Present,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
@@ -2357,6 +2364,9 @@ pub(crate) fn present(
         give_up(generator, format_args!("a list of ours did not run"));
         return aside(p, failed);
     }
+    if reflex.is_active() {
+        reflex.submit_end();
+    }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
@@ -2375,7 +2385,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        p.show(host, Shown::Kept, reflex.is_active().then_some(reflex));
         return true;
     }
     p.failures = 0;
@@ -2386,7 +2396,7 @@ pub(crate) fn present(
     OBSERVED.store(each, Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
+    p.show(host, Shown::Generated(0), reflex.is_active().then_some(reflex));
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
@@ -2481,7 +2491,7 @@ fn pacer() {
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
+                        p.show(host, shown, None);
                     }
                     presenting
                 }

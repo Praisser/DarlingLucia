@@ -13107,6 +13107,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        reflex: &mut crate::reflex::Present,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         ensure_submit_thread_boost();
@@ -13233,7 +13234,17 @@ impl Host {
         let native_start = std::time::Instant::now();
         if !streamline
             && !xefg
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now,
+                reflex,
+            )
         {
             crate::frame::note_work(p.meter.presented);
             p.meter.frame(p.hwnd, frame, hitches::Timing::Generated(native_start));
@@ -13416,6 +13427,7 @@ impl Host {
                     0
                 }
             };
+            reflex.submit_end();
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -13428,7 +13440,7 @@ impl Host {
             if let Some((buffer, footprint)) = screenshot_capture {
                 crate::capture::save_screenshot_read_back(&buffer, &footprint);
             }
-            let timing = p.swap_and_time(owner, [width, height], flown, air);
+            let timing = p.swap_and_time(owner, [width, height], flown, air, reflex);
             p.meter.frame(p.hwnd, frame, timing);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
