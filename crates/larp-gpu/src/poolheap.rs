@@ -69,10 +69,73 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 
 const PAGE: usize = 64 << 10;
-/// Maximum target size per placed alias-pool `ID3D12Heap` (512 MiB) so WDDM on
-/// 8 GiB GPUs can keep individual heaps resident instead of spilling a single
-/// monolithic >512 MiB heap to shared system RAM.
+/// Maximum target size per placed alias-pool `ID3D12Heap` (512 MiB) when
+/// demand paging is disabled (`LARP_ALIAS_DEMAND_PAGE=0`).
 const MAX_ALIAS_HEAP_BYTES: u64 = 512 << 20;
+/// Demand-paged alias chunk target (`16 MiB`, `LARP_ALIAS_DEMAND_PAGE=1`,
+/// default ON): splits non-overlapping alias bands into 16 MiB chunks and
+/// allocates each chunk's `ID3D12Heap` lazily on first actual resource placement,
+/// avoiding up-front VRAM allocation for declared-but-unused alias members.
+const DEMAND_CHUNK_BYTES: u64 = 16 << 20;
+
+fn alias_demand_page_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch_on("LARP_ALIAS_DEMAND_PAGE"))
+}
+
+/// Backing heap chunk of an alias layout: allocated lazily on first placement
+/// when `LARP_ALIAS_DEMAND_PAGE=1` (or eagerly in `lay_out` when disabled).
+struct ChunkHeap {
+    desc: D3D12_HEAP_DESC,
+    fallback_flags: D3D12_HEAP_FLAGS,
+    label: String,
+    heap: Option<ID3D12Heap>,
+    failed: bool,
+}
+
+impl ChunkHeap {
+    fn ensure(&mut self, host: &crate::host::Host) -> Option<ID3D12Heap> {
+        if let Some(heap) = &self.heap {
+            return Some(heap.clone());
+        }
+        if self.failed {
+            return None;
+        }
+        let desc = self.desc;
+        let fallback_flags = self.fallback_flags;
+        let made = crate::cardmem::rescue::retry_oom(|| {
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain heap creation.
+            let res = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+            if res.is_err() && desc.Flags != fallback_flags {
+                let mut fallback_desc = desc;
+                fallback_desc.Flags = fallback_flags;
+                heap = None;
+                // SAFETY: retry without CREATE_NOT_ZEROED.
+                unsafe { host.device.CreateHeap(&fallback_desc, &mut heap) }?;
+            } else {
+                res?;
+            }
+            heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))
+        });
+        let Ok(heap) = made else {
+            self.failed = true;
+            tracing::warn!(
+                error = ?made.err(),
+                bytes = desc.SizeInBytes,
+                label = %self.label,
+                "alias pool: demand chunk allocation failed; falling back to individual allocations"
+            );
+            return None;
+        };
+        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+        let label = self.label.clone();
+        crate::host::name(&heap, || label);
+        self.heap = Some(heap.clone());
+        Some(heap)
+    }
+}
 
 /// A title object at an address of the pool.
 struct Member {
@@ -101,7 +164,7 @@ struct Layout {
     /// Which placement of the pool it is of
     /// (`crate::regions::pool_placements`).
     placement: u64,
-    heaps: Vec<ID3D12Heap>,
+    heaps: Vec<ChunkHeap>,
     places: HashMap<usize, Place>,
 }
 
@@ -229,9 +292,55 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn isolate_fmt26() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_POOLHEAP_ISOLATE_FMT26").as_deref() != Ok("0"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fmt26Mode {
+    Off,
+    /// Step 1 on tight (`<= 8 GiB`) cards: allow `R11G11B10` to share strictly
+    /// with whole-resource identical-coverage partners while blocking partial
+    /// overlaps.
+    WholeOverlapOnly,
+    /// Full isolation: `R11G11B10` shares with no other resource.
+    Full,
+}
+
+fn fmt26_mode() -> Fmt26Mode {
+    match std::env::var("LARP_POOLHEAP_ISOLATE_FMT26").as_deref() {
+        Ok("0") => Fmt26Mode::Off,
+        Ok("1") => Fmt26Mode::Full,
+        _ if crate::cardmem::tight_budget() => Fmt26Mode::WholeOverlapOnly,
+        _ => Fmt26Mode::Full,
+    }
+}
+
+/// Two-step `R11G11B10` isolation predicate: full isolation by default,
+/// degrading on tight (`<= 8 GiB`) cards to allow whole-resource identical
+/// overlaps while still preventing partial-overlap corruption.
+fn fmt26_conflicts_detailed(
+    a_format: i32,
+    b_format: i32,
+    mode: Fmt26Mode,
+    whole_identical_overlap: bool,
+) -> bool {
+    const DXGI_FORMAT_R11G11B10_FLOAT: i32 = 26;
+    let involves = a_format == DXGI_FORMAT_R11G11B10_FLOAT || b_format == DXGI_FORMAT_R11G11B10_FLOAT;
+    if !involves {
+        return false;
+    }
+    match mode {
+        Fmt26Mode::Off => false,
+        Fmt26Mode::WholeOverlapOnly => !whole_identical_overlap,
+        Fmt26Mode::Full => true,
+    }
+}
+
+#[cfg(test)]
+fn fmt26_conflicts(a_format: i32, b_format: i32, isolate: bool) -> bool {
+    fmt26_conflicts_detailed(
+        a_format,
+        b_format,
+        if isolate { Fmt26Mode::Full } else { Fmt26Mode::Off },
+        false,
+    )
 }
 
 fn alias_overlap_limit_on() -> bool {
@@ -255,88 +364,59 @@ fn max_host_overlap_bytes(
     lim_a.min(lim_b)
 }
 
-fn fmt26_conflicts(a_format: i32, b_format: i32, isolate: bool) -> bool {
-    const DXGI_FORMAT_R11G11B10_FLOAT: i32 = 26;
-    isolate && (a_format == DXGI_FORMAT_R11G11B10_FLOAT || b_format == DXGI_FORMAT_R11G11B10_FLOAT) && a_format != b_format
-}
-
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
     }
     let placement = crate::regions::pool_placements();
-    let mut stale_to_retire: Vec<Layout> = Vec::new();
+    // Synchronously release superseded layout heap references before laying out
+    // a replacement pool (e.g. upscaler preset switch) so old and new alias
+    // pools never overlap in WDDM VRAM simultaneously.
+    reclaim_replaced_pools_now();
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // Retire superseded layouts after the current GPU fence settles (#367)
-        // instead of dropping or leaking old alias-pool heaps on live resets.
-        let live = crate::regions::pool_ranges();
-        let mut keep = Vec::with_capacity(s.layouts.len());
-        for l in s.layouts.drain(..) {
-            if l.placement == placement && live.contains(&l.range) {
-                keep.push(l);
-            } else {
-                stale_to_retire.push(l);
-            }
-        }
-        s.layouts = keep;
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
-            drop(g);
-            if !stale_to_retire.is_empty() {
-                crate::host::retire(stale_to_retire);
-            }
             return None;
         }
         match lay_out(&s.members, range, placement) {
             Ok(layout) => s.layouts.push(layout),
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
-                drop(g);
-                if !stale_to_retire.is_empty() {
-                    crate::host::retire(stale_to_retire);
-                }
                 return None;
             }
             Err(Why::NoHeap) => {
                 COUNT[NO_HEAP].fetch_add(1, Relaxed);
                 s.refused.push((range.0, range.1, placement));
-                drop(g);
-                if !stale_to_retire.is_empty() {
-                    crate::host::retire(stale_to_retire);
-                }
                 return None;
             }
         }
     }
-    let result = s
+    let host = crate::host::host()?;
+    let layout = s
         .layouts
-        .iter()
-        .find(|l| l.range == range && l.placement == placement)
-        .and_then(|layout| {
-            let Some(place) = layout.places.get(&address) else {
-                COUNT[LATE].fetch_add(1, Relaxed);
-                return None;
-            };
-            if !same(&place.desc, desc) {
-                COUNT[UNLIKE].fetch_add(1, Relaxed);
-                return None;
-            }
-            Some((layout.heaps[place.heap].clone(), place.offset))
-        });
-    drop(g);
-    if !stale_to_retire.is_empty() {
-        crate::host::retire(stale_to_retire);
+        .iter_mut()
+        .find(|l| l.range == range && l.placement == placement)?;
+    let Some(place) = layout.places.get(&address) else {
+        COUNT[LATE].fetch_add(1, Relaxed);
+        return None;
+    };
+    if !same(&place.desc, desc) {
+        COUNT[UNLIKE].fetch_add(1, Relaxed);
+        return None;
     }
-    result
+    let heap_idx = place.heap;
+    let offset = place.offset;
+    let heap = layout.heaps.get_mut(heap_idx)?.ensure(host)?;
+    Some((heap, offset))
 }
 
-/// Drops layouts (and their `ID3D12Heap` references) from earlier pool placements or freed
-/// reservations once GPU submissions in flight have completed, instead of waiting for the next
-/// `place()`.
-pub(crate) fn reclaim_stale() {
+/// Synchronously detaches and releases superseded alias-pool layouts from
+/// earlier pool placements or freed reservations so their `ID3D12Heap`
+/// references are dropped immediately (resources still alive continue holding
+/// their heap via `SetPrivateDataInterface` until GPU retirement).
+pub(crate) fn reclaim_replaced_pools_now() {
     let stale: Vec<Layout> = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
@@ -358,9 +438,16 @@ pub(crate) fn reclaim_stale() {
         s.layouts = keep;
         stale
     };
-    if !stale.is_empty() {
-        crate::host::retire(stale);
-    }
+    // Drop outside `STATE`: each placed resource holds its own COM reference
+    // to its heap until GPU destruction, so dropping our layout's reference
+    // immediately frees unreferenced heaps without GPU hazard.
+    drop(stale);
+}
+
+/// Reclaims stale layouts from earlier pool placements or freed reservations.
+#[allow(dead_code)]
+pub(crate) fn reclaim_stale() {
+    reclaim_replaced_pools_now();
 }
 
 enum Why {
@@ -467,12 +554,22 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
-    let isolate = isolate_fmt26();
+    let fmt26 = fmt26_mode();
     let limit_overlap = alias_overlap_limit_on();
     let mut max_overlap: Vec<Vec<u64>> = vec![vec![0; ones.len()]; ones.len()];
     for i in 0..ones.len() {
         for j in (i + 1)..ones.len() {
-            if !shares[i][j] || fmt26_conflicts(ones[i].desc.Format.0, ones[j].desc.Format.0, isolate) {
+            let whole_identical = shared_bytes[i][j] == ones[i].console_bytes
+                && ones[i].console_bytes == ones[j].console_bytes
+                && ones[i].size == ones[j].size;
+            if !shares[i][j]
+                || fmt26_conflicts_detailed(
+                    ones[i].desc.Format.0,
+                    ones[j].desc.Format.0,
+                    fmt26,
+                    whole_identical,
+                )
+            {
                 shares[i][j] = false;
                 shares[j][i] = false;
                 continue;
@@ -503,46 +600,50 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     } else {
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
-    let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let demand_page = alias_demand_page_enabled();
+    let chunk_cap = if demand_page {
+        DEMAND_CHUNK_BYTES
+    } else {
+        MAX_ALIAS_HEAP_BYTES
+    };
+    let mut heaps: Vec<ChunkHeap> = Vec::new();
     let mut final_heap = vec![None; ones.len()];
     let mut final_offset: Vec<u64> = offsets;
     let alignments: Vec<u64> = ones.iter().map(|o| o.alignment).collect();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
-        if there.is_empty() { continue; }
-        let chunks = split_heap_bands(there, &alignments, MAX_ALIAS_HEAP_BYTES);
+        if there.is_empty() {
+            continue;
+        }
+        let chunks = split_heap_bands(there, &alignments, chunk_cap);
         for (chunk_idx, (chunk_items, top, alignment)) in chunks.into_iter().enumerate() {
-            let mut desc = D3D12_HEAP_DESC {
+            let desc = D3D12_HEAP_DESC {
                 SizeInBytes: top.next_multiple_of(alignment),
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
                 Alignment: alignment,
                 Flags: flags[n] | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
             };
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain creation.
-            let mut made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-            if made.is_err() {
-                desc.Flags = flags[n];
-                heap = None;
-                made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-            }
-            let Some(heap) = made.as_ref().ok().and(heap) else {
-                tracing::warn!(
-                    error = ?made.err(),
-                    bytes = desc.SizeInBytes,
-                    n, chunk_idx, members = chunk_items.len(),
-                    "alias pool: using individual allocations for failed chunk"
-                );
-                continue;
+            let mut chunk = ChunkHeap {
+                desc,
+                fallback_flags: flags[n],
+                label: format!(
+                    "the alias pool {:#x}+{:#x}, heap {n}.{chunk_idx}",
+                    range.0,
+                    range.1 - range.0
+                ),
+                heap: None,
+                failed: false,
             };
-            crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+            if !demand_page && chunk.ensure(host).is_none() {
+                continue;
+            }
             let heap_slot = heaps.len();
-            crate::host::name(&heap, || {
-                format!("the alias pool {:#x}+{:#x}, heap {n}.{chunk_idx}", range.0, range.1 - range.0)
-            });
             install_chunk(&mut final_heap, &mut final_offset, heap_slot, &chunk_items);
             held += desc.SizeInBytes;
-            heaps.push(heap);
+            heaps.push(chunk);
         }
     }
     if heaps.is_empty() {
@@ -959,10 +1060,10 @@ mod tests {
     }
 
     #[test]
-    fn fmt26_conflicts_with_other_formats_when_enabled() {
+    fn fmt26_conflicts_with_every_format_when_enabled() {
         assert!(fmt26_conflicts(26, 87, true));
         assert!(fmt26_conflicts(87, 26, true));
-        assert!(!fmt26_conflicts(26, 26, true));
+        assert!(fmt26_conflicts(26, 26, true));
         assert!(!fmt26_conflicts(87, 87, true));
         assert!(!fmt26_conflicts(26, 87, false));
     }

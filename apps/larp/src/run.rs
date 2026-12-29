@@ -230,8 +230,31 @@ pub fn run(
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // Foam and ripples on small water (LARP_WATER_DISTURBER_ORDER). Before larp-recomp, which
+    // puts its own code in place of the lock routine this checks.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     // SAFETY: image stays mapped for the process lifetime and no title thread is running yet.
     unsafe { larp_recomp::install(&hash, image.base(), image.info().size_of_image as usize) };
+    #[cfg(windows)]
+    {
+        if hash.as_str() == larp_recomp::RETAIL_BUILD_HASH {
+            let size = image.info().size_of_image as usize;
+            if std::env::var("LARP_RECOMP_CLOCK").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+                // disabled
+            } else {
+                unsafe { crate::clock::apply(image.base(), size) };
+            }
+            if std::env::var("LARP_RECOMP_JOB_PACKETS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")) {
+                // disabled
+            } else {
+                unsafe { crate::job_packets::apply(image.base(), size) };
+            }
+        }
+        crate::job_waits::install(&hash, image.base());
+        crate::world_loader::install(&hash, image.base());
+        crate::title_opt::install(&hash, image.base(), image.info());
+    }
     if std::env::var("LARP_HW_RT").as_deref() != Ok("0") {
         bvh_builder(&image, &hash)?;
     } else {
@@ -242,6 +265,13 @@ pub fn run(
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
+    // SAFETY: the title of this hash, mapped here, and none of its code runs yet.
+    unsafe {
+        if !larp_recomp::occlusion::enabled_from_env() {
+            larp_hle::occlusion::install(&hash, image.base());
+        }
+        larp_hle::surround::install(&hash, image.base());
+    }
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -253,6 +283,12 @@ pub fn run(
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
+    // The lighting recorded in three parts (LARP_LIGHTING_SPLIT, off by default).
+    // SAFETY: the mapped title image, after its recording threads; no title thread runs yet.
+    unsafe { crate::lighting_split::install(&hash, image.base()) };
+    // The longest render phases first, and room for all (LARP_PHASE_ORDER, LARP_PHASE_ROOM).
+    // SAFETY: the mapped title image, after its recording threads; no title thread runs yet.
+    unsafe { crate::phase_order::install(&hash, image.base()) };
     crate::hooks::wcheap_final(&hash, image.base());
     let rr_at_start = dlss(&hash, &image)?;
     apply_denoiser_patches(&hash, image.base(), rr_at_start);
@@ -269,6 +305,7 @@ pub fn run(
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(&hash, image.base(), crate::weather::follows_update());
     // The mouse on the world map (supported build only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -288,6 +325,33 @@ pub fn run(
     // A child entity gone from memory: skipped, not called (supported build).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    // Places where the title ends itself on a full pool or an object that is gone.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::crashguards::install(&hash, image.base()) };
+    // Bounds guard for the visible-object instance list (47,500 records / 5,500 batches).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::instance_list::install(&hash, image.base()) };
+    // Skips repeated SET_VEHICLE_FIXED calls on an undamaged vehicle.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::repairguard::install(&hash, image.base()) };
+    // Expands the title's end-of-frame return lists (40k -> 262k entries/frame).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::lists_of_returns::install(&hash, image.base()) };
+    // Guards nearest-vehicle search against unloaded/null vehicle models.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::vehicle_search::install(&hash, image.base()) };
+    if larp_hle::modules::lifecycle::pgo_reset_after_compile_enabled() {
+        larp_gpu::pipeline::on_warmup_done(|| {
+            static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !FIRED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let reset = larp_hle::modules::lifecycle::reset_pgo_counters();
+                tracing::info!(reset, "PGO: counters reset after startup shader warmup");
+            }
+        });
+    }
+    // An object new to the scene has no speed: no dots in its ray-traced sun shadow.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::first_speed::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -759,7 +823,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 26] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -772,6 +836,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("hdr", "LARP_HDR", |v| (v == "1").then_some("1")),
+        ("pad_vibration", "LARP_PAD_VIBRATION", |v| (v == "0").then_some("0")),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
@@ -809,6 +874,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("weather_fix", "LARP_WEATHER_FIX", |v| (v == "1").then_some("1")),
+        ("rain_fix", "LARP_RAIN_FIX", |v| (v == "1").then_some("1")),
         ("fg_backend", "LARP_FG_BACKEND", |v| match v {
             "ngx" => Some("ngx"),
             "streamline" => Some("streamline"),
@@ -825,7 +891,40 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("reflex_sleep", "LARP_REFLEX_SLEEP", |v| (v == "0").then_some("0")),
+        ("ray_denoiser", "LARP_RAY_DENOISER", |v| match v {
+            "off" => Some("off"),
+            "raw" => Some("raw"),
+            "dlss_rr" => Some("dlss_rr"),
+            "nrd_reblur" => Some("nrd_reblur"),
+            "ffx" => Some("ffx"),
+            _ => None,
+        }),
+        ("rr_preset", "LARP_RR_PRESET", |v| match v {
+            "auto" => Some("auto"),
+            "d" => Some("d"),
+            "e" => Some("e"),
+            "f" => Some("f"),
+            _ => None,
+        }),
+        ("dlss_rr_scope", "LARP_DLSS_RR_SCOPE", |v| match v {
+            "reflections" => Some("reflections"),
+            "reflections_gi" => Some("reflections_gi"),
+            "full" => Some("full"),
+            _ => None,
+        }),
+        ("denoise_skip_title", "LARP_DENOISE_SKIP_TITLE", |v| match v {
+            "spatial" => Some("spatial"),
+            "off" => Some("off"),
+            "aggressive" => Some("aggressive"),
+            _ => None,
+        }),
+        ("dlss_rr", "LARP_DLSS_RR", |v| match v {
+            "on" | "1" | "true" => Some("1"),
+            "off" | "0" | "false" => Some("0"),
+            _ => None,
+        }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
+        ("perf_overlay_compact", "LARP_PERF_OVERLAY_COMPACT", |v| (v == "1").then_some("1")),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),

@@ -49,6 +49,9 @@ pub struct Mips {
     /// `tex_rows_u32_read_from_memory_q(object)`: the rows of dwords an
     /// archetype extension object keeps, read from a texture's memory.
     pub rows_from_memory: Function,
+    /// `tex_imposter_quality_set_q(quality)`: sets the distant tree imposter
+    /// mip-level offset and unseen offset from the quality tables.
+    pub imposter_quality: Function,
     /// The two calls inside `tex_colour_ramp_sample_cpu_q` 0x140779DA0 that
     /// are made to call the layer (the function stands: 4.3 KB of vector
     /// math with these two in it): of `tex_cpu_address_of_q(memory,
@@ -256,6 +259,11 @@ pub struct Globals {
     /// an array of pointers indexed by a texinfo's byte +4
     /// (`tex_mip_file_object_q`, `tex_mip_texinfo_name_hash`).
     pub files: usize,
+    /// Distant tree imposter mip-level offset globals (`imposter_quality`).
+    pub imposter_level_offset: usize,
+    pub imposter_level_offsets: usize,
+    pub imposter_unseen_offset: usize,
+    pub imposter_unseen_offsets: usize,
 }
 
 const MIPS: &[Mips] = &[Mips {
@@ -371,6 +379,12 @@ const MIPS: &[Mips] = &[Mips {
     wind_levels: Function { rva: 0x97_82F0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
     // push rbp, r15, r14.
     rows_from_memory: Function { rva: 0x404_D770, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
+    // cmp ecx, 3; ja +0x2b; mov eax, ecx; lea r9, [rip+...].
+    imposter_quality: Function {
+        rva: 0x5EB_78D0,
+        entry: &[0x83, 0xF9, 0x03, 0x77, 0x2B, 0x89, 0xC8, 0x4C, 0x8D, 0x05, 0x32, 0x28, 0x2A, 0x00],
+        rip_relative: &[10],
+    },
     ramp_address: CallSite { rva: 0x77_A75D, bytes: [0xE8, 0xDE, 0x81, 0x85, 0x04] },
     ramp_layout: CallSite { rva: 0x77_A876, bytes: [0xE8, 0x45, 0xF3, 0x1F, 0x00] },
     calls: Calls {
@@ -445,6 +459,10 @@ const MIPS: &[Mips] = &[Mips {
         layout_vtable: 0x61E_CEF0,
         default_view: 0x999_E9E0,
         files: 0x929_CF20,
+        imposter_level_offset: 0x767_6648,
+        imposter_level_offsets: 0x615_A110,
+        imposter_unseen_offset: 0x68B_D134,
+        imposter_unseen_offsets: 0x5FC_6EF0,
     },
 }];
 

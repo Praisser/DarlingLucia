@@ -1354,6 +1354,32 @@ fn listed(body: &[u8]) -> Option<Listed<'_>> {
     Some(Listed { shaders, state })
 }
 
+/// The most a list of known variants may hold.
+const KNOWN_MOST: u64 = 16 << 20;
+
+/// Pipelines the title creates only when play first needs them, in [`FILE`]'s
+/// format: another graphics state of materials it created at its load. An
+/// install that has not met one yet does not list it, so the driver compiles
+/// it as the title creates and draws it at once. Read from
+/// `known-variants.bin` beside the program, if one is there: it is made from
+/// installs' own lists and is no part of the repository (docs/asset-policy.md).
+/// The shader containers are the player's own ([`SHADERS_FILE`]), and a record
+/// that names one not stored there yet waits for a later start. Empty without
+/// the file or with `LARP_KNOWN_VARIANTS=0`.
+pub(crate) fn known_variants() -> Vec<u8> {
+    if !crate::switch_on("LARP_KNOWN_VARIANTS") {
+        return Vec::new();
+    }
+    let Some(path) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("known-variants.bin"))) else {
+        return Vec::new();
+    };
+    if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= KNOWN_MOST) {
+        std::fs::read(&path).unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Visits each valid recipe in file order, returning the append boundary.
 /// Process one at a time so the decoded graphics state of every earlier
 /// recipe does not accumulate while the pending pipelines are made.

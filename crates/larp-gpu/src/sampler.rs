@@ -114,6 +114,66 @@ fn second_bias() -> bool {
     })
 }
 
+/// Returns whether the NVIDIA DLSS `auto` mip-bias curve under RR is enabled
+/// (`LARP_RR_MIP_BIAS`, default `1`; `0` disables).
+pub(crate) fn rr_mip_bias_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_RR_MIP_BIAS")
+            .ok()
+            .is_none_or(|v| v.trim() != "0")
+    })
+}
+
+/// NVIDIA DLSS `auto` mip-bias curve for sharp road/surface textures under RR.
+pub(crate) fn dlss_auto_mip_bias(render_w: u32, output_w: u32, rr_active: bool) -> f32 {
+    const DLSS_MIP_BIAS_EPSILON: f32 = 0.05;
+    const DLAA_SCALE: f32 = 0.99;
+    const FULL_BIAS_SCALE: f32 = 0.85;
+    const SHARPEST_BIAS: f32 = -3.0;
+    if render_w == 0 || output_w == 0 {
+        return 0.0;
+    }
+    if !rr_active {
+        return if render_w < output_w {
+            (render_w as f32 / output_w as f32).log2().clamp(SHARPEST_BIAS, 0.0)
+        } else {
+            0.0
+        };
+    }
+    let scale = (render_w as f32 / output_w as f32).clamp(0.1, 1.0);
+    if scale >= DLAA_SCALE {
+        return 0.0;
+    }
+    let ramp = ((DLAA_SCALE - scale) / (DLAA_SCALE - FULL_BIAS_SCALE)).clamp(0.0, 1.0);
+    let nvidia = scale.log2() - ramp * (1.0 - DLSS_MIP_BIAS_EPSILON);
+    nvidia.max(SHARPEST_BIAS).min(0.0)
+}
+
+/// Mip-bias hook target for `0x28F_19D0`, logging once when active.
+pub extern "system" fn upscaler_mip_bias(render_w: u32, output_w: u32) -> f32 {
+    let rr_active = crate::rr::ready() && rr_mip_bias_enabled();
+    let bias = dlss_auto_mip_bias(render_w, output_w, rr_active);
+    if rr_active && bias < 0.0 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(render_w, output_w, bias, "samplers: upscaler texture mip LOD bias active");
+        }
+    }
+    bias
+}
+
+/// Sampler-key secondary bias hook target for `0x12B_9680`.
+pub extern "system" fn sampler_key_bias(authored: f32, global: f32) -> f32 {
+    if global != 0.0 {
+        global
+    } else if rr_mip_bias_enabled() && crate::rr::ready() && authored.is_finite() && authored < 0.0 {
+        authored.clamp(-3.0, 0.0)
+    } else {
+        authored
+    }
+}
+
 /// The console's sampler description (27 words): flags, magnification,
 /// minification, mip and depth filters, filter mode, three address modes,
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
@@ -170,5 +230,16 @@ mod tests {
         let compare = Fields { compare: 4, ..base }.host_with_aniso(16);
         assert_eq!(compare.Filter, D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR);
         assert_eq!(compare.MaxAnisotropy, 1);
+    }
+
+    #[test]
+    fn dlss_auto_mip_bias_sharpens_rr_performance_without_overbias() {
+        assert_eq!(dlss_auto_mip_bias(1920, 1920, true), 0.0);
+        assert_eq!(dlss_auto_mip_bias(1920, 1920, false), 0.0);
+        assert!((dlss_auto_mip_bias(960, 1920, false) - (-1.0)).abs() < 1e-6);
+        let perf = dlss_auto_mip_bias(960, 1920, true);
+        assert!((perf - (-1.95)).abs() < 0.01, "expected ~-1.95 at 0.5x, got {perf}");
+        let ultra = dlss_auto_mip_bias(640, 1920, true);
+        assert!(ultra >= -3.0 && ultra < perf);
     }
 }

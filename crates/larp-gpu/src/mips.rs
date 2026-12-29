@@ -855,13 +855,14 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 /// (`crate::texevents::handle_released`, under the handles' lock: a change
 /// that completes on a worker finds the record gone, and shows nothing at
 /// the handle again).
-fn free(m: &mut Mips, handle: u64) {
-    let Some((index, _)) = parts(handle) else { return };
-    let Some(slot) = m.slots.get_mut(index as usize) else { return };
-    slot.record = None;
+fn free(m: &mut Mips, handle: u64) -> Option<Record> {
+    let (index, _) = parts(handle)?;
+    let slot = m.slots.get_mut(index as usize)?;
+    let removed = slot.record.take();
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
     crate::texevents::handle_released(handle);
+    removed
 }
 
 /// The levels a landed read of `len` bytes brings the change `c`: its new ones, or
@@ -1076,10 +1077,13 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
-    with_mips(|m| {
+    let dropped = with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
-            Err(kind) => return premise(kind, || format!("release({handle:#x})")),
+            Err(kind) => {
+                premise(kind, || format!("release({handle:#x})"));
+                return None;
+            }
         };
         if pending {
             premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
@@ -1088,8 +1092,11 @@ pub fn release(handle: u64) {
         if let Ok(r) = record_in(&mut m.slots, handle) {
             let_go(&mut m.store, r);
         }
-        free(m, handle);
+        free(m, handle)
     });
+    // Drop the removed record (and any final `Arc<Hosted>` / D3D12 texture)
+    // outside the `MIPS` lock so driver `Release` never stalls storage workers.
+    drop(dropped);
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
@@ -2163,7 +2170,7 @@ impl Store {
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
         self.drop_coarser_kept(name, frame);
-        self.trim();
+        let _ = self.trim();
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -2172,14 +2179,19 @@ impl Store {
     /// not have gone yet count as free). With no budget reported, nothing
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
-    fn trim(&mut self) {
+    /// Returns dropped `Stored` entries so the caller can drop their COM
+    /// references after releasing the `MIPS` mutex.
+    fn trim(&mut self) -> Vec<Stored> {
+        let mut dropped = Vec::new();
         if self.kept.is_empty() {
-            return;
+            return dropped;
         }
         let frame = crate::frame::current();
+        let tier = crate::cardmem::commit_pressure::tier();
         if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
-            return;
+            self.limit = apply_commit_pressure_limit(self.limit, tier);
+            self.trim_to_limit(frame, &mut dropped);
+            return dropped;
         }
         self.looked = Some(frame);
         let finished = crate::host::finished();
@@ -2189,48 +2201,67 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
-            self.trim_to_limit(frame);
-            return;
+            self.limit = apply_commit_pressure_limit(kept_limit(None, kept_cap()), tier);
+            self.trim_to_limit(frame, &mut dropped);
+            return dropped;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
-        self.trim_to_limit(frame);
+        // Read live heap free space BEFORE `trim_to_limit` evicts entries so
+        // bytes pushed into `self.going` by `trim_to_limit` are never
+        // double-counted alongside already-updated `texheap::bytes()`.
+        let free_before = crate::texheap::bytes().map(|[heaps, taken]| heaps.saturating_sub(taken));
+        let going_before: u64 = self.going.iter().map(|g| g.2).sum();
+        self.limit = apply_commit_pressure_limit(kept_limit(Some(f.target()), kept_cap()), tier);
+        let dropped_by_limit = self.trim_to_limit(frame, &mut dropped);
         if self.kept.is_empty() {
-            return;
+            return dropped;
         }
-        let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
-            return;
+            return dropped;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
+        let Some(heap_free) = free_before else { return dropped };
+        let mut free = heap_free.saturating_add(going_before).saturating_add(dropped_by_limit);
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            let Some((bytes, stored)) = self.drop_oldest(frame) else { break };
+            dropped.push(stored);
+            free = free.saturating_add(bytes);
         }
+        dropped
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, dropped: &mut Vec<Stored>) -> u64 {
+        let mut freed = 0u64;
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            let Some((bytes, stored)) = self.drop_oldest(frame) else {
                 break;
-            }
+            };
+            freed = freed.saturating_add(bytes);
+            dropped.push(stored);
         }
+        freed
     }
 
     /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    /// bytes and removed entry, none with nothing kept.
+    fn drop_oldest(&mut self, frame: u64) -> Option<(u64, Stored)> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.remove_entry(name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        let bytes = s.bytes;
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        self.going.push_back((crate::host::started(), frame, bytes));
         add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
+        add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        Some((bytes, s))
+    }
+}
+
+fn apply_commit_pressure_limit(limit: u64, tier: crate::cardmem::commit_pressure::PressureTier) -> u64 {
+    match tier {
+        crate::cardmem::commit_pressure::PressureTier::Normal => limit,
+        crate::cardmem::commit_pressure::PressureTier::Tight => limit / 2,
+        crate::cardmem::commit_pressure::PressureTier::Critical => 0,
     }
 }
 
@@ -2249,22 +2280,27 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
     if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
-        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+        let dropped =
+            trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+        drop(dropped);
     }
 }
 
-fn trim_store_for_submission(
+fn trim_store_for_submission<T: Default>(
     mips: &Mutex<Option<Mips>>,
     trimmed: &AtomicU64,
     frame: impl FnOnce() -> u64,
-    trim: impl FnOnce(&mut Store),
-) {
+    trim: impl FnOnce(&mut Store) -> T,
+) -> T {
     let mut mips = mips.lock().unwrap_or_else(|e| e.into_inner());
     // The frame may have advanced while we waited for the store.
     let checked = frame() + 1;
     if trimmed.load(Relaxed) < checked {
-        trim(&mut mips.get_or_insert_with(Mips::default).store);
+        let out = trim(&mut mips.get_or_insert_with(Mips::default).store);
         trimmed.store(checked, Relaxed);
+        out
+    } else {
+        T::default()
     }
 }
 
@@ -2365,6 +2401,15 @@ mod kept_cap_tests {
         // LARP_KEPT_MIPS_MB still takes precedence (#2470 item 7).
         assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
         assert_eq!(kept_limit(None, Some(0)), 0);
+    }
+
+    #[test]
+    fn commit_pressure_scales_kept_mip_limit() {
+        use super::apply_commit_pressure_limit;
+        use crate::cardmem::commit_pressure::PressureTier;
+        assert_eq!(apply_commit_pressure_limit(256 << 20, PressureTier::Normal), 256 << 20);
+        assert_eq!(apply_commit_pressure_limit(256 << 20, PressureTier::Tight), 128 << 20);
+        assert_eq!(apply_commit_pressure_limit(256 << 20, PressureTier::Critical), 0);
     }
 
     #[test]

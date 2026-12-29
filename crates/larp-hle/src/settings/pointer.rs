@@ -32,6 +32,11 @@ pub(super) enum Hit {
     /// What these actions of the menu do.
     Act(u32),
     Search,
+    SearchClear,
+    StepLeft(usize),
+    StepRight(usize),
+    ResetYes,
+    ResetNo,
     /// Folds every section, or unfolds them when all are.
     FoldAll,
     /// Controls list filter pill: 0=All, 1=Changed, 2=Conflicts, 3=Unassigned.
@@ -52,6 +57,7 @@ pub(super) enum Area {
     /// A row of the classic panel, from a column to before another.
     Cells(usize, u16, u16),
     /// Left, top, right and bottom as shares of the painted picture.
+    #[cfg_attr(not(test), allow(dead_code))]
     Shares([f32; 4]),
 }
 
@@ -77,6 +83,8 @@ static SHOWN: Mutex<Vec<(Area, Hit)>> = Mutex::new(Vec::new());
 static SCROLL_TRACK: Mutex<Option<ScrollTrack>> = Mutex::new(None);
 static SCROLL_DRAG: Mutex<Option<f32>> = Mutex::new(None);
 static DRAGGING_SCROLL: AtomicBool = AtomicBool::new(false);
+static HOVER_AT: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+static HOVER_DIRTY: AtomicBool = AtomicBool::new(false);
 const MOST_CLICKS: usize = 8;
 
 pub(super) fn show(places: Vec<(Area, Hit)>) {
@@ -97,6 +105,14 @@ pub(super) fn take_scroll() -> Option<f32> {
 }
 
 pub(super) fn scroll_hit(at: [f32; 2], require_inside: bool) -> Option<f32> {
+    if let Some(track) = larp_gpu::overlay::menu_hit_layout().scrollbar {
+        if !require_inside
+            || ((track.x0..=track.x1).contains(&at[0]) && (track.y0..=track.y1).contains(&at[1]))
+        {
+            let span = (track.y1 - track.y0 - track.thumb).max(1e-5);
+            return Some(((at[1] - track.y0 - track.thumb * 0.5) / span).clamp(0.0, 1.0));
+        }
+    }
     if let Some(frac) = larp_gpu::overlay::menu_scrollbar_hit(at, require_inside) {
         return Some(frac);
     }
@@ -115,6 +131,38 @@ pub(super) fn scroll_hit(at: [f32; 2], require_inside: bool) -> Option<f32> {
 
 /// What is at `at`, a point as shares of the output.
 pub(super) fn hit(at: [f32; 2]) -> Option<Hit> {
+    let native = larp_gpu::overlay::menu_hit_layout();
+    if !native.rects.is_empty() {
+        use larp_gpu::overlay::scene::UiHitKind;
+        return native
+            .rects
+            .iter()
+            .rev()
+            .find(|r| {
+                (r.rect[0]..=r.rect[2]).contains(&at[0]) && (r.rect[1]..=r.rect[3]).contains(&at[1])
+            })
+            .and_then(|r| match r.kind {
+                UiHitKind::Tab(i) => Some(Hit::Tab(i)),
+                UiHitKind::PrevTab => Some(Hit::Act(super::menu::PREV_PAGE)),
+                UiHitKind::NextTab => Some(Hit::Act(super::menu::NEXT_PAGE)),
+                UiHitKind::Search => Some(Hit::Search),
+                UiHitKind::SearchClear => Some(Hit::SearchClear),
+                UiHitKind::FoldAll => Some(Hit::FoldAll),
+                UiHitKind::Category(i) => Some(Hit::Category(i)),
+                UiHitKind::Row(i) => Some(Hit::Row(i)),
+                UiHitKind::Value(i) => Some(Hit::Value(i)),
+                UiHitKind::StepLeft(i) => Some(Hit::StepLeft(i)),
+                UiHitKind::StepRight(i) => Some(Hit::StepRight(i)),
+                UiHitKind::Choice(i) => Some(Hit::Choice(i)),
+                UiHitKind::Filter(i) => Some(Hit::Filter(i)),
+                UiHitKind::FindKey => Some(Hit::FindKey),
+                UiHitKind::Undo => Some(Hit::Undo),
+                UiHitKind::ResetCategory => Some(Hit::ResetCategory),
+                UiHitKind::ResetYes => Some(Hit::ResetYes),
+                UiHitKind::ResetNo => Some(Hit::ResetNo),
+                UiHitKind::ModalBody => None,
+            });
+    }
     let cell = larp_gpu::overlay::menu_cell(at);
     let share = larp_gpu::overlay::menu_share(at);
     let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -131,13 +179,6 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         return DRAGGING_SCROLL.swap(false, Ordering::Relaxed);
     }
     if message == wm::WM_MOUSEMOVE {
-        if !DRAGGING_SCROLL.load(Ordering::Relaxed) {
-            return false;
-        }
-        if (wparam & 1) == 0 {
-            DRAGGING_SCROLL.store(false, Ordering::Relaxed);
-            return false;
-        }
         let (x, y) = (i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16));
         let mut rect = RECT::default();
         let known = unsafe { wm::GetClientRect(hwnd, &mut rect) != 0 };
@@ -145,6 +186,17 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             return false;
         }
         let at = [x as f32 / rect.right as f32, y as f32 / rect.bottom as f32];
+        if !DRAGGING_SCROLL.load(Ordering::Relaxed) {
+            if super::menu::is_open() {
+                *HOVER_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+                HOVER_DIRTY.store(true, Ordering::Release);
+            }
+            return false;
+        }
+        if (wparam & 1) == 0 {
+            DRAGGING_SCROLL.store(false, Ordering::Relaxed);
+            return false;
+        }
         if let Some(frac) = scroll_hit(at, false) {
             *SCROLL_DRAG.lock().unwrap_or_else(|e| e.into_inner()) = Some(frac);
         }
@@ -189,6 +241,23 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
 /// The clicks since the last call.
 pub(super) fn take() -> Vec<(Click, [f32; 2])> {
     std::mem::take(&mut *CLICKS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+pub(super) fn poll_hover_row() -> Option<Option<usize>> {
+    if !HOVER_DIRTY.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let at = (*HOVER_AT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let row = match hit(at) {
+        Some(Hit::Row(r) | Hit::Value(r) | Hit::StepLeft(r) | Hit::StepRight(r)) => Some(r),
+        _ => None,
+    };
+    Some(row)
+}
+
+pub(super) fn clear_hover() {
+    HOVER_DIRTY.store(false, Ordering::Release);
+    *HOVER_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// What the player searches the settings for.

@@ -237,8 +237,12 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
+    mirror_in(handle, by, None);
+}
+
+fn mirror_in(handle: u64, by: host::By, batch: Option<&mut host::RemakeBatch>) {
     with_host_or_pending(handle, |host, index| {
-        let _ = host.mirror_by(index, handle, by);
+        let _ = host.mirror_in(index, handle, by, batch);
     });
 }
 
@@ -306,6 +310,27 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
+}
+
+#[allow(dead_code)]
+pub(crate) fn mirror_batch(handles: &[u64]) {
+    let mut batch = host::RemakeBatch::new(handles.len());
+    for &handle in handles {
+        mirror_in(handle, host::By::Drain, Some(&mut batch));
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn remake_batch(handles: &[u64], by: host::By) {
+    let mut batch = host::RemakeBatch::new(handles.len());
+    for &handle in handles {
+        let Some((heap, index)) = shader_slot(handle) else {
+            continue;
+        };
+        if let Some(Some(host)) = heap.host.get() {
+            host.remake_in(index, handle, by, Some(&mut batch));
+        }
+    }
 }
 
 /// The title address of the top level that the structure view at `handle`
@@ -567,15 +592,71 @@ struct Views {
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
+    evict_cursor: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     shapes: 0,
+    evict_cursor: 0,
 });
+
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
+}
+
+pub(crate) fn view_table_cap_for_ram(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(g) if g > 28 => 524_288,
+        Some(g) if g >= 17 => 262_144,
+        _ => 131_072,
+    }
+}
+
+/// Optional cap for ownerless placed views (`LARP_OWNERLESS_VIEWS`, default `2 << 20`, `0` = unlimited).
+/// Harmonized with the RAM-tiered [`LARP_VIEW_TABLE_CAP`] by taking the tighter non-zero bound.
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("LARP_OWNERLESS_VIEWS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2 << 20);
+        tracing::info!(cap, "descriptor: ownerless view cap resolved (LARP_OWNERLESS_VIEWS)");
+        cap
+    })
+}
+
+pub(crate) fn effective_view_cap(ram_cap: usize, ownerless: usize) -> usize {
+    if ownerless == 0 {
+        ram_cap
+    } else {
+        ram_cap.min(ownerless)
+    }
+}
+
+fn view_table_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let ram = total_ram_gib();
+        let ram_cap = std::env::var("LARP_VIEW_TABLE_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 4096)
+            .unwrap_or_else(|| view_table_cap_for_ram(ram));
+        let cap = effective_view_cap(ram_cap, ownerless_cap());
+        tracing::info!(cap, ram_cap, ram_gib = ?ram, "descriptor: view-table cap resolved (LARP_VIEW_TABLE_CAP)");
+        cap
+    })
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -721,7 +802,7 @@ fn shape_number(shape: &Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(*shape, h)?
+            VIEWS.write().unwrap_or_else(|e| e.into_inner()).shape(*shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -887,6 +968,25 @@ impl Views {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
+                if self.free.is_empty() && self.index.len() >= view_table_cap() && !self.list.is_empty() {
+                    let len = self.list.len();
+                    let scan = len.min(64);
+                    for _ in 0..scan {
+                        let idx = self.evict_cursor % len;
+                        self.evict_cursor = (idx + 1) % len;
+                        let (candidate, generation) = self.list[idx].clone();
+                        if matches!(candidate, View::Sampler(..)) {
+                            continue;
+                        }
+                        if self.index.get(&candidate) == Some(&(idx as u32)) {
+                            self.index.remove(&candidate);
+                            self.list[idx].1 = ((generation + 1) & GENERATIONS).max(1);
+                            stage::forgot(idx as u32, generation);
+                            self.free.push(idx as u32);
+                            break;
+                        }
+                    }
+                }
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
@@ -936,7 +1036,7 @@ fn words_for(view: &View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -950,7 +1050,7 @@ fn words_for(view: &View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1437,7 +1537,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1473,7 +1573,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -2134,5 +2234,40 @@ mod tests {
         s1.0 = true;
         assert_ne!(super::shape_hash(&s1), super::shape_hash(&s2));
         super::copy_simple(std::ptr::null(), 0, 0, 0, super::VIEWS_KIND);
+    }
+
+    #[test]
+    fn test_view_table_cap_for_ram_tiers() {
+        assert_eq!(super::view_table_cap_for_ram(Some(16)), 131_072);
+        assert_eq!(super::view_table_cap_for_ram(Some(24)), 262_144);
+        assert_eq!(super::view_table_cap_for_ram(Some(32)), 524_288);
+        assert_eq!(super::view_table_cap_for_ram(None), 131_072);
+    }
+
+    #[test]
+    fn test_effective_view_cap_harmonizes_ownerless_cap() {
+        assert_eq!(super::effective_view_cap(262_144, 0), 262_144);
+        assert_eq!(super::effective_view_cap(262_144, 2 << 20), 262_144);
+        assert_eq!(super::effective_view_cap(262_144, 65_536), 65_536);
+    }
+
+    #[test]
+    fn views_rwlock_supports_concurrent_reads_and_write_consistency() {
+        let idx = {
+            let mut w = super::VIEWS.write().unwrap();
+            let i = w.list.len() as u32;
+            w.list.push((super::View::Sampler([0; 13]), 1));
+            i
+        };
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let r = super::VIEWS.read().unwrap();
+                    assert_eq!(r.list.get(idx as usize).map(|(_, g)| *g), Some(1));
+                });
+            }
+        });
+        let mut w = super::VIEWS.write().unwrap();
+        w.list.truncate(idx as usize);
     }
 }

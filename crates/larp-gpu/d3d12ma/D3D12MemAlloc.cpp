@@ -23,6 +23,7 @@
 #include "D3D12MemAlloc.h"
 
 #include <combaseapi.h>
+#include <atomic>
 #include <mutex>
 #include <algorithm>
 #include <utility>
@@ -32,6 +33,11 @@
 #ifndef _WIN32
     #include <shared_mutex>
 #endif
+
+// larp: heap currently draining/evacuating, avoided during pass 0 of
+// `BlockVector::AllocatePage` so new textures pack into fuller blocks instead
+// of refilling a sparse block. Compared by pointer identity only (never dereferenced).
+std::atomic<ID3D12Heap*> g_AvoidedHeap{ nullptr };
 
 // On older mingw versions, using the Agility SDK will cause linker errors unless dxguids.h is included.
 // But on newer mingw versions, the includes aren't necessary thus no need to grab DirectX-Headers.
@@ -5847,6 +5853,17 @@ public:
     bool SetSpareBlocks(size_t count, size_t maxRelease = SIZE_MAX, size_t* pReleased = NULL);
     // larp: the empty blocks held now.
     size_t GetEmptyBlockCount();
+    // larp: allocate strictly inside an existing denser non-empty block (no new block created).
+    HRESULT AllocateDenser(
+        UINT64 size,
+        UINT64 alignment,
+        const ALLOCATION_DESC& allocDesc,
+        ID3D12Heap* excludeHeap,
+        UINT64 minTakenBytes,
+        Allocation** pAllocation);
+    // larp: returns the heap of the sparsest non-empty block (>= 50% free) when >= 2 non-empty
+    // blocks exist so new allocations avoid refilling it while it drains.
+    ID3D12Heap* FindSparsestNonEmptyHeap();
 
 private:
     AllocatorPimpl* const m_hAllocator;
@@ -6273,6 +6290,15 @@ public:
         const ALLOCATION_DESC* pAllocDesc,
         const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
         Allocation** ppAllocation);
+
+    static HRESULT AllocateDenserInPool(
+        Pool* pool,
+        const ALLOCATION_DESC* pAllocDesc,
+        const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+        ID3D12Heap* excludeHeap,
+        UINT64 minTakenBytes,
+        Allocation** ppAllocation);
+    static ID3D12Heap* FindSparsestInPool(Pool* pool);
 
     // Unregisters allocation from the collection of dedicated allocations.
     // Allocation object must be deleted externally afterwards.
@@ -8916,6 +8942,9 @@ bool BlockVector::SetSpareBlocks(size_t count, size_t maxRelease, size_t* pRelea
                 break;
             }
             released.push_back(m_Blocks[oldestIndex]);
+            ID3D12Heap* const releasedHeap = m_Blocks[oldestIndex]->GetHeap();
+            ID3D12Heap* expected = releasedHeap;
+            g_AvoidedHeap.compare_exchange_strong(expected, nullptr, std::memory_order_relaxed);
             m_Blocks.remove(oldestIndex);
             --m_EmptyBlockCount;
         }
@@ -8937,6 +8966,80 @@ size_t BlockVector::GetEmptyBlockCount()
 {
     MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
     return m_EmptyBlockCount;
+}
+
+HRESULT BlockVector::AllocateDenser(
+    UINT64 size,
+    UINT64 alignment,
+    const ALLOCATION_DESC& allocDesc,
+    ID3D12Heap* excludeHeap,
+    UINT64 minTakenBytes,
+    Allocation** pAllocation)
+{
+    if (m_PreferredBlockSize < D3D12MA_DEBUG_MARGIN || size > m_PreferredBlockSize - D3D12MA_DEBUG_MARGIN ||
+        alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > m_PreferredBlockSize)
+    {
+        return E_OUTOFMEMORY;
+    }
+
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    SortByFreeSize();
+
+    for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
+    {
+        NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
+        D3D12MA_ASSERT(pCurrBlock);
+        if (pCurrBlock->GetHeap() == excludeHeap || pCurrBlock->m_pMetadata->IsEmpty())
+        {
+            continue;
+        }
+        const UINT64 blockSize = pCurrBlock->m_pMetadata->GetSize();
+        const UINT64 freeSize = pCurrBlock->m_pMetadata->GetSumFreeSize();
+        const UINT64 blockTaken = blockSize >= freeSize ? (blockSize - freeSize) : 0;
+        if (blockTaken < minTakenBytes)
+        {
+            continue;
+        }
+        HRESULT hr = AllocateFromBlock(
+            pCurrBlock,
+            size,
+            alignment,
+            allocDesc.Flags,
+            allocDesc.pPrivateData,
+            ALLOCATION_FLAG_STRATEGY_MIN_MEMORY,
+            pAllocation);
+        if (SUCCEEDED(hr))
+        {
+            return hr;
+        }
+    }
+    return E_OUTOFMEMORY;
+}
+
+ID3D12Heap* BlockVector::FindSparsestNonEmptyHeap()
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    size_t nonEmptyCount = 0;
+    ID3D12Heap* sparsest = nullptr;
+    UINT64 bestFree = 0;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        NormalBlock* const pCurrBlock = m_Blocks[i];
+        D3D12MA_ASSERT(pCurrBlock);
+        if (pCurrBlock->m_pMetadata->IsEmpty())
+        {
+            continue;
+        }
+        ++nonEmptyCount;
+        const UINT64 blockSize = pCurrBlock->m_pMetadata->GetSize();
+        const UINT64 freeSize = pCurrBlock->m_pMetadata->GetSumFreeSize();
+        if (freeSize * 2 >= blockSize && freeSize > bestFree)
+        {
+            bestFree = freeSize;
+            sparsest = pCurrBlock->GetHeap();
+        }
+    }
+    return nonEmptyCount >= 2 ? sparsest : nullptr;
 }
 
 void BlockVector::Remove(NormalBlock* pBlock)
@@ -9004,10 +9107,16 @@ HRESULT BlockVector::AllocatePage(
     // 1. Search existing allocations
     {
         // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
+        // larp: pass 0 skips the currently draining sparse heap so new textures pack
+        // into fuller blocks; pass 1 falls back to it before creating any new block.
+        ID3D12Heap* const avoided = g_AvoidedHeap.load(std::memory_order_relaxed);
+        for (int pass = 0; pass < (avoided ? 2 : 1); ++pass)
         for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
+            if (avoided && (pCurrBlock->GetHeap() == avoided) != (pass == 1))
+                continue;
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,
@@ -10255,6 +10364,47 @@ size_t Pool::GetEmptyBlockCount()
     return m_Pimpl->GetBlockVector()->GetEmptyBlockCount();
 }
 
+HRESULT AllocatorPimpl::AllocateDenserInPool(
+    Pool* pool,
+    const ALLOCATION_DESC* pAllocDesc,
+    const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+    ID3D12Heap* excludeHeap,
+    UINT64 minTakenBytes,
+    Allocation** ppAllocation)
+{
+    if (ppAllocation)
+    {
+        *ppAllocation = NULL;
+    }
+    if (!pool || !pAllocDesc || !pAllocInfo || !ppAllocation || pAllocInfo->SizeInBytes == 0 ||
+        pAllocInfo->SizeInBytes == UINT64_MAX)
+    {
+        return E_INVALIDARG;
+    }
+    const UINT64 alignment = pAllocInfo->Alignment ? pAllocInfo->Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    if ((alignment & (alignment - 1)) != 0)
+    {
+        return E_INVALIDARG;
+    }
+    BlockVector* const bv = pool->m_Pimpl->GetBlockVector();
+    if (!bv)
+    {
+        return E_FAIL;
+    }
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return bv->AllocateDenser(pAllocInfo->SizeInBytes, alignment, *pAllocDesc, excludeHeap, minTakenBytes, ppAllocation);
+}
+
+ID3D12Heap* AllocatorPimpl::FindSparsestInPool(Pool* pool)
+{
+    if (!pool)
+    {
+        return nullptr;
+    }
+    BlockVector* const bv = pool->m_Pimpl->GetBlockVector();
+    return bv ? bv->FindSparsestNonEmptyHeap() : nullptr;
+}
+
 HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext)
 {
     D3D12MA_ASSERT(pDesc && ppContext);
@@ -10772,6 +10922,23 @@ VirtualBlock::~VirtualBlock()
 #endif // _D3D12MA_VIRTUAL_BLOCK_FUNCTIONS
 #endif // _D3D12MA_PUBLIC_INTERFACE
 } // namespace D3D12MA
+
+extern "C" HRESULT larp_d3d12ma_pool_allocate_denser(
+    D3D12MA::Pool* pool,
+    const D3D12MA::ALLOCATION_DESC* pAllocDesc,
+    const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+    ID3D12Heap* excludeHeap,
+    UINT64 minTakenBytes,
+    D3D12MA::Allocation** ppAllocation)
+{
+    return D3D12MA::AllocatorPimpl::AllocateDenserInPool(
+        pool, pAllocDesc, pAllocInfo, excludeHeap, minTakenBytes, ppAllocation);
+}
+
+extern "C" ID3D12Heap* larp_d3d12ma_pool_find_sparsest(D3D12MA::Pool* pool)
+{
+    return D3D12MA::AllocatorPimpl::FindSparsestInPool(pool);
+}
 
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic pop

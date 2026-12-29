@@ -681,6 +681,8 @@ pub(crate) struct Recording {
     critical: AtomicU64,
     enqueued: AtomicU64,
     kind: u32,
+    /// What the title's thread recorded when it began the list (`crate::phaseorder`).
+    task: Option<crate::phaseorder::Task>,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
@@ -724,6 +726,7 @@ impl Recording {
             critical: AtomicU64::new(0),
             enqueued: AtomicU64::new(0),
             kind,
+            task: crate::phaseorder::here(),
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             waiters: std::sync::atomic::AtomicU32::new(0),
@@ -813,6 +816,7 @@ impl Recording {
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with popping the next chunk under a single `self.inner` lock.
     fn run(self: &Arc<Self>) {
+        let _task = crate::phaseorder::act_as(self.task);
         let cfg = w4::options();
         let worker = TRANSLATOR.get();
         let mut burst = 0;

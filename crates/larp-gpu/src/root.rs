@@ -26,6 +26,10 @@ const ROOT_SIGNATURE_IIDS: [Iid; 3] = [
 ];
 
 const CONSOLE_FLAGS: u32 = 0xff00_0000;
+/// `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED` (0x400 | 0x800).
+/// Older Windows 10 `d3d12.dll` runtimes reject these bits during serialization even
+/// when the GPU driver supports SM 6.6 dynamic resources.
+const NEWER_HOST_FLAGS: u32 = 0x0000_0c00;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -86,6 +90,124 @@ fn without_console_flags(desc: Desc) -> Desc {
     }
 }
 
+/// Byte offset of the `Flags` field inside a D3D12 serialized root signature header
+/// (`Version`, `NumParameters`, `RootParametersOffset`, `NumStaticSamplers`,
+/// `StaticSamplersOffset`, `Flags`).
+const SERIALIZED_FLAGS_OFFSET: usize = 20;
+
+fn flags_at(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < SERIALIZED_FLAGS_OFFSET + 4 {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    if version != 1 && version != 2 {
+        return None;
+    }
+    Some(u32::from_le_bytes(
+        bytes[SERIALIZED_FLAGS_OFFSET..SERIALIZED_FLAGS_OFFSET + 4]
+            .try_into()
+            .ok()?,
+    ))
+}
+
+fn restore_flags_in_slice(bytes: &mut [u8], expected: u32, restore: u32) -> bool {
+    let Some(current) = flags_at(bytes) else {
+        return false;
+    };
+    if current != expected {
+        return false;
+    }
+    let updated = current | restore;
+    bytes[SERIALIZED_FLAGS_OFFSET..SERIALIZED_FLAGS_OFFSET + 4]
+        .copy_from_slice(&updated.to_le_bytes());
+    true
+}
+
+/// Restores `restore` flag bits into a serialized `ID3DBlob` returned by `d3d12.dll`.
+///
+/// # Safety
+/// `blob` must be a valid non-null `ID3DBlob` COM pointer returned by `D3D12Serialize*`.
+unsafe fn restore_flags(blob: *mut c_void, expected: u32, restore: u32) {
+    if blob.is_null() || restore == 0 {
+        return;
+    }
+    // ID3DBlob vtable: 0=QI, 1=AddRef, 2=Release, 3=GetBufferPointer, 4=GetBufferSize.
+    type GetBufferPointer = unsafe extern "system" fn(*mut c_void) -> *mut u8;
+    type GetBufferSize = unsafe extern "system" fn(*mut c_void) -> usize;
+    let vtable = unsafe { *(blob as *const *const *const c_void) };
+    if vtable.is_null() {
+        return;
+    }
+    let get_ptr: GetBufferPointer = unsafe { std::mem::transmute(*vtable.add(3)) };
+    let get_size: GetBufferSize = unsafe { std::mem::transmute(*vtable.add(4)) };
+    let ptr = unsafe { get_ptr(blob) };
+    let size = unsafe { get_size(blob) };
+    if ptr.is_null() || size < SERIALIZED_FLAGS_OFFSET + 4 {
+        return;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, size) };
+    if !restore_flags_in_slice(bytes, expected, restore) {
+        tracing::warn!(
+            size,
+            expected = format_args!("{expected:#x}"),
+            restore = format_args!("{restore:#x}"),
+            "root signature: could not restore newer host flags in serialized blob"
+        );
+    }
+}
+
+/// Releases a COM `ID3DBlob` error pointer if non-null and clears the slot.
+unsafe fn release_blob(slot: *mut *mut c_void) {
+    if slot.is_null() {
+        return;
+    }
+    let ptr = unsafe { *slot };
+    if ptr.is_null() {
+        return;
+    }
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    let vtable = unsafe { *(ptr as *const *const *const c_void) };
+    if !vtable.is_null() {
+        let release: ReleaseFn = unsafe { std::mem::transmute(*vtable.add(2)) };
+        unsafe {
+            release(ptr);
+        }
+    }
+    unsafe {
+        *slot = std::ptr::null_mut();
+    }
+}
+
+/// Runs `call(flags)` and, if it fails while `NEWER_HOST_FLAGS` are set, retries without
+/// those bits and restores them in the serialized blob header (for older Windows 10
+/// `d3d12.dll` serializers).
+unsafe fn serialized(
+    flags: u32,
+    blob: *mut *mut c_void,
+    error: *mut *mut c_void,
+    mut call: impl FnMut(u32) -> HRESULT,
+) -> HRESULT {
+    let hr = call(flags);
+    let newer = flags & NEWER_HOST_FLAGS;
+    if hr >= 0 || newer == 0 {
+        return hr;
+    }
+    unsafe { release_blob(error) };
+    let stripped = flags & !newer;
+    let retry = call(stripped);
+    if retry >= 0 && !blob.is_null() {
+        unsafe { restore_flags(*blob, stripped, newer) };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                flags = format_args!("{newer:#x}"),
+                "root signature: host serializer rejected newer heap flags; retried and restored in blob"
+            );
+        });
+    }
+    retry
+}
+
 /// `d3d12_xs!D3D12SerializeRootSignature`.
 pub extern "system" fn serialize(
     desc: *const Desc,
@@ -102,14 +224,14 @@ pub extern "system" fn serialize(
         tracing::warn!("root signatures: no host d3d12.dll to serialize them");
         return E_NOTIMPL;
     };
+    let clean = without_console_flags(desc);
     // SAFETY: the export has this signature; it takes what the title passed.
     unsafe {
-        std::mem::transmute::<usize, Serialize>(address)(
-            &without_console_flags(desc),
-            version,
-            blob,
-            error,
-        )
+        let f = std::mem::transmute::<usize, Serialize>(address);
+        serialized(clean.flags, blob, error, |flags| {
+            let attempt = Desc { flags, ..clean };
+            f(&attempt, version, blob, error)
+        })
     }
 }
 
@@ -128,12 +250,18 @@ pub extern "system" fn serialize_versioned(
         tracing::warn!("root signatures: no host d3d12.dll to serialize them");
         return E_NOTIMPL;
     };
-    let desc = VersionedDesc {
-        desc: without_console_flags(desc.desc),
-        ..desc
-    };
+    let clean = without_console_flags(desc.desc);
     // SAFETY: the export has this signature; it takes what the title passed.
-    unsafe { std::mem::transmute::<usize, SerializeVersioned>(address)(&desc, blob, error) }
+    unsafe {
+        let f = std::mem::transmute::<usize, SerializeVersioned>(address);
+        serialized(clean.flags, blob, error, |flags| {
+            let attempt = VersionedDesc {
+                desc: Desc { flags, ..clean },
+                ..desc
+            };
+            f(&attempt, blob, error)
+        })
+    }
 }
 
 type Deserialize =
@@ -206,3 +334,27 @@ static FUNCTIONS: Table<24> = {
     f[7] = object::parent_device as *const (); // 0x38
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_flags_in_serialized_header() {
+        let mut blob = [0u8; 32];
+        // Version 2 (v1.1) header with flags = 0x1 at offset 20.
+        blob[0..4].copy_from_slice(&2u32.to_le_bytes());
+        blob[SERIALIZED_FLAGS_OFFSET..SERIALIZED_FLAGS_OFFSET + 4]
+            .copy_from_slice(&0x1u32.to_le_bytes());
+
+        assert_eq!(flags_at(&blob), Some(0x1));
+        assert!(restore_flags_in_slice(&mut blob, 0x1, NEWER_HOST_FLAGS));
+        assert_eq!(flags_at(&blob), Some(0x1 | NEWER_HOST_FLAGS));
+
+        // Wrong expected flags or unsupported version refuses to patch.
+        assert!(!restore_flags_in_slice(&mut blob, 0x1, NEWER_HOST_FLAGS));
+        blob[0..4].copy_from_slice(&99u32.to_le_bytes());
+        assert_eq!(flags_at(&blob), None);
+        assert!(!restore_flags_in_slice(&mut blob, 0x1 | NEWER_HOST_FLAGS, 0x400));
+    }
+}

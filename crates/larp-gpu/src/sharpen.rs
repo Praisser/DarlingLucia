@@ -58,8 +58,197 @@ use windows::core::Interface;
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
+/// Sharpening mode (`LARP_SHARPEN_MODE=rcas|cas|nis`, default `rcas`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum SharpenMode {
+    /// AMD FidelityFX RCAS in hue-preserving perceptual Reinhard HDR space (default).
+    Rcas = 0,
+    /// AMD FidelityFX CAS in hue-preserving perceptual Reinhard HDR space.
+    Cas = 1,
+    /// Legacy NVIDIA Image Scaling sharpen-only fallback.
+    Nis = 2,
+}
+
+impl SharpenMode {
+    fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Cas,
+            2 => Self::Nis,
+            _ => Self::Rcas,
+        }
+    }
+
+    fn parse(raw: Option<&str>) -> Self {
+        let Some(s) = raw else { return Self::Rcas };
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cas" | "1" => Self::Cas,
+            "nis" | "2" => Self::Nis,
+            _ => Self::Rcas,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rcas => "RCAS",
+            Self::Cas => "CAS",
+            Self::Nis => "NIS",
+        }
+    }
+}
+
+const MODE_UNSET: u32 = u32::MAX;
+static MODE: AtomicU32 = AtomicU32::new(MODE_UNSET);
+
+/// Live sharpener mode selector (`Rcas`, `Cas`, or `Nis`).
+pub fn ask_mode(m: SharpenMode) {
+    MODE.store(m as u32, Relaxed);
+}
+
+/// Active sharpening mode (`LARP_SHARPEN_MODE=rcas|cas|nis`, default `Rcas`).
+pub fn mode() -> SharpenMode {
+    let cur = MODE.load(Relaxed);
+    if cur != MODE_UNSET {
+        return SharpenMode::from_u32(cur);
+    }
+    let resolved = SharpenMode::parse(std::env::var("LARP_SHARPEN_MODE").ok().as_deref());
+    let _ = MODE.compare_exchange(MODE_UNSET, resolved as u32, Relaxed, Relaxed);
+    SharpenMode::from_u32(MODE.load(Relaxed))
+}
+
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// Single static HLSL compute shader implementing HDR-safe perceptual Reinhard RCAS & CAS
+/// (zero embedded `[RootSignature]`, serialized in Rust).
+pub(crate) const RCAS_CAS_SOURCE: &str = r#"
+cbuffer Params : register(b0) {
+    uint g_width;
+    uint g_height;
+    float g_strength;
+    uint g_flags; // bit 0: linear HDR perceptual Reinhard, bit 1: CAS (else RCAS)
+};
+
+Texture2D<float4> g_src : register(t0);
+RWTexture2D<float4> g_dst : register(u0);
+
+bool is_finite_f32(float v) {
+    return (asuint(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+float3 sanitize_rgb(float3 c) {
+    return float3(
+        (is_finite_f32(c.r) && c.r > 0.0) ? min(c.r, 16384.0) : 0.0,
+        (is_finite_f32(c.g) && c.g > 0.0) ? min(c.g, 16384.0) : 0.0,
+        (is_finite_f32(c.b) && c.b > 0.0) ? min(c.b, 16384.0) : 0.0
+    );
+}
+
+float4 load_clamped(int2 p) {
+    int2 q = clamp(p, int2(0, 0), int2((int)g_width - 1, (int)g_height - 1));
+    return g_src.Load(int3(q, 0));
+}
+
+float3 to_work(float3 c, bool hdr) {
+    c = sanitize_rgb(c);
+    if (hdr) {
+        // Hue-preserving perceptual Reinhard maps [0, +inf) -> [0, 1) smoothly.
+        float m = max(c.r, max(c.g, c.b));
+        float tm = sqrt(m / (1.0 + m));
+        return (m > 1e-6) ? c * (tm / m) : float3(0.0, 0.0, 0.0);
+    }
+    return saturate(c);
+}
+
+float3 from_work(float3 t, float max_linear, bool hdr) {
+    if (hdr) {
+        t = max(t, 0.0);
+        float tm = max(t.r, max(t.g, t.b));
+        if (tm <= 1e-6) return float3(0.0, 0.0, 0.0);
+        float u = min(tm, 0.9999);
+        float u2 = u * u;
+        float m = u2 / max(1.0 - u2, 1e-4);
+        // Bound linear peak relative to local neighborhood and below fp16 overflow.
+        m = min(m, min(max_linear * 1.25 + 0.25, 32768.0));
+        float3 res = t * (m / tm);
+        return float3(
+            (is_finite_f32(res.r) && res.r > 0.0) ? min(res.r, 32768.0) : 0.0,
+            (is_finite_f32(res.g) && res.g > 0.0) ? min(res.g, 32768.0) : 0.0,
+            (is_finite_f32(res.b) && res.b > 0.0) ? min(res.b, 32768.0) : 0.0
+        );
+    }
+    return saturate(t);
+}
+
+float fast_luma(float3 c) { return 0.25 * c.r + 0.5 * c.g + 0.25 * c.b; }
+float max3(float3 v) { return max(v.r, max(v.g, v.b)); }
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_width || tid.y >= g_height) return;
+    bool hdr = (g_flags & 1u) != 0u;
+    bool use_cas = (g_flags & 2u) != 0u;
+    int2 pos = int2(tid.xy);
+    float4 center = load_clamped(pos);
+    float3 b_lin = sanitize_rgb(load_clamped(pos + int2( 0, -1)).rgb);
+    float3 d_lin = sanitize_rgb(load_clamped(pos + int2(-1,  0)).rgb);
+    float3 e_lin = sanitize_rgb(center.rgb);
+    float3 f_lin = sanitize_rgb(load_clamped(pos + int2( 1,  0)).rgb);
+    float3 h_lin = sanitize_rgb(load_clamped(pos + int2( 0,  1)).rgb);
+
+    float3 b = to_work(b_lin, hdr);
+    float3 d = to_work(d_lin, hdr);
+    float3 e = to_work(e_lin, hdr);
+    float3 f = to_work(f_lin, hdr);
+    float3 h = to_work(h_lin, hdr);
+    float max_lin = max(max(max(max3(b_lin), max3(d_lin)), max(max3(f_lin), max3(h_lin))), max3(e_lin));
+    float s = saturate(g_strength);
+
+    float3 outRGB;
+    if (use_cas) {
+        float3 a_lin = sanitize_rgb(load_clamped(pos + int2(-1, -1)).rgb);
+        float3 c_lin = sanitize_rgb(load_clamped(pos + int2( 1, -1)).rgb);
+        float3 g_lin = sanitize_rgb(load_clamped(pos + int2(-1,  1)).rgb);
+        float3 i_lin = sanitize_rgb(load_clamped(pos + int2( 1,  1)).rgb);
+        float3 a = to_work(a_lin, hdr);
+        float3 c = to_work(c_lin, hdr);
+        float3 g = to_work(g_lin, hdr);
+        float3 i = to_work(i_lin, hdr);
+        max_lin = max(max_lin, max(max(max3(a_lin), max3(c_lin)), max(max3(g_lin), max3(i_lin))));
+
+        float3 mnRGB = min(min(min(d, e), min(f, b)), h);
+        mnRGB += min(mnRGB, min(min(a, c), min(g, i)));
+        float3 mxRGB = max(max(max(d, e), max(f, b)), h);
+        mxRGB += max(mxRGB, max(max(a, c), max(g, i)));
+
+        float3 ampRGB = sqrt(saturate(min(mnRGB, 2.0 - mxRGB) * rcp(max(mxRGB, 1e-5))));
+        float3 wRGB = ampRGB * (-0.2 * s);
+        outRGB = (b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcp(1.0 + 4.0 * wRGB);
+    } else {
+        float bL = fast_luma(b);
+        float dL = fast_luma(d);
+        float eL = fast_luma(e);
+        float fL = fast_luma(f);
+        float hL = fast_luma(h);
+        float nz = 0.25 * (bL + dL + fL + hL) - eL;
+        float maxL = max(max(max(bL, dL), max(fL, hL)), eL);
+        float minL = min(min(min(bL, dL), min(fL, hL)), eL);
+        nz = -0.5 * saturate(abs(nz) * rcp(max(maxL - minL, 1e-5))) + 1.0;
+
+        float3 mn4 = min(min(b, d), min(f, h));
+        float3 mx4 = max(max(b, d), max(f, h));
+        float3 hitMin = min(mn4, e) * rcp(max(4.0 * mx4, 1e-5));
+        float3 hitMax = (1.0 - max(mx4, e)) * rcp(min(4.0 * mn4 - 4.0, -1e-5));
+        float lobe = max(-0.1875, min(max3(max(-hitMin, hitMax)), 0.0)) * s * nz;
+        outRGB = (lobe * (b + d + f + h) + e) * rcp(4.0 * lobe + 1.0);
+    }
+
+    g_dst[pos] = float4(from_work(outRGB, max_lin, hdr), center.a);
+}
+"#;
+
+const RCAS_GROUP: u32 = 8;
+const RCAS_CONSTANTS: u32 = 4;
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
@@ -205,6 +394,8 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    rcas_root: ID3D12RootSignature,
+    rcas_pipeline: OnceLock<Option<ID3D12PipelineState>>,
     copy: Mutex<Option<ID3D12Resource>>,
 }
 
@@ -264,6 +455,17 @@ impl Pass {
             pStaticSamplers: &sampler,
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
+        let rcas_params = [
+            crate::host::root_param_constants(0, RCAS_CONSTANTS),
+            params[1],
+        ];
+        let rcas_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: rcas_params.len() as u32,
+            pParameters: rcas_params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
         // SAFETY: the description points at the live parameters, ranges and
         // sampler; the blob's bytes are used before it is dropped; plain
         // heap creation and queries.
@@ -273,6 +475,12 @@ impl Pass {
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let mut rcas_blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&rcas_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rcas_blob, None)?;
+            let rcas_blob = rcas_blob.ok_or_else(windows::core::Error::empty)?;
+            let rcas_bytes =
+                std::slice::from_raw_parts(rcas_blob.GetBufferPointer().cast::<u8>(), rcas_blob.GetBufferSize());
+            let rcas_root: ID3D12RootSignature = device.CreateRootSignature(0, rcas_bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
@@ -287,9 +495,35 @@ impl Pass {
                 next: AtomicU32::new(0),
                 root,
                 pipelines: [OnceLock::new(), OnceLock::new()],
+                rcas_root,
+                rcas_pipeline: OnceLock::new(),
                 copy: Mutex::new(None),
             })
         }
+    }
+
+    fn rcas_pipeline(&self, device: &ID3D12Device) -> Option<&ID3D12PipelineState> {
+        self.rcas_pipeline
+            .get_or_init(|| {
+                use windows::core::s;
+                let code = crate::host::compile(RCAS_CAS_SOURCE, s!("main"), s!("cs_5_1"))
+                    .map_err(|e| give_up(format!("RCAS/CAS compile ({e})")))
+                    .ok()?;
+                // SAFETY: live root signature and compiled DXBC bytecode.
+                unsafe {
+                    device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&self.rcas_root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+                }
+                .map_err(|e| give_up(format!("RCAS/CAS pipeline ({e})")))
+                .ok()
+            })
+            .as_ref()
     }
 
     /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
@@ -380,7 +614,7 @@ impl Pass {
 
 /// Whether shaders on the host can sample `format` and store to it through
 /// a typed unordered access view.
-fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+pub(crate) fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
     // SAFETY: a plain query into a struct of its size.
     let asked = unsafe {
@@ -409,12 +643,18 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let active_mode = mode();
+    let use_nis = active_mode == SharpenMode::Nis;
+    let pipeline = if use_nis {
+        pass.pipeline(&host.device, hdr)
+    } else {
+        pass.rcas_pipeline(&host.device)
+    };
+    let Some(pipeline) = pipeline else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
-    let constants = config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -438,27 +678,39 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
-    crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
+    crate::cardzones::own(list, if use_nis { "layer: NIS sharpening of DLSS's picture" } else { "layer: RCAS/CAS sharpening of DLSS's picture" });
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| format!("{} sharpening (ours): DLSS's output copied, sharpened back into it", active_mode.label()));
     let l = &list.raw();
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
     unsafe {
         host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
+        crate::shows::wrote(cpu(0), Some(&copy), "as sharpening's view of its copy of the upscaled picture");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
+        crate::shows::wrote(cpu(1), Some(output), "as sharpening's view of the upscaled picture");
         crate::barriers::record_textures(l, &[output_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
         crate::barriers::record_textures(l, &[output_back, copy_back]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(pipeline);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+        if use_nis {
+            let constants = config(strength, width, height, hdr);
+            l.SetComputeRootSignature(&pass.root);
+            l.SetPipelineState(pipeline);
+            l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
+            l.SetComputeRootDescriptorTable(1, table);
+            l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        } else {
+            let rcas_flags = u32::from(hdr) | (u32::from(active_mode == SharpenMode::Cas) << 1);
+            let params = [width, height, strength.to_bits(), rcas_flags];
+            l.SetComputeRootSignature(&pass.rcas_root);
+            l.SetPipelineState(pipeline);
+            l.SetComputeRoot32BitConstants(0, RCAS_CONSTANTS, params.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, table);
+            l.Dispatch(width.div_ceil(RCAS_GROUP), height.div_ceil(RCAS_GROUP), 1);
+        }
     }
     list.keep(&copy);
     state.after_foreign(list);
@@ -574,6 +826,18 @@ mod tests {
         let (_, tail) = text.split_once(start).unwrap_or_else(|| panic!("missing start: {start}"));
         let (body, _) = tail.split_once(end).unwrap_or_else(|| panic!("missing end: {end}"));
         body
+    }
+
+    #[test]
+    fn rcas_cas_shader_compiles_without_embedded_root_signature_and_mode_parses() {
+        assert!(!super::RCAS_CAS_SOURCE.contains("[RootSignature"));
+        let code = crate::host::compile(super::RCAS_CAS_SOURCE, s!("main"), s!("cs_5_1"))
+            .expect("RCAS/CAS HLSL must compile under cs_5_1");
+        assert!(!code.is_empty());
+        assert_eq!(super::SharpenMode::parse(None), super::SharpenMode::Rcas);
+        assert_eq!(super::SharpenMode::parse(Some("rcas")), super::SharpenMode::Rcas);
+        assert_eq!(super::SharpenMode::parse(Some("CAS")), super::SharpenMode::Cas);
+        assert_eq!(super::SharpenMode::parse(Some("nis")), super::SharpenMode::Nis);
     }
 
     #[test]

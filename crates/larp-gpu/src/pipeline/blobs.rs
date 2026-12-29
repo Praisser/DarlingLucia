@@ -748,6 +748,84 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// A compiled pipeline whose cached blob extraction and disk-write queuing
+/// were deferred until after the PSO is published to waiting draw threads.
+pub(crate) struct DeferredBlob {
+    name: String,
+    pso: ID3D12PipelineState,
+    replace: bool,
+}
+
+thread_local! {
+    static DEFERRED_WRITES: std::cell::RefCell<Option<Vec<DeferredBlob>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` while deferring `GetCachedBlob()` + writer-queue submission for
+/// newly compiled pipelines. Call [`flush_deferred_writes`] once the resulting
+/// pipeline has been published so waiters are never stalled on disk-writer
+/// backpressure or blob extraction.
+pub(crate) fn with_deferred_writes<R>(f: impl FnOnce() -> R) -> (R, Vec<DeferredBlob>) {
+    struct Restore(Option<Vec<DeferredBlob>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEFERRED_WRITES.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let prev = DEFERRED_WRITES.with(|slot| slot.borrow_mut().replace(Vec::new()));
+    let _restore = Restore(prev);
+    let out = f();
+    let collected = DEFERRED_WRITES
+        .with(|slot| slot.borrow_mut().take())
+        .unwrap_or_default();
+    (out, collected)
+}
+
+fn defer_write(name: &str, pso: &ID3D12PipelineState, replace: bool) -> bool {
+    DEFERRED_WRITES.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(list) = guard.as_mut() else {
+            return false;
+        };
+        list.push(DeferredBlob {
+            name: name.to_owned(),
+            pso: pso.clone(),
+            replace,
+        });
+        true
+    })
+}
+
+/// Extracts cached blobs and queues them to disk for writes collected by
+/// [`with_deferred_writes`].
+pub(crate) fn flush_deferred_writes(writes: Vec<DeferredBlob>) {
+    if writes.is_empty() {
+        return;
+    }
+    let Some(store) = store() else {
+        return;
+    };
+    for DeferredBlob { name, pso, replace } in writes {
+        let asked = Instant::now();
+        let getting = larp_tracy::zone!("pipeline blob: get from the host");
+        let blob = cached_blob(&pso);
+        drop(getting);
+        COUNTS.get_blob.add(asked.elapsed());
+        match blob {
+            Ok(blob) if !blob.is_empty() => keep(store, &name, blob, replace),
+            Ok(_) => {
+                COUNTS.blob_failed.fetch_add(1, Relaxed);
+            }
+            Err(e) => {
+                if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!(error = %e, "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run");
+                }
+            }
+        }
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -756,7 +834,14 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    pipeline_in(
+        store(),
+        name,
+        kind,
+        create,
+        cached_blob,
+        |pso, name, replace| defer_write(name, pso, replace),
+    )
 }
 
 fn pipeline_in<T>(
@@ -765,6 +850,7 @@ fn pipeline_in<T>(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
+    defer: impl FnOnce(&T, &str, bool) -> bool,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
@@ -830,6 +916,8 @@ fn pipeline_in<T>(
     };
     let created = Instant::now();
     let pso = {
+        let _permit = super::make::compilemem::begin(name)
+            .ok_or_else(super::make::compilemem::refusal)?;
         let _call = call("make", name);
         create(None)?
     };
@@ -845,6 +933,9 @@ fn pipeline_in<T>(
         )
     });
     let Some(store) = store else { return Ok(pso) };
+    if defer(&pso, name, replace) {
+        return Ok(pso);
+    }
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     let blob = cached_blob(&pso);

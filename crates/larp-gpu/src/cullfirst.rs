@@ -53,6 +53,57 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchNoCull")
         || has("CullMaskPass")
         || n == "CS_Visibility"
+        || n == "CS_DistanceWindowEmissivesCulling"
+}
+
+/// Whether `hash` is a vertex or pixel program of the distant windows' draws. They hand over to one another
+/// (near materials, far ones, the emissive mask), so one left out while its pipeline is made
+/// blinks: they are waited for as the culling is. By hash, as other materials share their names.
+pub(crate) fn window_draw(hash: &str) -> bool {
+    matches!(
+        hash,
+        "81749e9de9a48b7b"
+            | "5661fc67ffeefd94"
+            | "2deec721a63fe8a5"
+            | "7bdefdfde461f6e3"
+            | "ee41ebc3eb3fbbdc"
+    )
+}
+
+const SHADOW_CASTERS: [&str; 6] = [
+    "CascadeShadows",
+    "CachedShadow",
+    "LocalShadow",
+    "TiledShadow",
+    "ShadowRender",
+    "CableShadow",
+];
+
+/// Whether `container` holds one of the title's shadow-caster programs
+/// (cascades, cached, local, tiled, cables). When `LARP_SHADOW_FIRST` is on,
+/// their pipelines are waited for on first draw so cached shadow maps do not
+/// persist without their casters.
+pub(crate) fn shadow_caster(container: &[u8]) -> bool {
+    let Some(name) = program_name(container) else {
+        return false;
+    };
+    let name = bare(name);
+    matches!(name.get(..3), Some("MS_" | "VS_" | "PS_" | "CS_"))
+        && SHADOW_CASTERS.iter().any(|f| name.contains(f))
+}
+
+/// `LARP_SHADOW_FIRST` (on; `=0`/`off` disables).
+pub(crate) fn shadow_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SHADOW_FIRST")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "shadows: shadow-caster pipelines (cascades, cached, local, tiled, cables) wait on first draw (LARP_SHADOW_FIRST)"
+        );
+        on
+    })
 }
 
 /// Whether a `stage` shader with `container` is part of the culling chain
@@ -99,6 +150,7 @@ mod tests {
             "CS_Tree_BatchCull",
             "CS_Visibility",
             "CS_CullMaskPass",
+            "g:CS_DistanceWindowEmissivesCulling_0123abcd",
         ] {
             assert!(in_chain(n), "{n}");
         }
@@ -107,5 +159,16 @@ mod tests {
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
         assert!(!of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
+    }
+
+    #[test]
+    fn shadow_casters_are_known_by_name() {
+        assert!(shadow_caster(b"g:CS_CascadeShadows_0123abcd_Wrapped"));
+        assert!(shadow_caster(b"MS_CachedShadow_deadbeef_Wrapped"));
+        assert!(shadow_caster(b"PS_LocalShadow_00000000_Wrapped"));
+        assert!(shadow_caster(b"CS_TiledShadow_12345678_Wrapped"));
+        assert!(shadow_caster(b"CS_ShadowRender_9945271c_Wrapped"));
+        assert!(shadow_caster(b"VS_CableShadow_abcdef01_Wrapped"));
+        assert!(!shadow_caster(b"PS_Unrelated_0123abcd_Wrapped"));
     }
 }

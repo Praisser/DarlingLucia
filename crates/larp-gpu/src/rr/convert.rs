@@ -56,7 +56,6 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -66,20 +65,49 @@ cbuffer Constants : register(b0) {
     float scale_x;
     float3 up;
     float scale_y;
-    float3 back;
+    float3 forward;
     uint flags;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
 Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
-Texture2D<float> hit_in : register(t4);
+Texture2D<float4> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
+Texture2D<float> depth_in : register(t6);
+Texture2D<float4> reactive_in : register(t7);
+Texture2D<float4> transparency_in : register(t8);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
 RWTexture2D<unorm float> reactive_out : register(u4);
+RWTexture2D<float4> color_out : register(u5);
+
+bool is_finite_f32(float v) {
+    return (asuint(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+float3 valid_sample(float3 v) {
+    return float3(
+        (is_finite_f32(v.x) && v.x >= 0.0) ? v.x : 0.0,
+        (is_finite_f32(v.y) && v.y >= 0.0) ? v.y : 0.0,
+        (is_finite_f32(v.z) && v.z >= 0.0) ? v.z : 0.0
+    );
+}
+
+// Clamp +Inf to 65000.0 instead of 0.0 so bright specular reflections never turn into black dots,
+// while still zeroing NaN, -Inf, and negative values.
+float clean_hdr_channel(float v) {
+    if (!is_finite_f32(v)) {
+        return (asuint(v) == 0x7f800000u) ? 65000.0 : 0.0;
+    }
+    return (v > 0.0) ? min(v, 65000.0) : 0.0;
+}
+
+float3 clean_hdr(float3 c) {
+    return float3(clean_hdr_channel(c.x), clean_hdr_channel(c.y), clean_hdr_channel(c.z));
+}
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -114,32 +142,22 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     return mad(SpecularColor, max(0, scale), max(0, bias));
 }
 
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
-    if ((flags & 1u) != 0u) {
-        uint2 hit_size;
-        hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
-    }
-    if ((flags & 2u) != 0u) {
-        float3 c = color_in[id.xy].rgb;
-        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
-    }
+    float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#if GLOSS
+    roughness = 1.0 - roughness;
+#endif
     float4 normal_texel = normals_in[id.xy];
-    float3 albedo = albedo_in[id.xy].rgb;
-    float3 specular = specular_in[id.xy].rgb;
-    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
-        albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
-        specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
-        normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
+    float3 albedo = valid_sample(albedo_in[id.xy].rgb);
+    float3 specular = valid_sample(specular_in[id.xy].rgb);
+    float center_d = (flags & 4u) != 0u ? depth_in[id.xy] : 0.5;
+    bool is_sky = (flags & 4u) != 0u
+        ? (!isfinite(center_d) || center_d <= 1e-5)
+        : (!any(normal_texel) && !any(albedo) && !any(specular));
 #if OCT24
     float3 n = oct24(normal_texel.gba);
 #else
@@ -147,10 +165,115 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
-    float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
-#if GLOSS
-    roughness = 1.0 - roughness;
+    if ((flags & 1u) != 0u) {
+        float hit_val = 65504.0;
+        if (!is_sky && roughness < 0.85) {
+            uint2 hit_size;
+            hit_in.GetDimensions(hit_size.x, hit_size.y);
+            int2 h_max = max(int2(hit_size) - 1, int2(0, 0));
+            int2 p_max = int2(int(width) - 1, int(height) - 1);
+            float h_sum = 0.0;
+            float w_sum = 0.0;
+            [unroll]
+            for (int dy = -1; dy <= 1; ++dy) {
+                [unroll]
+                for (int dx = -1; dx <= 1; ++dx) {
+                    int2 q = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), p_max);
+                    int2 hq = clamp(int2(uint2(q) * hit_size / uint2(width, height)), int2(0, 0), h_max);
+                    float raw = hit_in[hq].x;
+                    if (!is_finite_f32(raw) || raw == 0.0) {
+                        continue;
+                    }
+                    // Reflected ray miss sentinel (< 0.0) maps to sky reach (10000.0 m).
+                    float dist = raw < 0.0 ? 10000.0 : min(raw, 10000.0);
+                    if ((flags & 4u) != 0u) {
+                        float dq = depth_in[q];
+                        if (!isfinite(dq) || abs(dq - center_d) > max(center_d * 0.04, 0.08 * 1e-3)) {
+                            continue;
+                        }
+                    }
+                    float4 q_nt = normals_in[q];
+#if OCT24
+                    float3 nq = oct24(q_nt.gba);
+#else
+                    float3 nq = q_nt.rgb;
 #endif
+                    float q_len2 = dot(nq, nq);
+                    if (q_len2 <= 1e-12) {
+                        continue;
+                    }
+                    nq *= rsqrt(q_len2);
+                    if (dot(n, nq) < 0.90) {
+                        continue;
+                    }
+                    float w = (dx == 0 && dy == 0) ? 2.0 : 1.0;
+                    h_sum += dist * w;
+                    w_sum += w;
+                }
+            }
+            float h_val = w_sum > 0.0 ? (h_sum / w_sum) : 65504.0;
+            hit_val = (roughness >= 0.48 && h_val < 65504.0) ? lerp(h_val, 65504.0, saturate((roughness - 0.48) / (0.85 - 0.48))) : h_val;
+        }
+        hit_out[id.xy] = hit_val;
+    }
+    if ((flags & 2u) != 0u) {
+        float4 c4 = color_in[id.xy];
+        float3 safe = clean_hdr(c4.rgb);
+        if ((flags & 32u) != 0u) {
+            color_out[id.xy] = float4(safe, isfinite(c4.a) ? saturate(c4.a) : 1.0);
+        }
+        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+        // 3x3 spatial-contrast firefly guard keeps steady highlights calm while flagging spikes.
+        float nsum = 0.0;
+        uint ncnt = 0u;
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int2 q = clamp(int2(id.xy) + int2(dx, dy), int2(0, 0), int2(int(width) - 1, int(height) - 1));
+                float3 ns = clean_hdr(color_in[q].rgb);
+                nsum += dot(ns, float3(0.2126, 0.7152, 0.0722));
+                ncnt++;
+            }
+        }
+        float nmean = nsum / max((float)ncnt, 1.0);
+        float hdr_react = 0.0;
+        if (luma > 4.0 && luma > max(nmean * 2.5, 2.0)) {
+            float ratio = luma / max(nmean, 0.25);
+            float contrast = saturate((ratio - 2.5) / 1.5);
+            hdr_react = saturate((luma - 4.0) / 12.0) * 0.85 * contrast;
+        }
+        float title_mask = 0.0;
+        if ((flags & 8u) != 0u) {
+            uint2 r_size;
+            reactive_in.GetDimensions(r_size.x, r_size.y);
+            uint2 rq = min(id.xy, max(r_size, uint2(1, 1)) - 1);
+            float rv = reactive_in[rq].x;
+            if (isfinite(rv)) {
+                title_mask = max(title_mask, saturate(rv));
+            }
+        }
+        if ((flags & 16u) != 0u) {
+            uint2 t_size;
+            transparency_in.GetDimensions(t_size.x, t_size.y);
+            uint2 tq = min(id.xy, max(t_size, uint2(1, 1)) - 1);
+            float4 tv = transparency_in[tq];
+            if (isfinite(tv.x)) {
+                title_mask = max(title_mask, saturate(tv.x));
+            }
+            if (isfinite(tv.w)) {
+                title_mask = max(title_mask, saturate(tv.w));
+            }
+        }
+        reactive_out[id.xy] = max(hdr_react, title_mask);
+    }
+    if (is_sky) {
+        albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
+        specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
 #if SPECULAR == 2
     float3 x2 = specular * specular;
     specular = x2 * (2.0 - x2);
@@ -158,7 +281,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float n_dot_v = nov;
     if (camera != 0) {
         float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
-        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up + forward);
         n_dot_v = dot(n, -ray);
     }
 #if SPECULAR != 0
@@ -179,15 +302,61 @@ unsafe impl Send for Made {}
 unsafe impl Sync for Made {}
 
 impl Made {
+    fn build_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+        let ranges = [
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 9,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 0,
+            },
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 6,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 9,
+            },
+        ];
+        let params = [
+            crate::host::root_param_constants(0, 16),
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        // SAFETY: `desc` points to live stack arrays during serialization.
+        unsafe {
+            let mut blob = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+            let blob = blob.ok_or_else(windows::core::Error::empty)?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            device.CreateRootSignature(0, bytes)
+        }
+    }
+
     fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
         let source = format!("{}{SOURCE}", kinds.defines());
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .map_err(|e| format!("HLSL compile: {e}"))?;
-        // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
+        let root = Self::build_root_signature(device)
+            .map_err(|e| format!("CreateRootSignature: {e}"))?;
+        // SAFETY: valid Rust-serialized root signature and compiled DXBC bytecode.
         unsafe {
-            let root: ID3D12RootSignature = device
-                .CreateRootSignature(0, &code)
-                .map_err(|e| format!("CreateRootSignature: {e}"))?;
             let pso: ID3D12PipelineState = device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
@@ -228,8 +397,8 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the six inputs' and the five outputs'.
-const VIEWS: u32 = 11;
+/// The views of one conversion: the nine inputs' and the six outputs'.
+const VIEWS: u32 = 15;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
 /// slot per frame the card may still be on, with room to spare.
@@ -347,12 +516,13 @@ enum Guide {
     Normals,
     Hit,
     Reactive,
+    SanitizedColor,
 }
 
 impl Guide {
     fn format(self) -> DXGI_FORMAT {
         match self {
-            Guide::Albedo | Guide::Specular | Guide::Normals => FORMAT,
+            Guide::Albedo | Guide::Specular | Guide::Normals | Guide::SanitizedColor => FORMAT,
             Guide::Hit => HIT_FORMAT,
             Guide::Reactive => REACTIVE_FORMAT,
         }
@@ -360,32 +530,32 @@ impl Guide {
 }
 
 /// The targets made for one render size: the three guides always, the hit
-/// distance and the reactive mask from the first frame that has their
-/// input, then kept while the size holds (an input that comes and goes
-/// makes nothing again).
+/// distance, the reactive mask, and sanitized color from the first frame that
+/// has their input, then kept while the size holds.
 struct Targets<T> {
     size: [u32; 2],
     guides: [T; 3],
     hit: Option<T>,
     reactive: Option<T>,
+    sanitized_color: Option<T>,
 }
 
-/// A conversion's outputs: the hit distance and the reactive mask only
-/// where their input is.
+/// A conversion's outputs: optional guides only where their input is.
 pub(super) struct Outputs<T = ID3D12Resource> {
     pub albedo: T,
     pub specular: T,
     pub normals: T,
     pub hit: Option<T>,
     pub reactive: Option<T>,
+    pub sanitized_color: Option<T>,
 }
 
 /// This frame's targets from `held`, made with `make` where the size
-/// changed or an output `want`ed (hit distance, reactive mask) has none.
+/// changed or an output `want`ed (hit distance, reactive mask, sanitized color) has none.
 fn fill<T: Clone, E>(
     held: &mut Option<Targets<T>>,
     size: [u32; 2],
-    want: [bool; 2],
+    want: [bool; 3],
     mut make: impl FnMut(Guide) -> Result<T, E>,
 ) -> Result<Outputs<T>, E> {
     // The old size's go first: the card need not hold both sizes at once.
@@ -393,7 +563,7 @@ fn fill<T: Clone, E>(
         Some(t) => held.insert(t),
         None => {
             let guides = [make(Guide::Albedo)?, make(Guide::Specular)?, make(Guide::Normals)?];
-            held.insert(Targets { size, guides, hit: None, reactive: None })
+            held.insert(Targets { size, guides, hit: None, reactive: None, sanitized_color: None })
         }
     };
     if want[0] && t.hit.is_none() {
@@ -402,6 +572,9 @@ fn fill<T: Clone, E>(
     if want[1] && t.reactive.is_none() {
         t.reactive = Some(make(Guide::Reactive)?);
     }
+    if want[2] && t.sanitized_color.is_none() {
+        t.sanitized_color = Some(make(Guide::SanitizedColor)?);
+    }
     let [albedo, specular, normals] = t.guides.clone();
     Ok(Outputs {
         albedo,
@@ -409,6 +582,7 @@ fn fill<T: Clone, E>(
         normals,
         hit: t.hit.clone().filter(|_| want[0]),
         reactive: t.reactive.clone().filter(|_| want[1]),
+        sanitized_color: t.sanitized_color.clone().filter(|_| want[2]),
     })
 }
 
@@ -418,11 +592,13 @@ unsafe impl Send for HeldTargets {}
 static TARGETS: Mutex<HeldTargets> = Mutex::new(HeldTargets(None));
 
 pub(super) fn release_targets() {
-    let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-    drop(targets);
-    // Lists that still name the ring's heap keep it.
-    let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-    drop(ring);
+    if let Some(targets) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).0.take() {
+        crate::host::retire_release(64 << 20, targets);
+    }
+    // Lists that still name the ring's heap keep it; retire the ring itself behind GPU fence.
+    if let Some(ring) = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take() {
+        crate::host::retire_release(4096, ring);
+    }
 }
 
 const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
@@ -434,7 +610,7 @@ const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
 };
 
 /// A guide texture, counted in the memory account until it is destroyed.
-fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+pub(super) fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
     let mut texture: Option<ID3D12Resource> = None;
     // SAFETY: committed texture created in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`).
     unsafe {
@@ -462,8 +638,20 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
     Ok(texture)
 }
 
-fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 2]) -> Result<Outputs, String> {
+pub(crate) fn sanitize_color_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_RR_SANITIZE_COLOR")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn targets(device: &ID3D12Device, size: [u32; 2], want: [bool; 3]) -> Result<Outputs, String> {
     let mut held = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = held.0.take_if(|t| t.size != size) {
+        crate::host::retire_release(64 << 20, old);
+    }
     fill(&mut held.0, size, want, |guide| {
         let made = create_texture(device, size, guide.format());
         if made.is_ok() {
@@ -484,7 +672,10 @@ fn make_views(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
-    outputs: &[Option<&ID3D12Resource>; 5],
+    depth: Option<&ID3D12Resource>,
+    reactive_in: Option<&ID3D12Resource>,
+    transparency_in: Option<&ID3D12Resource>,
+    outputs: &[Option<&ID3D12Resource>; 6],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
@@ -501,28 +692,57 @@ fn make_views(
         for (i, input) in inputs.iter().enumerate() {
             device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
         }
-        let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
+        let hit_format = hit
+            .and_then(|h| super::hit_srv_format(h.GetDesc().Format))
+            .unwrap_or(DXGI_FORMAT_R32_FLOAT);
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
+        let depth_format = depth.map_or(DXGI_FORMAT_R32_FLOAT, |d| crate::denoise::safe_depth_srv_format(d.GetDesc().Format));
+        device.CreateShaderResourceView(depth, Some(&srv(depth_format)), at(6));
+        let react_format = reactive_in.map_or(REACTIVE_FORMAT, |r| r.GetDesc().Format);
+        device.CreateShaderResourceView(reactive_in, Some(&srv(react_format)), at(7));
+        let transp_format = transparency_in.map_or(REACTIVE_FORMAT, |t| t.GetDesc().Format);
+        device.CreateShaderResourceView(transparency_in, Some(&srv(transp_format)), at(8));
         for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: guide.format(),
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(6 + i));
+            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(9 + i));
         }
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
 }
 
-/// The outputs in the order of the shader's `u0..u4`.
-const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
+/// The outputs in the order of the shader's `u0..u5`.
+const GUIDES: [Guide; 6] = [
+    Guide::Albedo,
+    Guide::Specular,
+    Guide::Normals,
+    Guide::Hit,
+    Guide::Reactive,
+    Guide::SanitizedColor,
+];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(
+    render: [u32; 2],
+    view: Option<super::View>,
+    hit: bool,
+    reactive: bool,
+    depth: bool,
+    title_reactive: bool,
+    title_transparency: bool,
+    sanitize_color: bool,
+) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let flags = u32::from(hit)
+        | (u32::from(reactive) << 1)
+        | (u32::from(depth) << 2)
+        | (u32::from(title_reactive) << 3)
+        | (u32::from(title_transparency) << 4)
+        | (u32::from(sanitize_color) << 5);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -534,7 +754,7 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: b
 }
 
 /// The barriers around the dispatch, for the outputs made this frame only.
-fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (Vec<Texture>, Vec<Texture>) {
+fn barriers_for(outputs: &[Option<&ID3D12Resource>; 6]) -> (Vec<Texture>, Vec<Texture>) {
     outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
 }
 
@@ -545,18 +765,49 @@ pub(super) fn record(
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
     color: Option<&ID3D12Resource>,
+    depth: Option<&ID3D12Resource>,
+    reactive_in: Option<&ID3D12Resource>,
+    transparency_in: Option<&ID3D12Resource>,
     view: Option<super::View>,
 ) -> Result<Outputs, String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some()])?;
-    let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
+    let sanitize_color = color.is_some() && sanitize_color_enabled();
+    let outputs = targets(&host.device, render, [hit.is_some(), color.is_some(), sanitize_color])?;
+    let present = [
+        Some(&outputs.albedo),
+        Some(&outputs.specular),
+        Some(&outputs.normals),
+        outputs.hit.as_ref(),
+        outputs.reactive.as_ref(),
+        outputs.sanitized_color.as_ref(),
+    ];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    let table = make_views(
+        &host.device,
+        &heap,
+        slot,
+        inputs,
+        hit,
+        color,
+        depth,
+        reactive_in,
+        transparency_in,
+        &present,
+    );
+    let words = constants(
+        render,
+        view,
+        hit.is_some(),
+        color.is_some(),
+        depth.is_some(),
+        reactive_in.is_some(),
+        transparency_in.is_some(),
+        sanitize_color,
+    );
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }
@@ -583,6 +834,8 @@ mod tests {
 
     #[test]
     fn convert_hlsl_compiles_for_default_kinds() {
+        assert!(!SOURCE.contains("[RootSignature"), "RR convert HLSL must not embed [RootSignature]");
+        assert!(SOURCE.contains("0x7f800000u"), "clean_hdr must clamp +Inf to 65000.0");
         let map = Map::parse(super::super::BUILT_IN).unwrap();
         let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
@@ -648,18 +901,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_eleven_views_a_slot() {
-        assert_eq!(VIEWS, 11);
-        assert_eq!(ring_descriptors(RING_SLOTS), 11 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 22 * RING_SLOTS as u32);
+    fn ring_holds_fifteen_views_a_slot() {
+        assert_eq!(VIEWS, 15);
+        assert_eq!(ring_descriptors(RING_SLOTS), 15 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 30 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 11 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 11 * 32);
+        assert_eq!(slot_offset(1, step), 15 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 15 * 32);
     }
 
     #[test]
@@ -727,8 +980,8 @@ mod tests {
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
         let list = host.new_list().unwrap();
-        let first = record(&list, size, kinds, &inputs, None, None, None).unwrap();
-        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None).unwrap();
+        let first = record(&list, size, kinds, &inputs, None, None, None, None, None, None).unwrap();
+        let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, None, None, None).unwrap();
         assert!(first.hit.is_none() && first.reactive.is_none());
         assert!(second.reactive.is_some(), "a colour input makes the reactive mask");
         assert_eq!(first.albedo, second.albedo, "the guides are kept, not made again");
@@ -752,7 +1005,7 @@ mod tests {
     fn fill_counted(
         held: &mut Option<Targets<(Guide, u32)>>,
         size: [u32; 2],
-        want: [bool; 2],
+        want: [bool; 3],
         made: &mut Vec<Guide>,
     ) -> Outputs<(Guide, u32)> {
         fill(held, size, want, |g| {
@@ -765,7 +1018,7 @@ mod tests {
     #[test]
     fn no_hit_distance_or_colour_makes_only_the_three_guides() {
         let (mut held, mut made) = (None, Vec::new());
-        let out = fill_counted(&mut held, [1920, 1080], [false, false], &mut made);
+        let out = fill_counted(&mut held, [1920, 1080], [false, false, false], &mut made);
         assert_eq!(made, [Guide::Albedo, Guide::Specular, Guide::Normals]);
         assert!(out.hit.is_none() && out.reactive.is_none());
     }
@@ -773,12 +1026,12 @@ mod tests {
     #[test]
     fn an_optional_target_is_made_when_first_asked_and_kept_while_unasked() {
         let (mut held, mut made) = (None, Vec::new());
-        fill_counted(&mut held, [1920, 1080], [false, false], &mut made);
-        let asked = fill_counted(&mut held, [1920, 1080], [true, true], &mut made);
+        fill_counted(&mut held, [1920, 1080], [false, false, false], &mut made);
+        let asked = fill_counted(&mut held, [1920, 1080], [true, true, false], &mut made);
         assert_eq!(made[3..], [Guide::Hit, Guide::Reactive]);
-        let unasked = fill_counted(&mut held, [1920, 1080], [false, false], &mut made);
+        let unasked = fill_counted(&mut held, [1920, 1080], [false, false, false], &mut made);
         assert!(unasked.hit.is_none() && unasked.reactive.is_none(), "not bound when its input is absent");
-        let again = fill_counted(&mut held, [1920, 1080], [true, false], &mut made);
+        let again = fill_counted(&mut held, [1920, 1080], [true, false, false], &mut made);
         assert_eq!(made.len(), 5, "nothing made again for a hit distance that comes back");
         assert_eq!(again.hit, asked.hit);
         assert!(again.reactive.is_none());
@@ -787,11 +1040,11 @@ mod tests {
     #[test]
     fn a_new_render_size_makes_the_targets_again() {
         let (mut held, mut made) = (None, Vec::new());
-        let first = fill_counted(&mut held, [1920, 1080], [true, false], &mut made);
-        let second = fill_counted(&mut held, [2560, 1440], [false, false], &mut made);
+        let first = fill_counted(&mut held, [1920, 1080], [true, false, false], &mut made);
+        let second = fill_counted(&mut held, [2560, 1440], [false, false, false], &mut made);
         assert_eq!(made[4..], [Guide::Albedo, Guide::Specular, Guide::Normals]);
         assert_ne!(first.albedo, second.albedo);
-        let third = fill_counted(&mut held, [2560, 1440], [true, false], &mut made);
+        let third = fill_counted(&mut held, [2560, 1440], [true, false, false], &mut made);
         assert_eq!(made.last(), Some(&Guide::Hit), "the hit target of the old size went with it");
         assert_ne!(third.hit, first.hit);
     }

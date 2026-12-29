@@ -497,7 +497,7 @@ fn failed(base: *mut c_void, size: usize, kind: u32, flags: u64, protect: u32, l
 // fitting. On a host that has loaded a little more by then (a full pipeline
 // or shader cache of the driver's), the placeholder finds no room
 // (`STATUS_NO_MEMORY`) and the title stops itself in its graphics setup
-// (wizardslop #4, an RX 6900 XT: every start once its caches were full, a
+// (observed on RX 6900 XT: every start once its caches were full, a
 // first start with empty ones getting by).
 //
 // So when the host's memory lands there ([`keep_low_memory`]), every free
@@ -583,7 +583,64 @@ fn give_back_low_guard() -> bool {
     true
 }
 
+/// Opt-in soft minimum working-set hint (`SetProcessWorkingSetSizeEx`, half physical
+/// RAM clamped to `2..8 GiB`, both limits soft). Default OFF on 16 GiB systems so
+/// Windows and DStorage keep free physical headroom; enable via `LARP_WORKING_SET=1`.
+fn keep_working_set() {
+    use windows_sys::Win32::System::Memory::{
+        QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+        SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    if on_wine() {
+        return;
+    }
+    let enabled = std::env::var("LARP_WORKING_SET")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    if !enabled {
+        return;
+    }
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: sized output struct filled by Windows.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPhys == 0 {
+        return;
+    }
+    const GIB: u64 = 1 << 30;
+    let total = status.ullTotalPhys;
+    let mut minimum = (total / 2).clamp(2 * GIB, 8 * GIB);
+    while minimum >= GIB {
+        // SAFETY: current process pseudo-handle with soft min/max flags.
+        let ok = unsafe {
+            SetProcessWorkingSetSizeEx(
+                GetCurrentProcess(),
+                minimum as usize,
+                total as usize,
+                QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+            )
+        } != 0;
+        if ok {
+            tracing::info!(
+                minimum_gib = format_args!("{:.1}", minimum as f64 / GIB as f64),
+                total_gib = format_args!("{:.1}", total as f64 / GIB as f64),
+                "memory: soft minimum working-set hint set (LARP_WORKING_SET=0 disables)"
+            );
+            return;
+        }
+        minimum /= 2;
+    }
+    tracing::debug!(
+        error = %std::io::Error::last_os_error(),
+        "memory: soft minimum working-set hint skipped"
+    );
+}
+
 pub fn keep_low_memory() {
+    keep_working_set();
     let asked = std::env::var("LARP_LOW_MEMORY").ok();
     let asked = asked.as_deref().map(str::trim);
     // SAFETY: a plain reservation of the host's choice, let go at once.
@@ -1085,7 +1142,7 @@ pub fn alias_pool_pages(count: usize) {
         // The pool's pages are never marked in `Section`'s committed bits
         // (`commit` returns at once for the pool), so none is left unset here
         // for a later `commit` to trust.
-        if unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        if unsafe { commit_when_there_is_room(page, 0x1000, PAGE_READWRITE) }.is_err() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -2098,6 +2155,46 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice, fresh: (u
     true
 }
 
+/// The waits, in ms, for Windows to make room at its commit limit; 4 s
+/// together.
+const ROOM_WAITS: [u64; 7] = [25, 75, 150, 300, 600, 1150, 1700];
+
+/// Commits `[at, at + len)`. At the commit limit Windows refuses at once and
+/// makes its page file larger meanwhile, if the player lets it: a refusal is
+/// asked again a few times before it is taken for one, as the title does not
+/// live through it.
+///
+/// # Safety
+/// The range is of a view of a reserved section of ours.
+unsafe fn commit_when_there_is_room(at: usize, len: usize, protect: u32) -> std::io::Result<()> {
+    asked_again(&ROOM_WAITS, || {
+        // SAFETY: the caller's word.
+        if unsafe { VirtualAlloc(at as *const c_void, len, MEM_COMMIT, protect) }.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    })
+}
+
+fn asked_again(waits: &[u64], mut ask: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let mut result = ask();
+    for (n, &ms) in waits.iter().enumerate() {
+        match &result {
+            Err(e) if e.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) => {}
+            _ => return result,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        result = ask();
+        if result.is_ok() {
+            tracing::warn!(
+                asked = n + 2,
+                "physical pages: Windows was at its commit limit, and has made room; its page file is too small for this game"
+            );
+        }
+    }
+    result
+}
+
 /// Commits the section pages a view shows, `slice` and those after it (once
 /// per page, whichever view: a page committed through one view is committed
 /// in the section, for all).
@@ -2112,13 +2209,12 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         return true;
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, slice.protect) }.is_null() {
+    let Err(error) = (unsafe { commit_when_there_is_room(base, len, slice.protect) }) else {
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
         }
         return true;
-    }
-    let error = std::io::Error::last_os_error();
+    };
     if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
         let mut info = PERFORMANCE_INFORMATION {
             cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
@@ -2390,6 +2486,23 @@ pub(crate) fn release_module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_commit_limit_is_asked_again_and_another_refusal_is_not() {
+        let refuse = |code: u32| std::io::Error::from_raw_os_error(code as i32);
+        for (code, room_after, asks, there) in [
+            (ERROR_COMMITMENT_LIMIT, 2, 3, true),
+            (ERROR_COMMITMENT_LIMIT, 9, 4, false),
+            (ERROR_INVALID_PARAMETER, 2, 1, false),
+        ] {
+            let mut asked = 0;
+            let result = asked_again(&[0; 3], || {
+                asked += 1;
+                if asked > room_after { Ok(()) } else { Err(refuse(code)) }
+            });
+            assert_eq!((asked, result.is_ok()), (asks, there));
+        }
+    }
 
     /// A complete walk's total.
     fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {

@@ -27,13 +27,15 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod hot_hash;
+mod inflate_cache;
 mod stats;
 mod work;
 mod store;
@@ -185,10 +187,9 @@ extern "system" fn create_status_array(
         iid = iid_text(iid),
         "dstorage: status array"
     );
-    let entries = (0..capacity).map(|_| AtomicI32::new(S_OK)).collect();
     let array = Instance::create(
         Object::new("dstorage status array", &STATUS_VTABLE),
-        StatusArray { entries },
+        StatusArray::new(capacity as usize),
     );
     put(out, array)
 }
@@ -303,6 +304,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Monotonic generation ID for the bounded in-RAM zlib inflate cache.
+    generation: u64,
 }
 
 impl File {
@@ -314,6 +317,7 @@ impl File {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
             id,
+            generation: inflate_cache::next_file_generation(),
         }
     }
 
@@ -440,6 +444,37 @@ static FILE_VTABLE: Methods<8> = Methods([
 
 struct StatusArray {
     entries: Box<[AtomicI32]>,
+    /// When the title first heard that the entry is pending, counted over all arrays; 0 before.
+    asked: Box<[AtomicU64]>,
+}
+
+impl StatusArray {
+    fn new(capacity: usize) -> Self {
+        StatusArray {
+            entries: (0..capacity).map(|_| AtomicI32::new(S_OK)).collect(),
+            asked: (0..capacity).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    /// Entry `index` is pending from now on; false past the end.
+    fn enqueued(&self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index) else { return false };
+        self.asked[index].store(0, Ordering::Relaxed);
+        entry.store(E_PENDING, Ordering::Release);
+        true
+    }
+
+    fn result(&self, index: usize) -> HRESULT {
+        static ASKED: AtomicU64 = AtomicU64::new(1);
+        let Some(entry) = self.entries.get(index) else { return E_INVALIDARG };
+        let result = entry.load(Ordering::Acquire);
+        // (an entry written and enqueued again in between may count as asked about too soon: one
+        // read then starts a little early)
+        if result == E_PENDING && self.asked[index].load(Ordering::Relaxed) == 0 {
+            self.asked[index].store(ASKED.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        }
+        result
+    }
 }
 
 type Array = *mut Instance<StatusArray>;
@@ -448,10 +483,7 @@ type Array = *mut Instance<StatusArray>;
 /// failure, or success.
 extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
-    let entries = &unsafe { &*this }.state.entries;
-    entries
-        .get(index as usize)
-        .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire))
+    unsafe { &*this }.state.result(index as usize)
 }
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
@@ -483,6 +515,270 @@ impl Drop for Queue {
 
 type QueueRef = *const Instance<Queue>;
 
+const BURST_WAKE_REQS: usize = 48;
+const BURST_WAKE_BYTES: usize = 6 * 1024 * 1024;
+const BURST_PARK_REQS: usize = 16;
+const BURST_PARK_BYTES: usize = 2 * 1024 * 1024;
+const BURST_PARK_HYSTERESIS_MS: u64 = 500;
+
+fn flag_default_on(name: &str) -> bool {
+    !std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Layer-on priority policy toggles layered over the embedded `hot_hashes.bin`
+/// store, `HotFillStormThrottle`, elastic `16 MiB` `inflate_cache`, and `LARP_DSTORAGE_BURST`.
+#[derive(Clone, Copy, Debug)]
+struct DstoragePolicy {
+    fifo: bool,
+    shield: bool,
+    barrier_prio: bool,
+    land_protect: bool,
+}
+
+fn dstorage_policy() -> DstoragePolicy {
+    static POLICY: OnceLock<DstoragePolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let p = DstoragePolicy {
+            fifo: flag_default_on("LARP_DSTORAGE_FIFO"),
+            shield: flag_default_on("LARP_DSTORAGE_SHIELD"),
+            barrier_prio: flag_default_on("LARP_DSTORAGE_BARRIER_PRIO"),
+            land_protect: flag_default_on("LARP_DSTORAGE_LAND_PROTECT"),
+        };
+        tracing::info!(
+            fifo = p.fifo,
+            shield = p.shield,
+            barrier_prio = p.barrier_prio,
+            land_protect = p.land_protect,
+            "dstorage: priority layering policy initialized"
+        );
+        p
+    })
+}
+
+fn dstorage_burst_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_BURST")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn burst_max_for(
+    base_workers: usize,
+    parallelism: usize,
+    ideal_cpus: usize,
+    explicit_override: bool,
+    burst_enabled: bool,
+) -> usize {
+    if explicit_override || !burst_enabled || parallelism <= 12 {
+        return base_workers;
+    }
+    if ideal_cpus >= 4 {
+        (base_workers + 2).min(4).max(base_workers)
+    } else {
+        (base_workers + 1).min(ideal_cpus.max(base_workers)).max(base_workers)
+    }
+}
+
+struct BurstControl {
+    base_workers: usize,
+    burst_max: usize,
+    active_workers: AtomicUsize,
+    pending_reqs: AtomicUsize,
+    pending_bytes: AtomicUsize,
+    low_since_ms: AtomicU64,
+    burst_wakes: AtomicU64,
+    shutdown: AtomicBool,
+    park_mu: Mutex<()>,
+    park_cv: Condvar,
+    start: std::time::Instant,
+}
+
+impl BurstControl {
+    fn new(base_workers: usize, burst_max: usize) -> Self {
+        Self {
+            base_workers,
+            burst_max,
+            active_workers: AtomicUsize::new(base_workers),
+            pending_reqs: AtomicUsize::new(0),
+            pending_bytes: AtomicUsize::new(0),
+            low_since_ms: AtomicU64::new(0),
+            burst_wakes: AtomicU64::new(0),
+            shutdown: AtomicBool::new(false),
+            park_mu: Mutex::new(()),
+            park_cv: Condvar::new(),
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64 + 1
+    }
+
+    fn add_pending(&self, reqs: usize, bytes: usize) {
+        if reqs > 0 {
+            self.pending_reqs.fetch_add(reqs, std::sync::atomic::Ordering::Relaxed);
+        }
+        if bytes > 0 {
+            self.pending_bytes.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.maybe_wake();
+    }
+
+    fn sub_pending(&self, reqs: usize, bytes: usize) {
+        if reqs > 0 {
+            let _ = self.pending_reqs.fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |v| Some(v.saturating_sub(reqs)),
+            );
+        }
+        if bytes > 0 {
+            let _ = self.pending_bytes.fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |v| Some(v.saturating_sub(bytes)),
+            );
+        }
+    }
+
+    #[inline]
+    fn maybe_wake(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.burst_max <= self.base_workers {
+            return;
+        }
+        let reqs = self.pending_reqs.load(Relaxed);
+        let bytes = self.pending_bytes.load(Relaxed);
+        if reqs > BURST_WAKE_REQS || bytes > BURST_WAKE_BYTES {
+            self.low_since_ms.store(0, Relaxed);
+            if self.active_workers.load(Acquire) < self.burst_max {
+                let prev = self.active_workers.swap(self.burst_max, Release);
+                if prev < self.burst_max {
+                    self.burst_wakes.fetch_add(1, Relaxed);
+                    self.park_cv.notify_all();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn maybe_park_at(&self, now_ms: u64) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        if self.active_workers.load(Acquire) <= self.base_workers {
+            return;
+        }
+        let reqs = self.pending_reqs.load(Relaxed);
+        let bytes = self.pending_bytes.load(Relaxed);
+        if reqs < BURST_PARK_REQS && bytes < BURST_PARK_BYTES {
+            let since = self.low_since_ms.load(Relaxed);
+            if since == 0 {
+                let _ = self.low_since_ms.compare_exchange(0, now_ms.max(1), Relaxed, Relaxed);
+            } else if now_ms.saturating_sub(since) >= BURST_PARK_HYSTERESIS_MS {
+                self.active_workers.store(self.base_workers, Release);
+                self.low_since_ms.store(0, Relaxed);
+            }
+        } else {
+            self.low_since_ms.store(0, Relaxed);
+        }
+    }
+
+    fn wait_if_parked(&self, worker_idx: usize) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if worker_idx < self.base_workers {
+            return !self.shutdown.load(Acquire);
+        }
+        if !self.shutdown.load(Acquire) && worker_idx < self.active_workers.load(Acquire) {
+            return true;
+        }
+        let guard = self.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .park_cv
+            .wait_while(guard, |_| {
+                !self.shutdown.load(Acquire) && worker_idx >= self.active_workers.load(Acquire)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        !self.shutdown.load(Acquire)
+    }
+
+    #[cfg(test)]
+    fn request_shutdown(&self) {
+        self.shutdown.store(true, std::sync::atomic::Ordering::Release);
+        self.park_cv.notify_all();
+    }
+}
+
+/// Concurrency semaphore bounding simultaneous CPU decompression/detile work
+/// while allowing 2x I/O workers to release their compute slot during blocking
+/// disk `seek_read` calls (`LARP_DSTORAGE_IO_YIELD`, on by default).
+struct ComputeSlots {
+    available: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl ComputeSlots {
+    fn new(limit: usize) -> Self {
+        Self {
+            available: Mutex::new(limit.max(1)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) {
+        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.cv.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+    }
+
+    fn release(&self) {
+        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.cv.notify_one();
+    }
+}
+
+struct ComputePermit<'a>(&'a ComputeSlots);
+
+impl Drop for ComputePermit<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+thread_local! {
+    static ACTIVE_COMPUTE_SLOTS: std::cell::Cell<Option<&'static ComputeSlots>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn io_yield_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag_default_on("LARP_DSTORAGE_IO_YIELD"))
+}
+
+/// Temporarily yields this worker's compute slot across blocking disk I/O so
+/// another worker with bytes ready can decompress immediately.
+fn yield_compute_during_io<R>(f: impl FnOnce() -> R) -> R {
+    let slots = ACTIVE_COMPUTE_SLOTS.with(|c| c.get());
+    let Some(slots) = slots else {
+        return f();
+    };
+    slots.release();
+    struct Reacquire(&'static ComputeSlots);
+    impl Drop for Reacquire {
+        fn drop(&mut self) {
+            self.0.acquire();
+        }
+    }
+    let _reacquire = Reacquire(slots);
+    f()
+}
+
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
@@ -490,6 +786,8 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    burst: BurstControl,
+    compute: ComputeSlots,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -501,6 +799,22 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+/// The class of the real-time queues: one for each place of the title's streaming ring, which it
+/// takes results from in the order it filled them, and one for reads it blocks on.
+const REALTIME: usize = 3;
+/// How many real-time reads the title asked about may start in a row before the oldest one.
+const MOST_AHEAD: usize = 3;
+
+/// Real-time reads start in the order the title submitted them (on unless
+/// `LARP_DSTORAGE_IN_ORDER=0`). By turns of the bytes each queue has started, as in the other
+/// classes, the places of the ring filled last could finish before the one the title waits at.
+fn in_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_IN_ORDER")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -522,6 +836,9 @@ struct Lanes {
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
+    /// [`in_order`], and the real-time reads that went before the oldest one in a row.
+    in_order: bool,
+    ahead: usize,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -571,7 +888,7 @@ struct Job {
 unsafe impl Send for Job {}
 
 #[cfg(windows)]
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
@@ -582,7 +899,7 @@ fn total_ram_gib() -> Option<u64> {
 }
 
 #[cfg(not(windows))]
-fn total_ram_gib() -> Option<u64> {
+pub(crate) fn total_ram_gib() -> Option<u64> {
     None
 }
 
@@ -624,6 +941,33 @@ fn scheduler() -> Option<&'static Scheduler> {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
+            let parallelism = std::thread::available_parallelism().map_or(8, |n| n.get());
+            let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+            let explicit = std::env::var("LARP_DSTORAGE_THREADS")
+                .ok()
+                .or_else(|| std::env::var("LARP_DSTORAGE_WORKERS").ok())
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|n| n.clamp(1, 64));
+            let base_workers = explicit.unwrap_or(default_workers);
+            let ideal_cpus = crate::modules::placement::background_ideal_cpu_count();
+            let burst_max = burst_max_for(
+                base_workers,
+                parallelism,
+                ideal_cpus,
+                explicit.is_some(),
+                dstorage_burst_on(),
+            );
+            let compute_cap = burst_max;
+            let io_workers_base = if io_yield_enabled() && explicit.is_none() {
+                (base_workers * 2).min(16)
+            } else {
+                base_workers
+            };
+            let io_workers_max = if io_yield_enabled() && explicit.is_none() {
+                (burst_max * 2).min(16).max(io_workers_base)
+            } else {
+                burst_max
+            };
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
@@ -634,24 +978,24 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
                     blocked: None,
+                    in_order: in_order(),
+                    ahead: 0,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
                     lane_now: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                burst: BurstControl::new(io_workers_base, io_workers_max),
+                compute: ComputeSlots::new(compute_cap),
             })
         })
         .as_ref()?;
     STARTED.call_once(|| {
+        store::ensure_initialized();
         let parallelism = std::thread::available_parallelism().map_or(8, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        let workers = std::env::var("LARP_DSTORAGE_THREADS")
-            .ok()
-            .or_else(|| std::env::var("LARP_DSTORAGE_WORKERS").ok())
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+        let base = scheduler.burst.base_workers;
+        let max = scheduler.burst.burst_max;
         let low_prio = match std::env::var("LARP_DSTORAGE_LOW_IO_PRIO")
             .ok()
             .map(|v| v.trim().to_ascii_lowercase())
@@ -659,14 +1003,14 @@ fn scheduler() -> Option<&'static Scheduler> {
         {
             Some("0" | "off" | "false" | "no") => false,
             Some("1" | "on" | "true" | "yes") => true,
-            _ => parallelism <= 12,
+            _ => parallelism <= 16,
         };
-        let started = (0..workers)
-            .filter(|i| {
+        let started = (0..max)
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
-                        if low_prio {
+                        if low_prio || i >= base {
                             use windows_sys::Win32::System::Threading::{
                                 GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
                             };
@@ -678,7 +1022,14 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, low_prio, "dstorage: decompression workers");
+        tracing::info!(
+            workers = started,
+            base,
+            max,
+            low_prio,
+            burst = dstorage_burst_on(),
+            "dstorage: decompression workers (LARP_DSTORAGE_BURST)"
+        );
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -691,10 +1042,40 @@ impl Scheduler {
     }
 }
 
-/// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
-/// across runs ([`store`]).
+/// Configures DirectStorage's decoded-result cache directory and starts
+/// Capture Mode immediately if `LARP_DSTORAGE_HOT_PROFILE=1` is set.
 pub fn use_cache(dir: std::path::PathBuf) {
-    store::open(dir);
+    store::configure_dir(dir);
+}
+
+/// Initializes DirectStorage's disk cache once `settings::load` has read
+/// `menu_style.ini`.
+pub(crate) fn init_disk_cache_from_settings(saved: Option<&str>) {
+    store::init_from_settings(saved);
+}
+
+pub(crate) fn disk_cache_ui_state() -> store::DiskCacheUiState {
+    store::ui_state()
+}
+
+pub(crate) fn set_disk_cache_enabled(enabled: bool) -> Result<(), &'static str> {
+    store::set_disk_cache_enabled(enabled)
+}
+
+/// Flushes the Capture Mode `hot_hashes.bin` manifest on process exit.
+pub fn flush_hot_profile() {
+    hot_hash::shutdown_and_flush();
+}
+
+pub(super) fn burst_telemetry() -> (usize, usize, u64) {
+    let Some(scheduler) = scheduler() else {
+        return (0, 0, 0);
+    };
+    (
+        scheduler.burst.active_workers.load(std::sync::atomic::Ordering::Relaxed),
+        scheduler.burst.burst_max,
+        scheduler.burst.burst_wakes.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Requests waiting for a worker and running, over every queue.
@@ -738,7 +1119,9 @@ fn sync_worker_priority(cur: &mut i32, in_gameplay: bool, job_class: usize) {
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
     // Only demote Low (0) and Normal (1) request classes; keep High (2) / Realtime (3) at NORMAL.
-    let want = if in_gameplay && job_class <= 1 && priority_iso_on() {
+    // When `LARP_DSTORAGE_SHIELD` is enabled, realtime/high workers stay shielded from demotion.
+    let shielded = dstorage_policy().shield && job_class >= 2;
+    let want = if !shielded && in_gameplay && job_class <= 1 && priority_iso_on() {
         THREAD_PRIORITY_BELOW_NORMAL
     } else {
         THREAD_PRIORITY_NORMAL
@@ -756,13 +1139,32 @@ fn sync_worker_priority(cur: &mut i32, in_gameplay: bool, job_class: usize) {
 fn work(scheduler: &'static Scheduler) {
     static READER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let reader = READER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    crate::modules::placement::prefer_background_ideal_core(reader);
+    let parallelism = std::thread::available_parallelism().map_or(8, |n| n.get());
+    // Avoid pinning readers onto small 4-7 E-core subsets on <=16T hybrid CPUs.
+    if parallelism > 16 {
+        crate::modules::placement::prefer_background_ideal_core(reader);
+    }
     #[cfg(windows)]
     let mut cur_prio = init_worker_priority();
-    let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        if !scheduler.burst.wait_if_parked(reader) {
+            return;
+        }
+        let mut lanes = scheduler.lock();
+        let job = loop {
+            if reader >= scheduler.burst.base_workers {
+                scheduler.burst.maybe_park_at(scheduler.burst.now_ms());
+                if reader >= scheduler.burst.active_workers.load(std::sync::atomic::Ordering::Acquire) {
+                    break None;
+                }
+            }
+            if let Some(job) = lanes.start() {
+                break Some(job);
+            }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        };
+        let Some(mut job) = job else {
+            drop(lanes);
             continue;
         };
         drop(lanes);
@@ -770,7 +1172,14 @@ fn work(scheduler: &'static Scheduler) {
         sync_worker_priority(&mut cur_prio, larp_gpu::frame::current() >= 120, job.class);
         stats::started(job.queued);
         let started = work::started();
-        let result = execute(&job.request, job.into.as_ref());
+        let result = {
+            scheduler.compute.acquire();
+            let _permit = ComputePermit(&scheduler.compute);
+            ACTIVE_COMPUTE_SLOTS.with(|c| c.set(Some(&scheduler.compute)));
+            let r = execute(&job.request, job.into.as_ref());
+            ACTIVE_COMPUTE_SLOTS.with(|c| c.set(None));
+            r
+        };
         // Once execute() returns, staging bytes are no longer needed; release
         // them before detile/copy work in mips::landed() so queued lanes can proceed.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -792,21 +1201,48 @@ fn work(scheduler: &'static Scheduler) {
         let served = *result.as_ref().unwrap_or(&Served::Failed);
         stats::finished(&job.request, served);
         work::finished(&job.request, served, started);
+        let had_address_dest = job.request.address_destination().is_some();
         // The file goes before the scheduler's lock is taken and before
         // `Lanes::finish` publishes the status (larp #5461).
         job.request.release_file();
         lanes = stats::locked(|| scheduler.lock());
         lanes.finish(&job, result.map(drop));
+        scheduler.burst.sub_pending(1, job.request.destination_size as usize);
+        scheduler.burst.maybe_park_at(scheduler.burst.now_ms());
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        drop(lanes);
+        // Reclaim any idle resting streaming blocks whose DStorage writes just completed.
+        if had_address_dest {
+            larp_gpu::pager::settle_idle();
+        }
     }
 }
 
 impl Lanes {
+    /// A real-time queue other than `oldest` whose next read stands before a status entry the
+    /// title was told is pending, and fits the staging buffer; of several, the one it asked about
+    /// first. The title asks about the ring's place it waits at, which is the oldest anyway, and
+    /// about a read it blocks on, which would otherwise stand behind the whole ring.
+    fn waited_for(&self, oldest: u64, fits: impl Fn(u64) -> bool) -> Option<u64> {
+        let asked = |(&id, l): (&u64, &Lane)| {
+            let (seq, request, ..) = l.reads.front()?;
+            let (until, status) = l.statuses.front()?;
+            if l.class != REALTIME || id == oldest || seq >= until || !fits(staging_bytes(request)) {
+                return None;
+            }
+            // SAFETY: a queued status entry holds its array.
+            let at = unsafe { &*status.array }.state.asked.get(status.index as usize)?.load(Ordering::Relaxed);
+            (at != 0).then_some((at, id))
+        };
+        self.lanes.iter().filter_map(asked).min().map(|(_, id)| id)
+    }
+
     /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
+    /// its lane that has started the fewest bytes (of real-time lanes the one submitted first, or
+    /// one the title waits for: [`in_order`]), if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
     /// smaller front requests from other lanes to bypass, then pauses bypasses
@@ -824,10 +1260,23 @@ impl Lanes {
             }
         }
 
+        let policy = dstorage_policy();
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |id: u64, l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq, id);
+        let in_order = self.in_order;
+        let key = |id: u64, l: &Lane, seq: u64| {
+            // `LARP_DSTORAGE_FIFO` / `LARP_DSTORAGE_IN_ORDER`: within realtime, order strictly FIFO by `seq`
+            // so the title's streaming ring never starves behind smaller newer reads.
+            let realtime_fifo = in_order && l.class == REALTIME;
+            let lane_order = if realtime_fifo { 0 } else { l.clock };
+            // `LARP_DSTORAGE_BARRIER_PRIO`: tie-break non-realtime-FIFO lanes with pending status barriers ahead
+            // (realtime FIFO uses `waited_for` with `MOST_AHEAD` starvation cap instead).
+            let barrier_rank = if !realtime_fifo { usize::from(!(policy.barrier_prio && !l.statuses.is_empty())) } else { 0 };
+            // `LARP_DSTORAGE_LAND_PROTECT`: gently protect aged reads (`> 64` sequence lag).
+            let land_rank = u64::from(policy.land_protect && self.next_seq.saturating_sub(seq) > 64);
+            (clock[l.class].saturating_sub(land_rank), l.class, barrier_rank, lane_order, seq, id)
+        };
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
@@ -840,10 +1289,15 @@ impl Lanes {
             .min_by_key(|&(k, _, _, _)| k)?;
 
         let id = if fits(winner_staging) {
-            if self.blocked.is_some_and(|b| b.lane == winner_id && b.seq == winner_seq) {
-                self.blocked = None;
+            // A read that stood for staging space goes now, whatever else is waited for.
+            let stood = self.blocked.take_if(|b| b.lane == winner_id && b.seq == winner_seq).is_some();
+            if in_order && self.lanes.get(&winner_id)?.class == REALTIME {
+                let first = (!stood && self.ahead < MOST_AHEAD).then(|| self.waited_for(winner_id, fits)).flatten();
+                self.ahead = if first.is_some() { self.ahead + 1 } else { 0 };
+                first.unwrap_or(winner_id)
+            } else {
+                winner_id
             }
-            winner_id
         } else {
             // Preserve accumulated bypasses if another blocked leader takes
             // over while `staged > 0` so alternating leaders cannot starve.
@@ -918,9 +1372,9 @@ impl Lanes {
 
     /// Moves a queue's enqueued commands to the workers (on the title's
     /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    fn submit(&mut self, id: u64) -> (usize, usize) {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return (0, 0);
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -932,17 +1386,23 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return (0, 0);
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let mut added_reqs = 0usize;
+        let mut added_bytes = 0usize;
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    added_reqs += 1;
+                    added_bytes += request.destination_size as usize;
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -951,6 +1411,7 @@ impl Lanes {
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        (added_reqs, added_bytes)
     }
 }
 
@@ -1026,10 +1487,15 @@ fn close_lane(id: u64) {
             dropped_requests.push(r);
         }
     }
+    let mut dropped_reads = 0usize;
+    let mut dropped_bytes = 0usize;
     for (_, r, _, _) in lane.reads.drain(..) {
+        dropped_reads += 1;
+        dropped_bytes += r.destination_size as usize;
         destinations.remove(r.address_destination());
         dropped_requests.push(r);
     }
+    scheduler.burst.sub_pending(dropped_reads, dropped_bytes);
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -1190,14 +1656,13 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
-    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
+    let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state) else {
         return;
     };
-    let Some(entry) = entries.get(index as usize) else {
+    if !entries.enqueued(index as usize) {
         tracing::warn!(index, "dstorage: status entry out of range");
         return;
-    };
-    entry.store(E_PENDING, Ordering::Release);
+    }
     add_ref_instance(array);
     queue(
         this,
@@ -1251,7 +1716,8 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
+            let (reqs, bytes) = lanes.submit(id);
+            scheduler.burst.add_pending(reqs, bytes);
             scheduler.work.notify_all();
             continue;
         }
@@ -1278,7 +1744,8 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
+    let (reqs, bytes) = lanes.submit(id);
+    scheduler.burst.add_pending(reqs, bytes);
     scheduler.work.notify_all();
 }
 
@@ -1429,64 +1896,235 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // The store: a BCPack request from a file it holds is written from
-    // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
-    let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
-    if let (Some(found_in), Some(loc)) = (&wanted, found) {
-        // (`LARP_DSTORAGE_HIT_DIRECT`) Only transient `Destination::Buffer(_)`
-        // targets read straight in (never `Destination::Title`).
-        if store::direct() && !store::check() && loc.decoded_len() <= size && matches!(into, Some(Destination::Buffer(_))) {
-            let read = stats::timed(Phase::Store, || {
-                into_destination(request, into, size, |out| found_in.fetch_into(loc, out).ok_or(INVALID_DATA))
-            });
-            if read.is_ok() {
-                return Ok(Served::Stored);
-            }
-        } else if let Some(stored) = stats::timed(Phase::Store, || found_in.fetch(loc)) {
-            let bytes = stored.bytes();
-            if store::check() {
-                with_scratch(&CHECK_SCRATCH, size, |decoded| {
-                    let n = unpacked_source(request, bc, |source| {
-                        unpack(request, bc, tables, source, decoded)
-                    })
-                    .ok();
-                    found_in.checked(request, bytes, n.map(|n| &decoded[..n]));
-                });
-            }
-            let n = bytes.len().min(size);
-            stats::timed(Phase::Write, || {
-                into_destination(request, into, size, |out| {
-                    out[..n].copy_from_slice(&bytes[..n]);
-                    Ok(n)
-                })
-            })?;
-            return Ok(Served::Stored);
-        }
-    }
-    let mut kept = None;
-    unpacked_source(request, bc, |source| {
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                let n = unpack(request, bc, tables, source, out)?;
-                if let Some(wanted) = &wanted {
-                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-                }
-                Ok(n)
-            })
-        })
-    })?;
-    if let (Some(wanted), Some(kept)) = (wanted, kept) {
-        wanted.put(kept);
-    }
+    let file = file_id(request);
+    let decoding = (options & (ZLIB | BCPACK)) as u8;
+    let hot_info = file.and_then(|f| hot_hash::candidate_key(f, request, bc));
+    let inflate_key = inflate_cache::build_key(request, file_generation(request));
+    let path_len = file.map_or(0, store::FileId::path_len_u16);
+
+    let mut ops = ProdCompressedOps {
+        request,
+        into,
+        bc,
+        size,
+        file,
+        path_len,
+        decoding,
+        inflate_key,
+    };
+    let served = serve_compressed_with(
+        hot_info.map(|(hk, _)| hk),
+        request.destination_size,
+        decoding,
+        &mut ops,
+    )?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
         size,
         "dstorage: request done"
     );
+    Ok(served)
+}
+
+trait CompressedTierOps {
+    fn on_entry(&mut self, _hot_key: u128, _uncomp_bytes: u32, _decoding: u8) {}
+    fn try_ram(&mut self) -> Result<bool, HRESULT>;
+    fn try_ssd(&mut self) -> Result<bool, HRESULT>;
+    fn read_decode_store(&mut self) -> Result<u64, HRESULT>;
+    fn on_ram_miss_decode(&mut self, _hot_key: u128, _decode_cycles: u64) {}
+}
+
+/// Runs the strict 3-tier lookup and write hierarchy:
+/// Tier 1 (RAM `inflate_cache`) -> Tier 2 (Fixed 8 GiB SSD `store`) ->
+/// Tier 3 (Game archive read + CPU decode + conditional write admission).
+fn serve_compressed_with<O: CompressedTierOps>(
+    hot_key: Option<u128>,
+    uncomp_bytes: u32,
+    decoding: u8,
+    ops: &mut O,
+) -> Result<Served, HRESULT> {
+    if let Some(hk) = hot_key {
+        ops.on_entry(hk, uncomp_bytes, decoding);
+    }
+    if ops.try_ram()? {
+        return Ok(Served::InflateCacheHit);
+    }
+    if ops.try_ssd()? {
+        return Ok(Served::Stored);
+    }
+    let decode_cycles = ops.read_decode_store()?;
+    if let Some(hk) = hot_key {
+        ops.on_ram_miss_decode(hk, decode_cycles);
+    }
     Ok(Served::Decoded)
+}
+
+struct ProdCompressedOps<'a> {
+    request: &'a Request,
+    into: Option<&'a Destination>,
+    bc: u8,
+    size: usize,
+    file: Option<&'a store::FileId>,
+    path_len: u16,
+    decoding: u8,
+    inflate_key: Option<inflate_cache::Key>,
+}
+
+impl CompressedTierOps for ProdCompressedOps<'_> {
+    #[inline]
+    fn on_entry(&mut self, hot_key: u128, uncomp_bytes: u32, decoding: u8) {
+        hot_hash::record_entry_hit(hot_key, uncomp_bytes, self.path_len, decoding);
+    }
+
+    #[inline]
+    fn try_ram(&mut self) -> Result<bool, HRESULT> {
+        let Some(key) = self.inflate_key else {
+            return Ok(false);
+        };
+        let Some(cached) = inflate_cache::lookup(&key) else {
+            return Ok(false);
+        };
+        let n = cached.len().min(self.size);
+        stats::timed(Phase::Write, || {
+            into_destination(self.request, self.into, self.size, |out| {
+                out[..n].copy_from_slice(&cached[..n]);
+                Ok(n)
+            })
+        })?;
+        Ok(true)
+    }
+
+    #[inline]
+    fn try_ssd(&mut self) -> Result<bool, HRESULT> {
+        let wanted = store::wanted(self.request, self.file, None);
+        let found = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.find()));
+        let (Some(found_in), Some(loc)) = (&wanted, found) else {
+            return Ok(false);
+        };
+        if let Some(key) = self.inflate_key
+            && !store::check()
+            && loc.decoded_len() <= self.size
+            && inflate_cache::can_accept(loc.decoded_len())
+        {
+            let mut buf = inflate_cache::take_miss_buffer(loc.decoded_len());
+            if let Some(n) = stats::timed(Phase::Store, || found_in.fetch_into(loc, &mut buf)) {
+                let write_res = stats::timed(Phase::Write, || {
+                    into_destination(self.request, self.into, self.size, |out| {
+                        out[..n].copy_from_slice(&buf[..n]);
+                        Ok(n)
+                    })
+                });
+                inflate_cache::insert_owned(key, buf, n);
+                write_res?;
+                return Ok(true);
+            }
+            inflate_cache::recycle_buffer(buf);
+        }
+        if store::direct()
+            && !store::check()
+            && loc.decoded_len() <= self.size
+            && matches!(self.into, Some(Destination::Buffer(_)))
+        {
+            let read = stats::timed(Phase::Store, || {
+                into_destination(self.request, self.into, self.size, |out| {
+                    found_in.fetch_into(loc, out).ok_or(INVALID_DATA)
+                })
+            });
+            if read.is_ok() {
+                return Ok(true);
+            }
+        } else if let Some(stored) = stats::timed(Phase::Store, || found_in.fetch(loc)) {
+            let bytes = stored.bytes();
+            if store::check() {
+                let tables = if self.bc != 0 { Some(bcpack_tables()?) } else { None };
+                with_scratch(&CHECK_SCRATCH, self.size, |decoded| {
+                    let n = unpacked_source(self.request, self.bc, |source| {
+                        unpack(self.request, self.bc, tables, source, decoded)
+                    })
+                    .ok();
+                    found_in.checked(self.request, bytes, n.map(|n| &decoded[..n]));
+                });
+            }
+            let n = bytes.len().min(self.size);
+            stats::timed(Phase::Write, || {
+                into_destination(self.request, self.into, self.size, |out| {
+                    out[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                })
+            })?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn read_decode_store(&mut self) -> Result<u64, HRESULT> {
+        let hot_key = self.file.map(|f| f.hot_key(self.request));
+        let wanted = store::wanted(self.request, self.file, hot_key);
+        let tables = if self.bc != 0 { Some(bcpack_tables()?) } else { None };
+        let track_cycles = hot_hash::is_capture_mode() && hot_key.is_some();
+        let mut total_decode_cycles = 0u64;
+        let mut kept = None;
+        if let Some(key) = self.inflate_key {
+            let mut buf = inflate_cache::take_miss_buffer(self.size);
+            let n = unpacked_source_timed(self.request, self.bc, track_cycles, |source, inter_cycles| {
+                let t0 = if track_cycles { work::cycles() } else { 0 };
+                let n = unpack(self.request, self.bc, tables, source, &mut buf)?;
+                if track_cycles {
+                    total_decode_cycles =
+                        inter_cycles.saturating_add(work::cycles().saturating_sub(t0));
+                }
+                Ok(n)
+            })?;
+            if let Some(w) = &wanted
+                && w.wants_write()
+            {
+                kept = stats::timed(Phase::Store, || w.keep(&buf[..n]));
+            }
+            let write_res = stats::timed(Phase::Write, || {
+                into_destination(self.request, self.into, self.size, |out| {
+                    out[..n].copy_from_slice(&buf[..n]);
+                    Ok(n)
+                })
+            });
+            inflate_cache::insert_owned(key, buf, n);
+            write_res?;
+        } else {
+            unpacked_source_timed(self.request, self.bc, track_cycles, |source, inter_cycles| {
+                stats::timed(Phase::Write, || {
+                    into_destination(self.request, self.into, self.size, |out| {
+                        let t0 = if track_cycles { work::cycles() } else { 0 };
+                        let n = unpack(self.request, self.bc, tables, source, out)?;
+                        if track_cycles {
+                            total_decode_cycles =
+                                inter_cycles.saturating_add(work::cycles().saturating_sub(t0));
+                        }
+                        if let Some(w) = &wanted
+                            && w.wants_write()
+                        {
+                            kept = stats::timed(Phase::Store, || w.keep(&out[..n]));
+                        }
+                        Ok(n)
+                    })
+                })
+            })?;
+        }
+        if let (Some(wanted), Some(kept)) = (wanted, kept) {
+            wanted.put(kept);
+        }
+        Ok(total_decode_cycles)
+    }
+
+    #[inline]
+    fn on_ram_miss_decode(&mut self, hot_key: u128, decode_cycles: u64) {
+        hot_hash::record_ram_miss_decode(
+            hot_key,
+            self.request.destination_size,
+            self.path_len,
+            self.decoding,
+            decode_cycles,
+        );
+    }
 }
 
 /// The store's name for a request's file (none for a memory source).
@@ -1502,23 +2140,47 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+fn file_generation(request: &Request) -> u64 {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return 0;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }.state.generation
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
+fn unpacked_source_timed<T>(
+    request: &Request,
+    bc: u8,
+    track_cycles: bool,
+    f: impl FnOnce(&[u8], u64) -> Result<T, HRESULT>,
+) -> Result<T, HRESULT> {
+    if bc != 0 && request.options & ZLIB != 0 {
+        let inter_size = request.intermediate_size as usize;
+        return with_scratch(&INTERMEDIATE_SCRATCH, inter_size, |packed| {
+            let mut inter_cycles = 0u64;
+            let n = read_source(request, |source| {
+                let t0 = if track_cycles { work::cycles() } else { 0 };
+                let res = inflate(source, packed).map_err(|hr| fail(request, hr, "zlib"));
+                if track_cycles && res.is_ok() {
+                    inter_cycles = work::cycles().saturating_sub(t0);
+                }
+                res
+            })?;
+            f(&packed[..n], inter_cycles)
+        });
+    }
+    read_source(request, |source| f(source, 0))
+}
+
 fn unpacked_source<T>(
     request: &Request,
     bc: u8,
     f: impl FnOnce(&[u8]) -> Result<T, HRESULT>,
 ) -> Result<T, HRESULT> {
-    if bc != 0 && request.options & ZLIB != 0 {
-        let inter_size = request.intermediate_size as usize;
-        return with_scratch(&INTERMEDIATE_SCRATCH, inter_size, |packed| {
-            let n = read_source(request, |source| {
-                inflate(source, packed).map_err(|hr| fail(request, hr, "zlib"))
-            })?;
-            f(&packed[..n])
-        });
-    }
-    read_source(request, f)
+    unpacked_source_timed(request, bc, false, |source, _| f(source))
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1560,8 +2222,9 @@ fn retry_zlib_uncached(request: &Request, out: &mut [u8]) -> Option<usize> {
     };
 
     const ALIGN: usize = 4096;
+    const MAX_UNBUFFERED_RETRY: usize = 16 << 20;
     let len = request.source_size as usize;
-    if len == 0 || len > (64 << 20) || request.source.is_null() {
+    if len == 0 || len > MAX_UNBUFFERED_RETRY || request.source.is_null() {
         return None;
     }
     // SAFETY: a file object we created; the title keeps it open during execution.
@@ -1760,17 +2423,19 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
+    let read = yield_compute_during_io(|| {
+        let mut done = 0;
+        loop {
+            if done == out.len() {
+                break Ok(());
+            }
+            match file.seek_read(&mut out[done..], request.offset + done as u64) {
+                Ok(0) => break Err(END_OF_FILE),
+                Ok(n) => done += n,
+                Err(error) => break Err(from_win32(&error)),
+            }
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    });
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
@@ -1902,6 +2567,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            generation: 1,
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
         let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
@@ -2020,6 +2686,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            generation: 2,
         };
         assert!(state.reader().is_none());
         assert!(state.no_readers.load(Ordering::Relaxed));
@@ -2083,7 +2750,7 @@ mod queue_tests {
             let mut lanes = scheduler.lock();
             // SAFETY: the test holds its newly created queue until `release`.
             let id = unsafe { (*a).state.id };
-            lanes.submit(id);
+            let _ = lanes.submit(id);
             assert!(lanes.destinations.meets(at, 32));
             let job = lanes.start().expect("the submitted read");
             assert_eq!(job.lane, id);
@@ -2137,6 +2804,8 @@ mod queue_tests {
             staging: STAGING,
             starved: false,
             blocked: None,
+            in_order: false,
+            ahead: 0,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
@@ -2234,6 +2903,8 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
+            in_order: false,
+            ahead: 0,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
@@ -2293,6 +2964,61 @@ mod queue_tests {
         let realtime = lanes.start().expect("real-time request starts next");
         assert_eq!(realtime.lane, 3);
         lanes.finish(&realtime, Ok(()));
+    }
+
+    /// Starts and finishes `n` reads: the lanes they came from.
+    fn run_reads(lanes: &mut Lanes, n: usize) -> Vec<u64> {
+        (0..n)
+            .map(|_| {
+                let job = lanes.start().expect("a read to start");
+                lanes.finish(&job, Ok(()));
+                job.lane
+            })
+            .collect()
+    }
+
+    #[test]
+    fn realtime_reads_start_in_the_order_they_were_submitted() {
+        for (in_order, class, expected) in
+            [(true, 2, [1, 1, 1, 2]), (false, 2, [2, 1, 1, 1]), (true, 1, [2, 1, 1, 1])]
+        {
+            let mut lanes = test_lanes(STAGING);
+            lanes.in_order = in_order;
+            for id in [1, 2] {
+                lanes.lanes.insert(id, Lane::new(class, 8));
+            }
+            for _ in 0..4 {
+                push_read(&mut lanes, 1, 64);
+            }
+            assert_eq!(run_reads(&mut lanes, 1), [1]);
+            push_read(&mut lanes, 2, 16);
+            assert_eq!(run_reads(&mut lanes, 4), expected, "{in_order} {class}");
+        }
+    }
+
+    #[test]
+    fn a_realtime_read_the_title_asked_about_goes_first_three_times_in_a_row() {
+        for (asks, expected) in [(false, [1, 2, 2, 2, 2]), (true, [2, 2, 2, 1, 2])] {
+            let mut lanes = test_lanes(STAGING);
+            lanes.in_order = true;
+            for id in [1, 2] {
+                lanes.lanes.insert(id, Lane::new(2, 128));
+            }
+            push_read(&mut lanes, 1, 32);
+            for _ in 0..8 {
+                push_read(&mut lanes, 2, 32);
+            }
+            let array: Array =
+                Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), StatusArray::new(1)).cast();
+            // SAFETY: the array just made; the queued entry takes a hold of its own.
+            assert!(unsafe { &*array }.state.enqueued(0));
+            add_ref_instance(array);
+            let status = Status { array, index: 0, submitted: Stamp::now() };
+            lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(Command::Status(status));
+            lanes.submit(2);
+            assert!(!asks || !is_complete(array, 0));
+            assert_eq!(run_reads(&mut lanes, 5), expected);
+        }
     }
 
     #[test]
@@ -2466,5 +3192,231 @@ mod queue_tests {
             prio,
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
         );
+    }
+
+    #[test]
+    fn burst_controller_wake_park_hysteresis_and_clean_parked_shutdown() {
+        // On <=12T (e.g. 6C/12T), cap burst_max at base_workers (2) to avoid storm oversubscription.
+        assert_eq!(burst_max_for(2, 12, 3, false, true), 2);
+        assert_eq!(burst_max_for(2, 16, 4, false, true), 4);
+        assert_eq!(burst_max_for(2, 12, 3, true, true), 2);
+        assert_eq!(burst_max_for(2, 12, 3, false, false), 2);
+
+        let burst = std::sync::Arc::new(BurstControl::new(2, 3));
+        assert_eq!(burst.active_workers.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // Pre-spawned burst worker 2 starts parked and wakes cleanly on storm (> 48 reqs or > 6 MiB).
+        let burst_clone = burst.clone();
+        let woke = std::sync::Arc::new(AtomicBool::new(false));
+        let woke_clone = woke.clone();
+        let re_park = std::sync::Arc::new(AtomicBool::new(false));
+        let re_park_clone = re_park.clone();
+        let handle = std::thread::spawn(move || {
+            assert!(burst_clone.wait_if_parked(2));
+            woke_clone.store(true, std::sync::atomic::Ordering::Release);
+            while !re_park_clone.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            // Wait until shutdown so we also verify parked shutdown never hangs.
+            assert!(!burst_clone.wait_if_parked(2));
+        });
+
+        // Below wake threshold: stays at base=2.
+        burst.add_pending(48, 6 * 1024 * 1024);
+        assert_eq!(burst.active_workers.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // Crossing > 48 reqs wakes burst worker.
+        burst.add_pending(1, 0);
+        assert_eq!(burst.active_workers.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(burst.burst_wakes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        while !woke.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        // Drain below park threshold (< 16 reqs and < 2 MiB): requires 500 ms continuous low load.
+        burst.sub_pending(40, 5 * 1024 * 1024);
+        burst.maybe_park_at(100);
+        assert_eq!(burst.active_workers.load(std::sync::atomic::Ordering::Relaxed), 3);
+        burst.maybe_park_at(599);
+        assert_eq!(burst.active_workers.load(std::sync::atomic::Ordering::Relaxed), 3);
+        burst.maybe_park_at(600);
+        assert_eq!(burst.active_workers.load(std::sync::atomic::Ordering::Relaxed), 2);
+        re_park.store(true, std::sync::atomic::Ordering::Release);
+
+        burst.request_shutdown();
+        handle.join().expect("parked burst worker must exit cleanly on shutdown");
+    }
+
+    struct MockTierOps {
+        capture: bool,
+        ram_map: std::collections::HashMap<u128, Vec<u8>>,
+        ssd_map: std::collections::HashMap<u128, Vec<u8>>,
+        archive_map: std::collections::HashMap<u128, Vec<u8>>,
+        hot_set: std::collections::HashSet<u128>,
+        ram_lookups: u64,
+        ram_hits: u64,
+        ssd_lookups: u64,
+        ssd_reads: u64,
+        ssd_writes: u64,
+        archive_reads: u64,
+        decodes: u64,
+        last_out: Vec<u8>,
+        key: u128,
+        entry_hits: std::collections::HashMap<u128, u32>,
+        ram_miss_inflates: std::collections::HashMap<u128, u32>,
+        ram_miss_cycles: std::collections::HashMap<u128, u64>,
+        promote_on_ssd: bool,
+    }
+
+    impl MockTierOps {
+        fn new(capture: bool, key: u128) -> Self {
+            Self {
+                capture,
+                ram_map: std::collections::HashMap::new(),
+                ssd_map: std::collections::HashMap::new(),
+                archive_map: std::collections::HashMap::new(),
+                hot_set: std::collections::HashSet::new(),
+                ram_lookups: 0,
+                ram_hits: 0,
+                ssd_lookups: 0,
+                ssd_reads: 0,
+                ssd_writes: 0,
+                archive_reads: 0,
+                decodes: 0,
+                last_out: Vec::new(),
+                key,
+                entry_hits: std::collections::HashMap::new(),
+                ram_miss_inflates: std::collections::HashMap::new(),
+                ram_miss_cycles: std::collections::HashMap::new(),
+                promote_on_ssd: true,
+            }
+        }
+    }
+
+    impl CompressedTierOps for MockTierOps {
+        fn on_entry(&mut self, hot_key: u128, _uncomp_bytes: u32, _decoding: u8) {
+            if self.capture {
+                *self.entry_hits.entry(hot_key).or_insert(0) += 1;
+            }
+        }
+
+        fn try_ram(&mut self) -> Result<bool, HRESULT> {
+            self.ram_lookups += 1;
+            if let Some(bytes) = self.ram_map.get(&self.key) {
+                self.ram_hits += 1;
+                self.last_out = bytes.clone();
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        fn try_ssd(&mut self) -> Result<bool, HRESULT> {
+            if self.capture {
+                return Ok(false);
+            }
+            self.ssd_lookups += 1;
+            if let Some(bytes) = self.ssd_map.get(&self.key).cloned() {
+                self.ssd_reads += 1;
+                self.last_out = bytes.clone();
+                if self.promote_on_ssd {
+                    self.ram_map.insert(self.key, bytes);
+                }
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        fn read_decode_store(&mut self) -> Result<u64, HRESULT> {
+            self.archive_reads += 1;
+            self.decodes += 1;
+            let raw = self.archive_map.get(&self.key).cloned().ok_or(END_OF_FILE)?;
+            let decoded: Vec<u8> = raw.iter().map(|b| b ^ 0x5A).collect();
+            self.last_out = decoded.clone();
+            self.ram_map.insert(self.key, decoded.clone());
+            if !self.capture && self.hot_set.contains(&self.key) {
+                self.ssd_writes += 1;
+                self.ssd_map.insert(self.key, decoded);
+            }
+            Ok(42_000)
+        }
+
+        fn on_ram_miss_decode(&mut self, hot_key: u128, decode_cycles: u64) {
+            if self.capture {
+                *self.ram_miss_inflates.entry(hot_key).or_insert(0) += 1;
+                *self.ram_miss_cycles.entry(hot_key).or_insert(0) += decode_cycles;
+            }
+        }
+    }
+
+    #[test]
+    fn test_ram_first_lookup_skips_ssd() {
+        let mut ops = MockTierOps::new(false, 100);
+        ops.ram_map.insert(100, vec![0x11, 0x22, 0x33]);
+        ops.ssd_map.insert(100, vec![0x11, 0x22, 0x33]);
+
+        let served = serve_compressed_with(Some(100), 32 * 1024, ZLIB as u8, &mut ops).unwrap();
+        assert!(matches!(served, Served::InflateCacheHit));
+        assert_eq!(ops.ram_lookups, 1);
+        assert_eq!(ops.ram_hits, 1);
+        assert_eq!(ops.ssd_lookups, 0, "RAM hit must skip SSD index lookup");
+        assert_eq!(ops.ssd_reads, 0, "RAM hit must skip SSD file read");
+        assert_eq!(ops.archive_reads, 0);
+        assert_eq!(ops.decodes, 0);
+    }
+
+    #[test]
+    fn test_ssd_hit_skips_archive_read_and_inflate() {
+        let mut ops = MockTierOps::new(false, 200);
+        let payload = vec![0xAA; 20 * 1024];
+        ops.ssd_map.insert(200, payload.clone());
+
+        let served = serve_compressed_with(Some(200), 20 * 1024, ZLIB as u8, &mut ops).unwrap();
+        assert!(matches!(served, Served::Stored));
+        assert_eq!(ops.last_out, payload);
+        assert_eq!(ops.ssd_reads, 1);
+        assert_eq!(ops.archive_reads, 0, "SSD hit must skip .rpf archive read");
+        assert_eq!(ops.decodes, 0, "SSD hit must skip zlib/BCPack decode");
+
+        // Next lookup for the same promoted ZLIB entry hits Tier-1 RAM without touching SSD.
+        let second = serve_compressed_with(Some(200), 20 * 1024, ZLIB as u8, &mut ops).unwrap();
+        assert!(matches!(second, Served::InflateCacheHit));
+        assert_eq!(ops.ssd_reads, 1, "Promoted ZLIB hit must serve from RAM on repeat");
+        assert_eq!(ops.archive_reads, 0);
+        assert_eq!(ops.decodes, 0);
+    }
+
+    #[test]
+    fn test_capture_mode_zero_disk_store_io() {
+        let mut ops = MockTierOps::new(true, 300);
+        ops.ssd_map.insert(300, vec![0xBB; 32 * 1024]);
+        ops.archive_map.insert(300, vec![0xEE; 32 * 1024]);
+        ops.hot_set.insert(300);
+
+        // 1st request: RAM misses -> Capture skips SSD -> decodes once -> populates RAM.
+        let r1 = serve_compressed_with(Some(300), 32 * 1024, ZLIB as u8, &mut ops).unwrap();
+        assert!(matches!(r1, Served::Decoded));
+        // 2nd request: RAM hits cleanly during Capture Mode!
+        let r2 = serve_compressed_with(Some(300), 32 * 1024, ZLIB as u8, &mut ops).unwrap();
+        assert!(matches!(r2, Served::InflateCacheHit));
+        // Simulate RAM cache eviction spillover -> 3rd request misses RAM & decodes again.
+        ops.ram_map.remove(&300);
+        let r3 = serve_compressed_with(Some(300), 32 * 1024, ZLIB as u8, &mut ops).unwrap();
+        assert!(matches!(r3, Served::Decoded));
+
+        assert_eq!(ops.ssd_lookups, 0, "Capture Mode must never read SSD store");
+        assert_eq!(ops.ssd_reads, 0, "Capture Mode must never read SSD store");
+        assert_eq!(ops.ssd_writes, 0, "Capture Mode must never write SSD store");
+        assert_eq!(ops.entry_hits.get(&300).copied(), Some(3));
+        assert_eq!(ops.ram_miss_inflates.get(&300).copied(), Some(2));
+        assert_eq!(ops.ram_miss_cycles.get(&300).copied(), Some(84_000));
+    }
+
+    #[test]
+    fn test_dstorage_policy_fifo_and_shield_defaults() {
+        let policy = dstorage_policy();
+        assert!(policy.fifo);
+        assert!(policy.shield);
+        assert!(policy.barrier_prio);
+        assert!(policy.land_protect);
     }
 }

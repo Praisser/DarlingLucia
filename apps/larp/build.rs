@@ -144,9 +144,14 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
-/// One file compiled; written beside the output and renamed, so a reader
+/// The include of the sun's ray-traced shadow programs, and the define their second build has:
+/// leaves tested by their texture (`LARP_SUN_LEAF_ALPHA` picks it at run time).
+const SUN_LEAF_INCLUDE: &str = "#include \"sun_leaf.hlsli\"";
+const SUN_LEAF_DEFINE: &str = "LARP_SUN_LEAF_ALPHA";
+
+/// One file compiled, with `define` defined if named; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, define: Option<&str>) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args([
@@ -160,6 +165,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
             "-O3",
             "-Qstrip_reflect",
         ])
+        .args(define.map(|d| format!("-D{d}")))
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -205,12 +211,19 @@ fn replacements() {
     let out = repo.join("target").join("shader-replace");
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     let embedded_dir = cargo_out.join("shader-replace");
+    // The second build of the sun's shadow programs, under the same names.
+    let leaf_out = repo.join("target").join("shader-replace-sun-leaf");
+    let leaf_embedded_dir = cargo_out.join("shader-replace-sun-leaf");
+    // The faster programs in a folder of their own, embedded in a table of their own.
+    let fast_out = repo.join("target").join("shader-replace-fast");
+    let fast_embedded_dir = cargo_out.join("shader-replace-fast");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
-    std::fs::create_dir_all(&embedded_dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", embedded_dir.display()));
+    for dir in [&embedded_dir, &leaf_out, &leaf_embedded_dir, &fast_out, &fast_embedded_dir] {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    }
 
     // Keep the original DXIL available for the control configuration.
     for (kind, file, defines) in [
@@ -226,18 +239,35 @@ fn replacements() {
             }
             writeln!(text, "#include \"{path}\"").unwrap();
             std::fs::write(&wrapper, text).unwrap();
-            compile(&dxc(), &wrapper, &cargo_out.join(format!("{kind}{mask}.dxil")), "cs_6_6").expect("neon variant");
+            compile(&dxc(), &wrapper, &cargo_out.join(format!("{kind}{mask}.dxil")), "cs_6_6", None).expect("neon variant");
         }
     }
+    // The light's blend over time by the title's rule alone (`LARP_LIGHT_HOLD=0`), of both files.
+    for (name, folder) in [("light-plain", ""), ("light-plain-fast", "fast/")] {
+        let path = sources.join(format!("{folder}34fb51b8a0312e82.compute.hlsl")).to_string_lossy().replace('\\', "/");
+        let wrapper = cargo_out.join(format!("{name}.hlsl"));
+        std::fs::write(&wrapper, format!("#define LIGHT_HOLD 0\n#include \"{path}\"\n")).unwrap();
+        compile(&dxc(), &wrapper, &cargo_out.join(format!("{name}.dxil")), "cs_6_6", None).expect("plain light blend");
+    }
     let mut embedded_files: Vec<String> = Vec::new();
+    let mut leaf_files: Vec<String> = Vec::new();
+    let mut fast_files: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&sources) {
         let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         files.sort();
+        let mut fast_sources: Vec<PathBuf> = std::fs::read_dir(sources.join("fast"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "hlsl"))
+            .collect();
+        fast_sources.sort();
         std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
         let mut include = None;
         newest_include(&shaders, &mut include);
         let mut failed: Vec<String> = Vec::new();
-        let mut jobs: Vec<(&Path, PathBuf, &'static str)> = Vec::new();
+        let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<&'static str>)> = Vec::new();
         let mut embed_dxil: Vec<(PathBuf, String)> = Vec::new();
         for path in &files {
             let (Some(name), Some(kind)) = (
@@ -276,11 +306,32 @@ fn replacements() {
             let file_name = format!("{name}.dxil");
             let to = out.join(&file_name);
             let up_to_date =
-                modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
-            if !up_to_date {
-                jobs.push((path.as_path(), to.clone(), profile));
+                |to: &Path| modified(to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+            if !up_to_date(&to) {
+                jobs.push((path.as_path(), to.clone(), profile, None));
+            }
+            if std::fs::read_to_string(path).is_ok_and(|text| text.contains(SUN_LEAF_INCLUDE)) {
+                let leaf = leaf_out.join(&file_name);
+                if !up_to_date(&leaf) {
+                    jobs.push((path.as_path(), leaf, profile, Some(SUN_LEAF_DEFINE)));
+                }
+                leaf_files.push(file_name.clone());
             }
             embed_dxil.push((to, file_name));
+        }
+        for path in &fast_sources {
+            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            let Some(profile) = profile(name) else {
+                failed.push(format!("{}: not named <16 hex digits>.<stage>.hlsl", path.display()));
+                continue;
+            };
+            let file_name = format!("{name}.dxil");
+            let to = fast_out.join(&file_name);
+            let from = modified(path);
+            if !modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                jobs.push((path.as_path(), to, profile, None));
+            }
+            fast_files.push(file_name);
         }
         if !jobs.is_empty() {
             let compiler = dxc();
@@ -289,9 +340,9 @@ fn replacements() {
             const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
             let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
                 .into_iter()
-                .partition(|(from, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-            for (from, to, profile) in serial_jobs {
-                if let Err(e) = compile(&compiler, from, &to, profile) {
+                .partition(|(from, ..)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+            for (from, to, profile, define) in serial_jobs {
+                if let Err(e) = compile(&compiler, from, &to, profile, define) {
                     failed.push(e);
                 }
             }
@@ -304,10 +355,10 @@ fn replacements() {
                         scope.spawn(|| {
                             loop {
                                 let index = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(&(from, ref to, profile)) = parallel_jobs_list.get(index) else {
+                                let Some(&(from, ref to, profile, define)) = parallel_jobs_list.get(index) else {
                                     break;
                                 };
-                                if let Err(e) = compile(&compiler, from, to, profile) {
+                                if let Err(e) = compile(&compiler, from, to, profile, define) {
                                     compile_failed.lock().unwrap().push((index, e));
                                 }
                             }
@@ -331,6 +382,16 @@ fn replacements() {
                 embedded_files.push(file_name);
             }
         }
+        for file_name in &leaf_files {
+            if let Err(e) = copy_if_newer(&leaf_out.join(file_name), &leaf_embedded_dir.join(file_name)) {
+                failed.push(e);
+            }
+        }
+        for file_name in &fast_files {
+            if let Err(e) = copy_if_newer(&fast_out.join(file_name), &fast_embedded_dir.join(file_name)) {
+                failed.push(e);
+            }
+        }
         assert!(
             failed.is_empty(),
             "replacement shaders:\n{}",
@@ -345,6 +406,22 @@ fn replacements() {
         let _ = writeln!(
             table,
             "    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/shader-replace/{name}\"))),"
+        );
+    }
+    table.push_str("];\n");
+    table.push_str("pub static EMBEDDED_SUN_LEAF: &[(&str, &[u8])] = &[\n");
+    for name in &leaf_files {
+        let _ = writeln!(
+            table,
+            "    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/shader-replace-sun-leaf/{name}\"))),"
+        );
+    }
+    table.push_str("];\n");
+    table.push_str("pub static EMBEDDED_FAST: &[(&str, &[u8])] = &[\n");
+    for name in &fast_files {
+        let _ = writeln!(
+            table,
+            "    ({name:?}, include_bytes!(concat!(env!(\"OUT_DIR\"), \"/shader-replace-fast/{name}\"))),"
         );
     }
     table.push_str("];\n");

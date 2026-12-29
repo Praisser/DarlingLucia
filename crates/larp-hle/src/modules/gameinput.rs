@@ -24,10 +24,11 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod awake;
 mod band;
 mod feedback;
 mod feel;
-mod haptics;
+pub(crate) mod haptics;
 mod motors;
 pub mod mouse;
 mod taps;
@@ -40,7 +41,7 @@ mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
 
-pub(crate) use feedback::set_feedback_strength;
+pub(crate) use feedback::{set_feedback_strength, set_vibration};
 use feedback::Feedback;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
@@ -503,6 +504,7 @@ fn perf_key(keys: Vec<KeyState>) -> Vec<KeyState> {
         .into_iter()
         .filter(|&vk| !(crate::modmenu::uses_f3() && vk == 0x72))
         .collect();
+    let shift_held = keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1));
     let (toggled, keys) = step_hotkey(
         &HELD,
         keys,
@@ -510,7 +512,12 @@ fn perf_key(keys: Vec<KeyState>) -> Vec<KeyState> {
         crate::settings::is_rebind_active(),
     );
     if toggled {
-        larp_gpu::overlay::perf::toggle();
+        if shift_held {
+            larp_gpu::overlay::perf::toggle_logging();
+        } else {
+            larp_gpu::overlay::perf::toggle();
+            crate::settings::persist_perf_tier(larp_gpu::overlay::perf::tier());
+        }
     }
     keys
 }
@@ -626,7 +633,7 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
         (X, menu::RESET),
-        (Y, menu::RESET_ALL),
+        (Y, menu::SEARCH),
     ];
     let hotkeys = mouse::hotkeys();
     let keyboard_held = menu_keys_held(keys, &hotkeys.settings_menu, &hotkeys.first_person);
@@ -642,8 +649,15 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
             held |= menu::TOGGLE;
         }
         held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
-        // The left stick as a d-pad.
-        for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
+        // The left stick as a d-pad (0.45 deadzone), and right stick / RT for fast scroll.
+        for (on, action) in [
+            (pad.left_y > 0.45, menu::UP),
+            (pad.left_y < -0.45, menu::DOWN),
+            (pad.left_x < -0.45, menu::LEFT),
+            (pad.left_x > 0.45, menu::RIGHT),
+            (pad.right_y > 0.45, menu::FAST_UP),
+            (pad.right_y < -0.45 || pad.right_trigger >= 0.45, menu::FAST_DOWN),
+        ] {
             if on {
                 held |= action;
             }
@@ -654,16 +668,105 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     (held, pad_buttons, raw_vks)
 }
 
+#[derive(Default)]
+struct ControllerChordState {
+    prev_buttons: [u32; PADS],
+    swallow: [u32; PADS],
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ChordEvents {
+    cycle_perf: bool,
+    toggle_menu: bool,
+    toggle_logging: bool,
+}
+
+impl ControllerChordState {
+    fn step(&mut self, pads: &mut [Option<PadState>; PADS], enabled: bool) -> ChordEvents {
+        let mut out = ChordEvents::default();
+        for s in 0..PADS {
+            let Some(pad) = pads[s].as_mut() else {
+                self.prev_buttons[s] = 0;
+                self.swallow[s] = 0;
+                continue;
+            };
+            let prev = self.prev_buttons[s];
+            let btns = pad.buttons;
+            self.prev_buttons[s] = btns;
+            self.swallow[s] &= btns;
+
+            if enabled && (btns & RIGHT_SHOULDER) != 0 {
+                let fresh = btns & !prev;
+                if fresh & UP != 0 {
+                    out.cycle_perf = true;
+                    self.swallow[s] |= RIGHT_SHOULDER | UP;
+                }
+                if fresh & DOWN != 0 {
+                    out.toggle_menu = true;
+                    self.swallow[s] |= RIGHT_SHOULDER | DOWN;
+                }
+                if fresh & X != 0 {
+                    out.toggle_logging = true;
+                    self.swallow[s] |= RIGHT_SHOULDER | X;
+                }
+            }
+            if self.swallow[s] != 0 {
+                pad.buttons &= !self.swallow[s];
+            }
+        }
+        out
+    }
+}
+
+static CONTROLLER_CHORDS: Mutex<ControllerChordState> = Mutex::new(ControllerChordState {
+    prev_buttons: [0; PADS],
+    swallow: [0; PADS],
+});
+
+/// Processes in-game controller overlay chords (`RB + D-Pad Up`, `RB + D-Pad Down`, `RB + X`)
+/// when Settings and rebind capture are inactive, stripping chord buttons from title input.
+fn process_controller_chords(pads: &mut [Option<PadState>; PADS]) -> bool {
+    let enabled = crate::settings::controller_shortcuts_on()
+        && !crate::settings::is_open()
+        && !crate::settings::is_rebind_active();
+    let ev = lock(&CONTROLLER_CHORDS).step(pads, enabled);
+    if ev.cycle_perf {
+        larp_gpu::overlay::perf::toggle();
+        crate::settings::persist_perf_tier(larp_gpu::overlay::perf::tier());
+    }
+    if ev.toggle_logging {
+        larp_gpu::overlay::perf::toggle_logging();
+    }
+    ev.toggle_menu
+}
+
+fn pad_meaningful(p: &PadState) -> bool {
+    p.buttons != 0
+        || p.left_x.abs() > 0.45
+        || p.left_y.abs() > 0.45
+        || p.right_x.abs() > 0.45
+        || p.right_y.abs() > 0.45
+        || p.left_trigger >= 0.45
+        || p.right_trigger >= 0.45
+}
+
 /// The settings menu's share of a poll (`crate::settings`): the actions
 /// held on the host's pads and keyboard. While the menu takes the input
 /// the title gets pads at rest and no keys.
-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState], force_toggle: bool) -> bool {
     use crate::settings as menu;
-    let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
-    let pad_pressed = pads.iter().flatten().any(PadState::pressed);
+    let (mut held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
+    if force_toggle {
+        held |= menu::TOGGLE;
+    }
+    let pad_pressed = force_toggle || pads.iter().flatten().any(pad_meaningful);
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
+    let peek = menu::is_open()
+        && (pads.iter().flatten().any(|p| p.left_trigger >= 0.5)
+            || raw_vks.iter().any(|&vk| matches!(vk, 0x12 | 0xA4 | 0xA5)));
+    menu::set_preview_peek(peek);
     let hotkeys = mouse::hotkeys();
     let keyboard_held = menu_keys_held(keys, &hotkeys.settings_menu, &hotkeys.first_person);
     let anything = !keys.is_empty() || pad_pressed;
@@ -718,13 +821,13 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert_eq!((held_drift, btns_drift), (0, 0));
     assert!(!sw.active(held_drift, btns_drift, &vks_drift, t1));
 
-    // Exact 0.5 boundary still emits no direction; above 0.5 maps to RIGHT
+    // Exact 0.45 boundary still emits no direction; above 0.45 maps to RIGHT
     // without setting pad_buttons, and does not keep a B-close swallow active.
-    let at_half = PadState { left_x: 0.5, ..Default::default() };
+    let at_half = PadState { left_x: 0.45, ..Default::default() };
     assert!(at_half.pressed());
     assert_eq!(menu_poll_state(&[Some(at_half), None, None, None], &[]).0, 0);
 
-    let past_half = PadState { left_x: 0.55, ..Default::default() };
+    let past_half = PadState { left_x: 0.50, ..Default::default() };
     let (held_past, btns_past, vks_past) = menu_poll_state(&[Some(past_half), None, None, None], &[]);
     assert_eq!((held_past, btns_past), (menu::RIGHT, 0));
     assert!(!sw.active(held_past, btns_past, &vks_past, t1));
@@ -947,6 +1050,7 @@ struct Slot {
 struct State {
     mapped: bool,
     taps: [taps::Taps; FALLBACK + 1],
+    pad_taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1120,6 +1224,7 @@ impl Hub {
             state: Mutex::new(State {
                 mapped: true,
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1211,6 +1316,9 @@ impl Hub {
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let kinds: [_; PADS] = std::array::from_fn(|slot| source.pad_kind(slot));
             // `LARP_TRAINER=1`: publish host pad buttons to a mod menu's shared page and hold menu buttons while open.
+            if pads.iter().flatten().any(PadState::pressed) {
+                awake::pad_used(asked);
+            }
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
             if held_by_trainer != 0 {
@@ -1248,9 +1356,21 @@ impl Hub {
             && maps_keys()
             && (mouse::controls_mode() == mouse::ControlsMode::Mnk || mnk_device_active);
         crate::vehicle::set_mnk_input_active(mnk_active);
+        // The player has gone over to the keyboard and mouse: a pad that
+        // still vibrates on the desk is stopped, once.
+        if feedback::set_typing(mnk_active) {
+            let feedback = Feedback::current();
+            for (slot, pad) in pads.iter().enumerate() {
+                if pad.is_some() {
+                    lock(&self.pending_rumble)[slot] = Some((feedback, (0, 0, 0, 0)));
+                }
+            }
+        }
+        let mut pads = pads;
+        let chord_toggle_menu = process_controller_chords(&mut pads);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let blocked = menu_input(&pads, &keys, chord_toggle_menu) || larp_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1323,7 +1443,9 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            // A short press of a pad's button too ends before the title reads.
+            let held = self.pad_taps[slot].poll_buttons(pad.unwrap_or_default(), pad.is_some() && !blocked, now);
+            let pad = pad.map(|_| with_keys(held, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1497,7 +1619,10 @@ extern "system" fn current_reading(
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    if result == S_OK && let Some((slot, pad)) = seen {
+        state.taps[slot].read(pad);
+        state.pad_taps[slot].read(pad);
+    }
     result
 }
 
@@ -1830,7 +1955,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
-        unsafe { *params }
+        feedback::felt(unsafe { *params }, feedback::typing())
     };
     if playstation::enabled() {
         playstation::set_levels(feedback, left_trigger, right_trigger);
@@ -2221,7 +2346,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
@@ -2432,5 +2557,65 @@ mod hotkey_tests {
         let (triggered, out) = step_hotkey(&held, vec![key(0x7B)], &[0x7B], true);
         assert!(!triggered);
         assert_eq!(out, vec![key(0x7B)]);
+    }
+
+    #[test]
+    fn controller_overlay_chords_fire_on_edges_and_swallow_title_buttons() {
+        let mut chords = ControllerChordState::default();
+
+        // Solo RB passes straight through (handbrake / cover).
+        let mut pads = [Some(PadState { buttons: RIGHT_SHOULDER, ..Default::default() }), None, None, None];
+        assert!(!chords.step(&mut pads, true).cycle_perf);
+        assert_eq!(pads[0].unwrap().buttons, RIGHT_SHOULDER);
+
+        // RB + D-Pad Up cycles F3 overlay once and swallows both RB and D-Pad Up.
+        let mut pads = [Some(PadState { buttons: RIGHT_SHOULDER | UP, ..Default::default() }), None, None, None];
+        let ev = chords.step(&mut pads, true);
+        assert!(ev.cycle_perf && !ev.toggle_menu && !ev.toggle_logging);
+        assert_eq!(pads[0].unwrap().buttons, 0);
+
+        // Holding RB + D-Pad Up does not re-trigger and stays swallowed.
+        let mut pads = [Some(PadState { buttons: RIGHT_SHOULDER | UP, ..Default::default() }), None, None, None];
+        let ev = chords.step(&mut pads, true);
+        assert!(!ev.cycle_perf);
+        assert_eq!(pads[0].unwrap().buttons, 0);
+
+        // While still holding RB, releasing D-Pad Up and tapping D-Pad Down toggles Settings.
+        let mut pads = [Some(PadState { buttons: RIGHT_SHOULDER | DOWN, ..Default::default() }), None, None, None];
+        let ev = chords.step(&mut pads, true);
+        assert!(ev.toggle_menu && !ev.cycle_perf);
+        assert_eq!(pads[0].unwrap().buttons, 0);
+
+        // While still holding RB, tapping X toggles CSV logging.
+        let mut pads = [Some(PadState { buttons: RIGHT_SHOULDER | X, ..Default::default() }), None, None, None];
+        let ev = chords.step(&mut pads, true);
+        assert!(ev.toggle_logging);
+        assert_eq!(pads[0].unwrap().buttons, 0);
+
+        // Releasing all clears swallow; when disabled, chords never fire and pass through.
+        let mut pads = [Some(PadState::default()), None, None, None];
+        let _ = chords.step(&mut pads, true);
+        let mut pads = [Some(PadState { buttons: RIGHT_SHOULDER | UP, ..Default::default() }), None, None, None];
+        let ev = chords.step(&mut pads, false);
+        assert!(!ev.cycle_perf);
+        assert_eq!(pads[0].unwrap().buttons, RIGHT_SHOULDER | UP);
+    }
+
+    #[test]
+    fn menu_poll_state_supports_045_deadzone_search_y_and_fast_scroll() {
+        use crate::settings as menu;
+        // Y opens Search; Right Stick / RT trigger fast scroll; 0.46 left stick triggers Right.
+        let pad = PadState {
+            buttons: Y,
+            left_x: 0.46,
+            right_y: -0.60,
+            ..Default::default()
+        };
+        let (held, _, _) = menu_poll_state(&[Some(pad), None, None, None], &[]);
+        assert_eq!(held, menu::SEARCH | menu::RIGHT | menu::FAST_DOWN);
+
+        let rt_pad = PadState { right_trigger: 0.5, ..Default::default() };
+        let (held_rt, _, _) = menu_poll_state(&[Some(rt_pad), None, None, None], &[]);
+        assert_eq!(held_rt, menu::FAST_DOWN);
     }
 }

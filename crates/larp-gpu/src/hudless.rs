@@ -18,11 +18,15 @@
 //! for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
 };
 use windows::core::Interface;
 
@@ -321,4 +325,137 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+/// Premultiplied UI plane scaled to match the presented picture dimensions for
+/// Streamline DLSS-G (`BUFFER_UI_COLOR_AND_ALPHA`) on non-4K outputs.
+pub(crate) struct ScaledUi {
+    pub(crate) texture: Arc<ID3D12Resource>,
+    pub(crate) state: u32,
+    size: [u32; 2],
+}
+
+struct UiPool {
+    size: [u32; 2],
+    format: i32,
+    textures: Vec<Arc<ID3D12Resource>>,
+}
+
+static UI_POOL: Mutex<Option<UiPool>> = Mutex::new(None);
+static UI_PRESENTED: Mutex<Option<ScaledUi>> = Mutex::new(None);
+static UI_NEXT: AtomicUsize = AtomicUsize::new(0);
+const UI_COPY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
+const UI_POOL_COUNT: usize = 3;
+
+fn is_premultiplied_ui(hdr: bool, planes: usize, viewed: DXGI_FORMAT) -> bool {
+    !hdr && planes == 1 && matches!(viewed, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM)
+}
+
+fn acquire_ui_texture(desc: D3D12_RESOURCE_DESC, viewed: DXGI_FORMAT, picture: [u32; 2]) -> Option<Arc<ID3D12Resource>> {
+    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1;
+    if !plain {
+        return None;
+    }
+    let mut slot = lock(&UI_POOL);
+    if slot.as_ref().is_none_or(|p| p.size != picture || p.format != viewed.0) {
+        let mut ours = desc;
+        ours.Width = u64::from(picture[0]);
+        ours.Height = picture[1];
+        ours.Format = viewed;
+        ours.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ours.Alignment = 0;
+        let textures = (0..UI_POOL_COUNT)
+            .map(|_| crate::dlssfg::texture(&ours, UI_COPY_REST).map(Arc::new))
+            .collect::<Option<Vec<_>>>()?;
+        if let Some(old) = slot.replace(UiPool { size: picture, format: viewed.0, textures }) {
+            crate::host::retire(old);
+        }
+    }
+    let textures = &slot.as_ref()?.textures;
+    let from = UI_NEXT.fetch_add(1, Ordering::Relaxed);
+    (0..textures.len())
+        .map(|i| &textures[(from + i) % textures.len()])
+        .find(|t| Arc::strong_count(t) == 1)
+        .cloned()
+}
+
+/// Copies or scales a premultiplied UI plane to `picture` size on `list` so non-4K
+/// Streamline FG receives a picture-matched `BUFFER_UI_COLOR_AND_ALPHA` plane without HUD tearing.
+#[allow(dead_code)]
+pub(crate) fn copy_presented_ui(
+    list: &HostList,
+    over: &[(&crate::resource::HostTexture, DXGI_FORMAT)],
+    picture: [u32; 2],
+) {
+    let Some(&(plane, viewed)) = over.first() else {
+        *lock(&UI_PRESENTED) = None;
+        return;
+    };
+    if !is_premultiplied_ui(crate::hdr::hdr_active(), over.len(), viewed) || picture.contains(&0) {
+        *lock(&UI_PRESENTED) = None;
+        return;
+    }
+    // SAFETY: live host texture.
+    let desc = unsafe { plane.texture.GetDesc() };
+    let Some(dst) = acquire_ui_texture(desc, viewed, picture) else {
+        *lock(&UI_PRESENTED) = None;
+        return;
+    };
+    let raw = list.raw();
+    if [desc.Width as u32, desc.Height] == picture {
+        let (to, from) = crate::barriers::bracket(plane, crate::barriers::ACCESS_COPY_SOURCE);
+        crate::barriers::record_textures(raw, &to);
+        // SAFETY: open list; plane bracketed to copy source, dst transitioned to copy dest and back.
+        unsafe {
+            raw.ResourceBarrier(&[crate::host::transition(&dst, UI_COPY_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            raw.CopyResource(dst.as_ref(), &plane.texture);
+            raw.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, UI_COPY_REST)]);
+        }
+        crate::barriers::record_textures(raw, &from);
+    } else {
+        let Some(host) = crate::host::host() else {
+            *lock(&UI_PRESENTED) = None;
+            return;
+        };
+        let (readable, restored) = crate::barriers::bracket(plane, crate::barriers::ACCESS_SHADER_RESOURCE);
+        crate::barriers::record_textures(raw, &readable);
+        // SAFETY: open direct list; scale UI plane into picture-sized RTV then return to COMMON.
+        unsafe {
+            raw.ResourceBarrier(&[crate::host::transition(&dst, UI_COPY_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        }
+        crate::planes::record(host, raw, dst.as_ref(), picture, viewed, &plane.texture, viewed, false);
+        unsafe {
+            raw.ResourceBarrier(&[crate::host::transition(&dst, D3D12_RESOURCE_STATE_RENDER_TARGET, UI_COPY_REST)]);
+        }
+        crate::barriers::record_textures(raw, &restored);
+    }
+    list.hold(Box::new(dst.clone()));
+    *lock(&UI_PRESENTED) = Some(ScaledUi {
+        texture: dst,
+        state: UI_COPY_REST.0 as u32,
+        size: picture,
+    });
+}
+
+/// Takes the picture-matched scaled UI plane for Streamline FG tagging if one was prepared for `size`.
+pub(crate) fn take_presented_ui(size: [u32; 2]) -> Option<ScaledUi> {
+    let ui = lock(&UI_PRESENTED).take()?;
+    (ui.size == size && !crate::hdr::hdr_active()).then_some(ui)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premultiplied_ui_guard_matches_sdr_single_bgra_or_rgba_plane() {
+        assert!(is_premultiplied_ui(false, 1, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(is_premultiplied_ui(false, 1, DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(!is_premultiplied_ui(true, 1, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_premultiplied_ui(false, 2, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_premultiplied_ui(false, 0, DXGI_FORMAT_R8G8B8A8_UNORM));
+    }
 }

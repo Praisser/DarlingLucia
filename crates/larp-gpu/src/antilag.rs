@@ -1,8 +1,10 @@
 //! AMD Anti-Lag 2 (`IAmdExtAntiLagApi`, `44085fbe-e839-40c5-bf38-0ebc5ab4d0a6`)
 //! loaded dynamically from `amdxc64.dll!AmdExtD3DCreateInterface`.
 //!
-//! `LARP_ANTILAG2=1` by default on AMD GPUs when XeSS-FG / XeLL is NOT active
+//! `LARP_ANTILAG2=1` by default on native Windows AMD GPUs when XeSS-FG / XeLL is NOT active
 //! (mirrors `reflex.rs`: automatically pauses while `xefg::on()` runs).
+//! Under Wine / Proton (`crate::host::on_wine()`), defaults to off because `vkd3d-proton`'s
+//! `UpdateAntiLagState` shim can crash before the first frame; pass `LARP_ANTILAG2=1` to force.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,12 +39,24 @@ unsafe impl Sync for Api {}
 static API: OnceLock<Option<Api>> = OnceLock::new();
 static PAUSED_LOGGED: AtomicBool = AtomicBool::new(false);
 
+fn resolve_enabled(env_val: Option<&str>, on_wine: bool) -> bool {
+    match env_val.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => false,
+        Some(v) if matches!(v.as_str(), "1" | "on" | "true" | "yes") => true,
+        _ => !on_wine,
+    }
+}
+
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_ANTILAG2")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        let env_val = std::env::var("LARP_ANTILAG2").ok();
+        let wine = crate::host::on_wine();
+        let on = resolve_enabled(env_val.as_deref(), wine);
+        if wine && !on && env_val.is_none() {
+            tracing::info!("antilag: disabled by default under Wine/Proton (set LARP_ANTILAG2=1 to force)");
+        }
+        on
     })
 }
 
@@ -86,5 +100,24 @@ pub(crate) fn update(max_fps: u32) {
     unsafe {
         let vtbl = &*(*api.iface).vtbl;
         let _ = (vtbl.update)(api.iface.cast(), 1, max_fps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_enabled;
+
+    #[test]
+    fn antilag_defaults_on_windows_and_off_under_wine() {
+        assert!(resolve_enabled(None, false));
+        assert!(!resolve_enabled(None, true));
+    }
+
+    #[test]
+    fn antilag_env_override_wins_on_both_platforms() {
+        assert!(!resolve_enabled(Some("0"), false));
+        assert!(!resolve_enabled(Some("off"), false));
+        assert!(resolve_enabled(Some("1"), true));
+        assert!(resolve_enabled(Some("true"), true));
     }
 }

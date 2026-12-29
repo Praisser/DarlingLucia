@@ -504,10 +504,12 @@ pub(crate) fn device_moved() {
 #[cfg(test)]
 #[test]
 fn device_on_another_card_turns_streamline_off() {
+    // (The first reason stays: another test may have given one.)
+    let first = WHY_NOT.get().is_none();
     SUPPORTED.store(true, Release);
     device_moved();
     assert!(!SUPPORTED.load(Acquire));
-    assert!(WHY_NOT.get().is_some_and(|why| why.contains("another card")));
+    assert!(WHY_NOT.get().is_some_and(|why| !first || why.contains("another card")));
 }
 
 /// The host device is made: it is handed to Streamline, and the direct
@@ -746,13 +748,22 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-        let tags = [
-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-        ];
+        let mut ui_res_holder: Option<crate::hudless::ScaledUi> = crate::hudless::take_presented_ui(size);
+        let mut ui_abi = ui_res_holder
+            .as_ref()
+            .map(|ui| abi::Resource::texture(ui.texture.as_raw(), ui.state));
+        let mut tags = Vec::with_capacity(3);
+        tags.push(abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)));
+        tags.push(abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)));
+        if let Some(ref mut ui) = ui_abi {
+            tags.push(abi::ResourceTag::new(ui, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        if let Some(ui) = ui_res_holder.take() {
+            state.kept.push(Box::new(ui.texture));
+        }
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
@@ -813,6 +824,17 @@ fn raise_most(known: &mut u32, code: i32, max_frames: u32) -> bool {
     false
 }
 
+/// DLSS-G resource-retention flag: retain resources across temporary pauses (menus/loads)
+/// ONLY while frame generation is actually requested (`wanted != 0`); release ~300-400 MB VRAM
+/// immediately whenever FG is turned off (`wanted == 0`).
+const fn off_flags(wanted: u32) -> u32 {
+    if wanted != 0 {
+        abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF
+    } else {
+        0
+    }
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -838,14 +860,22 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     }
     let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
     options.num_frames_to_generate = generated.max(1);
-    options.flags = if LOW_VRAM.load(Acquire) { 0 } else { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF };
+    options.flags = off_flags(wanted);
     options.num_back_buffers = buffers();
     options.color_width = size[0];
     options.color_height = size[1];
     options.on_error_callback = Some(present_error);
     // SAFETY: filled options for viewport 0, on the presenting thread.
     let code = unsafe { set_options(&viewport, &options) };
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    tracing::info!(
+        on,
+        times = if on { generated + 1 } else { 1 },
+        retain = options.flags != 0,
+        low_vram = LOW_VRAM.load(Acquire),
+        code,
+        result = abi::result_name(code),
+        "Streamline: DLSS Frame Generation switched"
+    );
     if dlssg_result_ok(code) {
         state.on = on;
         state.generated = generated;
@@ -992,6 +1022,13 @@ mod tests {
         assert!(dlssg_result_ok(abi::RESULT_WARN_OUT_OF_VRAM));
         assert!(!dlssg_result_ok(24)); // eErrorExceptionHandler
         assert!(!dlssg_result_ok(1));
+    }
+
+    #[test]
+    fn off_flags_retains_resources_only_while_fg_is_wanted() {
+        assert_eq!(super::off_flags(0), 0);
+        assert_eq!(super::off_flags(1), abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF);
+        assert_eq!(super::off_flags(3), abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF);
     }
 
     #[test]

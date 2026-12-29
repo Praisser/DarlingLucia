@@ -17,7 +17,7 @@ The first launch compiles shaders and runs slowly. Judge performance from the se
 
 ## Requirements
 
-- Windows 10 or 11, 64-bit
+- Windows 10 or 11 (64-bit), or Linux via Proton + `vkd3d-proton` (see [Linux / Proton guide](docs/linux-proton.md))
 - A CPU with AVX2
 - A Direct3D 12 graphics card with 8 GB of video memory or more recommended
 - 16 GB of memory
@@ -41,6 +41,7 @@ Xbox, DualShock 4 and DualSense pads work over USB and Bluetooth. A DualSense al
 ## Documentation
 
 - [Setup](docs/setup-and-quickstart.md)
+- [Linux / Proton](docs/linux-proton.md)
 - [Controls](docs/controls-and-input.md)
 - [Environment variables](docs/environment-variables.md)
 - [Troubleshooting](docs/troubleshooting-and-crashes.md)

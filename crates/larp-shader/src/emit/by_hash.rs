@@ -180,6 +180,15 @@ pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
     lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
 }
 
+pub(crate) fn rt_opaque_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_OPAQUE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -425,6 +434,410 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code works
+/// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
+/// (`lower`, `array_kind`). Read as a 2D array, the sample gets nothing (black).
+/// What each reads: with the entries.
+const CUBE_ARRAYS: &[u64] = include!("by_hash/cube_arrays.rs");
+
+/// `LARP_CUBE_ARRAYS=0` leaves [`CUBE_ARRAYS`] out (those reads come back black, as before).
+/// The key of each listed program takes it ([`rules_for`]); no other program reads it.
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_CUBE_ARRAYS"))
+}
+
+/// Compute programs whose groups are one wave and whose lanes hand each other values through
+/// group memory with no barrier: on the console the lanes go in step, so a write stands before
+/// the read behind it. The host's compiler may move such a read ahead of the write. `lower`
+/// (`inst`) puts a group memory fence before each access; no lane waits for another there, so
+/// it may stand under a branch.
+const GROUP_FENCES: &[u64] = include!("by_hash/group_fences.rs");
+
+/// `LARP_FEWER_WAITS=0` keeps every wait the translation puts between the two halves of a console
+/// wave on a card of 32 lanes. On, those that order nothing are left out: between two reads of the
+/// group's memory, before the program's end, and in a run of writes of one constant or of one
+/// atomic whose order does not matter. The programs of [`GROUP_FENCES`] keep all of theirs.
+pub(super) fn fewer_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::lower::host_uses_wave32()
+        && !current_lowering().group_fences
+        && *ON.get_or_init(|| on_unless_off("LARP_FEWER_WAITS"))
+}
+
+/// `LARP_GROUP_FENCES=0` leaves [`GROUP_FENCES`] out, and the waits `lower` puts behind a branch
+/// that writes group memory (`one_wave_meetings`).
+pub(super) fn group_fences_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_GROUP_FENCES"))
+}
+
+/// `LARP_EVEN_WAITS=0`: a wave that jumps over waits of its group stays short of them
+/// (`Module::even_waits`).
+pub(super) fn even_waits_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_EVEN_WAITS"))
+}
+
+/// Optimization profile selected for a single program by hash (`PROFILES` or
+/// `LARP_SHADER_PROFILES`), trading cross-block CSE, hoisting, and
+/// rematerialization against Wave32 register pressure and occupancy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum OptProfile {
+    #[default]
+    Auto,
+    Standard,
+    Balanced,
+    Aggressive,
+    NoFixed,
+    NoHoist,
+    RematOnly,
+    BalancedRemat,
+    BalancedSinkRemat,
+    AggressiveRemat,
+    AggressiveSinkRemat,
+    NoHoistRemat,
+    NoFixedRemat,
+    WideLoads,
+    BalancedWide,
+    BalancedRematWide,
+    BalancedSinkRematWide,
+    NoHoistWide,
+    AggressiveSinkRematWide,
+    LoopOnlyDesc,
+    LoopOnlyDescWide,
+}
+
+impl OptProfile {
+    fn tag(self) -> u64 {
+        match self {
+            Self::Auto => 0,
+            Self::Standard => 1,
+            Self::Balanced => 2,
+            Self::Aggressive => 3,
+            Self::NoFixed => 4,
+            Self::NoHoist => 5,
+            Self::RematOnly => 6,
+            Self::BalancedRemat => 7,
+            Self::BalancedSinkRemat => 8,
+            Self::AggressiveRemat => 9,
+            Self::AggressiveSinkRemat => 10,
+            Self::NoHoistRemat => 11,
+            Self::NoFixedRemat => 12,
+            Self::WideLoads => 13,
+            Self::BalancedWide => 14,
+            Self::BalancedRematWide => 15,
+            Self::BalancedSinkRematWide => 16,
+            Self::NoHoistWide => 17,
+            Self::AggressiveSinkRematWide => 18,
+            Self::LoopOnlyDesc => 19,
+            Self::LoopOnlyDescWide => 20,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "standard" | "std" | "baseline" => Some(Self::Standard),
+            "balanced" | "bal" => Some(Self::Balanced),
+            "aggressive" | "agg" => Some(Self::Aggressive),
+            "nofixed" | "no_fixed" => Some(Self::NoFixed),
+            "nohoist" | "no_hoist" => Some(Self::NoHoist),
+            "rematonly" | "remat_only" | "remat" => Some(Self::RematOnly),
+            "balancedremat" | "balanced_remat" | "balremat" => Some(Self::BalancedRemat),
+            "balancedsinkremat" | "balanced_sink_remat" | "balsink" => {
+                Some(Self::BalancedSinkRemat)
+            }
+            "aggressiveremat" | "aggressive_remat" | "aggremat" => Some(Self::AggressiveRemat),
+            "aggressivesinkremat" | "aggressive_sink_remat" | "aggsink" => {
+                Some(Self::AggressiveSinkRemat)
+            }
+            "nohoistremat" | "nohoist_remat" | "no_hoist_remat" => Some(Self::NoHoistRemat),
+            "nofixedremat" | "nofixed_remat" | "no_fixed_remat" => Some(Self::NoFixedRemat),
+            "wideloads" | "wide_loads" | "load4" => Some(Self::WideLoads),
+            "balancedwide" | "balanced_wide" => Some(Self::BalancedWide),
+            "balancedrematwide" | "balanced_remat_wide" => Some(Self::BalancedRematWide),
+            "balancedsinkrematwide" | "balanced_sink_remat_wide" => {
+                Some(Self::BalancedSinkRematWide)
+            }
+            "nohoistwide" | "no_hoist_wide" => Some(Self::NoHoistWide),
+            "aggressivesinkrematwide" | "aggressive_sink_remat_wide" => {
+                Some(Self::AggressiveSinkRematWide)
+            }
+            "looponlydesc" | "loop_only_desc" => Some(Self::LoopOnlyDesc),
+            "looponlydescwide" | "loop_only_desc_wide" => Some(Self::LoopOnlyDescWide),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn allows_dom_loads(self) -> bool {
+        !matches!(
+            self,
+            Self::Balanced
+                | Self::BalancedRemat
+                | Self::BalancedSinkRemat
+                | Self::BalancedWide
+                | Self::BalancedRematWide
+                | Self::BalancedSinkRematWide
+                | Self::Aggressive
+                | Self::AggressiveRemat
+                | Self::AggressiveSinkRemat
+                | Self::AggressiveSinkRematWide
+                | Self::NoFixed
+                | Self::NoFixedRemat
+        )
+    }
+
+    pub(crate) fn allows_fixed(self) -> bool {
+        !matches!(self, Self::NoFixed | Self::NoFixedRemat)
+    }
+
+    pub(crate) fn allows_hoist_heap(self) -> bool {
+        matches!(
+            self,
+            Self::Auto
+                | Self::Standard
+                | Self::RematOnly
+                | Self::WideLoads
+                | Self::LoopOnlyDesc
+                | Self::LoopOnlyDescWide
+        )
+    }
+
+    pub(crate) fn allows_licm(self) -> bool {
+        !matches!(
+            self,
+            Self::Aggressive
+                | Self::AggressiveRemat
+                | Self::AggressiveSinkRemat
+                | Self::AggressiveSinkRematWide
+                | Self::NoHoist
+                | Self::NoHoistWide
+                | Self::NoHoistRemat
+        )
+    }
+
+    pub(crate) fn allows_place_descriptors(self) -> bool {
+        !matches!(
+            self,
+            Self::Aggressive
+                | Self::AggressiveRemat
+                | Self::AggressiveSinkRemat
+                | Self::AggressiveSinkRematWide
+                | Self::NoFixed
+                | Self::NoFixedRemat
+                | Self::NoHoist
+                | Self::NoHoistWide
+                | Self::NoHoistRemat
+        )
+    }
+
+    pub(crate) fn wants_remat(self) -> bool {
+        matches!(
+            self,
+            Self::RematOnly
+                | Self::BalancedRemat
+                | Self::BalancedSinkRemat
+                | Self::AggressiveRemat
+                | Self::AggressiveSinkRemat
+                | Self::NoHoistRemat
+                | Self::NoFixedRemat
+                | Self::BalancedRematWide
+                | Self::BalancedSinkRematWide
+                | Self::AggressiveSinkRematWide
+        )
+    }
+}
+
+const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
+
+struct EnvProfiles {
+    map: std::collections::HashMap<u64, OptProfile>,
+    wildcard: Option<OptProfile>,
+}
+
+fn env_profiles() -> &'static EnvProfiles {
+    static ENV: std::sync::OnceLock<EnvProfiles> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let mut map = std::collections::HashMap::new();
+        let mut wildcard = None;
+        if let Ok(val) = std::env::var("LARP_SHADER_PROFILES") {
+            for token in val.split([',', ';', '\n']) {
+                let token = token.split('#').next().unwrap_or("").trim();
+                let Some((lhs, rhs)) = token.split_once('=') else { continue };
+                let Some(prof) = OptProfile::parse(rhs) else { continue };
+                let key = lhs.trim();
+                if key == "*" {
+                    wildcard = Some(prof);
+                } else {
+                    let hex = key
+                        .strip_prefix("0x")
+                        .or_else(|| key.strip_prefix("0X"))
+                        .unwrap_or(key);
+                    if let Ok(h) = u64::from_str_radix(hex, 16) {
+                        map.insert(h, prof);
+                    }
+                }
+            }
+        }
+        EnvProfiles { map, wildcard }
+    })
+}
+
+pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
+    let env = env_profiles();
+    if let Some(&p) = env.map.get(&h) {
+        return p;
+    }
+    if let Some(p) = env.wildcard {
+        return p;
+    }
+    PROFILES
+        .iter()
+        .find(|&&(id, _)| id == h)
+        .map_or(OptProfile::Auto, |&(_, p)| p)
+}
+
+pub(crate) fn current_opt_profile() -> OptProfile {
+    opt_profile_of(current_hash())
+}
+
+/// Programs whose `v_mul_legacy_f32` keeps `0 x anything = 0` for every factor. Elsewhere the
+/// product is a plain one unless a factor plainly may be infinite, which a texture's sample is
+/// not taken to be (`Module::may_be_non_finite`).
+const SOUND_MULS: &[u64] = include!("by_hash/sound_muls.rs");
+
+/// `LARP_SOUND_MULS=0` leaves [`SOUND_MULS`] out.
+fn sound_muls_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_SOUND_MULS"))
+}
+
+/// Four cull compute programs whose writes/atomics into view dword `1480` must
+/// stay at or above `16 MiB` (`LARP_CULL_FLOOR`, on; `=0` disables).
+const CULL_FLOORED: [u64; 4] = [
+    0x17af_15c4_015c_b4b6,
+    0x5567_9a05_4764_9d0b,
+    0x89d0_8e56_1897_d4e5,
+    0xfdd5_6d97_a806_bcca,
+];
+
+pub(super) const CULL_VIEW_DWORD: u32 = 1480;
+pub(super) const CULL_FLOOR: u32 = 16 << 20;
+
+fn cull_floor_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_CULL_FLOOR"))
+}
+
+fn cull_floor_of(h: u64) -> bool {
+    CULL_FLOORED.contains(&h) && cull_floor_on()
+}
+
+/// Lamp shadow mask compute shaders that need per-access group-memory fences
+/// (`LARP_LAMP_SHADOW_FENCE`, on; `=0` disables for these three hashes even
+/// when `LARP_GROUP_FENCES=1`).
+const LAMP_SHADOWS: [u64; 3] = [0x5cf0_0dc3_9042_edaf, 0x208e_39fa_fbdf_639d, 0x4760_8b6c_1315_2cd1];
+
+fn lamp_shadow_fence_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_LAMP_SHADOW_FENCE"))
+}
+
+/// Wave32 compute programs where the two host halves must synchronize at a
+/// specific instruction offset (`LARP_HALVES_MEET`, on; `=0` disables).
+const HALVES_MEET: [(u64, &[usize]); 2] = [
+    (0x038b_dace_6570_bb21, &[0x20d4]),
+    (0x508b_d37c_5156_bbe2, &[0x20d4]),
+];
+
+fn halves_meet_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_HALVES_MEET"))
+}
+
+fn halves_meet_of(h: u64) -> &'static [usize] {
+    HALVES_MEET
+        .iter()
+        .find(|e| e.0 == h && super::host_uses_wave32() && halves_meet_on())
+        .map_or(&[], |e| e.1)
+}
+
+/// Whether `switch` is anything but a plain no.
+fn on_unless_off(switch: &str) -> bool {
+    std::env::var(switch)
+        .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `CS_DistanceWindowEmissivesCulling`, which parts the lit windows of far buildings in two lists
+/// with four samples of the depth pyramid. Far away that test can drop a whole facade in plain
+/// sight, and takes it back a frame later. `lower` (`write_f`) puts the far plane in place of
+/// the two depths it compares with, on both paths, so the two lists stay apart; the frustum, the
+/// places on the screen and the depth test of the draw stay as they are.
+const WINDOW_CULL: u64 = 0xa1f6cdf8874960a9;
+const WINDOW_CULL_DEPTHS: [usize; 2] = [0xd00, 0xe74];
+
+/// `LARP_WINDOW_FAR=0` keeps the title's own test.
+fn window_far_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_WINDOW_FAR"))
+}
+
+/// `CS_TemporalResolve2_Water`. Its centre and all its depth-guided neighbours leave a texel out
+/// whose ray number has bit 29 set (no ray was sent there; the light of such a texel is never
+/// written). The ten taps of its two fallback searches ask no such thing and could take what an
+/// earlier frame, or another texture, left there: patches of water that flash. These are the
+/// byte offsets of the ten in this exact program. Adapted from other GPL-3.0-or-later builds.
+const WATER_RESOLVE: u64 = 0x9a33a94e28209a2f;
+const WATER_FALLBACK_LOADS: [usize; 10] = [
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c, //
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+/// Its views (root table slot, dword in the table), as `Lower::table_place` gives them.
+const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
+const WATER_RAY_ID: (u8, u32) = (1, 6 * 8);
+/// The bit of a ray's number that says no ray was sent.
+pub(super) const WATER_NO_RAY: u32 = 1 << 29;
+
+/// `LARP_WATER_RAY_CHECK=0` keeps the ten taps as the title has them.
+fn water_ray_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_unless_off("LARP_WATER_RAY_CHECK"))
+}
+
+/// Whether the load at `offset` of the current program is one of [`WATER_FALLBACK_LOADS`].
+pub(super) fn water_fallback_load(offset: usize) -> bool {
+    current_lowering().water_ray_check && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+/// Whether the texture at `place` holds the ray numbers of [`WATER_RESOLVE`] (integers).
+pub(super) fn water_ray_ids(place: Option<(u8, u32)>) -> bool {
+    current_lowering().water_ray_check && place == Some(WATER_RAY_ID)
+}
+
+/// Where the ray numbers that go with the light at `radiance` lie: only if the same table
+/// (`user_data`) is one the program already reads them from.
+pub(super) fn water_ray_view(
+    radiance: Option<(u8, u32)>,
+    user_data: u8,
+    used: &[crate::UsedResource],
+) -> Option<u32> {
+    (radiance == Some(WATER_RADIANCE)
+        && used.iter().any(|u| {
+            u.root == crate::RootType::Table
+                && u.kind == crate::ResourceType::Srv
+                && u.user_data == user_data
+                && (u.slot, u.table_offset_dwords) == WATER_RAY_ID
+                && u.dwords == 8
+        }))
+    .then_some(WATER_RAY_ID.1)
+}
+
+/// Whether the float result at `offset` of the current program is one of [`WINDOW_CULL_DEPTHS`].
+pub(super) fn window_cull_depth(offset: usize) -> bool {
+    WINDOW_CULL_DEPTHS.contains(&offset) && current_lowering().window_far
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -446,6 +859,20 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`].
+    pub cube_arrays: bool,
+    /// [`WINDOW_CULL`].
+    pub window_far: bool,
+    /// [`WATER_RESOLVE`].
+    pub water_ray_check: bool,
+    /// [`GROUP_FENCES`].
+    pub group_fences: bool,
+    /// [`SOUND_MULS`].
+    pub sound_muls: bool,
+    /// [`CULL_FLOORED`].
+    pub cull_floor: bool,
+    /// [`HALVES_MEET`].
+    pub halves_meet: &'static [usize],
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -466,6 +893,15 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_arrays: CUBE_ARRAYS.contains(&h) && cube_arrays_on(),
+        window_far: h == WINDOW_CULL && window_far_on(),
+        water_ray_check: h == WATER_RESOLVE && water_ray_check_on(),
+        group_fences: GROUP_FENCES.contains(&h)
+            && group_fences_on()
+            && (!LAMP_SHADOWS.contains(&h) || lamp_shadow_fence_on()),
+        sound_muls: SOUND_MULS.contains(&h) && sound_muls_on(),
+        cull_floor: cull_floor_of(h),
+        halves_meet: halves_meet_of(h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
@@ -495,6 +931,13 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            cube_arrays: false,
+            window_far: false,
+            water_ray_check: false,
+            group_fences: false,
+            sound_muls: false,
+            cull_floor: false,
+            halves_meet: &[],
             uint_buffer: None,
         }) };
 }
@@ -577,6 +1020,49 @@ fn rule_of(h: u64) -> Option<Rule> {
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
+/// Mesh programs whose threads each take several of the console's lanes (`bitcode/weave.rs`),
+/// and how many: an NVIDIA card runs the 128 threads of a group as four rounds of 32, each
+/// waiting for its own reads, and with four lanes in a thread those reads go out together.
+/// Programs with much behind branches lose by it, so only those measured to gain are named.
+const LANES: &[(u64, u8)] = include!("by_hash/lanes.rs");
+
+/// The lanes a thread of mesh program `h` takes on this host ([`LANES`], on NVIDIA cards only);
+/// one with `LARP_MESH_LANES=0`, and with 2 or 4 there so many for every mesh program on any
+/// card (to measure). Part of a kept translation's key ([`rules_for`]).
+pub(super) fn lanes_in_one(h: u64) -> usize {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_MESH_LANES").as_deref().map(str::trim) {
+        Ok("0") => Some(1),
+        Ok("2") => Some(2),
+        Ok("4") => Some(4),
+        _ => None,
+    });
+    if let Some(n) = asked {
+        return n;
+    }
+    if !super::host_nvidia() {
+        return 1;
+    }
+    LANES.iter().find(|e| e.0 == h).map_or(1, |e| usize::from(e.1))
+}
+
+/// Mesh and pixel programs whose pipelines run both as their packed variants
+/// ([`super::translate_packed`]): (mesh, pixel).
+const PACKED: &[(u64, u64)] = include!("by_hash/packed.rs");
+
+/// Whether the pipeline of these two programs runs their packed variants on this host
+/// ([`PACKED`], on NVIDIA cards only); none with `LARP_PACK_HALVES=0`, and with 1 every
+/// pipeline that has them on any card (to measure).
+pub fn packs_halves(mesh: u64, pixel: u64) -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_PACK_HALVES").as_deref().map(str::trim) {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| super::host_nvidia() && PACKED.contains(&(mesh, pixel)))
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
@@ -629,7 +1115,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, cube_arrays, window_far, water_ray_check, group_fences, sound_muls,
+            cull_floor, halves_meet, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -654,6 +1141,37 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if bounded_scalar_reads {
             f.u64(9);
         }
+        if cube_arrays {
+            f.u64(13);
+        }
+        if window_far {
+            f.u64(14);
+            f.list(&WINDOW_CULL_DEPTHS, |f, &offset| f.usize(offset));
+        }
+        if water_ray_check {
+            f.u64(15);
+            f.u32(WATER_NO_RAY);
+            for (slot, dword) in [WATER_RADIANCE, WATER_RAY_ID] {
+                f.u8(slot);
+                f.u32(dword);
+            }
+            f.list(&WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+        }
+        if group_fences {
+            f.u64(16);
+        }
+        if sound_muls {
+            f.u64(17);
+        }
+        if cull_floor {
+            f.u64(18);
+            f.u32(CULL_VIEW_DWORD);
+            f.u32(CULL_FLOOR);
+        }
+        if !halves_meet.is_empty() {
+            f.u64(19);
+            f.list(halves_meet, |f, &offset| f.usize(offset));
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -666,6 +1184,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    let lanes = lanes_in_one(h);
+    if lanes > 1 {
+        f.u64(12);
+        f.usize(lanes);
+        any = true;
+    }
+    let profile = opt_profile_of(h);
+    if profile != OptProfile::Auto {
+        f.u64(20);
+        f.u64(profile.tag());
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -787,7 +1317,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 17] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -802,6 +1332,9 @@ mod loops_open_tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.to_vec()),
+            ("GROUP_FENCES", GROUP_FENCES.to_vec()),
+            ("SOUND_MULS", SOUND_MULS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -823,6 +1356,44 @@ mod loops_open_tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+    #[test]
+    fn cull_floor_names_four_cull_shaders() {
+        for h in CULL_FLOORED {
+            assert!(lowering_of(h).cull_floor, "{h:016x}");
+        }
+        assert_eq!(CULL_FLOOR, 0x0100_0000);
+        assert_eq!(CULL_VIEW_DWORD, 1480);
+    }
+
+    #[test]
+    fn halves_meet_names_exact_offsets() {
+        for (h, at) in HALVES_MEET {
+            assert_eq!(at, &[0x20d4], "{h:016x}");
+        }
+    }
+
+    #[test]
+    fn lamp_shadows_are_inside_group_fences() {
+        for h in LAMP_SHADOWS {
+            assert!(GROUP_FENCES.contains(&h), "{h:016x}");
+        }
+    }
+
+    #[test]
+    fn profiles_have_unique_hashes_and_expected_counts() {
+        let mut seen = std::collections::HashSet::new();
+        let mut standard = 0usize;
+        for &(h, p) in PROFILES {
+            assert!(seen.insert(h), "duplicate profile hash {h:016x}");
+            if p == OptProfile::Standard {
+                standard += 1;
+            }
+        }
+        assert_eq!(PROFILES.len(), 61);
+        assert_eq!(standard, 7);
+        assert_eq!(opt_profile_of(0x922e1d0ee1e19a85), OptProfile::NoHoist);
+        assert_eq!(opt_profile_of(0xbad01f53f53248e5), OptProfile::Standard);
     }
 }
 

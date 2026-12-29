@@ -27,6 +27,9 @@ const MADE_STRIPES: usize = 64;
 const MADE_BLOCK_SHIFT: usize = if MADE_STRIPES >= 128 { 5 } else { 4 };
 const KEPT_STRIPES: usize = 64;
 
+mod srv_batch;
+pub(crate) use srv_batch::RemakeBatch;
+
 #[inline]
 pub(crate) fn mirror_batch_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -379,11 +382,11 @@ pub(crate) fn probe_view_limit() {
 /// UAVs' one-view tables and the runs of title memory's copies
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
-const SINGLES: u32 = 1 << 17;
+const SINGLES: u32 = 196_608;
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
-const STAGED: u32 = 1 << 18;
+const STAGED: u32 = 196_608;
 
 /// Where the title's slots end in a host view heap of
 /// `size` slots whose last one is null. The slot there is null too, what
@@ -2127,9 +2130,13 @@ impl HostHeap {
     /// [`HostHeap::mirror_by`], with the record taken for changed
     /// ([`HostHeap::make_from`]'s `again`).
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
+        self.remake_in(index, handle, by, None);
+    }
+
+    pub(crate) fn remake_in(&self, index: u32, handle: u64, by: By, batch: Option<&mut RemakeBatch>) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from_in(index, handle, by, true, batch);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2143,7 +2150,17 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.mirror_in(index, handle, by, None)
+    }
+
+    pub(crate) fn mirror_in(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        batch: Option<&mut RemakeBatch>,
+    ) -> Option<View> {
+        self.make_from_in(index, handle, by, false, batch)
     }
 
     /// Mirrors contiguous title slots `[base_index, base_index + count)` with
@@ -2159,11 +2176,11 @@ impl HostHeap {
         for_each_made_block(base_index, in_bounds, base_handle, step, |start, len, handle| {
             let _made_guard = self.made_lock(start).lock().unwrap_or_else(|e| e.into_inner());
             for j in 0..len {
-                let _ = self.make_from_locked(start + j, handle + u64::from(j) * step, by, false);
+                let _ = self.make_from_locked(start + j, handle + u64::from(j) * step, by, false, None);
             }
         });
         for tail in in_bounds..count {
-            let _ = self.make_from(base_index + tail, base_handle + u64::from(tail) * step, by, false);
+            let _ = self.make_from_in(base_index + tail, base_handle + u64::from(tail) * step, by, false, None);
         }
     }
 
@@ -2182,7 +2199,14 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from_in(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+        batch: Option<&mut RemakeBatch>,
+    ) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -2227,10 +2251,17 @@ impl HostHeap {
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
-        self.make_from_locked(index, handle, by, again)
+        self.make_from_locked(index, handle, by, again, batch)
     }
 
-    fn make_from_locked(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from_locked(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+        batch: Option<&mut RemakeBatch>,
+    ) -> Option<View> {
         let for_draw = by == By::Draw;
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
@@ -2450,7 +2481,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let event = make_event_found(self.cpu(index), found.take(), batch);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -2692,14 +2723,8 @@ macro_rules! once_debug {
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
-    // Promote single cubes to 1-cube arrays so all RDNA2 `dim = 3` image ops
-    // lower uniformly as DXIL `TextureCubeArray`.
-    if words[1] == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 {
-        words[1] = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
-        words[8] = words[6];
-        words[6] = 0;
-        words[7] = 1;
-    }
+    // (A cube stays a cube: every program reads it as `TextureCube`, translated or replaced, and
+    // a view of another kind than the program names is undefined.)
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -3559,9 +3584,8 @@ fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
-    if window.is_none() {
-        buffer.NumElements = with_slack(buffer.NumElements, unit);
-    }
+    // Never apply read-SRV 4 KiB slack to writable buffer UAVs: a clear or write
+    // up to `NumElements` would spill past the buffer end into adjacent buffers.
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
@@ -3623,6 +3647,89 @@ fn buffer_uav(
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
+/// Whether `count` levels or slices from `first` on are among `of` of them, at least one; `u32::MAX`: all from `first` on.
+fn within_range(first: u32, count: u32, of: u32) -> bool {
+    first < of && (count == u32::MAX || (count > 0 && count <= of - first))
+}
+
+/// Where the shader view `words` names its slices, if it does (the word of the first; the count is the next), and how many
+/// array slices each count element spans (6 for cubes).
+fn slices_named(words: &[u32; 10]) -> Option<(usize, u32)> {
+    match words[1] {
+        // Texture1D and Texture2D arrays.
+        3 | 5 => Some((6, 1)),
+        // Texture2DMSArray, which has no mip levels before its slices.
+        7 => Some((4, 1)),
+        // TextureCubeArray.
+        10 => Some((6, 6)),
+        _ => None,
+    }
+}
+
+/// `LARP_LAST_LEVEL_VIEWS`: enabled by default unless `0`, clamping texture SRVs
+/// past their texture's last mip level onto the last level instead of leaving them null.
+fn last_level_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch_on("LARP_LAST_LEVEL_VIEWS"))
+}
+
+/// Clamps texture SRV mip and slice ranges onto what a texture of description `d`
+/// actually has. Views targeting mip levels past the last level show the last level,
+/// and mip/slice counts running past the end are trimmed to fit.
+fn onto_texture(d: &D3D12_RESOURCE_DESC, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    let mips = u32::from(d.MipLevels).max(1);
+    let slices = u32::from(d.DepthOrArraySize).max(1);
+    let named = view_words(desc);
+    let mut words = named;
+    if matches!(words[1], 2 | 3 | 4 | 5 | 8 | 9 | 10)
+        && words[5] != 0
+        && !within_range(words[4], words[5], mips)
+    {
+        if words[4] >= mips {
+            words[4] = mips - 1;
+            words[5] = 1;
+        } else if words[5] != u32::MAX {
+            words[5] = mips - words[4];
+        }
+    }
+    if let Some((at, of_one)) = slices_named(&words)
+        && words[at + 1] != u32::MAX
+    {
+        let there = slices.saturating_sub(words[at]) / of_one;
+        if there > 0 {
+            words[at + 1] = words[at + 1].min(there);
+        }
+    }
+    if words == named {
+        return;
+    }
+    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        tracing::warn!(
+            view = ?named,
+            width = d.Width,
+            height = d.Height,
+            depth_or_array = d.DepthOrArraySize,
+            mips = d.MipLevels,
+            format = d.Format.0,
+            "texture view: past its host texture's last level or slice, reads the last it has"
+        );
+    }
+    // SAFETY: 40 bytes in the host's layout, matching `view_words`.
+    *desc = unsafe { std::ptr::from_ref(&words).cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned() };
+}
+
+/// Clamps `desc` onto `texture`'s actual mip/slice bounds when `LARP_LAST_LEVEL_VIEWS`
+/// is active, then validates the resulting view against `texture`.
+fn onto_and_in_texture(texture: &ID3D12Resource, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) -> bool {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if last_level_views() {
+        onto_texture(&d, desc);
+    }
+    in_texture_desc(&d, &view_words(desc), 4, false)
+}
+
 /// Whether the mips and slices a view names are ones `texture` has.
 /// `words` is the view's description in the host's layout, `at` the dword
 /// its union starts on (4 for a shader view, 2 for an unordered access
@@ -3635,9 +3742,13 @@ fn buffer_uav(
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    in_texture_desc(&d, words, at, unordered)
+}
+
+fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
-    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
+    let within = within_range;
     let dimension = words[1];
     let ok = if unordered {
         let mip = words[at];
@@ -3975,8 +4086,8 @@ fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) ->
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
-                if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
+                if let Some(d) = &mut desc
+                    && !onto_and_in_texture(texture, d)
                 {
                     return None;
                 }
@@ -4131,7 +4242,7 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, crate::texevents::lookup(view), None)
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
@@ -4140,6 +4251,7 @@ fn make_event(
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    batch: Option<&mut RemakeBatch>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -4163,15 +4275,48 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    if !fits(texture, Some(&mut desc.Format), false, &[]) || !onto_and_in_texture(texture, &mut desc) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
-    // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    let tex_ptr = windows::core::Interface::as_raw(texture) as usize;
+    if let Some(cache) = batch.and_then(|b| b.cache.as_mut()) {
+        let scratch = &cache.scratch;
+        srv_batch::write_batch_srv(
+            &mut cache.entries,
+            (tex_ptr, words),
+            &hosted,
+            at,
+            |i| {
+                scratch
+                    .get_or_init(|| srv_batch::make_scratch(&host.device))
+                    .as_ref()
+                    .map(|s| s.at(i))
+            },
+            |cpu| {
+                // SAFETY: a live texture and a slot of our scratch or host heap.
+                unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), cpu) };
+                Some(())
+            },
+            |dst, src, _| {
+                // SAFETY: both handles belong to non-shader-visible CBV/SRV/UAV heaps on `host.device`.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        dst,
+                        src,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            },
+        )?;
+    } else {
+        // SAFETY: a live texture and a slot of our heap.
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }
@@ -4964,7 +5109,7 @@ mod tests {
             assert!(super::super::write_record(handle, view.clone()));
             for by in [By::Write, By::Draw, By::Drain] {
                 // (It gives the record's view, whatever the slot got.)
-                let read = heap.make_from(index + 8, handle, by, false);
+                let read = heap.make_from_in(index + 8, handle, by, false, None);
                 assert!(matches!(read, Some(View::Sampler(_) | View::ConsoleSampler(_))), "{read:?}");
                 assert_eq!(host.log_messages(), None, "make_from by {by:?} of {view:?}");
             }
@@ -5160,5 +5305,97 @@ mod tests {
             assert_eq!(batched, ((idx as usize) >> MADE_BLOCK_SHIFT) & (MADE_STRIPES - 1));
             assert_eq!(single, (idx as usize) & (MADE_STRIPES - 1));
         }
+    }
+
+    #[test]
+    fn onto_texture_clamps_past_last_mip_and_excess_slices() {
+        let tex = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 12,
+            MipLevels: 4,
+            ..Default::default()
+        };
+
+        // 2D SRV targeting mip 6 (past last mip 3) clamps to last mip (3, count 1).
+        let mut srv2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 6,
+                    MipLevels: 2,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        onto_texture(&tex, &mut srv2d);
+        // SAFETY: Texture2D union arm matches ViewDimension.
+        let t2d = unsafe { srv2d.Anonymous.Texture2D };
+        assert_eq!((t2d.MostDetailedMip, t2d.MipLevels), (3, 1));
+        assert!(in_texture_desc(&tex, &view_words(&srv2d), 4, false));
+
+        // 2DArray SRV with mip count & array count running past the end trims both.
+        let mut srv_arr = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: 2,
+                    MipLevels: 5,
+                    FirstArraySlice: 4,
+                    ArraySize: 20,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        onto_texture(&tex, &mut srv_arr);
+        // SAFETY: Texture2DArray union arm matches ViewDimension.
+        let tarr = unsafe { srv_arr.Anonymous.Texture2DArray };
+        assert_eq!((tarr.MostDetailedMip, tarr.MipLevels, tarr.FirstArraySlice, tarr.ArraySize), (2, 2, 4, 8));
+        assert!(in_texture_desc(&tex, &view_words(&srv_arr), 4, false));
+
+        // CubeArray SRV trims excess cubes (12 slices -> 2 cubes from face 0).
+        let mut srv_cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: u32::MAX,
+                    First2DArrayFace: 0,
+                    NumCubes: 5,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        };
+        onto_texture(&tex, &mut srv_cube);
+        // SAFETY: TextureCubeArray union arm matches ViewDimension.
+        let tcube = unsafe { srv_cube.Anonymous.TextureCubeArray };
+        assert_eq!(tcube.NumCubes, 2);
+        assert!(in_texture_desc(&tex, &view_words(&srv_cube), 4, false));
+
+        // Texture2DMSArray trims slices at words[4..6] without treating words[4] as mip.
+        let mut srv_ms = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DMSArray: D3D12_TEX2DMS_ARRAY_SRV {
+                    FirstArraySlice: 6,
+                    ArraySize: 10,
+                },
+            },
+        };
+        onto_texture(&tex, &mut srv_ms);
+        // SAFETY: Texture2DMSArray union arm matches ViewDimension.
+        let tms = unsafe { srv_ms.Anonymous.Texture2DMSArray };
+        assert_eq!((tms.FirstArraySlice, tms.ArraySize), (6, 6));
     }
 }

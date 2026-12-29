@@ -218,7 +218,7 @@ impl Object {
             return;
         }
         add(LEFT + why as usize - 1, 1);
-        crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
+        crate::descriptor::stage::changed_buffer(self.start as u64, (self.start + self.len) as u64);
         #[cfg(feature = "diagnostics")]
         {
             static SAID: std::sync::Mutex<Vec<(u8, [u64; crate::writers::DEPTH])>> = std::sync::Mutex::new(Vec::new());

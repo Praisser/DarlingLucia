@@ -30,10 +30,12 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[path = "compilemem.rs"]
+pub(crate) mod compilemem;
 pub(super) mod history;
 mod prefetch;
 pub(super) use prefetch::on_bind;
@@ -54,6 +56,10 @@ pub(crate) struct Pending {
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
     made: OnceLock<Option<HostPipeline>>,
+    /// Lock-free fast-path pointer into `made`'s `Some(HostPipeline)` once
+    /// both compiled and asked (`asked != u64::MAX`), so hot `ready()` calls
+    /// resolve in a single Acquire load.
+    settled: AtomicPtr<HostPipeline>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -86,6 +92,18 @@ pub(crate) struct Pending {
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
+static WARMUP_DONE_HOOK: OnceLock<fn()> = OnceLock::new();
+
+pub(crate) fn on_warmup_done(f: fn()) {
+    let _ = WARMUP_DONE_HOOK.set(f);
+}
+
+fn fire_warmup_done_hook() {
+    if let Some(f) = WARMUP_DONE_HOOK.get() {
+        f();
+    }
+}
+
 unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
@@ -118,6 +136,7 @@ impl Pending {
             origin: AtomicU8::new(prefetch::NORMAL),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
+            settled: AtomicPtr::new(std::ptr::null_mut()),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -142,6 +161,7 @@ impl Pending {
             origin: AtomicU8::new(prefetch::NORMAL),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
+            settled: AtomicPtr::new(std::ptr::null_mut()),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -257,36 +277,39 @@ impl Pending {
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
-        let warmed = warm_or_make(
-            skip,
-            || {
-                forget_described();
-                let (made, passed) = super::blobs::unless_on_disk(warming, host);
-                let name = super::blobs::take_last_name();
-                let checked = match (decision, expected.as_deref()) {
-                    (super::manifest::Warm::Verify, Some(expected)) => {
-                        super::manifest::verified(&self.key, expected, name.as_deref())
-                    }
-                    _ => true,
-                };
-                if made.is_some() || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
-                } else if !checked {
-                    super::manifest::forget(&self.key);
-                }
-                (made, passed)
-            },
-            || self.release_if_unasked(keep_quad || want_used_resident),
-            || {
-                forget_described();
-                let made = host();
-                if made.is_some() {
+        let _ = compilemem::take_deferred();
+        let (warmed, deferred_writes) = super::blobs::with_deferred_writes(|| {
+            warm_or_make(
+                skip,
+                || {
+                    forget_described();
+                    let (made, passed) = super::blobs::unless_on_disk(warming, host);
                     let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
-                }
-                made
-            },
-        );
+                    let checked = match (decision, expected.as_deref()) {
+                        (super::manifest::Warm::Verify, Some(expected)) => {
+                            super::manifest::verified(&self.key, expected, name.as_deref())
+                        }
+                        _ => true,
+                    };
+                    if made.is_some() || passed {
+                        super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    } else if !checked {
+                        super::manifest::forget(&self.key);
+                    }
+                    (made, passed)
+                },
+                || self.release_if_unasked(keep_quad || want_used_resident),
+                || {
+                    forget_described();
+                    let made = compilemem::with_bypass(host);
+                    if made.is_some() {
+                        let name = super::blobs::take_last_name();
+                        super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    }
+                    made
+                },
+            )
+        });
         // Passed over and released: only now is it not made.
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
         if passed_over {
@@ -296,14 +319,52 @@ impl Pending {
         if skipped {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
-        let Some(made) = warmed else {
+        let Some(mut made) = warmed else {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
+            drop(_held);
+            super::blobs::flush_deferred_writes(deferred_writes);
             return;
         };
+        let mut deferred_writes = deferred_writes;
+        // If background compile-memory guard deferred this cold compile, never
+        // permanently poison `self.made` with `None`: trim driver cache pages
+        // and either release back to unqueued (if still unasked) or bypass and
+        // compile now if a draw asked for it meanwhile.
+        if made.is_none() && compilemem::take_deferred() {
+            crate::drivercache::trim_now();
+            let asked_now = {
+                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                if !asked {
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                }
+                asked
+            };
+            if !asked_now {
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+                drop(_held);
+                super::blobs::flush_deferred_writes(deferred_writes);
+                return;
+            }
+            let (retried, extra_writes) = super::blobs::with_deferred_writes(|| {
+                forget_described();
+                let m = compilemem::with_bypass(host);
+                if m.is_some() {
+                    let name = super::blobs::take_last_name();
+                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                }
+                m
+            });
+            made = retried;
+            deferred_writes.extend(extra_writes);
+        }
         // A speculative failure must not permanently suppress a later draw.
         if retry && made.is_none() && self.release_if_unasked(false) {
+            super::blobs::flush_deferred_writes(deferred_writes);
             return;
         }
         let compute = made.is_some() && self.computes();
@@ -337,6 +398,12 @@ impl Pending {
                 refresh_drawn_guards();
             }
             let _ = self.made.set(made);
+            if self.asked.load(Ordering::Relaxed) != u64::MAX
+                && let Some(Some(host)) = self.made.get()
+            {
+                self.settled
+                    .store(std::ptr::from_ref(host).cast_mut(), Ordering::Release);
+            }
             self.told_late();
         } else {
             w7::residency(6);
@@ -349,6 +416,9 @@ impl Pending {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
         }
+        // Flush deferred blob extraction & disk writer queueing AFTER publishing
+        // `self.made` and notifying waiting draw/dispatch threads.
+        super::blobs::flush_deferred_writes(deferred_writes);
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -1200,6 +1270,27 @@ fn quad_variant_waits() -> bool {
 
 /// The host pipeline if it is made (or waited on per policy); queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if crate::perf_flags::pipeline_ready_fast() {
+        let ptr = p.settled.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: `settled` is only ever populated from `&HostPipeline` stored
+            // inside `p.made` (`OnceLock`, pinned in `Arc<Pending>`) after `record_ask`.
+            return Some(unsafe { &*ptr });
+        }
+        if p.asked.load(Ordering::Relaxed) != u64::MAX
+            && let Some(made) = p.made.get()
+        {
+            if let Some(host) = made.as_ref() {
+                p.settled
+                    .store(std::ptr::from_ref(host).cast_mut(), Ordering::Release);
+            }
+            return made.as_ref();
+        }
+    }
+    ready_slow(p)
+}
+
+fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     record_ask(p, frame);
     if p.made.get().is_none() {
@@ -2037,6 +2128,25 @@ fn listed() {
         });
         drop(states);
         drop(catalog.list_bytes);
+        // The known ones this install has not listed. Their keys are not
+        // among those read: they are not in the file, and the title's own
+        // creation of one is listed as any other.
+        let known_list = super::created::known_variants();
+        let mut known_states = super::created::GraphicsStates::default();
+        let mut known = 0u64;
+        super::created::visit_listed(&known_list, |listed| {
+            if SHUTDOWN.load(Ordering::Acquire) || disk_keys.contains(&listed.key_cached(&mut known_states)) {
+                return;
+            }
+            let Ok((p, false)) = pending_from_listed(&listed, &mut known_states, &mut stored) else { return };
+            known += 1;
+            other_graphics.push((p, false, false));
+            if opts.batches && other_graphics.len() == listed_batch {
+                segments.push(std::mem::replace(&mut other_graphics, Vec::with_capacity(listed_batch)));
+            }
+        });
+        drop(known_states);
+        drop(known_list);
         let cfg11 = w11::options();
         let bytes = catalog.shader_bytes.len();
         flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants, false);
@@ -2142,6 +2252,7 @@ fn listed() {
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
+            known_besides = known,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
@@ -2490,6 +2601,7 @@ fn progress() {
                                 "pipelines: every queued one is made, finishing preload"
                             );
                             crate::bg_throttle::mark_warmup_done();
+                        fire_warmup_done_hook();
                             if hide {
                                 crate::overlay::hide_top();
                             }
@@ -2511,6 +2623,7 @@ fn progress() {
                         // side by side.
                         let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
                         let (abi_wide_fused, lighting_gates_applied, gfx_reg_sunk) = larp_shader::pass_telemetry();
+                        let [mesh_lanes_joined, mesh_lanes_refused] = larp_shader::emit::mesh_lanes_tally();
                         tracing::info!(
                             made,
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
@@ -2530,10 +2643,15 @@ fn progress() {
                             abi_wide_fused,
                             lighting_gates_applied,
                             gfx_reg_sunk,
+                            mesh_lanes_joined,
+                            mesh_lanes_refused,
+                            mesh_packed = super::host::MESH_PACKED_PIPELINES[0].load(Ordering::Relaxed),
+                            mesh_packed_refused = super::host::MESH_PACKED_PIPELINES[1].load(Ordering::Relaxed),
                             worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                             "pipelines: every queued one is made, the title gets its input"
                         );
                         crate::bg_throttle::mark_warmup_done();
+                        fire_warmup_done_hook();
                     }
                     if hide {
                         crate::overlay::hide_top();
@@ -2987,31 +3105,57 @@ fn memory_cap(total_phys_bytes: Option<u64>) -> usize {
 }
 
 /// Below this much Windows commit headroom or free physical RAM, bulk
-/// compilation keeps only [`THROTTLED_WORKERS`] compiling
-/// ([`wait_for_memory_headroom`]).
+/// compilation throttles to 2 workers (`worker >= 2` waits).
 const COMPILE_LOW_BYTES: u64 = 2 << 30;
-/// Throttled workers resume once both are above this.
-const COMPILE_RESUME_BYTES: u64 = 3 << 30;
-/// The workers that keep compiling while memory headroom is low.
+/// Below this much Windows commit headroom or free physical RAM, bulk
+/// compilation throttles further to 1 worker (`worker >= 1` waits).
+const COMPILE_CRITICAL_BYTES: u64 = 1 << 30;
+/// Throttled workers resume once physical RAM and commit headroom are both
+/// above 3 GiB.
+const COMPILE_RESUME_PHYS_BYTES: u64 = 3 << 30;
+const COMPILE_RESUME_COMMIT_BYTES: u64 = 3 << 30;
+/// Worker count allowed under moderate / critical memory pressure.
 const THROTTLED_WORKERS: usize = 2;
+const CRITICAL_WORKERS: usize = 1;
 
-/// Whether `commit` or `phys` (either unknown counts as fine) is under `floor`.
-fn memory_below(commit: Option<u64>, phys: Option<u64>, floor: u64) -> bool {
-    commit.is_some_and(|c| c < floor) || phys.is_some_and(|p| p < floor)
+/// Returns how many bulk warmup workers are allowed given `(commit, phys)`
+/// headroom: `None` means unthrottled, `Some(2)` under 4 GiB, `Some(1)` under
+/// 3 GiB. When already throttled, resumes only once phys >= 5 GiB and
+/// commit >= 3 GiB.
+fn allowed_compile_workers(
+    commit: Option<u64>,
+    phys: Option<u64>,
+    already_throttled: bool,
+) -> Option<usize> {
+    if commit.is_some_and(|c| c < COMPILE_CRITICAL_BYTES)
+        || phys.is_some_and(|p| p < COMPILE_CRITICAL_BYTES)
+    {
+        return Some(CRITICAL_WORKERS);
+    }
+    if commit.is_some_and(|c| c < COMPILE_LOW_BYTES)
+        || phys.is_some_and(|p| p < COMPILE_LOW_BYTES)
+    {
+        return Some(THROTTLED_WORKERS);
+    }
+    if already_throttled
+        && (commit.is_some_and(|c| c < COMPILE_RESUME_COMMIT_BYTES)
+            || phys.is_some_and(|p| p < COMPILE_RESUME_PHYS_BYTES))
+    {
+        return Some(THROTTLED_WORKERS);
+    }
+    None
 }
 
-/// During
-/// bulk compilation (before the world), extra workers (`worker >= 2`) wait
-/// while Windows commit headroom OR free physical RAM is under 2 GiB, until
-/// both are back above 3 GiB, the world starts, or the layer shuts down.
-/// Called before a worker takes its next pipeline, so a waiting worker never
-/// holds one a title thread may be waiting for.
+/// During bulk compilation (before the world), throttles extra workers as
+/// Windows commit headroom or free physical RAM drops (`< 4 GiB` -> 2 workers,
+/// `< 3 GiB` -> 1 worker), keeping worker 0 running until phys >= 5 GiB and
+/// commit >= 3 GiB, the world starts, or the layer shuts down.
 fn wait_for_memory_headroom(worker_index: usize) {
     const SAMPLE_STRIDE: u64 = 8;
     static CHECKS: AtomicU64 = AtomicU64::new(0);
     static THROTTLED: AtomicBool = AtomicBool::new(false);
     static WARNED: AtomicBool = AtomicBool::new(false);
-    if worker_index < THROTTLED_WORKERS || in_world() {
+    if worker_index < CRITICAL_WORKERS || in_world() {
         THROTTLED.store(false, Ordering::Relaxed);
         return;
     }
@@ -3021,22 +3165,35 @@ fn wait_for_memory_headroom(worker_index: usize) {
     }
     let sample = || (crate::host::commit_headroom(), crate::host::available_physical_ram());
     let (mut commit, mut phys) = sample();
-    if !already && !memory_below(commit, phys, COMPILE_LOW_BYTES) {
+    let Some(mut allowed) = allowed_compile_workers(commit, phys, already) else {
+        THROTTLED.store(false, Ordering::Relaxed);
+        return;
+    };
+    if worker_index < allowed {
         return;
     }
     THROTTLED.store(true, Ordering::Relaxed);
+    crate::drivercache::trim_now();
     if !WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             avail_commit_mb = commit.map(|c| c >> 20),
             avail_phys_mb = phys.map(|p| p >> 20),
-            "host pipeline workers: low Windows memory headroom; throttling bulk compile to {THROTTLED_WORKERS} workers until memory drains"
+            allowed,
+            "host pipeline workers: low Windows memory headroom; throttling bulk compile until memory drains"
         );
     }
-    while memory_below(commit, phys, COMPILE_RESUME_BYTES) && !in_world() && !SHUTDOWN.load(Ordering::Acquire) {
+    while let Some(cap) = allowed_compile_workers(commit, phys, true) {
+        if worker_index < cap || in_world() || SHUTDOWN.load(Ordering::Acquire) {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(100));
         (commit, phys) = sample();
+        allowed = cap;
+        let _ = allowed;
     }
-    THROTTLED.store(false, Ordering::Relaxed);
+    if allowed_compile_workers(commit, phys, true).is_none() {
+        THROTTLED.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Computes `(in_play_workers, extra_menu_workers)` with explicit Windows AMD RDNA 4 awareness.
@@ -3106,20 +3263,20 @@ fn worker_count() -> (usize, usize, usize) {
     (in_play, extra, in_world_cap)
 }
 
-/// The pipeline workers' stack size, if not the default (2 MiB).
+/// The pipeline workers' stack size, if not the OS default.
 ///
-/// The host driver compiles on these threads: under Wine, vkd3d-proton's
-/// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
-/// the title's programs.
-/// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
-/// under Wine, the default elsewhere. Reserved, not committed: it costs
-/// address space, not memory.
+/// The host driver compiles on these threads: complex DXIL/SPIR-V translation
+/// recurses deeply enough to overflow the default 1–2 MiB stack on native
+/// Windows and even deeper under Wine/vkd3d-proton.
+/// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: OS default); unset, 64 MiB under
+/// Wine and 8 MiB on native Windows. Reserved, not committed: it costs virtual
+/// address space, not physical memory.
 fn worker_stack() -> Option<usize> {
     let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
         Some(mb) => Some(mb.min(1024) << 20),
-        None => crate::host::on_wine().then_some(64 << 20),
+        None => Some(if crate::host::on_wine() { 64 << 20 } else { 8 << 20 }),
     }
 }
 
@@ -3643,6 +3800,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pipeline_ready_fast_returns_cached_result_without_slow_path() {
+        assert!(crate::perf_flags::pipeline_ready_fast());
+        let p = Arc::new(Pending::with_key(Vec::new(), None, "fast-path-test".into()));
+        p.asked.store(42, Ordering::Relaxed);
+        let _ = p.made.set(None);
+        assert!(ready(&p).is_none());
+    }
+
+    #[test]
     fn preload_runs_only_when_asked_for() {
         assert!(!preload_asked(None));
         // `set LARP_PRELOAD=0 && larp ...` in cmd keeps the space before `&&`.
@@ -3841,17 +4007,18 @@ mod tests {
     #[test]
     fn compile_memory_guard_watches_commit_and_physical_ram() {
         const GIB: u64 = 1024 * 1024 * 1024;
-        assert!(!memory_below(Some(8 * GIB), Some(8 * GIB), COMPILE_LOW_BYTES));
-        // Either side alone under the floor throttles (#239: physical RAM ran out
-        // while commit still looked healthy).
-        assert!(memory_below(Some(8 * GIB), Some(GIB), COMPILE_LOW_BYTES));
-        assert!(memory_below(Some(GIB), Some(8 * GIB), COMPILE_LOW_BYTES));
+        assert_eq!(allowed_compile_workers(Some(8 * GIB), Some(8 * GIB), false), None);
+        // Under 2 GiB -> 2 workers; under 1 GiB -> 1 worker.
+        assert_eq!(allowed_compile_workers(Some(8 * GIB), Some(3 * GIB / 2), false), Some(2));
+        assert_eq!(allowed_compile_workers(Some(3 * GIB / 2), Some(8 * GIB), false), Some(2));
+        assert_eq!(allowed_compile_workers(Some(8 * GIB), Some(GIB / 2), false), Some(1));
+        assert_eq!(allowed_compile_workers(Some(GIB / 2), Some(8 * GIB), false), Some(1));
         // Unknown figures never throttle.
-        assert!(!memory_below(None, None, COMPILE_LOW_BYTES));
-        // Hysteresis: 2.5 GiB is not low, but not yet enough to resume.
-        let mid = Some(5 * GIB / 2);
-        assert!(!memory_below(mid, mid, COMPILE_LOW_BYTES));
-        assert!(memory_below(mid, mid, COMPILE_RESUME_BYTES));
+        assert_eq!(allowed_compile_workers(None, None, false), None);
+        // Hysteresis: 2.5 GiB phys is not low initially, but stays throttled until 3 GiB phys & 3 GiB commit.
+        assert_eq!(allowed_compile_workers(Some(4 * GIB), Some(5 * GIB / 2), false), None);
+        assert_eq!(allowed_compile_workers(Some(4 * GIB), Some(5 * GIB / 2), true), Some(2));
+        assert_eq!(allowed_compile_workers(Some(4 * GIB), Some(3 * GIB), true), None);
     }
 
     #[test]

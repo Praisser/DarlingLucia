@@ -478,6 +478,10 @@ const QUADS: i32 = 32;
 /// Number of mesh+pixel pipelines built with a shrunk pruned mesh shader.
 pub(crate) static MESH_PRUNED_PIPELINES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Number of mesh+pixel pipelines that run their programs' packed variants, and of those listed
+/// for it that run as translated ([`packs`]).
+pub(crate) static MESH_PACKED_PIPELINES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 pub(crate) static WAVE32_SPLIT_PIPELINES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 pub(crate) static EARLY_DEPTH_PIPELINES: std::sync::atomic::AtomicU64 =
@@ -486,10 +490,10 @@ pub(crate) static EARLY_DEPTH_PIPELINES: std::sync::atomic::AtomicU64 =
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
-    /// Optional mesh-output pruned translation for this pipeline's stage.
-    pub(crate) pruned: Option<Arc<super::Translated>>,
-    /// Keep masks `(kept_vtx_mask, kept_prim_mask)` used to produce `pruned`.
-    pub(crate) prune_masks: Option<(u64, u64)>,
+    /// Optional translation made for this pipeline's stage (mesh outputs pruned or packed).
+    pub(crate) own: Option<Arc<super::Translated>>,
+    /// The variant `own` is.
+    pub(crate) variant: Option<super::Variant>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -563,11 +567,92 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// The entries whose reads may need the view's end ([`ended_entries`]), as bits; empty for
+    /// most tables. (The view is made only where it is short: `crate::draw`.)
+    pub(crate) ended_bits: Vec<u64>,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+}
+
+/// `LARP_HIT_RECORD_ENDS=1`: opt-in to view-end bounds for the records of
+/// [`ended_entries`]; off by default so buffer views stay address-based.
+fn hit_records_end() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HIT_RECORD_ENDS").ok().is_some_and(|v| {
+            let v = v.trim();
+            v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+        })
+    })
+}
+
+/// The entries of the table `slot` whose reads may pass the end of the title's view and count on
+/// the zeros the console gives there. A view named by its bytes' place has no end: such a read
+/// gives the memory that follows.
+///
+/// They are the 64-byte records of the programs that look up what a ray hit: an object drawn in a
+/// batch reads its paint there by its number in the batch, and for a batch without paint the title
+/// binds one record, past which every object but the first reads. The programs are known by two
+/// lists of the scene's records they read, of 68 and of 116 bytes each. That is many of the
+/// title's compute programs, so a view is made only where the title's is that short
+/// (`crate::draw`, `ENDED_MOST`).
+///
+/// Adapted from another GPL-3.0-or-later build.
+fn ended_entries(table_used: &[larp_shader::UsedResource], slot: u8) -> Vec<u32> {
+    let records = |stride| table_used.iter().filter(move |u| u.kind == larp_shader::ResourceType::Srv && u.stride == stride);
+    if records(68).next().is_none() || records(116).next().is_none() {
+        return Vec::new();
+    }
+    records(64).filter(|u| u.slot == slot).map(|u| u.table_offset_dwords / 8).collect()
+}
+
+/// The table entries `entries` as bits: entry k is bit k % 64 of word k / 64.
+fn entry_bits(entries: impl Iterator<Item = u32>) -> Vec<u64> {
+    let mut bits = Vec::new();
+    for entry in entries {
+        let at = entry as usize / 64;
+        if bits.len() <= at {
+            bits.resize(at + 1, 0u64);
+        }
+        bits[at] |= 1 << (entry % 64);
+    }
+    bits
+}
+
+#[cfg(test)]
+mod ended_entries_tests {
+    use larp_shader::{ResourceType, RootType, UsedResource};
+
+    use super::{ended_entries, entry_bits};
+
+    #[test]
+    fn only_the_lookups_of_what_a_ray_hit_have_records_with_an_end() {
+        let read = |kind, slot, entry: u32, stride| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: entry * 8,
+            lower_bound: 0,
+            stride,
+            dwords: 4,
+            user_data: 0,
+            slot,
+        };
+        use ResourceType::{Srv, Uav};
+        let lookup =
+            [read(Srv, 2, 0, 68), read(Srv, 2, 1, 116), read(Srv, 2, 70, 64), read(Srv, 3, 5, 64), read(Uav, 2, 9, 64)];
+        assert_eq!((ended_entries(&lookup, 2), ended_entries(&lookup, 3)), (vec![70], vec![5]));
+        assert!(ended_entries(&lookup, 4).is_empty());
+        // Without one of the two lists it is another program.
+        assert!(ended_entries(&lookup[1..], 2).is_empty());
+        assert!(ended_entries(&[lookup[0], lookup[2]], 2).is_empty());
+        assert_eq!(entry_bits([70, 1].into_iter()), [2, 1 << 6]);
+    }
 }
 
 impl Plan {
@@ -633,17 +718,15 @@ impl Plan {
                     indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
                     halves,
                     half_dwords,
-                    slot_bits: {
-                        let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
-                            let at = v.1 as usize / 64;
-                            if bits.len() <= at {
-                                bits.resize(at + 1, 0u64);
-                            }
-                            bits[at] |= 1 << (v.1 % 64);
-                        }
-                        bits
-                    },
+                    slot_bits: entry_bits(
+                        host.slot_views
+                            .iter()
+                            .filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY)
+                            .map(|v| v.1),
+                    ),
+                    ended_bits: entry_bits(
+                        if hit_records_end() { ended_entries(&table_used, slot) } else { Vec::new() }.into_iter(),
+                    ),
                     every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
@@ -860,6 +943,8 @@ pub(crate) struct HostPipeline {
     /// Its marks in the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Its first bind is made by one thread at a time.
+    pub(crate) first_bind: super::first_bind::FirstBind,
     /// Precomputed indirect-dispatch bound exemption for the first stage's shader hash.
     pub(crate) indirect_bound: Option<crate::indirect::Bound>,
 }
@@ -945,11 +1030,61 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Whether the pipeline of `shaders` is one whose two programs hand their 16-bit values over
+/// packed (`larp_shader::emit::packs_halves`); not where either's code is a replacement's.
+fn packs(shaders: &[Arc<Shader>]) -> bool {
+    let of = |stage| shaders.iter().find(|s| s.stage == stage);
+    let (Some(ms), Some(ps)) = (of("mesh"), of("pixel")) else { return false };
+    let hash = |s: &Shader| u64::from_str_radix(&s.hash, 16).ok();
+    let (Some(m), Some(p)) = (hash(ms), hash(ps)) else { return false };
+    larp_shader::emit::packs_halves(m, p) && [ms, ps].iter().all(|s| s.translated().is_some_and(|t| !t.replaced))
+}
+
+/// The packed variants of a pipeline's mesh and pixel programs, with the rows `kept` of the
+/// pruning: both or neither, as the two agree on what goes between them. None too where the
+/// mesh program's outputs, now of `bytes`, get no smaller by it.
+fn packed_pair(ms: &Shader, ps: &Shader, kept: (u64, u64), bytes: u64) -> Option<[(Arc<Translated>, super::Variant); 2]> {
+    let variant = super::Variant { kept_vtx: kept.0, kept_prim: kept.1, packed: true };
+    let [m, p] = [ms.translate_variant(false, variant)?, ps.translate_variant(false, variant)?];
+    if m.host.ms_output_bytes >= bytes {
+        return None;
+    }
+    let code = |s: &Shader, t: &Translated| s.dxil_bytes_for_stage(false, Some(variant), Some(t));
+    let binds = |s: &Shader, t: &Translated| {
+        s.translated().is_some_and(|plain| larp_shader::emit::same_bindings(&plain.host, &t.host))
+    };
+    if !(binds(ms, &m) && binds(ps, &p)) {
+        tracing::warn!(?ms, ?ps, "packed halves: the bindings are not the plain programs', they run as translated");
+        return None;
+    }
+    if !larp_shader::emit::signatures_agree(&*code(ms, &m)?, &*code(ps, &p)?) {
+        tracing::warn!(?ms, ?ps, "packed halves: the two programs do not agree, they run as translated");
+        return None;
+    }
+    Some([(m, variant), (p, variant)])
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
+    ///
+    /// A mesh pipeline listed for it runs both programs' packed variants ([`packs`]), and runs as
+    /// translated where either has none or the host refuses the pipeline.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        if !quad && packs(shaders) {
+            let made = HostPipeline::of(shaders, g, false, true);
+            let done = made.is_some() || super::blobs::passed_over();
+            MESH_PACKED_PIPELINES[usize::from(!done)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if done {
+                return made;
+            }
+        }
+        HostPipeline::of(shaders, g, quad, false)
+    }
+
+    /// [`Self::new`], with `packed` of the packed variants, or none.
+    fn of(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool, packed: bool) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -1002,7 +1137,7 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         // Mesh-output pruning for eligible Mesh+Pixel and depth/shadow-only (`ps == None`) pipelines (`LARP_MESH_PRUNE`).
-        let mut pruned_pair: [Option<(Arc<super::Translated>, (u64, u64))>; 2] = [None, None];
+        let mut own_pair: [Option<(Arc<super::Translated>, super::Variant)>; 2] = [None, None];
         let min_bytes = larp_shader::emit::mesh_prune::mesh_prune_min_bytes();
         if quad_stage.is_none()
             && let Some(ms) = mesh
@@ -1031,21 +1166,30 @@ impl HostPipeline {
                     ps_prim,
                 );
                 if kept_vtx != ms_t.host.ms_vtx_mask || kept_prim != ms_t.host.ms_prim_mask {
-                    let p_ms = ms.translate_pruned_variant(false, kept_vtx, kept_prim);
+                    let variant = super::Variant { kept_vtx, kept_prim, packed: false };
+                    let p_ms = ms.translate_variant(false, variant);
                     let p_ps = match ps {
-                        Some(p) => p.translate_pruned_variant(quad, kept_vtx, kept_prim),
+                        Some(p) => p.translate_variant(quad, variant),
                         None => None,
                     };
                     if let Some(p_ms) = p_ms
                         && (ps.is_none() || p_ps.is_some())
                         && p_ms.host.ms_output_bytes < ms_t.host.ms_output_bytes
                     {
-                        let masks = (kept_vtx, kept_prim);
-                        pruned_pair = [Some((p_ms, masks)), p_ps.map(|t| (t, masks))];
+                        own_pair = [Some((p_ms, variant)), p_ps.map(|t| (t, variant))];
                         MESH_PRUNED_PIPELINES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
+        }
+        if packed {
+            let (ms, ps) = (mesh?, find("pixel")?);
+            // (masks of all ones prune nothing)
+            let (kept, bytes) = match &own_pair[0] {
+                Some((t, v)) => ((v.kept_vtx, v.kept_prim), t.host.ms_output_bytes),
+                None => ((u64::MAX, u64::MAX), ms.translated()?.host.ms_output_bytes),
+            };
+            own_pair = packed_pair(ms, ps, kept, bytes)?.map(Some);
         }
         let host = host()?;
 
@@ -1059,12 +1203,12 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
-            let pruned_entry = match visibility {
-                D3D12_SHADER_VISIBILITY_MESH => pruned_pair[0].as_ref(),
-                D3D12_SHADER_VISIBILITY_PIXEL => pruned_pair[1].as_ref(),
+            let own = match visibility {
+                D3D12_SHADER_VISIBILITY_MESH => own_pair[0].as_ref(),
+                D3D12_SHADER_VISIBILITY_PIXEL => own_pair[1].as_ref(),
                 _ => None,
             };
-            let translated = pruned_entry
+            let translated = own
                 .map(|(t, _)| t.as_ref())
                 .or_else(|| translation(shader, quad))?;
             let t = &translated.host;
@@ -1076,8 +1220,8 @@ impl HostPipeline {
             }
             let mut stage = Stage {
                 shader: shader.clone(),
-                pruned: pruned_entry.map(|(t, _)| Arc::clone(t)),
-                prune_masks: pruned_entry.map(|(_, m)| *m),
+                own: own.map(|(t, _)| Arc::clone(t)),
+                variant: own.map(|(_, v)| *v),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
@@ -1220,7 +1364,7 @@ impl HostPipeline {
         let dxils: Vec<Option<Arc<[u8]>>> = stages
             .iter()
             .zip(bound.iter())
-            .map(|(&(s, _, quad), st)| s.dxil_bytes_for_stage(quad, st.prune_masks, st.pruned.as_deref()))
+            .map(|(&(s, _, quad), st)| s.dxil_bytes_for_stage(quad, st.variant, st.own.as_deref()))
             .collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
@@ -1292,6 +1436,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                first_bind: Default::default(),
             });
         }
         let Some(g) = g else {
@@ -1355,6 +1500,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                first_bind: Default::default(),
             });
         }
 
@@ -1547,6 +1693,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            first_bind: Default::default(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

@@ -67,6 +67,7 @@ impl Driver {
                     Ok(Arc::<[u8]>::from(own))
                 },
                 |pso| Ok(pso.clone()),
+                |_, _, _| false,
             )
         });
         if skipped {
@@ -460,6 +461,7 @@ fn unless_on_disk_resets_warming_state_if_make_panics() {
             Ok(Arc::<[u8]>::from(BLOB_A))
         },
         |pso| Ok(pso.clone()),
+        |_, _, _| false,
     );
     assert_eq!(&*direct.unwrap(), BLOB_A);
     assert!(!passed_over());

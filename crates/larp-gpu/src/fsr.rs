@@ -169,6 +169,9 @@ impl Drop for Runtime {
 /// The FSR side of a context the title made: the runtime's, if it made one.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
+    /// Latched when a previous dispatch was skipped or failed so the next
+    /// dispatch passes `reset = 1` instead of reprojecting against stale history.
+    needs_reset: AtomicBool,
 }
 
 /// Since the start: contexts made and destroyed, and refused.
@@ -236,7 +239,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
             "{name}: the title's upscaler context was not made: {why}; its dispatches record nothing and the output \
              keeps what it had"
         );
-        (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
+        (Context { runtime: None, needs_reset: AtomicBool::new(true) }, if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
@@ -309,7 +312,13 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    (
+        Context {
+            runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })),
+            needs_reset: AtomicBool::new(false),
+        },
+        ffx::OK,
+    )
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -339,7 +348,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
 /// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),
@@ -385,15 +394,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     // SAFETY: the title's description of this type.
     let mut title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
     let Some(runtime) = ctx.runtime.clone() else {
+        ctx.needs_reset.store(true, Relaxed);
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
+    let Some(api) = ffx::api(runtime.library) else {
+        ctx.needs_reset.store(true, Relaxed);
+        return ffx::ERROR;
+    };
     let denoiser = match runtime.library {
         ffx::Library::Amd => crate::rr::Denoiser::Fsr,
         ffx::Library::Ditto => crate::rr::Denoiser::Ditto,
     };
-    if crate::rr::switching(denoiser) {
+    if crate::rr::switching(denoiser) || ctx.needs_reset.swap(false, Relaxed) {
         title.reset = 1;
     }
     let mut code = ffx::ERROR;
@@ -421,10 +434,34 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         if missing.is_empty() {
+            let mv_size = if ctx_flags & DISPLAY_RESOLUTION_MV != 0 {
+                title.upscale
+            } else {
+                title.render
+            };
+            let sanitized = crate::dlss::sanitize::record_pair(
+                list,
+                host[0],
+                host[2],
+                title.render,
+                mv_size,
+            );
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.raw().as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
+                if i == 0
+                    && let Some(clean_color) = sanitized.as_ref().and_then(|s| s.color.as_ref())
+                {
+                    *resource = ffx::resource(clean_color, ffx::STATE_COMPUTE_READ);
+                    continue;
+                }
+                if i == 2
+                    && let Some(clean_mv) = sanitized.as_ref().and_then(|s| s.vectors.as_ref())
+                {
+                    *resource = ffx::resource(clean_mv, ffx::STATE_COMPUTE_READ);
+                    continue;
+                }
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
                     Some(h) => ffx::resource(h, stated),
@@ -440,6 +477,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
         } else {
+            ctx.needs_reset.store(true, Relaxed);
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -459,6 +497,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
+            ctx.needs_reset.store(true, Relaxed);
             once_failed("dispatching", result);
             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
@@ -489,6 +528,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
+        ctx.needs_reset.store(true, Relaxed);
         SKIPPED.fetch_add(1, Relaxed);
     }
     code

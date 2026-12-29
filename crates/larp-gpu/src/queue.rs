@@ -798,10 +798,51 @@ fn release_held_at_present(late: bool) {
     if late {
         drain_held(false);
     }
+    send_late_heaps();
     drain_held(true);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
+    }
+}
+
+/// Whether something held stands behind a memory value that nothing has
+/// stored yet, or has sent the card to store.
+fn behind_a_value<'a>(held: impl IntoIterator<Item = &'a Held>, met: impl Fn(&crate::list::ValueWait) -> bool) -> bool {
+    held.into_iter().any(|h| matches!(h, Held::Value(wait) if !met(wait)))
+}
+
+/// At a present, before the waits are passed unmet: a queue that still
+/// stands behind a memory value may stand at the title's gate, whose job
+/// writes the frame's heaps back and then stores the value. The frame would
+/// run on what the card had at those addresses two or three frames before.
+/// The bytes are final by then, so what the job has not announced yet is
+/// announced here (`crate::heapfeed::send_late`); nothing waits. Call with
+/// [`RELEASING`] held.
+fn send_late_heaps() {
+    let queues = lock(&WAITING).clone();
+    let behind = queues.into_iter().any(|q| {
+        // SAFETY: a live queue: one is freed and taken off the list only
+        // with `RELEASING` held, which the caller holds ([`release`]).
+        let queue = unsafe { &*(q as *const Queue) };
+        behind_a_value(lock(&queue.held).iter(), |wait| value_met(wait).is_some())
+    });
+    if !behind {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let Some(sent) = crate::heapfeed::send_late() else { return };
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if times <= 4 || times.is_power_of_two() {
+        tracing::info!(
+            times,
+            next_open = sent.next_open,
+            bytes = sent.bytes,
+            us = started.elapsed().as_micros() as u64,
+            "queues: a present came before the title's job that writes the frame's heaps back; the present sent them to \
+             the card (said four times, then at each power of two)"
+        );
     }
 }
 
@@ -1366,7 +1407,9 @@ extern "system" fn present(
     // present, everything a queue still holds, the wait passed unmet. A
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
-    // still held a submission at a present" (once).
+    // still held a submission at a present" (once). What the late job would
+    // have announced is announced first ([`send_late_heaps`]), so the frame
+    // is drawn from its own bytes all the same.
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
@@ -1436,9 +1479,9 @@ extern "system" fn present(
             // SAFETY: each plane lists `count` resources.
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
-        let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
-        crate::reflex::present_end(reflex);
+        let mut reflex = crate::reflex::present_begin();
+        let shown = host.present(&texture, &over, frame, &mut reflex);
+        reflex.finish();
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]

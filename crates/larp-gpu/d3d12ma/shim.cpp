@@ -22,8 +22,23 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+
+extern std::atomic<ID3D12Heap*> g_AvoidedHeap;
+
+namespace D3D12MA {
+class AllocatorPimpl;
+}
+extern "C" HRESULT larp_d3d12ma_pool_allocate_denser(
+    D3D12MA::Pool* pool,
+    const D3D12MA::ALLOCATION_DESC* pAllocDesc,
+    const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+    ID3D12Heap* excludeHeap,
+    UINT64 minTakenBytes,
+    D3D12MA::Allocation** ppAllocation);
+extern "C" ID3D12Heap* larp_d3d12ma_pool_find_sparsest(D3D12MA::Pool* pool);
 
 // Best-fit texture heap packing (`STRATEGY_MIN_MEMORY` by default; `LARP_TEXHEAP_FIT=0`
 // restores D3D12MA's default balanced choice). Cuts stranded free VRAM inside texture heaps
@@ -132,8 +147,19 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool_idx];
         const D3D12MA::ALLOCATION_FLAGS fit = texheap_fit();
-        in.Flags = fit | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
-        hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+        if (!grow) {
+            // Over VRAM target: pack into an already-occupied denser block first
+            // (skipping the draining avoided heap and empty spare blocks) so empty
+            // spares stay empty and can return to WDDM.
+            ID3D12Heap* const avoided = g_AvoidedHeap.load(std::memory_order_relaxed);
+            hr = larp_d3d12ma_pool_allocate_denser(heaps->pools[pool_idx], &in, info, avoided, 0, &piece);
+        } else {
+            hr = E_OUTOFMEMORY;
+        }
+        if (FAILED(hr)) {
+            in.Flags = fit | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+            hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+        }
         if (FAILED(hr) && !grow) {
             in.Flags = fit;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
@@ -219,5 +245,9 @@ extern "C" BOOL larp_d3d12ma_spares(Heaps* heaps, UINT64 count, UINT64 max_relea
         }
         remaining = (released < remaining) ? (remaining - released) : 0;
     }
+    // Under tight spare budgets, steer new transient streamed-texture placements away
+    // from the sparsest non-empty block in pool[3] so it naturally drains and returns to WDDM.
+    ID3D12Heap* avoided = (count <= 2) ? larp_d3d12ma_pool_find_sparsest(heaps->pools[3]) : nullptr;
+    g_AvoidedHeap.store(avoided, std::memory_order_relaxed);
     return has_more ? 1 : 0;
 }

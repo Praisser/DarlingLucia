@@ -843,6 +843,17 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    if !title_placed {
+        // When the OS picks a fresh address for a new reservation, any prior
+        // entry overlapping `[base, base + len)` came from memory the title
+        // already freed and the OS recycled; prune stale overlapping records.
+        let end = base.saturating_add(len);
+        regions.retain(|r| {
+            (r.base, r.len) == (base, len)
+                || r.base.saturating_add(r.len) <= base
+                || end <= r.base
+        });
+    }
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
         return;
@@ -1463,5 +1474,22 @@ mod tests {
         if TAKEN_NOW[0].load(Relaxed) == 0 {
             assert!(!ANY_TAKEN.load(Acquire));
         }
+    }
+
+    #[test]
+    fn os_chosen_reservation_prunes_stale_overlapping_regions() {
+        let base = 0x6666_0000_0000usize;
+        // Simulate an earlier reservation that was freed and later reused by the OS.
+        reserved(base, 0x4000, 1, 0, 0x04, false);
+        reserved(base + 0x1000, 0x2000, 2, 0, 0x04, true);
+        // A new OS-chosen reservation over the same address range prunes stale entries.
+        reserved(base, 0x8000, 3, 0, 0x04, false);
+        let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        let matches: Vec<_> = regions
+            .iter()
+            .filter(|r| r.base >= base && r.base < base + 0x8000)
+            .map(|r| (r.base, r.len, r.kind))
+            .collect();
+        assert_eq!(matches, vec![(base, 0x8000, 3)]);
     }
 }

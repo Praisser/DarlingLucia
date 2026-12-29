@@ -39,6 +39,11 @@ pub const NEXT_SECTION: u32 = 0x2000;
 /// On a row of keys: no key at all (Delete), or all but the last (Backspace).
 pub const CLEAR_KEYS: u32 = 0x4000;
 pub const REMOVE_KEY: u32 = 0x8000;
+/// Opens/focuses Search or clears active search filter (Controller `Y`).
+pub const SEARCH: u32 = 0x1_0000;
+/// Fast page-scroll up/down (Controller `Right Stick` / `RT`).
+pub const FAST_UP: u32 = 0x2_0000;
+pub const FAST_DOWN: u32 = 0x4_0000;
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -47,10 +52,25 @@ pub fn from_pad(pad: bool) {
     }
 }
 
-const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
+const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT | FAST_UP | FAST_DOWN;
 /// A direction held repeats after this, then this often.
-const REPEAT_AFTER: Duration = Duration::from_millis(350);
-const REPEAT_EVERY: Duration = Duration::from_millis(90);
+const REPEAT_AFTER: Duration = Duration::from_millis(320);
+const REPEAT_EVERY: Duration = Duration::from_millis(65);
+
+static PREVIEW_PEEK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_preview_peek(on: bool) {
+    if PREVIEW_PEEK.swap(on, Ordering::AcqRel) != on
+        && let Some(s) = state().as_ref()
+        && s.menu.open
+    {
+        show(s);
+    }
+}
+
+pub(super) fn preview_peek() -> bool {
+    PREVIEW_PEEK.load(Ordering::Acquire)
+}
 /// Upper bound on post-close / post-rebind input swallowing: long enough for
 /// a slow controller close chord (e.g. holding View+Menu for ~1 s so View does
 /// not leak into the title and open the map), yet short enough that a genuinely
@@ -488,6 +508,8 @@ pub(super) struct Menu {
     pub(super) find_vk: Option<u8>,
     pub(super) num_edit: Option<NumEdit>,
     pub(super) armed_reset_cat: Option<mouse::Group>,
+    #[cfg(test)]
+    force_classic: bool,
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -517,9 +539,16 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
-pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+/// Unified frosted-glass UI replaces the legacy ASCII cell panel at runtime.
+pub(super) fn classic(_s: &State) -> bool {
+    #[cfg(test)]
+    {
+        return _s.menu.force_classic;
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -568,12 +597,15 @@ pub(super) fn switch_style(s: &mut State) {
     if s.menu.search.active() {
         leave_search(s);
     }
-    let to = !classic(s);
-    set_value(s, "style", Some(if to { "classic" } else { "new" }));
-    if to {
-        keep_cursor_in_view(s);
-    } else {
-        super::look::ensure_visible(s);
+    #[cfg(test)]
+    {
+        let to = !classic(s);
+        s.menu.force_classic = to;
+        if to {
+            keep_cursor_in_view(s);
+        } else {
+            super::look::ensure_visible(s);
+        }
     }
 }
 
@@ -684,6 +716,8 @@ fn back(s: &mut State) {
     }
     if s.menu.search.active() && s.menu.edit.is_none() && s.menu.look.choosing.is_none() && !s.menu.look.asks() {
         leave_search(s);
+    } else if s.menu.search.typing {
+        s.menu.search.typing = false;
     } else {
         act_on(s, BACK);
     }
@@ -934,6 +968,21 @@ pub(super) fn click(s: &mut State, kind: Click, hit: Option<Hit>) {
     s.menu.search.typing = hit == Some(Hit::Search);
     let act = match hit {
         None | Some(Hit::Search) => return,
+        Some(Hit::SearchClear) => {
+            s.menu.search = pointer::Search::default();
+            super::look::search_changed(s);
+            return;
+        }
+        Some(Hit::StepLeft(row)) => {
+            super::look::go_to(s, row);
+            LEFT
+        }
+        Some(Hit::StepRight(row)) => {
+            super::look::go_to(s, row);
+            RIGHT
+        }
+        Some(Hit::ResetYes) => CONFIRM,
+        Some(Hit::ResetNo) => BACK,
         Some(Hit::FoldAll) => return fold_all_controls(s),
         Some(Hit::Filter(idx)) => return set_filter(s, idx),
         Some(Hit::FindKey) => return start_find_key(s),
@@ -1374,6 +1423,8 @@ pub(super) fn step(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8], n
         }
     }
     if pressed & TOGGLE != 0 {
+        s.menu.look.hovered_row = None;
+        pointer::clear_hover();
         if s.menu.open {
             close(s);
         } else {
@@ -1401,6 +1452,17 @@ pub(super) fn step(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8], n
     }
     let clicks = pointer::take();
     let clicked = !clicks.is_empty();
+    if clicked {
+        s.menu.look.pad = false;
+        s.menu.look.hovered_row = None;
+    }
+    let mut hover_changed = false;
+    if let Some(hovered) = pointer::poll_hover_row()
+        && s.menu.look.hovered_row != hovered
+    {
+        s.menu.look.hovered_row = hovered;
+        hover_changed = true;
+    }
     for (kind, at) in clicks {
         click(s, kind, pointer::hit(at));
         if !s.menu.open {
@@ -1417,12 +1479,28 @@ pub(super) fn step(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8], n
     } else {
         false
     };
+    if pressed & SEARCH != 0 {
+        s.menu.look.hovered_row = None;
+        pointer::clear_hover();
+        if s.menu.search.active() {
+            leave_search(s);
+        } else {
+            (s.menu.search.typing, s.menu.edit, s.menu.look.choosing) = (true, None, None);
+        }
+        show(s);
+        return true;
+    }
     if s.menu.search.typing {
+        if pressed & BACK != 0 {
+            s.menu.search.typing = false;
+            show(s);
+            return true;
+        }
         s.menu.repeat = None;
         if s.menu.search.type_keys(&fresh, raw_vks) {
             search_changed(s);
         }
-        if !fresh.is_empty() || dragged {
+        if !fresh.is_empty() || dragged || hover_changed {
             show(s);
         }
         if notches == 0 {
@@ -1529,12 +1607,14 @@ pub(super) fn step(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8], n
         return true;
     }
     if act != 0 {
+        s.menu.look.hovered_row = None;
+        pointer::clear_hover();
         if act & BACK != 0 { back(s) } else { act_on(s, act) }
         s.menu.armed_act = act;
     }
     if s.menu.open {
         scroll(s, notches);
-        if act != 0 || notches != 0 || clicked || dragged {
+        if act != 0 || notches != 0 || clicked || dragged || hover_changed {
             show(s);
         }
     }
@@ -1615,6 +1695,7 @@ pub(super) fn close(s: &mut State) {
         &s.menu.last_vks,
         Instant::now(),
     ));
+    PREVIEW_PEEK.store(false, Ordering::Release);
     overlay::hide();
 }
 
@@ -1720,6 +1801,7 @@ pub(super) fn rebinding_control(s: &State) -> Option<usize> {
 /// Opens the classic panel with the cursor on control `key`.
 #[cfg(test)]
 pub(super) fn open_controls_at(s: &mut State, key: &str) {
+    s.menu.force_classic = true;
     s.menu.open = true;
     s.menu.page = TAB_CONTROLS;
     let idx = mouse::CONTROLS.iter().position(|m| m.key == key).unwrap();
@@ -1732,6 +1814,8 @@ pub(super) fn open_controls_at(s: &mut State, key: &str) {
 /// Shows every row of every tab of the classic panel.
 #[cfg(test)]
 pub(super) fn go_over_classic(s: &mut State) {
+    let was = s.menu.force_classic;
+    s.menu.force_classic = true;
     for page in 0..PAGE_COUNT {
         s.menu.page = page;
         if page == TAB_CONTROLS {
@@ -1753,6 +1837,7 @@ pub(super) fn go_over_classic(s: &mut State) {
             show_classic(s);
         }
     }
+    s.menu.force_classic = was;
 }
 
 #[cfg(test)]

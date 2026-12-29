@@ -6,12 +6,8 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
-      use_pgo:
-        description: 'Apply LLVM PGO profile when PGO_PROFILE_URL is configured'
-        type: boolean
-        default: true
       pgo_profile_url:
-        description: 'Optional override URL to a .profdata.zst, .zip, or .profdata profile'
+        description: 'Required override URL to a .profdata.zst, .zip, or .profdata profile (when PGO_PROFILE_URL var is unset)'
         type: string
         default: ''
 
@@ -83,21 +79,17 @@ jobs:
       - name: Policy check
         run: cargo xtask policy
 
-      - name: Fetch LLVM PGO Profile (optional)
+      - name: Fetch LLVM PGO Profile (required — PGO-only release policy)
         id: pgo
         shell: pwsh
         env:
-          INPUT_USE_PGO: ${{ github.event.inputs.use_pgo }}
           INPUT_PGO_URL: ${{ github.event.inputs.pgo_profile_url }}
           VAR_PGO_URL: ${{ vars.PGO_PROFILE_URL }}
           VAR_PGO_SHA256: ${{ vars.PGO_PROFILE_SHA256 }}
         run: |
-          $usePgo = if ($env:INPUT_USE_PGO -eq 'false') { $false } else { $true }
           $url = if ($env:INPUT_PGO_URL) { $env:INPUT_PGO_URL.Trim() } else { $env:VAR_PGO_URL.Trim() }
-          if (-not $usePgo -or -not $url) {
-            Write-Host "::warning::Building standard release LTO without PGO (PGO_PROFILE_URL unset or use_pgo=false)."
-            "pgo_active=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            exit 0
+          if (-not $url) {
+            throw "PGO-only release policy: PGO_PROFILE_URL (or workflow_dispatch pgo_profile_url) is required; non-PGO release builds/uploads are disabled."
           }
           try {
             $pgoDir = Join-Path $env:RUNNER_TEMP "pgo"
@@ -151,14 +143,13 @@ jobs:
           PGO_ACTIVE: ${{ steps.pgo.outputs.pgo_active }}
           PGO_PROFDATA: ${{ steps.pgo.outputs.profdata_path }}
         run: |
-          if ($env:PGO_ACTIVE -eq 'true' -and $env:PGO_PROFDATA -and (Test-Path $env:PGO_PROFDATA)) {
-            $sep = [char]0x1f
-            $parts = @('-C', 'target-cpu=x86-64-v3', "-Cprofile-use=$($env:PGO_PROFDATA)", '-Cllvm-args=-pgo-warn-missing-function')
-            $env:CARGO_ENCODED_RUSTFLAGS = ($parts -join [string]$sep)
-            Write-Host "Compiling DarlingLucia.exe with LLVM PGO ($($env:PGO_PROFDATA))..."
-          } else {
-            Write-Host "Compiling DarlingLucia.exe with standard release LTO..."
+          if ($env:PGO_ACTIVE -ne 'true' -or -not $env:PGO_PROFDATA -or -not (Test-Path $env:PGO_PROFDATA)) {
+            throw "PGO-only release policy: missing merged.profdata; refusing to build/upload a non-PGO release binary."
           }
+          $sep = [char]0x1f
+          $parts = @('-C', 'target-cpu=x86-64-v3', "-Cprofile-use=$($env:PGO_PROFDATA)", '-Cllvm-args=-pgo-warn-missing-function')
+          $env:CARGO_ENCODED_RUSTFLAGS = ($parts -join [string]$sep)
+          Write-Host "Compiling DarlingLucia.exe with LLVM PGO ($($env:PGO_PROFDATA))..."
           cargo build --release --locked --bin DarlingLucia
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

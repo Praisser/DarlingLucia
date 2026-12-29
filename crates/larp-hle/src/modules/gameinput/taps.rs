@@ -1,7 +1,8 @@
-//! Keep a sampled digital KB/M tap visible to one current-reading request
-//! for this pad. With an 8 ms poll, a short press and release can both
-//! precede the next title frame. Never replay taps on a later device or
-//! after a long stall; analog stick motion follows its own rules.
+//! Keep a sampled digital KB/M tap, or one of a pad's buttons, visible to
+//! one current-reading request for this pad. With an 8 ms poll, a short
+//! press and release can both precede the next title frame. Never replay
+//! taps on a later device or after a long stall; analog stick motion
+//! follows its own rules.
 use super::PadState;
 
 #[derive(Default)]
@@ -42,12 +43,34 @@ impl Taps {
         keys
     }
 
+    /// As [`Self::poll`] for a pad in the player's hands: its buttons only.
+    /// Its triggers go by how far they are pulled, and stay as they are.
+    pub(super) fn poll_buttons(&mut self, pad: PadState, active: bool, now: u64) -> PadState {
+        let buttons = PadState { left_trigger: 0.0, right_trigger: 0.0, ..pad };
+        PadState { buttons: self.poll(buttons, active, now).buttons, ..pad }
+    }
+
     pub(super) fn read(&mut self, pad: PadState) { self.pending &= !bits(pad); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_press_of_a_pad_is_read_once_and_its_triggers_stay_as_they_are() {
+        let at = |buttons, right_trigger| PadState { buttons, right_trigger, ..PadState::default() };
+        let mut t = Taps::default();
+        assert_eq!(t.poll_buttons(at(4, 0.6), true, 8_000), at(4, 0.6));
+        let read = t.poll_buttons(at(0, 0.55), true, 16_000);
+        assert_eq!(read, at(4, 0.55));
+        t.read(read);
+        assert_eq!(t.poll_buttons(at(0, 0.0), true, 24_000), at(0, 0.0));
+        // One that began under a menu of ours is not the title's.
+        t.poll_buttons(at(4, 0.0), true, 32_000);
+        t.poll_buttons(at(0, 0.0), false, 40_000);
+        assert_eq!(t.poll_buttons(at(0, 0.0), true, 48_000), at(0, 0.0));
+    }
     use crate::modules::gameinput::A;
 
     #[test]
