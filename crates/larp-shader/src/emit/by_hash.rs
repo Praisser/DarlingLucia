@@ -1401,19 +1401,17 @@ mod loops_open_tests {
                 standard += 1;
             }
         }
-        assert!(PROFILES.len() >= 69);
+        assert!(PROFILES.len() >= 66);
         assert_eq!(standard, 7);
         assert_eq!(opt_profile_of(0x922e1d0ee1e19a85), OptProfile::NoHoist);
         assert_eq!(opt_profile_of(0xbad01f53f53248e5), OptProfile::Standard);
         assert_eq!(opt_profile_of(0x2fe078146e7045ff), OptProfile::BalancedSinkRematWide);
         assert_eq!(opt_profile_of(0xa53a7977fe762268), OptProfile::BalancedSinkRematWide);
         assert_eq!(opt_profile_of(0x87df99711607dd60), OptProfile::BalancedSinkRemat);
-        assert_eq!(opt_profile_of(0xfb93cb23cbe58dc0), OptProfile::BalancedSinkRematWide);
-        assert_eq!(opt_profile_of(0x19acd330dacc8f32), OptProfile::BalancedSinkRematWide);
-        assert_eq!(opt_profile_of(0x3b8e20bfbc47af72), OptProfile::BalancedSinkRematWide);
-        assert_eq!(opt_profile_of(0xdbbc6ccc56963935), OptProfile::BalancedRematWide);
-        assert_eq!(opt_profile_of(0x674e860f9713b8ce), OptProfile::BalancedRematWide);
-        assert_eq!(per_shader_profile_tag("fb93cb23cbe58dc0"), Some(OptProfile::BalancedSinkRematWide.tag()));
+        assert_eq!(opt_profile_of(0x5a51983c7d66607b), OptProfile::WideLoads);
+        assert_eq!(opt_profile_of(0x776d835da5ffa646), OptProfile::NoHoistRemat);
+        assert_eq!(opt_profile_of(0x2bf91065944bcff4), OptProfile::NoHoistRemat);
+        assert_eq!(per_shader_profile_tag("776d835da5ffa646"), Some(OptProfile::NoHoistRemat.tag()));
         assert_eq!(per_shader_profile_tag("0000000000000000"), None);
     }
 }

@@ -522,9 +522,9 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 }
 
 fn parse_barrier_redundant_fold(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -4946,7 +4946,7 @@ mod sync_access_tests {
 
     #[test]
     fn legacy_barrier_fold_drops_noops_and_back_to_back_uavs_but_preserves_separated() {
-        assert!(parse_barrier_redundant_fold(None));
+        assert!(!parse_barrier_redundant_fold(None));
         assert!(parse_barrier_redundant_fold(Some("1")));
         assert!(!parse_barrier_redundant_fold(Some("0")));
         assert!(!parse_barrier_redundant_fold(Some("off")));

@@ -1258,9 +1258,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
 }
 
 fn parse_queue_wait_dedup(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -2035,7 +2035,7 @@ mod tests {
     fn queue_wait_dedup_is_strictly_monotonic_and_resets_when_queue_clears() {
         use super::{Held, parse_queue_wait_dedup, should_skip_queued_wait};
 
-        assert!(parse_queue_wait_dedup(None));
+        assert!(!parse_queue_wait_dedup(None));
         assert!(parse_queue_wait_dedup(Some("1")));
         assert!(!parse_queue_wait_dedup(Some("0")));
         assert!(!parse_queue_wait_dedup(Some("off")));

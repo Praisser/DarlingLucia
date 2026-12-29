@@ -716,9 +716,9 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 }
 
 fn parse_mip_copy_batch(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -3975,7 +3975,8 @@ mod max_tex_dim_tests {
 
     #[test]
     fn mip_copy_batch_merges_compatible_ops_and_respects_hazards() {
-        assert!(parse_mip_copy_batch(None));
+        assert!(!parse_mip_copy_batch(None));
+        assert!(parse_mip_copy_batch(Some("1")));
         assert!(!parse_mip_copy_batch(Some("0")));
         assert!(!parse_mip_copy_batch(Some("off")));
 

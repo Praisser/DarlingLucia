@@ -274,7 +274,8 @@ const SMALL_MAX: usize = 4096;
 /// sequential staging write and `CopyBufferRegion` when `LARP_HEAP_COALESCE_DEDUP`
 /// is enabled.
 const COALESCE_GAP: u64 = 2048;
-/// Legacy default gap retained for `LARP_HEAP_COALESCE_DEDUP=0` rollback.
+/// Legacy default gap kept for reference/tests (`parse_coalesce_gap` defaults to `2048`).
+#[cfg(test)]
 const LEGACY_COALESCE_GAP: u64 = 512;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 const SCRATCH_CAP: usize = 4 << 20;
@@ -312,22 +313,22 @@ fn coalesce_on() -> bool {
     })
 }
 
-/// `LARP_HEAP_COALESCE_DEDUP` (default `1`): enables sequence-preserving
-/// overlap dedup across consecutive `PendingBatch::Small` batches, bounded
-/// per-block gap-amplification capping, and the `2048 B` default coalesce gap
-/// (explicit `LARP_HEAP_COALESCE_GAP` always overrides the default).
+/// `LARP_HEAP_COALESCE_DEDUP` (default `0`): opt-in sequence-preserving
+/// overlap dedup across consecutive `PendingBatch::Small` batches with bounded
+/// per-block gap-amplification capping. Default off to avoid exhausting the
+/// 384 KiB batch gap budget across merged 8 MiB spans; stable `sort_by_key`
+/// and the `2048 B` default coalesce gap remain active regardless.
 fn coalesce_dedup_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_HEAP_COALESCE_DEDUP")
+        std::env::var("LARP_HEAP_COALESCE_DEDUP")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
 }
 
-fn parse_coalesce_gap(raw: Option<&str>, dedup_on: bool) -> u64 {
-    let default = if dedup_on { COALESCE_GAP } else { LEGACY_COALESCE_GAP };
-    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, |g| g.min(4096))
+fn parse_coalesce_gap(raw: Option<&str>, _dedup_on: bool) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(COALESCE_GAP, |g| g.min(4096))
 }
 
 /// `LARP_HEAP_COALESCE_GAP`: the widest gap, in bytes, bridged between two
@@ -3662,7 +3663,7 @@ mod coalesce_tests {
         assert_eq!(COALESCE_GAP, 2048);
         assert_eq!(LEGACY_COALESCE_GAP, 512);
         assert_eq!(parse_coalesce_gap(None, true), 2048);
-        assert_eq!(parse_coalesce_gap(None, false), 512);
+        assert_eq!(parse_coalesce_gap(None, false), 2048);
         assert_eq!(parse_coalesce_gap(Some("0"), true), 0);
         assert_eq!(parse_coalesce_gap(Some("512"), true), 512);
         assert_eq!(parse_coalesce_gap(Some("1024"), false), 1024);
@@ -3670,7 +3671,7 @@ mod coalesce_tests {
         assert_eq!(parse_coalesce_gap(Some("4096"), true), 4096);
         assert_eq!(parse_coalesce_gap(Some("99999"), true), 4096);
         assert_eq!(parse_coalesce_gap(Some("bogus"), true), 2048);
-        assert_eq!(parse_coalesce_gap(Some("bogus"), false), 512);
+        assert_eq!(parse_coalesce_gap(Some("bogus"), false), 2048);
     }
 
     #[test]

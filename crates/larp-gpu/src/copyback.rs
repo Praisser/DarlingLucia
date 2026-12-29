@@ -78,9 +78,9 @@ pub(super) fn fold_copyback_on() -> bool {
 }
 
 fn parse_copyback_coalesce(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -453,7 +453,7 @@ mod source_dedup_tests {
 
     #[test]
     fn copyback_coalesce_defaults_on_and_writes_covers_all_write_states() {
-        assert!(parse_copyback_coalesce(None));
+        assert!(!parse_copyback_coalesce(None));
         assert!(parse_copyback_coalesce(Some("1")));
         assert!(!parse_copyback_coalesce(Some("0")));
         assert!(!parse_copyback_coalesce(Some("off")));
