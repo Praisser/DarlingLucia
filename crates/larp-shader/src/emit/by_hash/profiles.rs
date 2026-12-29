@@ -70,6 +70,13 @@
     (0xa53a7977fe762268, OptProfile::BalancedSinkRematWide),
     (0x87df99711607dd60, OptProfile::BalancedSinkRemat),
 
+    // --- Wave 2 Heavy Pixel + Shared Mesh Profiles (fb93cb23, 19acd330, 3b8e20bf, dbbc6ccc, 674e860f) ---
+    (0xfb93cb23cbe58dc0, OptProfile::BalancedSinkRematWide),
+    (0x19acd330dacc8f32, OptProfile::BalancedSinkRematWide),
+    (0x3b8e20bfbc47af72, OptProfile::BalancedSinkRematWide),
+    (0xdbbc6ccc56963935, OptProfile::BalancedRematWide),
+    (0x674e860f9713b8ce, OptProfile::BalancedRematWide),
+
     // --- Explicit Standard Pins (prevent Auto Balanced heuristic from hurting hot-loop shaders) ---
     (0xbad01f53f53248e5, OptProfile::Standard),
     (0x117143a278e9a631, OptProfile::Standard),
