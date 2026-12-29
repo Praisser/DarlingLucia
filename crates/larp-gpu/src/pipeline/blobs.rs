@@ -1123,7 +1123,8 @@ fn write_with_index(
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), TEMP_SEQ.fetch_add(1, Relaxed)));
     let create_tmp = || match std::fs::File::create(&tmp) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {

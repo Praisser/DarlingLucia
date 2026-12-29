@@ -57,11 +57,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
-/// Default buffer heap size (`128 MiB`), tight size (`32 MiB`, as `MOST`)
-/// for `Kind::Card` on `< 9 GiB` DXGI budgets to cut buffer-heap
-/// fragmentation and idle spare VRAM, and the largest buffer cut from a heap (`32 MiB`).
+/// Default buffer heap size (`128 MiB`), tight size (`16 MiB`) for `Kind::Card`
+/// on `< 9 GiB` DXGI budgets to cut buffer-heap fragmentation and stranded VRAM
+/// on 8 GB cards, and the largest buffer cut from a heap (`32 MiB`).
 const HEAP_LARGE: u64 = 128 << 20;
-const HEAP_TIGHT: u64 = 32 << 20;
+const HEAP_TIGHT: u64 = 16 << 20;
 const HEAP_TIGHT_UNDER: u64 = 9 << 30;
 const MOST: u64 = 32 << 20;
 
@@ -237,7 +237,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         pool.growth.begin(Instant::now)?
     };
-    let heap_bytes = heap_size_for(kind);
+    let heap_bytes = heap_size_for(kind).max(len);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_bytes,
         Properties: match kind {
