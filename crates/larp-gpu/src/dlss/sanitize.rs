@@ -10,8 +10,9 @@
 //!   (`+Inf` clamped to `65000.0` so bright highlights never turn into black dots).
 //! - Non-finite motion-vector components are replaced with `0.0` while finite signed MVs pass
 //!   through bit-exact.
-//! - Uses a single texture per queue type (`compute: bool`) because command lists on one queue
-//!   execute in submission order, saving ~170 MB VRAM compared to multi-frame rings.
+//! - Uses a 4-frame ring per `(kind, compute, format, size)` allocated at full source-texture
+//!   dimensions (matching `Depth` and the title's `Color`/`MotionVectors` textures) with enhanced
+//!   barriers so in-flight frames never alias and DLSS subrect reprojection stays aligned.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -20,9 +21,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::s;
 
-use crate::host::{HostList, transition};
+use crate::host::HostList;
 
 const GROUP: u32 = 8;
+const RING: usize = 4;
 const HEAPS: usize = 16;
 const VIEWS: u32 = 4; // t0 color_in, t1 mv_in, u0 color_out, u1 mv_out
 const CONSTANTS: u32 = 5;
@@ -268,7 +270,8 @@ struct PooledCopy {
     compute: bool,
     format: DXGI_FORMAT,
     size: [u32; 2],
-    texture: ID3D12Resource,
+    next: usize,
+    textures: Vec<ID3D12Resource>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for PooledCopy {}
@@ -319,10 +322,12 @@ fn acquire_copy(
 ) -> Option<ID3D12Resource> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = pool
-        .iter()
+        .iter_mut()
         .find(|e| e.kind == kind && e.compute == compute && e.format == format && reusable(e.size, size))
     {
-        return Some(entry.texture.clone());
+        let tex = entry.textures[entry.next % entry.textures.len()].clone();
+        entry.next = entry.next.wrapping_add(1);
+        return Some(tex);
     }
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -336,18 +341,23 @@ fn acquire_copy(
         ..Default::default()
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: plain committed texture creation in REST.
-    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made) }.ok()?;
-    let tex = made?;
-    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &tex);
-    crate::residency::set_resource(device, &tex, crate::residency::Priority::Elevated);
+    let mut textures = Vec::with_capacity(RING);
+    for _ in 0..RING {
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed texture creation in REST.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made) }.ok()?;
+        let tex = made?;
+        crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &tex);
+        crate::residency::set_resource(device, &tex, crate::residency::Priority::Elevated);
+        textures.push(tex);
+    }
     if let Some(pos) = pool.iter().position(|e| e.kind == kind && e.compute == compute) {
         let old = pool.swap_remove(pos);
         crate::host::retire(old);
     }
-    pool.push(PooledCopy { kind, compute, format, size, texture: tex.clone() });
-    Some(tex)
+    let first = textures[0].clone();
+    pool.push(PooledCopy { kind, compute, format, size, next: 1, textures });
+    Some(first)
 }
 
 /// Sanitized outputs from [`record_pair`]: `Some` where a float texture was sanitized,
@@ -386,8 +396,12 @@ pub(crate) fn record_pair(
         Some((fmt, [d.Width as u32, d.Height]))
     };
 
-    let c_in = color.and_then(|t| inspect(t, render).map(|(f, _)| (t, f, render)));
-    let v_in = vectors.and_then(|t| inspect(t, vectors_size).map(|(f, _)| (t, f, vectors_size)));
+    // Allocate sanitized copies at the full source texture dimensions (matching Depth and the
+    // title's Color/MotionVectors textures) while dispatching over the active render/MV subrect.
+    // Shrinking copies to the render subrect mismatches Depth dimensions and corrupts DLSS
+    // motion-vector reprojection across moving objects.
+    let c_in = color.and_then(|t| inspect(t, render).map(|(f, source_size)| (t, f, source_size)));
+    let v_in = vectors.and_then(|t| inspect(t, vectors_size).map(|(f, source_size)| (t, f, source_size)));
     if c_in.is_none() && v_in.is_none() {
         return None;
     }
@@ -442,13 +456,15 @@ pub(crate) fn record_pair(
     let mut to_uav = Vec::with_capacity(2);
     let mut to_srv = Vec::with_capacity(2);
     if let Some(ref c) = c_out {
-        to_uav.push(transition(c, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-        to_srv.push(transition(c, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST));
+        let [enter, leave] = crate::barriers::srv_to_uav_around(c);
+        to_uav.push(enter);
+        to_srv.push(leave);
         list.keep(c);
     }
     if let Some(ref v) = v_out {
-        to_uav.push(transition(v, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-        to_srv.push(transition(v, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST));
+        let [enter, leave] = crate::barriers::srv_to_uav_around(v);
+        to_uav.push(enter);
+        to_srv.push(leave);
         list.keep(v);
     }
 
@@ -469,14 +485,14 @@ pub(crate) fn record_pair(
         device.CreateUnorderedAccessView(co, None::<&ID3D12Resource>, Some(&uav(cof)), at(2));
         device.CreateUnorderedAccessView(vo, None::<&ID3D12Resource>, Some(&uav(vof)), at(3));
 
-        raw.ResourceBarrier(&to_uav);
+        crate::barriers::record_textures(raw, &to_uav);
         raw.SetDescriptorHeaps(&[Some(heap.clone())]);
         raw.SetComputeRootSignature(&pass.root);
         raw.SetPipelineState(&pass.pso);
         raw.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
         raw.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         raw.Dispatch(dispatch[0].div_ceil(GROUP), dispatch[1].div_ceil(GROUP), 1);
-        raw.ResourceBarrier(&to_srv);
+        crate::barriers::record_textures(raw, &to_srv);
     }
     list.keep(&heap);
 

@@ -18,10 +18,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, s};
 
-use crate::host::{HostList, transition};
+use crate::host::HostList;
 use crate::object::This;
 
 const GROUP: u32 = 8;
+const RING: usize = 4;
 const HEAPS: usize = 16;
 const VIEWS: u32 = 4; // t0..t2 SRV + u0 UAV
 const CONSTANTS: u32 = 9;
@@ -250,7 +251,8 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 struct MaskTarget {
     size: [u32; 2],
     compute: bool,
-    texture: ID3D12Resource,
+    next: usize,
+    textures: Vec<ID3D12Resource>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for MaskTarget {}
@@ -327,10 +329,12 @@ fn acquire_heap(device: &ID3D12Device) -> Option<ID3D12DescriptorHeap> {
 fn acquire_target(device: &ID3D12Device, size: [u32; 2], compute: bool) -> Option<ID3D12Resource> {
     let mut pool = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = pool
-        .iter()
+        .iter_mut()
         .find(|t| t.compute == compute && t.size[0] >= size[0] && t.size[1] >= size[1])
     {
-        return Some(t.texture.clone());
+        let tex = t.textures[t.next % t.textures.len()].clone();
+        t.next = t.next.wrapping_add(1);
+        return Some(tex);
     }
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -344,19 +348,24 @@ fn acquire_target(device: &ID3D12Device, size: [u32; 2], compute: bool) -> Optio
         ..Default::default()
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: plain committed texture creation in REST.
-    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made) }.ok()?;
-    let tex = made?;
-    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &tex);
-    crate::residency::set_resource(device, &tex, crate::residency::Priority::Elevated);
+    let mut textures = Vec::with_capacity(RING);
+    for _ in 0..RING {
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed texture creation in REST.
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made) }.ok()?;
+        let tex = made?;
+        crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &tex);
+        crate::residency::set_resource(device, &tex, crate::residency::Priority::Elevated);
+        textures.push(tex);
+    }
     // Replace any smaller entry for the same queue type behind the GPU fence.
     if let Some(pos) = pool.iter().position(|t| t.compute == compute) {
         let old = pool.swap_remove(pos);
         crate::host::retire(old);
     }
-    pool.push(MaskTarget { size, compute, texture: tex.clone() });
-    Some(tex)
+    let first = textures[0].clone();
+    pool.push(MaskTarget { size, compute, next: 1, textures });
+    Some(first)
 }
 
 /// Legacy D3D12 state transition pair when a title mask's stated FidelityFX state
@@ -532,14 +541,15 @@ pub(crate) fn record_combined(
         device.CreateShaderResourceView(ct, Some(&srv(cf)), at(2));
         device.CreateUnorderedAccessView(&out, None::<&ID3D12Resource>, Some(&uav), at(3));
 
-        raw.ResourceBarrier(&[transition(&out, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        let [enter, leave] = crate::barriers::srv_to_uav_around(&out);
+        crate::barriers::record_textures(raw, &[enter]);
         raw.SetDescriptorHeaps(&[Some(heap.clone())]);
         raw.SetComputeRootSignature(&pass.root);
         raw.SetPipelineState(&pass.pso);
         raw.SetComputeRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
         raw.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         raw.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
-        raw.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)]);
+        crate::barriers::record_textures(raw, &[leave]);
     }
     list.keep(&heap);
     list.keep(&out);
