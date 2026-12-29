@@ -83,6 +83,197 @@ fn tablefill_cache_on() -> bool {
     })
 }
 
+/// `LARP_TABLEFILL_INPLACE_REUSE` (default `1`): allows reusing the prior
+/// transient descriptor table at the same root slot ONLY when the active stage
+/// uses a statically known slot bitmask (`every_slot == false`), every word of
+/// every masked slot matches identically, and the command list / buffer /
+/// texture / staging-move / write-lock epochs are unchanged. Unconditionally
+/// bypassed for unbounded/bindless (`every_slot == true`) tables.
+#[inline]
+pub(crate) fn tablefill_inplace_reuse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_TABLEFILL_INPLACE_REUSE")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Scope and epoch guard for transient table in-place reuse. Zero cross-list
+/// or cross-frame reuse is possible: any field change invalidates the slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InPlaceScope {
+    pub list_id: u64,
+    pub part: u64,
+    pub live_serial: u64,
+    pub heap_key: usize,
+    pub buffer_seq: u64,
+    pub texture_seq: u64,
+    pub staging_moved_seq: u64,
+    pub write_lock_epoch: u64,
+}
+
+/// Existing GPU descriptor-list placement returned on an in-place reuse hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InPlacePlacement {
+    pub chunk: usize,
+    pub offset: u64,
+    pub len: usize,
+}
+
+#[derive(Clone, Debug)]
+struct InPlaceEntry {
+    scope: InPlaceScope,
+    root_slot: u32,
+    layout: u64,
+    count: u32,
+    slot_mask: Vec<u64>,
+    /// Raw 8-dword (32 B) descriptor record for each set bit of `slot_mask`,
+    /// stored in ascending slot-index order.
+    masked_words: Vec<[u32; 8]>,
+    placement: InPlacePlacement,
+}
+
+/// Per-command-list transient table reuse cache indexed by root slot.
+///
+/// Strictly rejects unbounded/bindless (`every_slot == true`) stages, empty
+/// slot masks, cross-list/epoch mismatches, layout/count/mask changes, and any
+/// single differing dword inside the active stage's read-slot bitmask.
+#[derive(Default)]
+pub(crate) struct InPlaceReuse {
+    entries: Vec<Option<InPlaceEntry>>,
+}
+
+impl InPlaceReuse {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn invalidate_slot(&mut self, root_slot: u32) {
+        if let Some(slot) = self.entries.get_mut(root_slot as usize) {
+            *slot = None;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_with(
+        &mut self,
+        enabled: bool,
+        scope: InPlaceScope,
+        root_slot: u32,
+        layout: u64,
+        count: u32,
+        every_slot: bool,
+        slot_mask: &[u64],
+        placement: InPlacePlacement,
+        mut read_slot: impl FnMut(u32) -> Option<[u32; 8]>,
+    ) -> bool {
+        if !enabled || every_slot || layout == 0 || !slot_mask.iter().any(|&w| w != 0) {
+            self.invalidate_slot(root_slot);
+            return false;
+        }
+        let mut masked_words = Vec::new();
+        for (word_idx, &bits) in slot_mask.iter().enumerate() {
+            let mut rem = bits;
+            while rem != 0 {
+                let bit = rem.trailing_zeros();
+                rem &= rem - 1;
+                let slot = (word_idx as u32) * 64 + bit;
+                if slot >= count {
+                    self.invalidate_slot(root_slot);
+                    return false;
+                }
+                let Some(raw) = read_slot(slot) else {
+                    self.invalidate_slot(root_slot);
+                    return false;
+                };
+                masked_words.push(raw);
+            }
+        }
+        let idx = root_slot as usize;
+        if self.entries.len() <= idx {
+            self.entries.resize(idx + 1, None);
+        }
+        self.entries[idx] = Some(InPlaceEntry {
+            scope,
+            root_slot,
+            layout,
+            count,
+            slot_mask: slot_mask.to_vec(),
+            masked_words,
+            placement,
+        });
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_reuse_with(
+        &self,
+        enabled: bool,
+        scope: InPlaceScope,
+        root_slot: u32,
+        layout: u64,
+        count: u32,
+        every_slot: bool,
+        slot_mask: &[u64],
+        mut read_slot: impl FnMut(u32) -> Option<[u32; 8]>,
+    ) -> Option<InPlacePlacement> {
+        if !enabled || every_slot || layout == 0 || !slot_mask.iter().any(|&w| w != 0) {
+            return None;
+        }
+        let entry = self.entries.get(root_slot as usize)?.as_ref()?;
+        if entry.scope != scope
+            || entry.root_slot != root_slot
+            || entry.layout != layout
+            || entry.count != count
+            || entry.slot_mask.as_slice() != slot_mask
+        {
+            return None;
+        }
+        let mut idx = 0usize;
+        for (word_idx, &bits) in slot_mask.iter().enumerate() {
+            let mut rem = bits;
+            while rem != 0 {
+                let bit = rem.trailing_zeros();
+                rem &= rem - 1;
+                let slot = (word_idx as u32) * 64 + bit;
+                if slot >= count {
+                    return None;
+                }
+                let cur = read_slot(slot)?;
+                if entry.masked_words.get(idx)? != &cur {
+                    return None;
+                }
+                idx += 1;
+            }
+        }
+        (idx == entry.masked_words.len()).then_some(entry.placement)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_reuse(
+        &self,
+        scope: InPlaceScope,
+        root_slot: u32,
+        layout: u64,
+        count: u32,
+        every_slot: bool,
+        slot_mask: &[u64],
+        read_slot: impl FnMut(u32) -> Option<[u32; 8]>,
+    ) -> Option<InPlacePlacement> {
+        self.try_reuse_with(
+            tablefill_inplace_reuse_on(),
+            scope,
+            root_slot,
+            layout,
+            count,
+            every_slot,
+            slot_mask,
+            read_slot,
+        )
+    }
+}
+
 #[derive(Clone, Default)]
 struct TableCacheSlot {
     layout: u64,
@@ -617,5 +808,104 @@ mod tests {
         let mut out3 = Vec::new();
         assert_eq!(entries(Described::Transient(base), &mut out3), Some(16));
         assert_eq!(out3, vec![3 | (SRV << CLASS_SHIFT), 9 | (SRV << CLASS_SHIFT)]);
+    }
+
+    #[test]
+    fn inplace_reuse_hits_static_mask_invalidates_on_change_and_bypasses_bindless() {
+        let base_scope = InPlaceScope {
+            list_id: 11,
+            part: 2,
+            live_serial: 7,
+            heap_key: 0xABCD,
+            buffer_seq: 100,
+            texture_seq: 200,
+            staging_moved_seq: 300,
+            write_lock_epoch: 400,
+        };
+        let placement = InPlacePlacement { chunk: 3, offset: 0x400, len: 16 };
+        let mask = [0b1010u64]; // static slots 1 and 3 only
+        let mut table = [[0u32; 8]; 8];
+        table[1] = [10, 11, 12, 13, 14, 15, 16, 17];
+        table[3] = [30, 31, 32, 33, 34, 35, 36, 37];
+
+        let mut cache = InPlaceReuse::default();
+        assert!(cache.record_with(
+            true,
+            base_scope,
+            2,
+            0x5000,
+            8,
+            false,
+            &mask,
+            placement,
+            |s| table.get(s as usize).copied(),
+        ));
+
+        // Exact hit with identical masked slots & scope.
+        assert_eq!(
+            cache.try_reuse_with(true, base_scope, 2, 0x5000, 8, false, &mask, |s| table.get(s as usize).copied()),
+            Some(placement)
+        );
+
+        // Mutating an UNMASKED slot (slot 2) still hits because the stage does not read it.
+        table[2][0] = 0xDEAD_BEEF;
+        assert_eq!(
+            cache.try_reuse_with(true, base_scope, 2, 0x5000, 8, false, &mask, |s| table.get(s as usize).copied()),
+            Some(placement)
+        );
+
+        // Disabled switch (`LARP_TABLEFILL_INPLACE_REUSE=0`) always misses.
+        assert_eq!(
+            cache.try_reuse_with(false, base_scope, 2, 0x5000, 8, false, &mask, |s| table.get(s as usize).copied()),
+            None
+        );
+
+        // Unbounded/bindless (`every_slot == true`) unconditionally bypasses both record and reuse.
+        assert_eq!(
+            cache.try_reuse_with(true, base_scope, 2, 0x5000, 8, true, &mask, |s| table.get(s as usize).copied()),
+            None
+        );
+        let mut bindless = InPlaceReuse::default();
+        assert!(!bindless.record_with(
+            true,
+            base_scope,
+            2,
+            0x5000,
+            8,
+            true,
+            &mask,
+            placement,
+            |s| table.get(s as usize).copied(),
+        ));
+
+        // Empty slot mask bypasses unconditionally.
+        assert_eq!(
+            cache.try_reuse_with(true, base_scope, 2, 0x5000, 8, false, &[0], |s| table.get(s as usize).copied()),
+            None
+        );
+
+        // Any single scope/epoch mismatch invalidates reuse (no cross-list/cross-frame reuse).
+        for changed in [
+            InPlaceScope { list_id: 12, ..base_scope },
+            InPlaceScope { part: 3, ..base_scope },
+            InPlaceScope { live_serial: 8, ..base_scope },
+            InPlaceScope { heap_key: 0xABCE, ..base_scope },
+            InPlaceScope { buffer_seq: 101, ..base_scope },
+            InPlaceScope { texture_seq: 201, ..base_scope },
+            InPlaceScope { staging_moved_seq: 301, ..base_scope },
+            InPlaceScope { write_lock_epoch: 401, ..base_scope },
+        ] {
+            assert_eq!(
+                cache.try_reuse_with(true, changed, 2, 0x5000, 8, false, &mask, |s| table.get(s as usize).copied()),
+                None
+            );
+        }
+
+        // Mutating ANY single word in ANY read-slot bitmask position immediately invalidates.
+        table[3][7] ^= 1;
+        assert_eq!(
+            cache.try_reuse_with(true, base_scope, 2, 0x5000, 8, false, &mask, |s| table.get(s as usize).copied()),
+            None
+        );
     }
 }

@@ -551,6 +551,7 @@ pub(crate) struct State {
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
     own_cache_list: u64,
     own_table_cache: crate::host::FastMap<(usize, u64, usize), (usize, u64, usize)>,
+    inplace_reuse: [crate::tablefill::InPlaceReuse; 2],
     /// Cached `(heap_key, stage::region_in(&host.heap))` to avoid calling `region_in` every bind.
     staged_here_cache: (usize, bool),
     /// The list ran and its dynamic slots were given back.
@@ -1124,6 +1125,8 @@ impl State {
         self.byte_views.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
+        self.inplace_reuse[0].clear();
+        self.inplace_reuse[1].clear();
         self.tables_gone = true;
     }
 }
@@ -3922,6 +3925,7 @@ impl State {
             byte_views,
             own_cache_list,
             own_table_cache,
+            inplace_reuse,
             staged_here_cache,
             tables_gone,
             upload_blocks,
@@ -4017,6 +4021,8 @@ impl State {
         byte_views.reuse();
         *own_cache_list = 0;
         own_table_cache.reuse();
+        inplace_reuse[0].clear();
+        inplace_reuse[1].clear();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -8941,6 +8947,8 @@ impl State {
         if self.own_cache_list != list_id {
             self.own_cache_list = list_id;
             self.own_table_cache.clear();
+            self.inplace_reuse[0].clear();
+            self.inplace_reuse[1].clear();
         }
         let multi_own = multi_own_cache_enabled();
         let single_table_stage = plan.tables.len() == 1;
@@ -9128,6 +9136,63 @@ impl State {
             if standing_info.is_none() { w6::event(2); }
             let _build = (!fast_hit).then(|| w6::span(3));
             if !fast_hit {
+            let inplace_on = crate::tablefill::tablefill_inplace_reuse_on();
+            let inplace_layout = match described {
+                Described::Transient(layout) if layout != 0 => layout,
+                _ => 0,
+            };
+            let inplace_static_ok = inplace_on
+                && inplace_layout != 0
+                && !table_plan.every_slot
+                && table_plan.half_dwords.is_empty()
+                && picks.is_empty()
+                && !table_plan.named_bits.is_empty();
+            let inplace_scope = crate::tablefill::InPlaceScope {
+                list_id,
+                part,
+                live_serial,
+                heap_key,
+                buffer_seq: now.buffers,
+                texture_seq: now.textures,
+                staging_moved_seq: now.moved,
+                write_lock_epoch: now.objects,
+            };
+            let inplace_count = if inplace_static_ok {
+                // SAFETY: transient fill layout header verified live by `tablefill::noted`.
+                u32::from(unsafe { ((inplace_layout + 8) as *const u16).read_unaligned() })
+            } else {
+                0
+            };
+            let in_heap_reuse = if inplace_static_ok { entries_in(heap, table) } else { 0 };
+            let reused = if inplace_static_ok && reach <= inplace_count {
+                self.inplace_reuse[usize::from(compute)]
+                    .try_reuse(
+                        inplace_scope,
+                        u32::from(slot),
+                        inplace_layout,
+                        inplace_count,
+                        table_plan.every_slot,
+                        &table_plan.named_bits,
+                        |k| {
+                            (k < in_heap_reuse).then(|| unsafe {
+                                ((table + u64::from(k) * 32) as *const [u32; 8]).read_unaligned()
+                            })
+                        },
+                    )
+                    .filter(|hit| {
+                        reach as usize <= hit.len
+                            && self.built_ref_opt(compute, at).is_some_and(|b| {
+                                b.chunk == hit.chunk && b.offset == hit.offset && b.words.len() == hit.len
+                            })
+                    })
+            } else {
+                None
+            };
+            if let Some(hit) = reused {
+                crate::tablefill::add(crate::tablefill::N::Found, 1);
+                crate::tablefill::add(crate::tablefill::N::CarriesInPlace, 1);
+                starts.push(Placed { slot, source: Source::Table(at), len: hit.len, chunk: hit.chunk, offset: hit.offset });
+            } else {
             let _table = match described {
                 Described::Persistent(i) => crate::list::table_reading(i),
                 _ => None,
@@ -9136,7 +9201,10 @@ impl State {
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
-            stood?;
+            if stood.is_none() {
+                self.inplace_reuse[usize::from(compute)].invalidate_slot(u32::from(slot));
+                return None;
+            }
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
             twins.clear();
@@ -9153,6 +9221,8 @@ impl State {
             }
             let len = built.words.len();
             let (built_chunk, built_offset) = (built.chunk, built.offset);
+            let built_count = built.count;
+            let built_bytes_empty = built.bytes.is_empty();
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
@@ -9172,7 +9242,26 @@ impl State {
                 );
             }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
-                starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
+                starts.push(Placed { slot, source: Source::Table(at), len, chunk: built_chunk, offset: built_offset });
+                if inplace_static_ok && !still_owed && built_bytes_empty {
+                    self.inplace_reuse[usize::from(compute)].record_with(
+                        inplace_on,
+                        inplace_scope,
+                        u32::from(slot),
+                        inplace_layout,
+                        built_count,
+                        table_plan.every_slot,
+                        &table_plan.named_bits,
+                        crate::tablefill::InPlacePlacement { chunk: built_chunk, offset: built_offset, len },
+                        |k| {
+                            (k < in_heap_reuse).then(|| unsafe {
+                                ((table + u64::from(k) * 32) as *const [u32; 8]).read_unaligned()
+                            })
+                        },
+                    );
+                } else {
+                    self.inplace_reuse[usize::from(compute)].invalidate_slot(u32::from(slot));
+                }
             } else {
                 if reach > built.count {
                     once!(
@@ -9224,6 +9313,8 @@ impl State {
                     own_pending.push((starts.len(), (built_chunk, built_offset, table_plan_ptr)));
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+                self.inplace_reuse[usize::from(compute)].invalidate_slot(u32::from(slot));
+            }
             }
             }
             // Diagnostics: the constant views in the heap view this stage

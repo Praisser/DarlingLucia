@@ -514,6 +514,193 @@ unsafe fn walk_freed(t: &HeapEvents, image: usize, batch: usize, each: impl FnMu
 /// # Safety
 /// As [`walk_freed`]; the two offsets are those of one of an entry's page
 /// chains.
+const BATCH_SPAN_CAP: usize = 64;
+
+#[inline]
+fn read_guarded_usize(address: usize) -> Option<usize> {
+    let mut bytes = [0u8; size_of::<usize>()];
+    heapfeed::read_title_guarded(address, &mut bytes).then(|| usize::from_ne_bytes(bytes))
+}
+
+#[inline]
+fn read_guarded_u32(address: usize) -> Option<u32> {
+    let mut bytes = [0u8; size_of::<u32>()];
+    heapfeed::read_title_guarded(address, &mut bytes).then(|| u32::from_ne_bytes(bytes))
+}
+
+#[inline]
+fn span_bounds(fields: &[(usize, usize)]) -> (usize, usize) {
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    for &(off, size) in fields {
+        lo = lo.min(off);
+        hi = hi.max(off.saturating_add(size));
+    }
+    (lo, hi.saturating_sub(lo))
+}
+
+#[inline]
+fn decode_usize(buf: &[u8], base_off: usize, off: usize) -> usize {
+    let start = off - base_off;
+    let mut raw = [0u8; size_of::<usize>()];
+    raw.copy_from_slice(&buf[start..start + size_of::<usize>()]);
+    usize::from_ne_bytes(raw)
+}
+
+#[inline]
+fn decode_u32(buf: &[u8], base_off: usize, off: usize) -> u32 {
+    let start = off - base_off;
+    let mut raw = [0u8; size_of::<u32>()];
+    raw.copy_from_slice(&buf[start..start + size_of::<u32>()]);
+    u32::from_ne_bytes(raw)
+}
+
+/// Reads `(head_a, head_b, next)` from a submit-batch entry using a single
+/// SEH-guarded bulk copy into stack scratch when `batch_read_on()` is active,
+/// falling back to per-field guarded reads on a partial/unmapped fault.
+#[inline]
+unsafe fn read_entry_heads_batch(
+    entry: usize,
+    head_a_at: usize,
+    head_b_at: usize,
+    next_at: usize,
+    batched: bool,
+) -> Option<(usize, usize, usize)> {
+    if batched {
+        let (lo, len) = span_bounds(&[
+            (head_a_at, size_of::<usize>()),
+            (head_b_at, size_of::<usize>()),
+            (next_at, size_of::<usize>()),
+        ]);
+        if len <= BATCH_SPAN_CAP {
+            let mut scratch = [0u8; BATCH_SPAN_CAP];
+            if heapfeed::read_title_guarded(entry.checked_add(lo)?, &mut scratch[..len]) {
+                return Some((
+                    decode_usize(&scratch[..len], lo, head_a_at),
+                    decode_usize(&scratch[..len], lo, head_b_at),
+                    decode_usize(&scratch[..len], lo, next_at),
+                ));
+            }
+        }
+        return Some((
+            read_guarded_usize(entry.checked_add(head_a_at)?)?,
+            read_guarded_usize(entry.checked_add(head_b_at)?)?,
+            read_guarded_usize(entry.checked_add(next_at)?)?,
+        ));
+    }
+    // SAFETY: rollback path when `LARP_HEAP_EVENTS_BATCH_READ=0`.
+    unsafe {
+        Some((
+            load(entry + head_a_at),
+            load(entry + head_b_at),
+            load(entry + next_at),
+        ))
+    }
+}
+
+/// Reads `(memory, next)` from a transient page record using a single
+/// SEH-guarded bulk copy into stack scratch when `batched` is true, falling
+/// back to per-field guarded reads on a partial/unmapped fault.
+#[inline]
+unsafe fn read_page_record_batch(
+    record: usize,
+    memory_at: usize,
+    next_at: usize,
+    batched: bool,
+) -> Option<(usize, usize)> {
+    if batched {
+        let (lo, len) = span_bounds(&[
+            (memory_at, size_of::<usize>()),
+            (next_at, size_of::<usize>()),
+        ]);
+        if len <= BATCH_SPAN_CAP {
+            let mut scratch = [0u8; BATCH_SPAN_CAP];
+            if heapfeed::read_title_guarded(record.checked_add(lo)?, &mut scratch[..len]) {
+                return Some((
+                    decode_usize(&scratch[..len], lo, memory_at),
+                    decode_usize(&scratch[..len], lo, next_at),
+                ));
+            }
+        }
+        return Some((
+            read_guarded_usize(record.checked_add(memory_at)?)?,
+            read_guarded_usize(record.checked_add(next_at)?)?,
+        ));
+    }
+    // SAFETY: rollback path when `LARP_HEAP_EVENTS_BATCH_READ=0`.
+    unsafe { Some((load(record + memory_at), load(record + next_at))) }
+}
+
+/// Reads `(page_record, cursor, left)` from a context's page state using a
+/// single SEH-guarded bulk copy into stack scratch when `batched` is true.
+#[inline]
+unsafe fn read_page_state_batch(
+    cmdbuf: usize,
+    page_at: usize,
+    cursor_at: usize,
+    left_at: usize,
+    batched: bool,
+) -> Option<(usize, usize, usize)> {
+    if batched {
+        let (lo, len) = span_bounds(&[
+            (page_at, size_of::<usize>()),
+            (cursor_at, size_of::<usize>()),
+            (left_at, size_of::<u32>()),
+        ]);
+        if len <= BATCH_SPAN_CAP {
+            let mut scratch = [0u8; BATCH_SPAN_CAP];
+            if heapfeed::read_title_guarded(cmdbuf.checked_add(lo)?, &mut scratch[..len]) {
+                return Some((
+                    decode_usize(&scratch[..len], lo, page_at),
+                    decode_usize(&scratch[..len], lo, cursor_at),
+                    decode_u32(&scratch[..len], lo, left_at) as usize,
+                ));
+            }
+        }
+        return Some((
+            read_guarded_usize(cmdbuf.checked_add(page_at)?)?,
+            read_guarded_usize(cmdbuf.checked_add(cursor_at)?)?,
+            read_guarded_u32(cmdbuf.checked_add(left_at)?)? as usize,
+        ));
+    }
+    // SAFETY: rollback path when `LARP_HEAP_EVENTS_BATCH_READ=0`.
+    unsafe {
+        Some((
+            load(cmdbuf + page_at),
+            load(cmdbuf + cursor_at),
+            load::<u32>(cmdbuf + left_at) as usize,
+        ))
+    }
+}
+
+unsafe fn walk_record_chain(
+    pool: Option<&Pool>,
+    page: usize,
+    most: usize,
+    mut record: usize,
+    memory_at: usize,
+    next_at: usize,
+    pages: &mut usize,
+    batched: bool,
+    mut each: impl FnMut(Option<&Pool>, usize, usize),
+) -> bool {
+    while record != 0 {
+        *pages += 1;
+        if *pages > most {
+            seen(WALK_STOPPED, 1);
+            return false;
+        }
+        // SAFETY: by contract of caller (`walk_pages` / `enqueue_pages`).
+        let Some((memory, next)) = (unsafe { read_page_record_batch(record, memory_at, next_at, batched) }) else {
+            seen(WALK_STOPPED, 1);
+            return false;
+        };
+        each(pool, memory, page);
+        record = next;
+    }
+    true
+}
+
 unsafe fn walk_pages(
     t: &HeapEvents,
     image: usize,
@@ -532,27 +719,44 @@ unsafe fn walk_pages(
     // A page is on one chain at a time.
     let most = pool.map_or(WALK_GUARD, |p| p.marks.len());
     let (mut entries, mut pages) = (0, 0);
-    // SAFETY: by the contract: the batch's entries and their freed page
-    // chains, each ending at 0, every link read only when not 0.
+    let batched = batch_read_on();
+    // SAFETY: by the contract: the batch's entries and their page chains,
+    // each ending at 0, read with SEH-guarded bulk spans when `batched`.
     unsafe {
-        let mut entry: usize = load(batch + tp.batch_entries_at);
+        let Some(mut entry) = (if batched {
+            read_guarded_usize(batch + tp.batch_entries_at)
+        } else {
+            Some(load(batch + tp.batch_entries_at))
+        }) else {
+            seen(WALK_STOPPED, 1);
+            return;
+        };
         while entry != 0 {
             entries += 1;
             if entries > WALK_GUARD {
                 seen(WALK_STOPPED, 1);
                 return;
             }
-            let mut record: usize = load(entry + head_at);
-            while record != 0 {
-                pages += 1;
-                if pages > most {
-                    seen(WALK_STOPPED, 1);
-                    return;
-                }
-                each(pool, load(record + tp.page_memory_at), page);
-                record = load(record + next_at);
+            let Some((record, _, next_entry)) =
+                read_entry_heads_batch(entry, head_at, head_at, tp.entry_next_at, batched)
+            else {
+                seen(WALK_STOPPED, 1);
+                return;
+            };
+            if !walk_record_chain(
+                pool,
+                page,
+                most,
+                record,
+                tp.page_memory_at,
+                next_at,
+                &mut pages,
+                batched,
+                &mut each,
+            ) {
+                return;
             }
-            entry = load(entry + tp.entry_next_at);
+            entry = next_entry;
         }
     }
 }
@@ -608,34 +812,129 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     thread_local! {
-        static FREED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        static SCRATCH: std::cell::RefCell<(Vec<usize>, Vec<usize>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
     let tp = &t.transient;
-    let mut fallback = Vec::new();
-    FREED.with(|cell| {
-        let mut borrowed = cell.try_borrow_mut().ok();
-        let freed = match borrowed.as_deref_mut() {
-            Some(v) => v,
-            None => &mut fallback,
-        };
-        freed.clear();
-        // SAFETY: by the contract.
-        unsafe {
-            walk_freed(t, image, batch, |pool, memory, page| {
-                freed.push(memory);
-                release_page(pool, memory, page);
-            });
-            walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-                if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                    heapfeed::written(memory, page, Event::TransientRetired);
+    let batched = batch_read_on();
+    if batched {
+        let pool = MARKS.pool(t, image);
+        // SAFETY: by the contract, the title's global.
+        let page = pool.map_or_else(|| unsafe { global::<u32>(image + tp.page_size) } as usize, |p| p.page);
+        if batch != 0 && page != 0 {
+            let most = pool.map_or(WALK_GUARD, |p| p.marks.len());
+            let mut fallback = (Vec::new(), Vec::new());
+            SCRATCH.with(|cell| {
+                let mut borrowed = cell.try_borrow_mut().ok();
+                let (freed, taken_heads) = match borrowed.as_deref_mut() {
+                    Some(v) => v,
+                    None => &mut fallback,
+                };
+                freed.clear();
+                taken_heads.clear();
+                let (mut entries, mut freed_pages, mut taken_pages) = (0, 0, 0);
+                // SAFETY: walks each batch entry once via a single SEH-guarded
+                // bulk span covering `(entry_taken_at, entry_freed_at, entry_next_at)`,
+                // deferring `taken` chains until all `freed` pages are collected.
+                unsafe {
+                    if let Some(mut entry) = read_guarded_usize(batch + tp.batch_entries_at) {
+                        while entry != 0 {
+                            entries += 1;
+                            if entries > WALK_GUARD {
+                                seen(WALK_STOPPED, 1);
+                                break;
+                            }
+                            let Some((freed_head, taken_head, next_entry)) = read_entry_heads_batch(
+                                entry,
+                                tp.entry_freed_at,
+                                tp.entry_taken_at,
+                                tp.entry_next_at,
+                                true,
+                            ) else {
+                                seen(WALK_STOPPED, 1);
+                                break;
+                            };
+                            if taken_head != 0 {
+                                taken_heads.push(taken_head);
+                            }
+                            if !walk_record_chain(
+                                pool,
+                                page,
+                                most,
+                                freed_head,
+                                tp.page_memory_at,
+                                tp.page_next_at,
+                                &mut freed_pages,
+                                true,
+                                |pool, memory, page| {
+                                    freed.push(memory);
+                                    release_page(pool, memory, page);
+                                },
+                            ) {
+                                break;
+                            }
+                            entry = next_entry;
+                        }
+                        for &taken_head in taken_heads.iter() {
+                            if !walk_record_chain(
+                                pool,
+                                page,
+                                most,
+                                taken_head,
+                                tp.page_memory_at,
+                                tp.page_next_taken_at,
+                                &mut taken_pages,
+                                true,
+                                |_, memory, page| {
+                                    if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+                                        heapfeed::written(memory, page, Event::TransientRetired);
+                                    }
+                                },
+                            ) {
+                                break;
+                            }
+                        }
+                    } else {
+                        seen(WALK_STOPPED, 1);
+                    }
+                }
+                freed.clear();
+                taken_heads.clear();
+                if freed.capacity() > 256 {
+                    freed.shrink_to(256);
+                }
+                if taken_heads.capacity() > 256 {
+                    taken_heads.shrink_to(256);
                 }
             });
         }
-        freed.clear();
-        if freed.capacity() > 256 {
-            freed.shrink_to(256);
-        }
-    });
+    } else {
+        let mut fallback = (Vec::new(), Vec::new());
+        SCRATCH.with(|cell| {
+            let mut borrowed = cell.try_borrow_mut().ok();
+            let (freed, _) = match borrowed.as_deref_mut() {
+                Some(v) => v,
+                None => &mut fallback,
+            };
+            freed.clear();
+            // SAFETY: by the contract (rollback path when `LARP_HEAP_EVENTS_BATCH_READ=0`).
+            unsafe {
+                walk_freed(t, image, batch, |pool, memory, page| {
+                    freed.push(memory);
+                    release_page(pool, memory, page);
+                });
+                walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
+                    if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+                        heapfeed::written(memory, page, Event::TransientRetired);
+                    }
+                });
+            }
+            freed.clear();
+            if freed.capacity() > 256 {
+                freed.shrink_to(256);
+            }
+        });
+    }
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
     if let Some((memory, cursor)) = held.left
@@ -689,16 +988,29 @@ struct PageState {
 /// `cmdbuf` is a context's page state, laid out as `t` says.
 unsafe fn page_state(t: &HeapEvents, cmdbuf: usize) -> PageState {
     let tp = &t.transient;
-    // SAFETY: by the contract; the record's memory read only when there is
-    // a record.
+    let batched = batch_read_on();
+    // SAFETY: by the contract; reads `(page_at, cursor_at, left_at)` in one
+    // SEH-guarded bulk span when `batched` is true, and `page_memory_at` only
+    // when `record != 0`.
     unsafe {
-        let record: usize = load(cmdbuf + tp.page_at);
-        PageState {
-            record,
-            memory: if record == 0 { 0 } else { load(record + tp.page_memory_at) },
-            cursor: load(cmdbuf + tp.cursor_at),
-            left: load::<u32>(cmdbuf + tp.left_at) as usize,
-        }
+        let Some((record, cursor, left)) =
+            read_page_state_batch(cmdbuf, tp.page_at, tp.cursor_at, tp.left_at, batched)
+        else {
+            seen(WALK_STOPPED, 1);
+            return PageState { record: 0, memory: 0, cursor: 0, left: 0 };
+        };
+        let memory = if record == 0 {
+            0
+        } else if batched {
+            let Some(m) = record.checked_add(tp.page_memory_at).and_then(read_guarded_usize) else {
+                seen(WALK_STOPPED, 1);
+                return PageState { record: 0, memory: 0, cursor: 0, left: 0 };
+            };
+            m
+        } else {
+            load(record + tp.page_memory_at)
+        };
+        PageState { record, memory, cursor, left }
     }
 }
 
@@ -1983,5 +2295,77 @@ mod tests {
         unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, hdr.as_mut_ptr(), 16) };
         let batched = parse_material_header(&hdr[..16], 4, 9, 15);
         assert_eq!(batched, scalar);
+    }
+
+    #[test]
+    fn enqueue_batch_read_matches_scalars_and_handles_unmapped_faults() {
+        // 1. Entry header batch read matches scalar reads (offsets 0x60, 0x68, 0x70).
+        let mut entry = [0u8; 0x80];
+        entry[0x60..0x68].copy_from_slice(&0x1111_2222_3333_4444usize.to_ne_bytes());
+        entry[0x68..0x70].copy_from_slice(&0x5555_6666_7777_8888usize.to_ne_bytes());
+        entry[0x70..0x78].copy_from_slice(&0x9999_AAAA_BBBB_CCCCusize.to_ne_bytes());
+        let ep = entry.as_ptr() as usize;
+        let got_entry = unsafe { read_entry_heads_batch(ep, 0x68, 0x60, 0x70, true) };
+        let scalar_entry = unsafe { read_entry_heads_batch(ep, 0x68, 0x60, 0x70, false) };
+        assert_eq!(got_entry, scalar_entry);
+        assert_eq!(
+            got_entry,
+            Some((0x5555_6666_7777_8888, 0x1111_2222_3333_4444, 0x9999_AAAA_BBBB_CCCC))
+        );
+
+        // 2. Page record batch read matches scalar reads (offsets 0x10, 0x38).
+        let mut rec = [0u8; 0x48];
+        rec[0x10..0x18].copy_from_slice(&0x0000_0001_0002_0000usize.to_ne_bytes());
+        rec[0x38..0x40].copy_from_slice(&0x0000_0003_0004_0000usize.to_ne_bytes());
+        let rp = rec.as_ptr() as usize;
+        let got_rec = unsafe { read_page_record_batch(rp, 0x10, 0x38, true) };
+        let scalar_rec = unsafe { read_page_record_batch(rp, 0x10, 0x38, false) };
+        assert_eq!(got_rec, scalar_rec);
+        assert_eq!(got_rec, Some((0x0000_0001_0002_0000, 0x0000_0003_0004_0000)));
+
+        // 3. Context page state batch read matches scalar reads (offsets 0x88, 0x90, 0x98).
+        let mut cmdbuf = [0u8; 0xA0];
+        cmdbuf[0x88..0x90].copy_from_slice(&0xDEAD_BEEF_CAFE_0000usize.to_ne_bytes());
+        cmdbuf[0x90..0x98].copy_from_slice(&0xDEAD_BEEF_CAFE_1280usize.to_ne_bytes());
+        cmdbuf[0x98..0x9C].copy_from_slice(&0x400u32.to_ne_bytes());
+        let cp = cmdbuf.as_ptr() as usize;
+        let got_state = unsafe { read_page_state_batch(cp, 0x88, 0x90, 0x98, true) };
+        let scalar_state = unsafe { read_page_state_batch(cp, 0x88, 0x90, 0x98, false) };
+        assert_eq!(got_state, scalar_state);
+        assert_eq!(
+            got_state,
+            Some((0xDEAD_BEEF_CAFE_0000, 0xDEAD_BEEF_CAFE_1280, 0x400))
+        );
+
+        // 4. Null / unmapped addresses fail cleanly with None (no AV crash).
+        assert_eq!(unsafe { read_entry_heads_batch(0, 0x68, 0x60, 0x70, true) }, None);
+        assert_eq!(unsafe { read_page_record_batch(0x1000, 0x10, 0x38, true) }, None);
+        assert_eq!(unsafe { read_page_state_batch(0x1000, 0x88, 0x90, 0x98, true) }, None);
+
+        // 5. Partial-fault page boundary: committed page followed by MEM_RESERVE page.
+        //    Straddling read must fault cleanly, fall back per-field, and return None
+        //    when the trailing field sits inside the unmapped page.
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            };
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_READWRITE);
+                assert!(!base.is_null());
+                let page0 = VirtualAlloc(base, 4096, MEM_COMMIT, PAGE_READWRITE);
+                assert_eq!(page0, base);
+                // Put page_memory_at (0x10) inside committed page0 and page_next_at (0x38)
+                // inside reserved/uncommitted page1.
+                let straddle = base as usize + 4096 - 0x20;
+                ((straddle + 0x10) as *mut usize).write_unaligned(0xCAFE_BABE);
+                assert_eq!(read_guarded_usize(straddle + 0x10), Some(0xCAFE_BABE));
+                assert_eq!(read_page_record_batch(straddle, 0x10, 0x38, true), None);
+                // Single-word guarded read across unmapped page returns false.
+                let mut tmp = [0u8; 48];
+                assert!(!heapfeed::read_title_guarded(straddle + 0x10, &mut tmp));
+                VirtualFree(base, 0, MEM_RELEASE);
+            }
+        }
     }
 }

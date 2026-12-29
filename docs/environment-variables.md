@@ -372,7 +372,8 @@ Keep the save, route, camera, weather and time fixed. Compare LOD 0.5 with 1.0 f
 | `LARP_APU_RECV_SPIN` | `0`, `1` | `1` | Brief 16-iteration `spin_loop()` `try_recv()` check on `larp-apu-*` workers before kernel wait (`0` disables). |
 | `LARP_TABLE_LIST_CACHE` | `0`, `1` | `1` | Per-command-list read-only `table_lists` descriptor table cache (`0` disables). |
 | `LARP_INDIRECT_FAST_PATH` | `0`, `1` | `1` | Per-command-list delta fast-path for consecutive `ExecuteIndirect` draws sharing state (`0` disables). |
-| `LARP_HEAP_EVENTS_BATCH_READ` | `0`, `1` | `1` | Batches contiguous descriptor header reads in `heap_events::material_binding` (`0` disables). |
+| `LARP_HEAP_EVENTS_BATCH_READ` | `0`, `1` | `1` | Batches contiguous descriptor header reads in `heap_events::material_binding` and `heap_events::enqueueing_lists` (`0` disables). |
+| `LARP_TABLEFILL_INPLACE_REUSE` | `0`/`off`/`false`/`no` to disable | on | Reuses the prior transient descriptor table at the same root slot within the same command list when the active stage has a statically known slot bitmask (`every_slot == false`), every dword in masked slots matches identically, and buffer/texture/staging-move/write-lock epochs are unchanged. Always bypassed for bindless/`takes every entry` tables. Rollback switch. |
 | `LARP_ASYNC_DRAIN_HELD` | `0`, `1` | `1` | Offloads speculative `queue::drain_held` work (`Releaser::Queue`/`Helper`) to `larp-drain-held` with bounded backpressure (`0` runs synchronously). |
 | `LARP_DSTORAGE_IC_ADMIT_2HIT` | `0`, `1` | `1` | 2-hit ghost-filter admission for `inflate_cache` so one-shot streaming reads do not evict hot downtown chunks (`0` admits on 1st miss). |
 | `LARP_DSTORAGE_STORE_DYNAMIC_AGAIN` | `0`, `1` | `1` | Admits non-manifest chunks seen `>= 2` times within 60 s (`again_in_a_minute`) to the persistent DirectStorage store while below `cap_gb` (`0` restricts to manifest). |

@@ -1035,6 +1035,23 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// Bulk-reads `dst.len()` bytes of title memory at `src` via the SEH-guarded
+/// in-place reader (`safecopy::copy_known`), falling back to kernel
+/// `ReadProcessMemory` (`host::read_title`) on any partial/unmapped fault.
+/// Returns `false` if any byte in `[src, src + dst.len())` is unreadable.
+pub fn read_title_guarded(src: usize, dst: &mut [u8]) -> bool {
+    if dst.is_empty() {
+        return true;
+    }
+    if src == 0 {
+        return false;
+    }
+    if crate::safecopy::copy_known(src as *const u8, dst.as_mut_ptr(), dst.len()) {
+        return true;
+    }
+    crate::host::read_title(src as *const u8, dst)
+}
+
 struct DirectWrite {
     from: usize,
     dst: *mut u8,
