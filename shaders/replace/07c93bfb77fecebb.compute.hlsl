@@ -21,10 +21,13 @@
 // walk counts the wave's passes) and a heap slot past
 // the title's area, which is not traced.
 // Departure from the console code (issue #2806): the shadow-mask atlas byte is the layer's layout,
-// round(63 sqrt(v)) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
+// round(63 v) << 2 | min(class, 3), where the console's is min(class, 3) << 6 | round(63 sqrt(v)), in every
 // store and read of it here; the tiled lighting reads the byte as a plain visibility (byte / 255), which the
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/larp-shader/src/emit/by_hash/code.rs) take the same layout.
+// The value is the visibility v itself, not the console's root of it: the lighting takes the byte for v, so a
+// root there draws the dark half of every soft shadow too light. No store takes a root and no read a square.
+#include "shadow_atlas_byte.hlsli"
 static uint _15973;
 
 ByteAddressBuffer _54 : register(t252, space1);
@@ -107,7 +110,7 @@ void comp_main()
         uint _315 = WaveReadLaneFirst(asuint(_276.x));
         uint _321 = WaveReadLaneFirst(uint(asfloat(asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 12u)).y)));
         uint _324 = ((_315 & 2u) == 0u) ? _321 : 0u;
-        heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), 999999u))[uint2(_274, _275)] = 0.0f.xxxx;
+        // Clear/update tile flags once at the end of the group so both Wave32 waves read the same initial flags.
         uint _338 = (_217 << 3u) + _200;
         uint _340 = (_221 << 3u) + _197;
         uint _341 = 63u & _200;
@@ -3734,7 +3737,7 @@ void comp_main()
                         float _14212 = float((_14207 >> 2u) & 255u);
                         float _14213 = 0.01587301678955554962158203125f * _14212;
                         float _14216 = (_14212 == 0.0f) ? 0.0f : _14213;
-                        float _14220 = _14216 * _14216;
+                        float _14220 = _14216;
                         _15970 = asuint(float((_14207 & 3u) & 255u));
                         _15971 = asuint((_14216 == 0.0f) ? 0.0f : _14220);
                     }
@@ -3937,6 +3940,7 @@ void comp_main()
         GroupMemoryBarrierWithGroupSync();
         if (0u == ((_115 << 3u) + _110))
         {
+            uint tile_flags = (_315 & 16u) | (_13684 ? 2u : 0u);
             uint _14910 = min((((_116 + 384u) >> 5u) << 2u), 2147483584u);
             float _14911 = 0.015625f * _14820;
             float _14914 = (_14820 == 0.0f) ? 0.0f : _14911;
@@ -4033,13 +4037,11 @@ void comp_main()
                         uint4 _15054 = WaveActiveBallot(true);
                         uint _15055 = _15054.x;
                         uint _15067 = min(asuint(asfloat(_54.Load<uint>((min((((_116 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
-                        uint _15073 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), 999999u);
-                        float4 _15085 = heap_rwtex2d_float(_15073)[uint2(_274, _275)].xxxx;
                         uint _15094 = min(((WaveReadLaneFirst(_15053) + (countbits((_13676 ? _15055 : 0u) & _14975) + countbits((_13676 ? 0u : _15055) & _14955))) * 12u), 2147483584u) >> 2u;
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, _15094 * 4 + 0), (_14948 | _14949) | _14947);
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, (_15094 + 1u) * 4 + 0), _14941);
                         heap_uav_raw(_15067).Store<uint>(shifted(_15067, (_15094 + 2u) * 4 + 0), 0u);
-                        heap_rwtex2d_float(_15073)[uint2(_274, _275)] = asfloat(WaveReadLaneFirst(asuint(_15085.x)) | 1u).x;
+                        tile_flags |= 1u;
                     }
                     _15965 = _15012;
                 }
@@ -4052,6 +4054,8 @@ void comp_main()
             bool _15143 = 4294967295u != _15104;
             uint _15144 = 256u + _15104;
             uint _15146 = _15143 ? _15144 : _14790;
+            uint tile_flags_slot = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), 999999u);
+            heap_rwtex2d_float(tile_flags_slot)[uint2(_274, _275)] = asfloat(tile_flags);
             _79[1024u] = _15146;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 640u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_274, _275)] = asfloat(_15146).xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 544u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_274, _275)] = asfloat(_15143 ? _15144 : _14767).xxxx;
@@ -4079,7 +4083,8 @@ void comp_main()
             uint _15235 = (_15199 <= WaveReadLaneFirst(_15227 ? (_15226 - _15199) : _15226)) ? (_15231 + 1u) : _15231;
             uint _15252 = (_15235 << 3u) + _200;
             uint _15254 = (((4u & (~(_141 << 2u))) + 4u) * (_15168 - (_15235 * _15199))) + _197;
-            float _15255 = asfloat((uint(mad(63.0f, sqrt((_15157 == 0.0f) ? 0.0f : _15161), 0.5f)) << 2u) | ((3u < _15166) ? 3u : _15166));
+            uint _15255_packed = (uint(mad(63.0f, ((_15157 == 0.0f) ? 0.0f : _15161), 0.5f)) << 2u) | ((3u < _15166) ? 3u : _15166);
+            float _15255 = asfloat(shadow_atlas_lit_byte(_15255_packed));
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_15254, _15252)] = _15255.xxxx;
             heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((min((((_116 + 608u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_15254, _15252)] = _15255.xxxx;
         }

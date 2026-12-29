@@ -22,6 +22,10 @@ pub struct HostHardware {
     pub storage_free_gb: f64,
     pub nv_heap_mb: Option<u32>,
     pub nv_heap_unset: bool,
+    /// The page file is off or too small for this much memory.
+    pub page_file_small: bool,
+    /// Whether Microsoft's C++ runtime is there for the game to start.
+    pub cpp_runtime: bool,
 }
 
 fn round1(v: f64) -> f64 {
@@ -108,8 +112,13 @@ pub(crate) fn detect_memory_gb() -> (f64, f64) {
     (16.0, 16.0)
 }
 
-#[cfg(windows)]
 fn free_space_gb(path: &Path) -> f64 {
+    free_bytes(path).map_or(0.0, |free| round1(free as f64 / (1024.0 * 1024.0 * 1024.0)))
+}
+
+/// The room left on the drive of `path`, or of C: where that is not there.
+#[cfg(windows)]
+pub(crate) fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -128,16 +137,12 @@ fn free_space_gb(path: &Path) -> f64 {
         .collect();
     let mut free_avail = 0u64;
     let ok = unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_avail), None, None) };
-    if ok.is_ok() {
-        round1(free_avail as f64 / (1024.0 * 1024.0 * 1024.0))
-    } else {
-        0.0
-    }
+    ok.is_ok().then_some(free_avail)
 }
 
 #[cfg(not(windows))]
-fn free_space_gb(_path: &Path) -> f64 {
-    0.0
+pub(crate) fn free_bytes(_path: &Path) -> Option<u64> {
+    None
 }
 
 pub fn probe_nv_shader_heap(runtime_exe: &Path) -> (Option<u32>, bool) {
@@ -192,7 +197,19 @@ pub async fn scan_hardware(runtime_exe: Option<String>, check_dir: Option<String
             storage_free_gb: 0.0,
             nv_heap_mb: None,
             nv_heap_unset: false,
+            page_file_small: false,
+            cpp_runtime: true,
         })
+}
+
+/// Beside the game, where the installer puts it, or in Windows' own folder.
+fn has_cpp_runtime(runtime_exe: Option<&str>) -> bool {
+    let whole = |dir: &Path| {
+        ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"].iter().all(|dll| dir.join(dll).is_file())
+    };
+    let system = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32"));
+    runtime_exe.and_then(|exe| Path::new(exe).parent()).is_some_and(whole)
+        || system.is_none_or(|dir| whole(&dir))
 }
 
 fn scan_hardware_sync(runtime_exe: Option<String>, check_dir: Option<String>) -> HostHardware {
@@ -254,5 +271,7 @@ fn scan_hardware_sync(runtime_exe: Option<String>, check_dir: Option<String>) ->
         storage_free_gb,
         nv_heap_mb,
         nv_heap_unset,
+        page_file_small: crate::page_file::now().too_small(ram_gb),
+        cpp_runtime: has_cpp_runtime(runtime_exe.as_deref()),
     }
 }

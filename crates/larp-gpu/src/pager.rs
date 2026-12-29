@@ -111,6 +111,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+pub mod raise;
+
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
 const SLOT: usize = 4 << 10;
@@ -143,6 +145,9 @@ pub struct Title {
     /// [`STREAMING_PAUSE`] is the one the loan goes by; 0: none known (no
     /// loan).
     pub pause: usize,
+    /// Where the title keeps the address of its watch over a starved pool
+    /// ([`relieve`]); 0: not known.
+    pub watch: usize,
 }
 
 /// The bit of `g_sys_pause_q` held while the title holds the game until
@@ -231,6 +236,8 @@ pub(crate) enum BudgetSource {
     Title = 1,
     Auto = 2,
     Set = 3,
+    /// Past the title's own ([`raise`]).
+    Raised = 4,
 }
 
 impl BudgetSource {
@@ -239,6 +246,7 @@ impl BudgetSource {
             Self::Title => "title",
             Self::Auto => "auto",
             Self::Set => "set",
+            Self::Raised => "raised",
         }
     }
 
@@ -247,6 +255,7 @@ impl BudgetSource {
             1 => Some(Self::Title),
             2 => Some(Self::Auto),
             3 => Some(Self::Set),
+            4 => Some(Self::Raised),
             _ => None,
         }
     }
@@ -335,6 +344,10 @@ fn explicit_uncapped_env() -> bool {
 /// from available VRAM (`available_vram_bytes`: live DXGI `process_budget`, or
 /// `dedicated * 85%` as startup estimate), hardware ray-tracing state, and output
 /// pixel count (`0` treated as `1920x1080`).
+///
+/// The pool takes a share of what is left after the fixed needs: 80% up to 9000 MiB available,
+/// all of it from 10000 MiB on, in between in proportion. So a 12 GB card keeps the title's own
+/// budget at 4K. The dynamic governor (`crate::cardmem`) lowers detail where that proves too much.
 pub fn compute_auto_stream_budget_bytes(
     available_vram_bytes: u64,
     hw_rt_enabled: bool,
@@ -348,6 +361,8 @@ pub fn compute_auto_stream_budget_bytes(
     const SMALL_CARD_THRESHOLD: u128 = 9000 * MIB;
     const MIN_POOL_SMALL: u128 = 1800 * MIB;
     const MIN_POOL_LARGE: u128 = 2400 * MIB;
+    const SHARE_SMALL: u128 = 80;
+    const FULL_SHARE_FROM: u128 = 10_000 * MIB;
     const DEFAULT_PIXELS: u128 = 1920 * 1080;
 
     let eff_pixels = if pixels == 0 {
@@ -358,14 +373,34 @@ pub fn compute_auto_stream_budget_bytes(
     let rt_overhead = if hw_rt_enabled { RT_OVERHEAD } else { 0 };
     let res_overhead = (eff_pixels.saturating_mul(135 * MIB)) / 1_000_000;
     let fixed_total = BASE_FIXED + rt_overhead + res_overhead + SAFETY_MARGIN;
-    let headroom = u128::from(available_vram_bytes).saturating_sub(fixed_total);
-    let floor = if u128::from(available_vram_bytes) < SMALL_CARD_THRESHOLD {
+    let available = u128::from(available_vram_bytes);
+    let headroom = available.saturating_sub(fixed_total);
+    let ramp = FULL_SHARE_FROM - SMALL_CARD_THRESHOLD;
+    let into_ramp = available.saturating_sub(SMALL_CARD_THRESHOLD).min(ramp);
+    let share = SHARE_SMALL + (100 - SHARE_SMALL) * into_ramp / ramp;
+    let floor = if available < SMALL_CARD_THRESHOLD {
         MIN_POOL_SMALL
     } else {
         MIN_POOL_LARGE
     };
-    let pool = ((headroom * 72) / 100).max(floor);
+    let pool = ((headroom * share) / 100).max(floor);
     (pool.min(u128::from(u64::MAX)) as u64) & !0xFFFF
+}
+
+/// What the desktop and small programs hold beside a game on a PC where the
+/// start budgets fit.
+const OTHERS_USUAL: u64 = 1280 << 20;
+
+/// The part of the system's `budget` to reckon with while `others` is held by
+/// other programs. At the start the system gives nearly the whole card
+/// whatever they hold, and takes it off once the card fills; the title gives
+/// little of a pool back by then. Only what they hold over [`OTHERS_USUAL`]
+/// counts, and a budget that is that low already is left.
+fn beside_others(budget: u64, physical: u64, others: u64) -> u64 {
+    if physical == 0 || others <= OTHERS_USUAL {
+        return budget;
+    }
+    budget.min((physical / 100 * 95).saturating_sub(others - OTHERS_USUAL))
 }
 
 fn parse_resolution_pixels(raw: &str) -> Option<u64> {
@@ -485,7 +520,7 @@ pub(crate) fn scale_category_budgets(
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
-/// the title's leaves the title's.
+/// the title's leaves the title's, but for [`raise`].
 fn resolve_auto_or_asked_target(
     asked: u64,
     auto_marked: bool,
@@ -556,7 +591,18 @@ fn lower_budget() {
     let explicit_uncapped = EXPLICIT_UNCAPPED.load(Relaxed) || explicit_uncapped_env();
     let auto_marked = BUDGET_AUTO_MARKED.load(Relaxed);
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let process = crate::cardmem::figures().map_or(0, |f| {
+        let others = crate::neighbours::others(f.used).unwrap_or(0);
+        let left = beside_others(f.budget, physical, others);
+        tracing::info!(
+            others_mb = others >> 20,
+            budget_mb = f.budget >> 20,
+            reckoned_mb = left >> 20,
+            "card memory: what the other programs hold at the start; the system takes it off the budget once the card fills"
+        );
+        left
+    });
+    crate::neighbours::say("at the start".to_owned());
     let hw_rt_enabled = env_hw_rt_enabled();
     let pixels = resolved_output_pixels();
     if asked_raw == 0 && explicit_uncapped {
@@ -592,6 +638,10 @@ fn lower_budget() {
         pixels,
     );
     let is_auto = asked_raw == 0 || auto_marked;
+    let room = resolve_auto_or_asked_target(0, false, process, physical, hw_rt_enabled, pixels);
+    if raise::raise(own, if is_auto { 0 } else { asked_raw }, physical, room) {
+        return;
+    }
     let source_label = if is_auto { "auto for this card's memory" } else { "--stream-budget" };
     if own == 0 || target == 0 || target >= own {
         if target != 0 && (own == 0 || target >= own) {
@@ -779,10 +829,15 @@ impl Locked {
         }
     }
     fn set_budget(&self, v: u64) {
+        // STRICT INVARIANT: never shrink the active streaming pool budget below
+        // currently live bytes (`budget >= live_bytes`), which would crash the
+        // title under low VRAM.
+        let live_aligned = self.used().saturating_add(0xFFFF) & !0xFFFF;
+        let safe = v.max(live_aligned);
         // SAFETY: the title's pool budget, eight bytes in its image; the
         // title reads it under the lock this holds (its own reservations
         // from the pool, `xmem_pool_reserve_q`, take the same lock).
-        unsafe { (self.0.budget as *mut u64).write_volatile(v) }
+        unsafe { (self.0.budget as *mut u64).write_volatile(safe) }
     }
     /// Whether the title holds its streaming pause ([`STREAMING_PAUSE`]).
     fn streaming_pause(&self) -> bool {
@@ -917,6 +972,143 @@ fn burst_budget(lowered: u64, own: u64, budget: u64, room: u64) -> u64 {
         return budget;
     }
     own.min(lowered.saturating_add(BURST)).min(budget.saturating_add(room)).max(budget) & !0xFFFF
+}
+
+/// In the title's watch over a starved pool: the last step it took (-1 for
+/// none, 5 the last), and how often it then found nothing left to let go.
+const WATCH_STEP: usize = 0xDFC;
+const WATCH_SPENT: usize = 0xDF0;
+/// The room given above the pool's use to a title that runs out ([`relieve`]).
+const RELIEF: u64 = 192 << 20;
+
+/// Whether the title is running out of ways to make room: past its first
+/// step, or with none left.
+fn runs_out(step: i32, spent: u32) -> bool {
+    step >= 1 || spent > 0
+}
+
+/// The budget of a pool with `used` in use whose title runs out: [`RELIEF`]
+/// above the use, at most the title's `own`, never under `budget`.
+fn relief(used: u64, budget: u64, own: u64) -> u64 {
+    budget.max(used.saturating_add(RELIEF).min(own) & !0xFFFF)
+}
+
+/// Refusal-storm detection threshold and grant sizing: when a lowered pool
+/// hits `>= STORM_REFUSALS` budget refusals within `STORM_WINDOW_TICKS` ticks,
+/// temporarily grant `+STORM_STEP` up to `+STORM_MAX` above `LOWERED` (capped
+/// at `OWN`, always preserving `budget >= live_bytes`).
+const STORM_REFUSALS: u64 = 4096;
+const STORM_WINDOW_TICKS: u64 = 120;
+const STORM_STEP: u64 = 64 << 20;
+const STORM_MAX: u64 = 512 << 20;
+
+static STORM_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+fn storm_grant(used: u64, budget: u64, lowered: u64, own: u64) -> u64 {
+    let ceiling = lowered.saturating_add(STORM_MAX).min(own);
+    let live_aligned = used.saturating_add(0xFFFF) & !0xFFFF;
+    let bumped = budget.saturating_add(STORM_STEP).min(ceiling);
+    bumped.max(budget).max(live_aligned) & !0xFFFF
+}
+
+/// Before each of the title's in-game ticks: room for a starved pool.
+///
+/// While a hand-out is refused and there is nothing the title may let go, its
+/// watch takes a step a look, six in all; three looks later it empties what it
+/// can and, still refused, stops the game (an `int3`). With the budget lowered
+/// here ([`lower_budget`]) a title may come to that which has memory of its own
+/// left, so it is given some back once it is past its first step, held as a
+/// burst is ([`Locked::burst`]). Also grants incremental `+64 MiB` relief
+/// (up to `+512 MiB`) during refusal storms (`>= 4096` refusals / 120 ticks),
+/// while strictly maintaining `budget >= live_bytes`.
+pub fn relieve() {
+    let Some(t) = TITLE.get() else { return };
+    let lowered = LOWERED.load(Relaxed);
+    if lowered == 0 {
+        return;
+    }
+    let storm_hit = {
+        let mut s = STORM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        s.0 = s.0.wrapping_add(1);
+        let total = REFUSED_TOTAL.load(Relaxed);
+        if total.saturating_sub(s.1) >= STORM_REFUSALS {
+            s.0 = 0;
+            s.1 = total;
+            true
+        } else if s.0 >= STORM_WINDOW_TICKS {
+            s.0 = 0;
+            s.1 = total;
+            false
+        } else {
+            false
+        }
+    };
+    let mut watch_starved = false;
+    let (mut step, mut spent) = (-1i32, 0u32);
+    if t.watch != 0 {
+        // SAFETY: the title's global, eight aligned bytes in its image: null, or
+        // its watch, which lives as long as the title; both counts are four
+        // aligned bytes of it, written on the thread that calls this.
+        unsafe {
+            let watch = (t.watch as *const usize).read_volatile();
+            if watch != 0 {
+                step = ((watch + WATCH_STEP) as *const i32).read_volatile();
+                spent = ((watch + WATCH_SPENT) as *const u32).read_volatile();
+                watch_starved = runs_out(step, spent);
+            }
+        }
+    }
+    if !watch_starved && !storm_hit {
+        return;
+    }
+    let (used, budget, to) = {
+        let t = Locked::take();
+        let (used, budget) = (t.used(), t.budget());
+        let own = OWN.load(Relaxed);
+        let to = if watch_starved {
+            relief(used, budget, own)
+        } else {
+            storm_grant(used, budget, lowered, own)
+        };
+        if to > budget {
+            t.set_budget(to);
+        }
+        BURST_UNTIL.store(burst_now() + BURST_HOLD_MS, Relaxed);
+        (used, budget, to)
+    };
+    if to > budget {
+        static TIMES: AtomicU64 = AtomicU64::new(0);
+        let times = TIMES.fetch_add(1, Relaxed) + 1;
+        if times <= 16 || times.is_power_of_two() {
+            tracing::info!(
+                step,
+                spent,
+                storm_hit,
+                times,
+                used_mb = used >> 20,
+                "streamed memory: pool relief raised budget from {} MB to {} MB",
+                budget >> 20,
+                to >> 20
+            );
+        }
+    }
+}
+
+/// Reclaims resting arena blocks and shared small-page slots whose DirectStorage
+/// reads have finished. Safe to call after storage requests complete or during
+/// periodic RAM pressure ticks.
+pub fn settle_idle() {
+    if ARENA[1].load(Relaxed) == 0 {
+        return;
+    }
+    let Ok(mut g) = STATE.try_lock() else {
+        return;
+    };
+    let Some(s) = g.as_mut() else {
+        return;
+    };
+    s.settle();
+    s.settle_small_slots();
 }
 
 /// Milliseconds on the bursts' clock, from 1.
@@ -2050,6 +2242,17 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     #[test]
+    fn a_crowded_card_starts_with_less() {
+        const MB: u64 = 1 << 20;
+        let left = |budget: u64, others: u64| beside_others(budget * MB, 8000 * MB, others * MB) / MB;
+        assert_eq!(left(7250, 0), 7250);
+        assert_eq!(left(7250, 1280), 7250, "a usual desktop changes nothing");
+        assert_eq!(left(7250, 2280), 6600);
+        assert_eq!(left(5000, 2280), 5000, "taken off by the system already");
+        assert_eq!(beside_others(7250, 0, u64::MAX), 7250);
+    }
+
+    #[test]
     fn continuous_dxgi_physics_formula_scales_smoothly_across_gpus_resolutions_and_rt() {
         let px_1080 = 1920 * 1080;
         let px_1440 = 2560 * 1440;
@@ -2064,25 +2267,26 @@ mod tests {
         let b_8g_1080 = compute_auto_stream_budget_bytes(6678 * MIB, false, px_1080);
         let b_8g_1440 = compute_auto_stream_budget_bytes(6678 * MIB, false, px_1440);
         let b_8g_4k = compute_auto_stream_budget_bytes(6678 * MIB, false, px_4k);
-        assert_eq!(b_8g_1080 >> 20, 2653);
-        assert_eq!(b_8g_1440 >> 20, 2497);
-        assert_eq!(b_8g_4k >> 20, 2049);
+        assert_eq!(b_8g_1080 >> 20, 2948);
+        assert_eq!(b_8g_1440 >> 20, 2774);
+        assert_eq!(b_8g_4k >> 20, 2277);
         assert!(b_8g_1080 > b_8g_1440 && b_8g_1440 > b_8g_4k);
 
         // 8 GB live DXGI (7181 MiB) @ 1080p / 4K RT-On stays well above city/building starvation floors
         let b_8g_1080_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_1080);
         let b_8g_4k_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_4k);
-        assert_eq!(b_8g_1080_rt >> 20, 2692);
-        assert_eq!(b_8g_4k_rt >> 20, 2087);
-        assert_eq!(compute_auto_stream_budget_bytes(7181 * MIB, false, px_4k) >> 20, 2411);
+        assert_eq!(b_8g_1080_rt >> 20, 2991);
+        assert_eq!(b_8g_4k_rt >> 20, 2319);
+        assert_eq!(compute_auto_stream_budget_bytes(7181 * MIB, false, px_4k) >> 20, 2679);
 
-        // 12 GB @ 4K RT-On (process = 10591 MiB, 450 MiB RT overhead) -> 4542 MiB
+        // 12 GB @ 4K RT-On (process = 10591 MiB, 450 MiB RT overhead) -> 6309 MiB >= 6236 MiB (uncapped)
         let b_12g_4k_rt = compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k);
-        assert_eq!(b_12g_4k_rt >> 20, 4542);
+        assert_eq!(b_12g_4k_rt >> 20, 6309);
+        assert!(b_12g_4k_rt >= 6236 * MIB);
 
-        // 16 GB+ @ 4K RT-On (process = 14800 MiB, 450 MiB RT overhead) -> 7573 MiB >= 6236 MiB (uncapped)
+        // 16 GB+ @ 4K RT-On (process = 14800 MiB, 450 MiB RT overhead) -> 10518 MiB >= 6236 MiB (uncapped)
         let b_16g_4k_rt = compute_auto_stream_budget_bytes(14800 * MIB, true, px_4k);
-        assert_eq!(b_16g_4k_rt >> 20, 7573);
+        assert_eq!(b_16g_4k_rt >> 20, 10518);
         assert!(b_16g_4k_rt >= 6236 * MIB);
 
         // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 1800 MiB; no u64::MAX overflow.
@@ -2115,17 +2319,22 @@ mod tests {
             resolve_effective_budget(0, true, false, 6678 * MIB, 8 * GIB, false, px_4k, title_own),
             Some((title_own, BudgetSource::Title))
         );
-        // 16 GB+ live DXGI (14800 MiB) @ 4K RT-On gives 7573 MiB >= 6236 MiB -> leaves title's own uncapped.
+        // 16 GB+ live DXGI (14800 MiB) @ 4K RT-On gives 10518 MiB >= 6236 MiB -> leaves title's own uncapped.
         assert_eq!(
             resolve_effective_budget(6373 * MIB, false, true, 14800 * MIB, 16 * GIB, true, px_4k, title_own),
             Some((title_own, BudgetSource::Title))
         );
-        // 12 GB live DXGI (10591 MiB) @ 4K RT-On refines startup estimate directly from live DXGI.
+        // 12 GB live DXGI (10591 MiB) @ 4K RT-On leaves the title's own too, whatever the startup estimate was.
+        assert_eq!(
+            resolve_effective_budget(6163 * MIB, false, true, 10591 * MIB, 12 * GIB, true, px_4k, title_own),
+            Some((title_own, BudgetSource::Title))
+        );
+        // With less of it free (9500 MiB) the startup estimate is refined from live DXGI.
         let (eff_12g, src_12g) = resolve_effective_budget(
-            4437 * MIB,
+            6163 * MIB,
             false,
             true,
-            10591 * MIB,
+            9500 * MIB,
             12 * GIB,
             true,
             px_4k,
@@ -2135,7 +2344,7 @@ mod tests {
         assert_eq!(src_12g, BudgetSource::Auto);
         assert_eq!(
             eff_12g,
-            compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k)
+            compute_auto_stream_budget_bytes(9500 * MIB, true, px_4k)
         );
 
         // Live DXGI (7181 MiB) on an 8 GB card is used directly without an artificial 85% clamp.
@@ -2155,9 +2364,9 @@ mod tests {
             compute_auto_stream_budget_bytes(7181 * MIB, true, px_1080)
         );
 
-        // 8 GB live DXGI (6678 MiB) @ 1080p RT-Off refines startup estimate to 2653 MiB.
+        // 8 GB live DXGI (6678 MiB) @ 1080p RT-Off refines startup estimate to 2948 MiB.
         let (eff_8g, src_8g) = resolve_effective_budget(
-            2800 * MIB,
+            3100 * MIB,
             false,
             true,
             6678 * MIB,
@@ -2168,7 +2377,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(src_8g, BudgetSource::Auto);
-        assert_eq!(eff_8g >> 20, 2653);
+        assert_eq!(eff_8g >> 20, 2948);
 
         // Zero DXGI process_budget falls back to startup estimate (if auto_marked) or physical*85%.
         assert_eq!(
@@ -2340,6 +2549,16 @@ mod tests {
     }
 
     #[test]
+    fn a_title_out_of_room_is_given_some_up_to_its_own() {
+        const MIB: u64 = 1 << 20;
+        let given = |used: u64, budget: u64| relief(used * MIB, budget * MIB, 3977 * MIB) / MIB;
+        assert_eq!(given(2641, 2641), 2833);
+        assert_eq!(given(3900, 3900), 3977);
+        assert_eq!(given(1000, 2641), 2641);
+        assert_eq!([runs_out(-1, 0), runs_out(0, 0), runs_out(1, 0), runs_out(5, 2)], [false, false, true, true]);
+    }
+
+    #[test]
     fn a_burst_stays_within_the_card_the_title_and_its_most() {
         assert_eq!(burst_budget(2741 * MIB, 3977 * MIB, 2741 * MIB, 1200 * MIB), 3253 * MIB);
         assert_eq!(burst_budget(2741 * MIB, 3977 * MIB, 2741 * MIB, 100 * MIB), 2841 * MIB);
@@ -2359,6 +2578,10 @@ mod tests {
         // Never up.
         assert_eq!(repaid(2500 * MIB, 2000 * MIB, 2600 * MIB), 2500 * MIB);
         assert_eq!(repaid(2000 * MIB, 2000 * MIB, 2600 * MIB), 2000 * MIB);
+        // Refusal-storm grant adds 64 MiB up to +512 MiB above lowered, never below live bytes.
+        assert_eq!(storm_grant(2000 * MIB, 2000 * MIB, 2000 * MIB, 3977 * MIB), 2064 * MIB);
+        assert_eq!(storm_grant(2512 * MIB, 2512 * MIB, 2000 * MIB, 3977 * MIB), 2512 * MIB);
+        assert_eq!(storm_grant(2600 * MIB, 2500 * MIB, 2000 * MIB, 3977 * MIB), 2600 * MIB);
     }
 
     /// The only test that installs a title: its counters, budgets and
@@ -2382,6 +2605,7 @@ mod tests {
             peak: PEAK.as_ptr() as usize,
             categories: CATEGORY_BUDGETS.as_ptr() as usize,
             pause: PAUSE.as_ptr() as usize,
+            watch: 0,
         });
         OWN.store(3977 * MIB, Relaxed);
         LOWERED.store(2000 * MIB, Relaxed);

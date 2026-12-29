@@ -135,10 +135,67 @@ use crate::object::This;
 
 /// Slots a thread takes from the region at a time.
 const BLOCK: u32 = 256;
-/// Frames after its last use at which a kept view is let go, and how often
-/// the submitting thread looks.
-const IDLE_FRAMES: u64 = 4;
+/// Frames after its last use at which a kept view is let go when adaptive
+/// idle retention (`LARP_STAGE_IDLE_ADAPTIVE=1`) is enabled on an unpressed
+/// card, and how often the submitting thread looks.
+const IDLE_FRAMES: u64 = 32;
+const TIGHT_IDLE_FRAMES: u64 = 8;
+const PRESSED_IDLE_FRAMES: u64 = 4;
 const SWEEP_FRAMES: u64 = 4;
+
+fn stage_idle_adaptive_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_STAGE_IDLE_ADAPTIVE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn card_tight_budget(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.budget < (10u64 << 30))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardPressure {
+    pressed: bool,
+    tight: bool,
+}
+
+impl CardPressure {
+    fn of(figures: Option<crate::cardmem::Figures>, level: u32) -> Self {
+        let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.budget);
+        let near = figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
+        Self {
+            pressed: over || near || level > 0,
+            tight: card_tight_budget(figures),
+        }
+    }
+}
+
+fn heap_pressed(slots: u32, next: u32, back: impl FnOnce() -> usize) -> bool {
+    let untouched = slots.saturating_sub(next.min(slots));
+    if untouched >= slots / 4 {
+        return false;
+    }
+    (untouched as usize).saturating_add(back()) < (slots / 8) as usize
+}
+
+fn idle_now(heap: Option<&Heap>, adaptive: bool, card: CardPressure) -> u64 {
+    if !adaptive || card.pressed {
+        return PRESSED_IDLE_FRAMES;
+    }
+    if let Some(h) = heap
+        && heap_pressed(h.slots, h.next.load(Relaxed), || h.free.lock().unwrap_or_else(|e| e.into_inner()).len())
+    {
+        return PRESSED_IDLE_FRAMES;
+    }
+    if card.tight {
+        TIGHT_IDLE_FRAMES
+    } else {
+        IDLE_FRAMES
+    }
+}
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -637,20 +694,52 @@ impl Drop for Live {
 /// Changes of the host copies buffer views find by address: a count, and
 /// the last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
+static BUFFER_SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
+fn buffer_seq_isolated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_BUFFER_SEQ_ISOLATE")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "descriptors: texture changes {} the buffer copies kept by draws (LARP_BUFFER_SEQ_ISOLATE)",
+            if on { "leave alone" } else { "also drop" }
+        );
+        on
+    })
+}
+
+/// The count of buffer-copy changes (`changed_buffer`), ignoring texture-only
+/// events when `LARP_BUFFER_SEQ_ISOLATE` is active.
+#[inline]
+pub(crate) fn buffer_seq() -> u64 {
+    if buffer_seq_isolated() { BUFFER_SEQ.load(Acquire) } else { seq() }
+}
+
 /// The host copy that answers for addresses in `[start, end)` may be
-/// another from now on (`crate::shadow`): the staged buffer views there
-/// answer no more and are made again at their next use, and the answers
-/// the draw states keep (`crate::draw`'s `Memo`) are dropped. Called with
-/// the copies' table locked: it takes no lock a making holds while it
-/// finds a copy.
+/// another from now on (texture/object changes).
 pub(crate) fn changed(start: u64, end: u64) {
+    changed_inner(start, end, false);
+}
+
+/// Buffer-copy or buffer-object range invalidation (`shadow`, `bufobj`, `pieces`):
+/// increments `BUFFER_SEQ` in addition to `SEQ`.
+pub(crate) fn changed_buffer(start: u64, end: u64) {
+    changed_inner(start, end, true);
+}
+
+fn changed_inner(start: u64, end: u64, is_buffer: bool) {
     if end <= start {
         return;
     }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if is_buffer {
+            BUFFER_SEQ.fetch_add(1, SeqCst);
+        }
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
@@ -904,27 +993,89 @@ const _: () = assert!(std::mem::size_of::<Entry>() <= 64);
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
-/// Entries by index, in pages made at their first use.
-struct Table([OnceLock<Box<[Entry]>>; PAGES]);
+const PAGE_WORDS: usize = PAGE / 64;
+
+struct Page {
+    entries: Box<[Entry]>,
+    held: Box<[AtomicU64]>,
+}
+
+impl Page {
+    fn new() -> Self {
+        Self {
+            entries: (0..PAGE).map(|_| Entry::default()).collect(),
+            held: (0..PAGE_WORDS).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    fn hold(&self, slot: usize, holds: bool) {
+        let word = &self.held[slot / 64];
+        let bit = 1u64 << (slot % 64);
+        if holds {
+            word.fetch_or(bit, Release);
+        } else {
+            word.fetch_and(!bit, Release);
+        }
+    }
+
+    fn holds(&self, slot: usize) -> bool {
+        self.held[slot / 64].load(Acquire) & (1u64 << (slot % 64)) != 0
+    }
+
+    fn holding(&self) -> impl Iterator<Item = usize> + '_ {
+        self.held.iter().enumerate().flat_map(|(w, word)| {
+            let mut left = word.load(Acquire);
+            std::iter::from_fn(move || {
+                let bit = (left != 0).then(|| left.trailing_zeros() as usize)?;
+                left &= left - 1;
+                Some(w * 64 + bit)
+            })
+        })
+    }
+}
+
+/// Entries by index, in pages made at their first use, each paired with a
+/// 512-byte occupancy bitset so [`sweep_table_incremental`] touches only
+/// occupied slots instead of scanning every allocated entry.
+struct Table([OnceLock<Page>; PAGES]);
 
 impl Table {
+    const fn new() -> Self {
+        Self([const { OnceLock::new() }; PAGES])
+    }
+
     /// Entry `i`, its page made now if it is not yet; none past the table.
     fn entry(&self, i: u32) -> Option<&Entry> {
-        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
-        page.get(i as usize % PAGE)
+        let page = self.0.get(i as usize / PAGE)?.get_or_init(Page::new);
+        page.entries.get(i as usize % PAGE)
     }
 
     /// Entry `i`, if its page is made.
     fn made(&self, i: u32) -> Option<&Entry> {
-        self.0.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
+        self.0.get(i as usize / PAGE)?.get()?.entries.get(i as usize % PAGE)
+    }
+
+    /// Marks entry `i` as holding a kept view or empty (called under `e.kept` lock).
+    fn hold(&self, i: u32, holds: bool) {
+        if let Some(page) = self.0.get(i as usize / PAGE).and_then(OnceLock::get) {
+            page.hold(i as usize % PAGE, holds);
+        }
+    }
+
+    /// Whether entry `i` currently holds a kept view.
+    fn holds(&self, i: u32) -> bool {
+        self.0
+            .get(i as usize / PAGE)
+            .and_then(OnceLock::get)
+            .is_some_and(|page| page.holds(i as usize % PAGE))
     }
 }
 
-static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static TABLE: Table = Table::new();
 /// The entries of the views of placed memory whose end is told (shader
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
-static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+static PLACED_TABLE: Table = Table::new();
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
@@ -1068,6 +1219,57 @@ struct Named {
     free: Vec<u32>,
     /// Entries never given out start here.
     next: u32,
+    /// By entry: `(key, place, last_frame)` for recycling stale entries when
+    /// the table grows large over long sessions.
+    given: Vec<(u64, u64, u64)>,
+    look: u32,
+}
+
+const NAMED_RECYCLE_AT: u32 = 1 << 18;
+const NAMED_OLD_FRAMES: u64 = 3600;
+const NAMED_RECYCLE_PROBES: u32 = 16;
+
+impl Named {
+    fn end(&mut self, i: u32, key: u64) {
+        self.by_record.remove(&key);
+        if let Some(e) = PLACED_TABLE.made(i) {
+            // The generation first: a making that stores its view after
+            // this looks at it again and clears what it stored
+            // ([`take_entry`]).
+            let generation = e.generation.load(Acquire);
+            e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+            if e.key.swap(0, AcqRel) != 0 {
+                moved_now();
+            }
+        }
+        self.free.push(i);
+        count(N::NamedEnded);
+    }
+
+    fn recycle_old(&mut self, frame: u64) {
+        if self.next < NAMED_RECYCLE_AT {
+            return;
+        }
+        for _ in 0..NAMED_RECYCLE_PROBES {
+            let i = self.look % self.next;
+            self.look = i + 1;
+            let Some(&(key, place, at)) = self.given.get(i as usize) else { continue };
+            if at + NAMED_OLD_FRAMES > frame
+                || PLACED_TABLE.holds(i)
+                || self.by_record.get(&key).is_none_or(|found| found.0 != i)
+            {
+                continue;
+            }
+            if let Some(there) = self.by_place.get_mut(&place) {
+                there.retain(|&(n, _)| n != i);
+                if there.is_empty() {
+                    self.by_place.remove(&place);
+                }
+            }
+            self.end(i, key);
+            return;
+        }
+    }
 }
 static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 
@@ -1079,9 +1281,16 @@ static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let named = named.get_or_insert_with(Named::default);
+    let frame = crate::frame::current();
     if let Some(&found) = named.by_record.get(&key) {
+        if let Some(given) = named.given.get_mut(found.0 as usize) {
+            given.2 = frame;
+        }
         count(N::NamedAgain);
         return Some(found);
+    }
+    if named.free.is_empty() {
+        named.recycle_old(frame);
     }
     let i = match named.free.pop() {
         Some(i) => i,
@@ -1089,10 +1298,12 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
             let i = named.next;
             PLACED_TABLE.entry(i)?;
             named.next += 1;
+            named.given.push((0, 0, 0));
             i
         }
     };
     let e = PLACED_TABLE.entry(i)?;
+    named.given[i as usize] = (key, place, frame);
     // (Moved under this lock alone, here and in [`left`]: 1 at the first.)
     let generation = e.generation.load(Acquire).max(1);
     e.generation.store(generation, Release);
@@ -1116,19 +1327,7 @@ pub(crate) fn left(start: u64, end: u64) {
     let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
     for place in places {
         for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
-            if let Some(e) = PLACED_TABLE.made(i) {
-                // The generation first: a making that stores its view after
-                // this looks at it again and clears what it stored
-                // ([`take_entry`]).
-                let generation = e.generation.load(Acquire);
-                e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                if e.key.swap(0, AcqRel) != 0 {
-                    moved_now();
-                }
-            }
-            named.free.push(i);
-            count(N::NamedEnded);
+            named.end(i, key);
         }
     }
 }
@@ -1567,15 +1766,83 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
+fn put_kept(
+    table: &Table,
+    i: u32,
+    e: &Entry,
+    held: &mut Option<Arc<Kept>>,
+    kept: &Arc<Kept>,
+    new: u64,
+    now: u64,
+) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
+    table.hold(i, true);
     let was = e.key.swap(new, AcqRel);
     if was != 0 && was != new {
         moved_now();
     }
     old
+}
+
+const ENTRY_SPINS: usize = 96;
+
+enum EntryTurn<'a> {
+    Held(std::sync::MutexGuard<'a, Option<Arc<Kept>>>),
+    Answered(*const Kept),
+    Busy,
+}
+
+fn entry_busy_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ENTRY_BUSY_DIRECT").is_none_or(|v| v != "0");
+        tracing::info!(
+            on,
+            "staged views: a list that finds a table entry's view being made by another list makes it at a slot of \
+             its own instead of waiting (LARP_ENTRY_BUSY_DIRECT=0: it waits for the maker)"
+        );
+        on
+    })
+}
+
+fn entry_turn(e: &Entry, generation: u32, words: Option<u64>) -> EntryTurn<'_> {
+    if !entry_busy_direct() {
+        return EntryTurn::Held(e.kept.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+    for spin in 0..ENTRY_SPINS {
+        match e.kept.try_lock() {
+            Ok(g) => return EntryTurn::Held(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return EntryTurn::Held(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, words) {
+            return EntryTurn::Answered(kept);
+        }
+        if spin == ENTRY_SPINS / 2 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    EntryTurn::Busy
+}
+
+fn table_answer(e: &Entry, kept: *const Kept, now: u64) -> Got {
+    touch(&e.used, now);
+    Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+}
+
+fn busy_entry(view: Option<View>) -> Got {
+    match view {
+        Some(view) if is_other(&view) => Got::Other(view),
+        Some(view) => {
+            count(N::Direct);
+            Got::Direct(view)
+        }
+        None => Got::Gone,
+    }
 }
 
 /// The kept view of table entry `i` at `generation`, found or made now.
@@ -1592,17 +1859,21 @@ fn take_kept(i: u32, generation: u32, now: u64) -> Got {
         };
     };
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
-        touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return table_answer(e, kept, now);
     }
+    let view = view_at(i, generation);
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, None) {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept, now),
+        EntryTurn::Busy => return busy_entry(view),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now);
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
-    let Some(view) = view_at(i, generation) else {
+    let Some(view) = view else {
         count(N::Gone);
         return Got::Gone;
     };
@@ -1636,7 +1907,7 @@ fn take_kept(i: u32, generation: u32, now: u64) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(&TABLE, i, e, &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -1665,11 +1936,15 @@ fn take_entry(r: &Record, make: bool, now: u64) -> Got {
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
-        touch(&e.used, now);
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return table_answer(e, kept, now);
     }
+    let view = make.then(|| view_at(r.i, r.generation)).flatten();
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, Some(words)) {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept, now),
+        EntryTurn::Busy => return busy_entry(view),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now);
@@ -1685,7 +1960,7 @@ fn take_entry(r: &Record, make: bool, now: u64) -> Got {
     if !make {
         return Got::Gone;
     }
-    let Some(view) = view_at(r.i, r.generation) else {
+    let Some(view) = view else {
         count(N::Gone);
         return Got::Gone;
     };
@@ -1716,7 +1991,7 @@ fn take_entry(r: &Record, make: bool, now: u64) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(e, &mut held, &kept, new, now)
+        put_kept(&PLACED_TABLE, i, e, &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -2278,6 +2553,7 @@ fn sweep_table_incremental(
     let_go: N,
     cursor: &AtomicUsize,
     now: u64,
+    idle: u64,
     retired: &mut Vec<Ended>,
 ) -> usize {
     let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
@@ -2292,13 +2568,14 @@ fn sweep_table_incremental(
         let p = (start + offset) % PAGES;
         next_cursor = (p + 1) % PAGES;
         let Some(page) = table.0[p].get() else { continue };
-        for (n, e) in page.iter().enumerate() {
+        for n in page.holding() {
+            let e = &page.entries[n];
             let used = e.used.load(Relaxed);
             if used == 0 {
                 continue;
             }
             let key = e.key.load(Acquire);
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            if key != 0 && (used + idle >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
             }
             if key != 0 {
@@ -2313,6 +2590,7 @@ fn sweep_table_incremental(
             // Its key cleared, then its place: it answers no more, and
             // ends.
             e.view.store(std::ptr::null_mut(), Release);
+            page.hold(n, false);
             if let Some(kept) = held.take() {
                 count(let_go);
                 if kept.range.is_some()
@@ -2346,24 +2624,31 @@ pub(crate) fn sweep() {
         return;
     }
     let now = frame + 1;
+    let adaptive = stage_idle_adaptive_on();
+    let card = if adaptive {
+        CardPressure::of(crate::cardmem::figures(), crate::cardmem::pressure_level())
+    } else {
+        CardPressure::default()
+    };
+    let idle = idle_now(heap(), adaptive, card);
     let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
         (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
     ] {
-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+        sweep_table_incremental(table, ranged, let_go, cursor, now, idle, &mut retired);
     }
     for shared in &SHARED {
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            let idle: Vec<u64> = shared
+            let idle_keys: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                .filter(|(_, view)| view.used.load(Relaxed) + idle < now)
                 .map(|(key, _)| *key)
                 .collect();
-            gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
+            gone.extend(idle_keys.iter().filter_map(|key| shared.remove(key)));
             if gone.iter().any(|view| view.range.is_some())
                 && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
             {
@@ -2602,11 +2887,11 @@ pub(crate) fn line(frames: f64) {
     let changes = changes - SEEN.swap(changes, Relaxed);
     let mut kept = 0;
     for page in TABLE.0.iter().filter_map(OnceLock::get) {
-        kept += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+        kept += page.entries.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let mut kept_named = 0;
     for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
-        kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+        kept_named += page.entries.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
     tracing::debug!(
@@ -2792,7 +3077,7 @@ mod tests {
     }
 
     fn init_page(table: &Table, page_idx: usize) {
-        let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+        let _ = table.0[page_idx].get_or_init(Page::new);
     }
 
     fn put_entry(
@@ -2814,6 +3099,7 @@ mod tests {
                 .insert(idx, 1, a, b);
         }
         *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
+        table.hold(idx, true);
     }
 
     #[test]
@@ -2823,7 +3109,7 @@ mod tests {
         let cursor = AtomicUsize::new(0);
 
         let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 0);
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, 4, &mut retired), 0);
         assert!(retired.is_empty());
 
         let pages = [0, 3, 7, 15, 31, 64, 512, PAGES - 1];
@@ -2836,7 +3122,7 @@ mod tests {
         let expected_batches = [[0, 3], [7, 15], [31, 64], [512, PAGES - 1]];
         for (step, expected) in expected_batches.iter().enumerate() {
             retired.clear();
-            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired);
+            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, 4, &mut retired);
             assert_eq!(swept, 2, "step {step} swept wrong page count");
             assert_eq!(retired.len(), 2, "step {step} retired wrong entries");
             for &p in expected {
@@ -2850,7 +3136,7 @@ mod tests {
         put_entry(&table, &ranged, 0, 10, 2, None);
         put_entry(&table, &ranged, (3 * PAGE) as u32, 10, 2, None);
         retired.clear();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 2);
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, 4, &mut retired), 2);
         assert_eq!(retired.len(), 2);
         assert_eq!(cursor.load(Relaxed), 4);
     }
@@ -2871,8 +3157,8 @@ mod tests {
 
         let _ranged_guard = ranged_a.lock().unwrap();
         let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, 100, &mut retired), 1);
-        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, 100, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, 100, 4, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, 100, 4, &mut retired), 1);
         drop(_ranged_guard);
 
         assert_eq!(retired.len(), 40);
@@ -2919,5 +3205,34 @@ mod tests {
         assert_eq!(order.oldest(), None);
         assert_eq!(order.live_count, 0);
         assert!(order.live_active.is_empty());
+    }
+
+    #[test]
+    fn buffer_seq_isolates_texture_changes_and_entry_turn_returns_busy_when_locked() {
+        let s0 = seq();
+        let b0 = buffer_seq();
+        changed(0x1000_0000, 0x1000_1000);
+        assert!(seq() > s0, "texture/object changed() must advance global seq");
+        assert_eq!(buffer_seq(), b0, "texture/object changed() must not advance buffer_seq");
+
+        changed_buffer(0x2000_0000, 0x2000_1000);
+        assert!(buffer_seq() > b0, "changed_buffer() must advance buffer_seq");
+
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        init_page(&table, 0);
+        let e = table.entry(0).expect("entry 0");
+        let _guard = e.kept.lock().unwrap();
+        assert!(matches!(entry_turn(e, 1, None), EntryTurn::Busy));
+    }
+
+    #[test]
+    fn stage_idle_now_adaptive_tiers_32_8_4() {
+        assert_eq!(idle_now(None, false, CardPressure::default()), 4);
+        assert_eq!(idle_now(None, true, CardPressure { pressed: false, tight: false }), 32);
+        assert_eq!(idle_now(None, true, CardPressure { pressed: false, tight: true }), 8);
+        assert_eq!(idle_now(None, true, CardPressure { pressed: true, tight: false }), 4);
+        assert!(!heap_pressed(1024, 512, || 0));
+        assert!(heap_pressed(1024, 960, || 0));
+        assert!(!heap_pressed(1024, 960, || 200));
     }
 }

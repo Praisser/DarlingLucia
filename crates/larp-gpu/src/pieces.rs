@@ -156,6 +156,7 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
+    apart::opened(base as u64, slots * LARGE);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -233,6 +234,8 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// Lock-free read-apart written state shared with `apart::Table`.
+    marks: Arc<apart::Marks>,
     /// Submission number that took an upload copy for this piece (0 if none).
     copy_sub: u64,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
@@ -256,6 +259,9 @@ struct Buffer {
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
     free: Option<BTreeMap<u32, u32>>,
+    /// Cached longest contiguous free run in `free` (0 for own buffers or full
+    /// large buffers), allowing `room()` to skip full buffers in O(1).
+    longest_free: u32,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -373,7 +379,10 @@ impl State {
                     if let Some(b) = self.buffers.get_mut(&slot)
                         && let Some(free) = b.free.as_mut()
                     {
-                        give(free, first, n);
+                        let merged = give(free, first, n);
+                        if merged > b.longest_free {
+                            b.longest_free = merged;
+                        }
                         if b.sparse.is_none() && free.len() == 1 && free.get(&0) == Some(&UNITS) {
                             b.empty_at = Some((crate::host::now_ms(), sub));
                         }
@@ -407,7 +416,7 @@ impl State {
         }
         // Views staged there answer no more.
         let start = slot_address(slot);
-        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+        crate::descriptor::stage::changed_buffer(start, start + u64::from(b.slots) * LARGE);
         Some(SettledDrop::Buffer(b))
     }
 
@@ -517,10 +526,14 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
-            crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+            crate::descriptor::stage::changed_buffer(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse, empty_at: None });
+        let longest_free = if large { UNITS } else { 0 };
+        self.buffers.insert(
+            slot,
+            Buffer { resource, slots, free, longest_free, sparse, empty_at: None },
+        );
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -543,8 +556,14 @@ impl State {
         let n = (len / UNIT) as u32;
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
+            if b.longest_free < n {
+                continue;
+            }
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
+            if let Some((first, was_len)) = take_units(free, n) {
+                if was_len == b.longest_free {
+                    b.longest_free = max_free_run(free);
+                }
                 found = Some((slot, first));
                 break;
             }
@@ -553,8 +572,13 @@ impl State {
             Some(found) => found,
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
-                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                let b = self.buffers.get_mut(&slot)?;
+                let free = b.free.as_mut()?;
+                let (first, was_len) = take_units(free, n)?;
+                if was_len == b.longest_free {
+                    b.longest_free = max_free_run(free);
+                }
+                (slot, first)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -566,7 +590,10 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        let merged = give(free, first, n);
+                        if merged > b.longest_free {
+                            b.longest_free = merged;
+                        }
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -583,13 +610,24 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        apart::leaves(address, p.len);
         self.by_id.remove(&p.id);
-        // Drop any pending unsubmitted uploads for this piece before resting/unmapping.
-        let before = self.copies.len();
-        self.copies.retain(|c| c.piece_id != p.id);
-        if self.copies.len() != before {
-            self.bytes = self.copies.iter().map(|c| c.len).sum();
+        // Drop any pending unsubmitted uploads for this piece before resting/unmapping,
+        // subtracting only the removed copies' bytes so concurrent `go_up()` reservations
+        // remain intact.
+        let mut removed_bytes = 0u64;
+        self.copies.retain(|c| {
+            if c.piece_id == p.id {
+                removed_bytes = removed_bytes.saturating_add(c.len);
+                false
+            } else {
+                true
+            }
+        });
+        if removed_bytes != 0 {
+            self.bytes = self.bytes.saturating_sub(removed_bytes);
             HAS_COPIES.store(!self.copies.is_empty(), Ordering::Release);
+            DRAINED.notify_all();
         }
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
@@ -701,18 +739,23 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+/// `n` units from the first free run that has them; returns `(first, old_run_len)`.
+fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<(u32, u32)> {
     let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
     free.remove(&first);
     if len > n {
         free.insert(first + n, len - n);
     }
-    Some(first)
+    Some((first, len))
 }
 
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
+fn max_free_run(free: &BTreeMap<u32, u32>) -> u32 {
+    free.values().copied().max().unwrap_or(0)
+}
+
+/// Units `[first, first + n)` free again, joined with their neighbours; returns
+/// the merged run length so callers can update `Buffer::longest_free` in O(1).
+fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) -> u32 {
     if let Some((&a, &len)) = free.range(..first).next_back()
         && a + len == first
     {
@@ -725,6 +768,7 @@ fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
         n += len;
     }
     free.insert(first, n);
+    n
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -798,6 +842,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
+        let marks = apart::Marks::new(false);
         s.pieces.insert(
             address,
             Piece {
@@ -811,12 +856,14 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                marks: marks.clone(),
                 copy_sub: 0,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
         );
+        apart::stands(address, plen, system, &marks);
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
@@ -891,6 +938,8 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
         s.bytes = s.bytes.saturating_sub(len as u64);
+        drop(g);
+        DRAINED.notify_all();
         return;
     };
     let (to, offset_in) = to;
@@ -927,8 +976,17 @@ fn wait_for_room(len: u64) {
 }
 
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
+    let wake = {
+        let mut g = state();
+        if let Some(s) = g.as_mut() {
+            s.bytes = s.bytes.saturating_sub(len);
+            true
+        } else {
+            false
+        }
+    };
+    if wake {
+        DRAINED.notify_all();
     }
 }
 
@@ -946,8 +1004,8 @@ pub(crate) fn take(number: u64) -> Vec<crate::host::CopyUp> {
     let settled_drop = s.settle();
     let copies = std::mem::take(&mut s.copies);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    let taken_bytes: u64 = copies.iter().map(|c| c.len).sum();
+    s.bytes = s.bytes.saturating_sub(taken_bytes);
     for c in &copies {
         if let Some(&addr) = (c.piece_id != 0).then(|| s.by_id.get(&c.piece_id)).flatten()
             && let Some(p) = s.pieces.get_mut(&addr)
@@ -959,7 +1017,7 @@ pub(crate) fn take(number: u64) -> Vec<crate::host::CopyUp> {
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    if had != 0 {
+    if taken_bytes != 0 {
         DRAINED.notify_all();
     }
     copies
@@ -1107,6 +1165,17 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
+    if apart::on() {
+        let Some((system, written)) = apart::at(at, |system, marks| (system, marks.written())) else {
+            add(READ_NO_PIECE, 1);
+            return at;
+        };
+        add(READS + reader as usize, 1);
+        if written {
+            add(READS_WRITTEN + reader as usize, 1);
+        }
+        return system;
+    }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
@@ -1125,6 +1194,19 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
 pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u64> {
     if !holds(at, len) {
         return Some(at);
+    }
+    if apart::on() {
+        return match apart::at(at, |system, marks| (!marks.written()).then_some(system)) {
+            Some(Some(system)) => {
+                add(READS + reader as usize, 1);
+                Some(system)
+            }
+            Some(None) => None,
+            None => {
+                add(READ_NO_PIECE, 1);
+                Some(at)
+            }
+        };
     }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
@@ -1151,6 +1233,7 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
+    p.marks.write();
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -1653,6 +1736,172 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+/// Per-64 KiB-page sharded `RwLock` lookup table for piece reads (`LARP_PIECES_READ_APART`,
+/// default ON), avoiding the global pieces lock on recording threads.
+mod apart {
+    use std::ffi::OsStr;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::Acquire, Ordering::Release};
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    use super::{LARGE, UNIT};
+
+    const SWITCH: &str = "LARP_PIECES_READ_APART";
+    const PLACE: u64 = 1 << 16;
+    const PLACES: usize = (LARGE / PLACE) as usize;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::perf_flags::parse_default_on_flag(
+                std::env::var_os(SWITCH).as_deref().map(OsStr::new),
+            );
+            tracing::info!(
+                on,
+                "pieces: per-64 KiB sharded read lookup ({SWITCH})"
+            );
+            on
+        })
+    }
+
+    #[derive(Default)]
+    pub(super) struct Marks {
+        written: AtomicBool,
+    }
+
+    impl Marks {
+        pub(super) fn new(written: bool) -> Arc<Marks> {
+            Arc::new(Marks { written: written.into() })
+        }
+
+        pub(super) fn write(&self) {
+            self.written.store(true, Release);
+        }
+
+        pub(super) fn written(&self) -> bool {
+            self.written.load(Acquire)
+        }
+    }
+
+    struct Standing {
+        from: u64,
+        to: u64,
+        system: u64,
+        marks: Arc<Marks>,
+    }
+
+    type Place = RwLock<Vec<Standing>>;
+
+    pub(super) struct Table {
+        base: u64,
+        slots: Box<[OnceLock<Box<[Place]>>]>,
+    }
+
+    impl Table {
+        pub(super) fn new(base: u64, len: u64) -> Table {
+            Table {
+                base,
+                slots: (0..len / LARGE).map(|_| OnceLock::new()).collect(),
+            }
+        }
+
+        fn place(&self, address: u64) -> Option<&Place> {
+            let place = (address.checked_sub(self.base)? / PLACE) as usize;
+            self.slots.get(place / PLACES)?.get()?.get(place % PLACES)
+        }
+
+        fn each(&self, from: u64, len: u64, mut change: impl FnMut(&mut Vec<Standing>)) {
+            let Some(from) = from.checked_sub(self.base) else { return };
+            for place in (from / PLACE) as usize..(from + len.max(UNIT)).div_ceil(PLACE) as usize {
+                let Some(slot) = self.slots.get(place / PLACES) else { return };
+                let places = slot.get_or_init(|| (0..PLACES).map(|_| Place::default()).collect());
+                change(&mut places[place % PLACES].write().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+
+        pub(super) fn stands(&self, from: u64, len: u64, system: u64, marks: &Arc<Marks>) {
+            self.each(from, len, |there| {
+                there.retain(|piece| piece.from != from);
+                there.push(Standing {
+                    from,
+                    to: from + len.max(UNIT),
+                    system,
+                    marks: marks.clone(),
+                });
+            });
+        }
+
+        pub(super) fn leaves(&self, from: u64, len: u64) {
+            self.each(from, len, |there| there.retain(|piece| piece.from != from));
+        }
+
+        pub(super) fn at<T>(&self, address: u64, of: impl FnOnce(u64, &Marks) -> T) -> Option<T> {
+            let there = self.place(address)?.read().unwrap_or_else(|e| e.into_inner());
+            let nearest = there.iter().filter(|piece| piece.from <= address).max_by_key(|piece| piece.from)?;
+            (address < nearest.to).then(|| of(nearest.system + (address - nearest.from), &nearest.marks))
+        }
+    }
+
+    static TABLE: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
+
+    pub(super) fn opened(base: u64, len: u64) {
+        if on() {
+            TABLE.store(Box::leak(Box::new(Table::new(base, len))), Release);
+        }
+    }
+
+    fn table() -> Option<&'static Table> {
+        // SAFETY: `TABLE` points to a leaked `Table` initialized in `opened`.
+        unsafe { TABLE.load(Acquire).as_ref() }
+    }
+
+    pub(super) fn stands(from: u64, len: u64, system: usize, marks: &Arc<Marks>) {
+        if let Some(table) = table() {
+            table.stands(from, len, system as u64, marks);
+        }
+    }
+
+    pub(super) fn leaves(from: u64, len: u64) {
+        if let Some(table) = table() {
+            table.leaves(from, len);
+        }
+    }
+
+    pub(super) fn at<T>(address: u64, of: impl FnOnce(u64, &Marks) -> T) -> Option<T> {
+        table()?.at(address, of)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn table_tracks_stands_cross_page_reads_writes_and_leaves() {
+            assert!(on());
+            let base = 0x10_0000_0000u64;
+            let table = Table::new(base, 2 * LARGE);
+            let marks = Marks::new(false);
+            // Piece spanning across two 64 KiB places
+            let start = base + PLACE - 256;
+            let len = 1024;
+            table.stands(start, len, 0x2000_0000, &marks);
+
+            assert_eq!(table.at(start, |s, m| (s, m.written())), Some((0x2000_0000, false)));
+            assert_eq!(
+                table.at(start + 512, |s, m| (s, m.written())),
+                Some((0x2000_0200, false))
+            );
+            assert!(table.at(start + len, |_, _| ()).is_none());
+
+            marks.write();
+            assert_eq!(table.at(start + 512, |s, m| (s, m.written())), Some((0x2000_0200, true)));
+
+            table.leaves(start, len);
+            assert!(table.at(start, |_, _| ()).is_none());
+            assert!(table.at(start + 512, |_, _| ()).is_none());
         }
     }
 }

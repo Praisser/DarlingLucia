@@ -1,0 +1,14 @@
+DarlingLucia DirectStorage Hot-Hash Capture Report
+=====================================================
+capture_duration_s      : 1209.7
+total_requests_seen     : 1013049
+unique_eligible_keys    : 210970
+band_a_ram_spillovers   : 59260 selected / 120408 total (7946.22 MiB)
+band_b_in_ram_repeats   : 0 selected / 2387 total (0.00 MiB)
+total_selected_keys     : 59260
+selected_disk_bytes     : 8332220768 (7946.22 MiB / 8192.00 MiB)
+manifest_hash_128       : d35775567dd9ec904db71887d6528f3d
+manifest_file_bytes     : 948224
+observed_miss_cycles    : 728581864194 (728581.86 Mcycles)
+estimated_saved_cycles  : 487937669224 (487937.67 Mcycles)
+est_cycle_coverage_pct  : 67.0%

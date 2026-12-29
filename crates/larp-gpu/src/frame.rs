@@ -10,6 +10,8 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub(crate) mod cadence;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -253,6 +255,7 @@ pub fn apply_live_fps(fps: Option<u32>) {
 
 fn set_clock_interval(c: &mut Option<Clock>, interval: Option<Duration>) {
     INTERVAL_US.store(interval.map_or(0, |d| d.as_micros() as u64), Ordering::Relaxed);
+    let interval = interval.map(|d| if cadence::enabled() { cadence::precise_period(d) } else { d });
     // Repeated title requests must not postpone an existing deadline.
     if c.as_ref().map(|v| v.interval) == interval {
         return;
@@ -438,11 +441,21 @@ impl PaceFloor {
 }
 
 static PACE_FLOOR: Mutex<PaceFloor> = Mutex::new(PaceFloor::new());
+static PRESENT_CADENCE: Mutex<cadence::Cadence> = Mutex::new(cadence::Cadence::new());
+
+fn streamline_or_xefg_active() -> bool {
+    (crate::slfg::live() && crate::dlssfg::asked_count() != 0) || crate::xefg::presents()
+}
 
 /// Anti-snap-back present pacer called immediately before `swap_chain.Present()`.
-/// No-op when `LARP_PACE_SMOOTH=0`, uncapped, or an external pacer (Streamline/FSR/XeFG) is active.
+/// Yields immediately when `LARP_PACE_SMOOTH=0`, uncapped, or an external pacer
+/// (Streamline DLSS-G / FSR FG / XeSS FG) owns swap-chain pacing.
 pub(crate) fn pace_present(external_pacer: bool) {
-    if !pace_smooth_on() || external_pacer || USER_INTERVAL_US.load(Ordering::Relaxed) == UNCAPPED {
+    if !pace_smooth_on()
+        || external_pacer
+        || streamline_or_xefg_active()
+        || USER_INTERVAL_US.load(Ordering::Relaxed) == UNCAPPED
+    {
         ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
         return;
     }
@@ -451,17 +464,36 @@ pub(crate) fn pace_present(external_pacer: bool) {
         ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
         return;
     }
+    let now = Instant::now();
+    let interval = if cadence::enabled() {
+        cadence::precise_period(Duration::from_micros(base_us))
+    } else {
+        Duration::from_micros(base_us)
+    };
     let deadline = {
         let mut floor = PACE_FLOOR.lock().unwrap_or_else(|e| e.into_inner());
-        floor.plan(Instant::now(), base_us, pace_floor_max_us())
+        floor.plan(now, base_us, pace_floor_max_us())
     };
     ADAPTIVE_HOLDING.store(deadline.is_some(), Ordering::Relaxed);
+    let mut anchored_at = now;
     if let Some(dl) = deadline {
+        if cadence::enabled() {
+            let mut cad = PRESENT_CADENCE.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cad.reserve(now, interval);
+        }
         let left = dl.saturating_duration_since(Instant::now());
         PACE_WAIT_US.fetch_add(left.as_micros() as u64, Ordering::Relaxed);
         sleep_until_deadline(dl);
+        let entry = Instant::now();
+        anchored_at = if cadence::enabled() {
+            let mut cad = PRESENT_CADENCE.lock().unwrap_or_else(|e| e.into_inner());
+            cad.observe(entry.saturating_duration_since(now), entry);
+            cadence::Cadence::anchor(dl, now, entry, interval)
+        } else {
+            entry
+        };
     }
-    PACE_FLOOR.lock().unwrap_or_else(|e| e.into_inner()).presented(Instant::now());
+    PACE_FLOOR.lock().unwrap_or_else(|e| e.into_inner()).presented(anchored_at);
 }
 
 /// Device method: events are scheduled at every tick.
@@ -580,6 +612,8 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        crate::cardmem::reserve::tick();
+        crate::cardmem::outputdetail::tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();
         if !token.is_null() {

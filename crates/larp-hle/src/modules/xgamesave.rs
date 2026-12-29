@@ -23,6 +23,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -186,10 +187,10 @@ fn version_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// Backoff schedule (~290 ms total) for transient Windows sharing/AV-scan errors
+/// Backoff schedule (1,000 ms total, 50 ms step) for transient Windows sharing/AV-scan errors
 /// (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`)
 /// during save version staging, commit renames, and reads.
-const TRANSIENT_FS_BACKOFFS_MS: [u64; 8] = [10, 20, 30, 40, 50, 50, 50, 50];
+const TRANSIENT_FS_BACKOFFS_MS: [u64; 20] = [50; 20];
 
 fn is_transient_fs_error(e: &std::io::Error) -> bool {
     const ERROR_ACCESS_DENIED: i32 = 5;
@@ -223,6 +224,38 @@ fn retry_transient_fs_with<T>(
 
 fn retry_transient_fs<T>(op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     retry_transient_fs_with(op, std::thread::sleep)
+}
+
+/// The waits before a whole update is tried again while another program
+/// holds one of its files: longer than those of one step
+/// ([`TRANSIENT_FS_BACKOFFS_MS`]), since a virus scan or a backup of the
+/// folder can take a second or two, and a save that fails is lost.
+const HELD_UPDATE_WAITS_MS: [u64; 4] = [100, 250, 500, 1000];
+
+/// Runs `update` again, after `waits`, while it fails with an error of
+/// [`is_transient_fs_error`].
+fn retry_held_update<T>(
+    waits: &[u64],
+    mut update: impl FnMut() -> std::io::Result<T>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> std::io::Result<T> {
+    let mut tries = 1;
+    for &ms in waits {
+        match update() {
+            Err(e) if is_transient_fs_error(&e) => {
+                tracing::warn!(%e, tries, wait_ms = ms, "game save: a file is held by another program; trying again");
+                sleep(std::time::Duration::from_millis(ms));
+                tries += 1;
+            }
+            done => {
+                if tries > 1 && done.is_ok() {
+                    tracing::info!(tries, "game save: saved after waiting for another program");
+                }
+                return done;
+            }
+        }
+    }
+    update()
 }
 
 /// Recovery rule: establish a readable version before pruning any older one.
@@ -297,6 +330,25 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Whether [`current`] found versions but none whole: the slot is damaged for good, not held by
+/// another program.
+fn damaged(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::InvalidData
+}
+
+/// Renames a [`damaged`] slot to `<slot>.damaged<N>`, where the title no longer looks and nothing
+/// is removed. The title was told that the slot is empty, so what it saves next is whole; before,
+/// each save into the slot failed for good.
+fn set_aside(dir: &Path) -> std::io::Result<()> {
+    let aside = (1..1000u32)
+        .map(|n| dir.with_extension(format!("damaged{n}")))
+        .find(|p| !p.exists())
+        .ok_or(std::io::ErrorKind::AlreadyExists)?;
+    retry_transient_fs(|| std::fs::rename(dir, &aside))?;
+    tracing::warn!(kept = %aside.display(), "game save: a slot without one whole save was set aside");
+    Ok(())
 }
 
 /// A blob of a new version: new data, or the previous version's file.
@@ -516,17 +568,48 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
+    /// Applies the update as one new version of the container, trying again
+    /// while another program holds a file of it. Once every try has failed,
+    /// later updates have the short waits only, until one succeeds: the
+    /// title's thread waits here, and a folder it may never write would hold
+    /// it at every save.
     fn submit(&self) -> HRESULT {
+        static HELD_FOR_GOOD: AtomicBool = AtomicBool::new(false);
+        // Kept over the waits: a later update must not go in before this one.
         let _saves = saves_lock();
+        let waits: &[u64] = if HELD_FOR_GOOD.load(Relaxed) { &[] } else { &HELD_UPDATE_WAITS_MS };
+        match retry_held_update(waits, || self.apply(), std::thread::sleep) {
+            Ok(hr) => {
+                if hr == S_OK {
+                    HELD_FOR_GOOD.store(false, Relaxed);
+                }
+                hr
+            }
+            Err(e) => {
+                if is_transient_fs_error(&e) {
+                    HELD_FOR_GOOD.store(true, Relaxed);
+                }
+                io_error(&self.dir, &e)
+            }
+        }
+    }
+
+    /// One try of [`Self::submit`], with the saves locked: its result, or
+    /// the error of the file step that failed, which leaves the version
+    /// before it in place.
+    fn apply(&self) -> std::io::Result<HRESULT> {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+            Err(e) if damaged(&e) => {
+                set_aside(&self.dir)?;
+                None
+            }
+            Err(e) => return Err(e),
         };
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
-            return NO_ACCESS;
+            return Ok(NO_ACCESS);
         }
         // The blobs after the update: name → new data or the kept file.
         let mut blobs: Vec<(&str, Source<'_>)> = current
@@ -551,7 +634,7 @@ impl Update {
             })
             .sum();
         if written > MAX_UPDATE {
-            return UPDATE_TOO_BIG;
+            return Ok(UPDATE_TOO_BIG);
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
             let sizes = v.sizes();
@@ -561,21 +644,19 @@ impl Update {
         let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
-            return hr;
+            return Ok(hr);
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
-            return NO_ACCESS;
+            return Ok(NO_ACCESS);
         };
-        if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
-            return io_error(&self.dir, &e);
-        }
+        commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs)?;
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
         }
-        S_OK
+        Ok(S_OK)
     }
 }
 
@@ -610,6 +691,45 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert!(dir.join("v5/manifest").is_file());
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A slot without one whole save takes the next save, keeps the damaged files beside it, and can be
+/// deleted; a slot another program holds stays where it is.
+#[cfg(test)]
+#[test]
+fn a_damaged_slot_is_set_aside_and_takes_the_next_save() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-damaged-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "slot");
+    let save = |data: &[u8]| {
+        let changes = vec![("a".to_string(), Some(data.to_vec()))];
+        Update { dir: dir.clone(), name: "slot".into(), display: None, changes }.submit()
+    };
+    let c = Container { dir: dir.clone(), name: "slot".into() };
+    let damage = |n: u32| std::fs::write(dir.join(format!("v{n}")).join(MANIFEST), b"torn").unwrap();
+    assert_eq!(save(b"first"), S_OK);
+    damage(1);
+    assert_eq!(save(b"second"), S_OK);
+    assert_eq!(read(&c, None).unwrap()[0].1, b"second");
+    assert_eq!(std::fs::read(dir.with_extension("damaged1").join("v1/0")).unwrap(), b"first");
+    assert_eq!(containers(&root).len(), 1);
+    damage(1);
+    assert_eq!(delete(&root, "slot"), S_OK);
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read(dir.with_extension("damaged2").join("v1/0")).unwrap(), b"second");
+    assert!(containers(&root).is_empty());
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        assert_eq!(save(b"third"), S_OK);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("v1").join(MANIFEST));
+        let held = held.unwrap();
+        assert_ne!(delete(&root, "slot"), S_OK);
+        drop(held);
+        assert_eq!(read(&c, None).unwrap()[0].1, b"third");
+        assert!(!dir.with_extension("damaged3").exists());
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -652,6 +772,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     match current_named(&dir, name) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
+        Err(e) if damaged(&e) => return set_aside(&dir).map_or_else(|e| io_error(&dir, &e), |()| S_OK),
         Err(e) => return io_error(&dir, &e),
     }
     let gone = dir.with_extension("gone");
@@ -1101,7 +1222,57 @@ mod retry_tests {
     use std::io;
     use std::time::Duration;
 
-    use super::{TRANSIENT_FS_BACKOFFS_MS, is_transient_fs_error, retry_transient_fs_with};
+    use super::{
+        HELD_UPDATE_WAITS_MS, S_OK, TRANSIENT_FS_BACKOFFS_MS, Update, container_dir, current, is_transient_fs_error,
+        retry_held_update, retry_transient_fs_with,
+    };
+
+    #[test]
+    fn an_update_is_tried_again_while_a_file_is_held_and_no_longer_than_its_waits() {
+        let run = |fails: usize, code: i32| {
+            let (mut tries, mut waited) = (0, Vec::new());
+            let out = retry_held_update(
+                &HELD_UPDATE_WAITS_MS,
+                || {
+                    tries += 1;
+                    if tries <= fails { Err(io::Error::from_raw_os_error(code)) } else { Ok(()) }
+                },
+                |d| waited.push(d.as_millis() as u64),
+            );
+            (out.is_ok(), tries, waited)
+        };
+        assert_eq!(run(0, 32), (true, 1, vec![]));
+        assert_eq!(run(2, 32), (true, 3, vec![100, 250]));
+        assert_eq!(run(4, 5), (true, 5, HELD_UPDATE_WAITS_MS.to_vec()));
+        assert_eq!(run(9, 33), (false, 5, HELD_UPDATE_WAITS_MS.to_vec()));
+        // A full disk is no file held by another program.
+        assert_eq!(run(9, 112), (false, 1, vec![]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_waits_for_a_manifest_another_program_holds_past_the_short_waits() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = std::env::temp_dir().join(format!("larp-save-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = container_dir(&root, "held");
+        let save = |data: &[u8]| {
+            let changes = [("a".to_owned(), Some(data.to_vec()))].into_iter().collect();
+            Update { dir: dir.clone(), name: "held".to_owned(), display: None, changes }.submit()
+        };
+        assert_eq!(save(b"first"), S_OK);
+        let held = current(&dir).unwrap().unwrap().dir.join(super::MANIFEST);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(held).unwrap();
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            drop(held);
+        });
+        assert_eq!(save(b"second"), S_OK);
+        other.join().unwrap();
+        let version = current(&dir).unwrap().unwrap();
+        assert_eq!(std::fs::read(version.blob(0)).unwrap(), b"second");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn retries_transient_errors_with_backoff_and_succeeds() {
@@ -1128,9 +1299,9 @@ mod retry_tests {
         assert_eq!(
             sleeps,
             vec![
-                Duration::from_millis(10),
-                Duration::from_millis(20),
-                Duration::from_millis(30),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
             ]
         );
 

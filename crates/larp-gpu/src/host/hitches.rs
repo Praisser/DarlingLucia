@@ -99,6 +99,7 @@ impl Presenter {
         &mut self, owner: presenter::Owner, size: [u32; 2], flown: u64, air: u64,
     ) -> Timing {
         let _zone = larp_tracy::zone!("swap chain Present");
+        crate::cardawake::frame_from_total(crate::draw::drawn());
         crate::antilag::update(crate::frame::cap_fps().map_or(0, |f| f.round() as u32));
         let streamline = owner == presenter::Owner::Streamline;
         let xefg = owner == presenter::Owner::XeSs;

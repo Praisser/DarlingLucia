@@ -102,6 +102,7 @@ fn compute_pipeline(
             result
         },
         cached_blob,
+        |_, _, _| false,
     )
     .expect("create test compute PSO");
     (pipeline, attempts.into_inner())

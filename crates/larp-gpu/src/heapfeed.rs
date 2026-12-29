@@ -148,6 +148,39 @@ pub fn hooked() {
     HOOKED.store(true, Ordering::Relaxed);
 }
 
+/// What the title-side hooks sent for a present that came before the
+/// title's write-back job ([`send_late`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Late {
+    /// The next frame's heaps were being filled already: the flip announced
+    /// those of the frame, and only the pool was sent.
+    pub next_open: bool,
+    /// The bytes announced.
+    pub bytes: u64,
+}
+
+static LATE: OnceLock<fn() -> Option<Late>> = OnceLock::new();
+
+/// Sets the title-side function [`send_late`] calls.
+pub fn set_late(send: fn() -> Option<Late>) {
+    let _ = LATE.set(send);
+}
+
+/// `LARP_LATE_HEAPS=0`: a present that comes before the title's write-back
+/// job lets the frame run on what the card has of its heaps.
+pub fn late_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch_on("LARP_LATE_HEAPS"))
+}
+
+/// A present comes before the title's write-back job: announces what that
+/// job would and has not yet (none: nothing was left, or it is switched
+/// off).
+pub(crate) fn send_late() -> Option<Late> {
+    let send = LATE.get()?;
+    if on() && late_on() { send() } else { None }
+}
+
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
 pub fn on() -> bool {
@@ -296,6 +329,72 @@ fn heap_tls_batch_on() -> bool {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
+}
+
+const REPLAY_JOB_BYTES: u64 = 64 << 10;
+const REPLAY_WIDE_FROM: u64 = 16 * REPLAY_JOB_BYTES;
+
+#[inline]
+fn feed_replay_split_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FEED_REPLAY_SPLIT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+fn should_split_replay(total_bytes: u64, block_count: usize) -> bool {
+    total_bytes >= REPLAY_WIDE_FROM && block_count > 1 && feed_replay_split_on()
+}
+
+#[derive(Clone, Copy)]
+struct SendPtr(*mut u8);
+// SAFETY: each piece points to a disjoint mapped upload-heap subrange owned by its `Queued` block.
+unsafe impl Send for SendPtr {}
+// SAFETY: workers only read their own disjoint `piece` index.
+unsafe impl Sync for SendPtr {}
+
+fn replay_block(
+    block: &CoalescedBlock,
+    group: &mut [SmallWrite],
+    scratch: &[u8],
+    heap_start: usize,
+    data: *mut u8,
+    block_buf: &mut Vec<u8>,
+) {
+    let block_len = (block.end - block.start) as usize;
+    if !block.has_overlap {
+        let mut cursor = block.start;
+        for w in group.iter() {
+            if w.at > cursor {
+                let gap_len = (w.at - cursor) as usize;
+                let dst_off = (cursor - block.start) as usize;
+                // SAFETY: `data` is mapped upload memory of `block_len` bytes.
+                take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+            }
+            let dst_off = (w.at - block.start) as usize;
+            let len = w.len as usize;
+            // SAFETY: `data` is mapped upload memory of `block_len` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    scratch.as_ptr().add(w.scratch_off as usize),
+                    data.add(dst_off),
+                    len,
+                );
+            }
+            cursor = w.at + u64::from(w.len);
+        }
+    } else {
+        assemble_block(block.start, block.end, group, scratch, block_buf, |gap_at, dst| {
+            take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
+        });
+        // SAFETY: `data` is mapped upload memory of `block_len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(block_buf.as_ptr(), data, block_len);
+        }
+    }
 }
 
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2662,7 +2761,9 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                         blocks,
                     );
                     let mut oom = false;
-                    for block in blocks.iter() {
+                    let mut pieces: Vec<(usize, SendPtr)> = Vec::with_capacity(blocks.len());
+                    let mut total_bytes: u64 = 0;
+                    for (block_idx, block) in blocks.iter().enumerate() {
                         let block_len = (block.end - block.start) as usize;
                         let Some(Piece { buffer, offset, data, arena }) = (loop {
                             let res = staging().cut_from(block_len as u64, &mut made);
@@ -2674,13 +2775,6 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                                         Some(m) => made = Some(m),
                                         None => {
                                             no_upload_memory();
-                                            retain_unflushed_writes(&mut writes, block.first);
-                                            compact_pending_writes(&mut writes, &mut scratch);
-                                            let rem_writes = std::mem::take(&mut writes);
-                                            let rem_scratch = std::mem::take(&mut scratch);
-                                            let rem_batches = std::mem::take(&mut batches);
-                                            let mut guard = feed();
-                                            requeue_remaining_batches(&mut guard, Some((rem_writes, rem_scratch)), rem_batches);
                                             oom = true;
                                             break None;
                                         }
@@ -2690,37 +2784,8 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                         }) else {
                             break;
                         };
-                        let group = &mut writes[block.first..block.first + block.count];
-                        if !block.has_overlap {
-                            let mut cursor = block.start;
-                            for w in group.iter() {
-                                if w.at > cursor {
-                                    let gap_len = (w.at - cursor) as usize;
-                                    let dst_off = (cursor - block.start) as usize;
-                                    // SAFETY: `data` is mapped upload memory of `block_len` bytes.
-                                    take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
-                                }
-                                let dst_off = (w.at - block.start) as usize;
-                                let len = w.len as usize;
-                                // SAFETY: `data` is mapped upload memory of `block_len` bytes.
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(
-                                        scratch.as_ptr().add(w.scratch_off as usize),
-                                        data.add(dst_off),
-                                        len,
-                                    );
-                                }
-                                cursor = w.at + u64::from(w.len);
-                            }
-                        } else {
-                            assemble_block(block.start, block.end, group, &scratch, block_buf, |gap_at, dst| {
-                                take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
-                            });
-                            // SAFETY: `data` is mapped upload memory of `block_len` bytes.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(block_buf.as_ptr(), data, block_len);
-                            }
-                        }
+                        total_bytes += block_len as u64;
+                        pieces.push((block_idx, SendPtr(data)));
                         out_queued.push(Queued {
                             buffer,
                             offset,
@@ -2729,7 +2794,64 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
                             len: block_len as u64,
                         });
                     }
+                    let piece_count = pieces.len();
+                    if !pieces.is_empty() {
+                        if !oom && should_split_replay(total_bytes, pieces.len()) {
+                            let mut jobs: Vec<(&CoalescedBlock, &mut [SmallWrite], SendPtr)> =
+                                Vec::with_capacity(pieces.len());
+                            let mut rem_writes = writes.as_mut_slice();
+                            let mut consumed = 0usize;
+                            for (block_idx, ptr) in pieces {
+                                let block = &blocks[block_idx];
+                                debug_assert_eq!(consumed, block.first);
+                                let (head, tail) = rem_writes.split_at_mut(block.count);
+                                rem_writes = tail;
+                                consumed += block.count;
+                                jobs.push((block, head, ptr));
+                            }
+                            let next = std::sync::atomic::AtomicUsize::new(0);
+                            let threads = jobs.len().min(4);
+                            let jobs_slice = jobs.as_slice();
+                            let scratch_slice = scratch.as_slice();
+                            let next_ref = &next;
+                            std::thread::scope(|s| {
+                                for _ in 0..threads {
+                                    s.spawn(move || {
+                                        let mut local_buf = Vec::new();
+                                        loop {
+                                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                            if idx >= jobs_slice.len() {
+                                                break;
+                                            }
+                                            let (block, group_ptr, ptr) = (
+                                                jobs_slice[idx].0,
+                                                jobs_slice[idx].1.as_ptr() as *mut SmallWrite,
+                                                jobs_slice[idx].2,
+                                            );
+                                            // SAFETY: each `idx` is claimed once, and `jobs_slice[idx].1` is a disjoint slice of `writes`.
+                                            let group = unsafe { std::slice::from_raw_parts_mut(group_ptr, block.count) };
+                                            replay_block(block, group, scratch_slice, heap_start, ptr.0, &mut local_buf);
+                                        }
+                                    });
+                                }
+                            });
+                        } else {
+                            for (block_idx, ptr) in pieces {
+                                let block = &blocks[block_idx];
+                                let group = &mut writes[block.first..block.first + block.count];
+                                replay_block(block, group, &scratch, heap_start, ptr.0, block_buf);
+                            }
+                        }
+                    }
                     if oom {
+                        let oom_first = blocks[piece_count.min(blocks.len() - 1)].first;
+                        retain_unflushed_writes(&mut writes, oom_first);
+                        compact_pending_writes(&mut writes, &mut scratch);
+                        let rem_writes = std::mem::take(&mut writes);
+                        let rem_scratch = std::mem::take(&mut scratch);
+                        let rem_batches = std::mem::take(&mut batches);
+                        let mut guard = feed();
+                        requeue_remaining_batches(&mut guard, Some((rem_writes, rem_scratch)), rem_batches);
                         break;
                     }
                     writes.clear();
@@ -3378,5 +3500,32 @@ mod coalesce_tests {
         assemble_block(blks[0].start, blks[0].end, grp, &scratch, &mut merged_out, |_, _| unreachable!());
         assert_eq!(&merged_out[0..16], &[0x11u8; 16], "higher seq=10 must win on [0..16]");
         assert_eq!(&merged_out[16..24], &[0x22u8; 8], "lower seq=5 tail [16..24] must remain");
+    }
+
+    #[test]
+    fn feed_replay_split_threshold_and_parity() {
+        assert!(!should_split_replay(REPLAY_WIDE_FROM - 1, 4));
+        assert!(!should_split_replay(REPLAY_WIDE_FROM, 1));
+        assert!(should_split_replay(REPLAY_WIDE_FROM, 2));
+
+        let mut writes = [
+            SmallWrite { at: 0, scratch_off: 0, len: 8, seq: 1 },
+            SmallWrite { at: 64, scratch_off: 8, len: 8, seq: 2 },
+        ];
+        let scratch = [
+            0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+            0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB,
+        ];
+        let blocks = [
+            CoalescedBlock { start: 0, end: 8, first: 0, count: 1, has_overlap: false },
+            CoalescedBlock { start: 64, end: 72, first: 1, count: 1, has_overlap: false },
+        ];
+        let mut dst0 = [0u8; 8];
+        let mut dst1 = [0u8; 8];
+        let mut scratch_buf = Vec::new();
+        replay_block(&blocks[0], &mut writes[0..1], &scratch, 0, dst0.as_mut_ptr(), &mut scratch_buf);
+        replay_block(&blocks[1], &mut writes[1..2], &scratch, 0, dst1.as_mut_ptr(), &mut scratch_buf);
+        assert_eq!(dst0, [0xAA; 8]);
+        assert_eq!(dst1, [0xBB; 8]);
     }
 }

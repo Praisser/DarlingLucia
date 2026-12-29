@@ -369,6 +369,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Compute: a wave of the group that jumps over waits gets as many (`Module::even_waits`).
+    pub even_waits: bool,
     /// Every UAV globally coherent (`lower::coherent_views_enabled`).
     pub coherent_views: bool,
     /// A compute shader with this thread-group size.
@@ -460,6 +462,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            even_waits: false,
             coherent_views: false,
             threads: None,
             wave_size: None,
@@ -868,6 +871,24 @@ impl Shader {
         self.finish_with_flags().0
     }
 
+    /// Several of the group's lanes in one thread, for the mesh programs that gain by it
+    /// (`bitcode/weave.rs`), and the clean-up of what that leaves. Before the features the code
+    /// uses are read: the clean-up may add a wave operation.
+    fn join_mesh_lanes(&mut self, passes: u32) {
+        let lanes = super::by_hash::lanes_in_one(super::by_hash::current_hash());
+        if lanes > 1
+            && self.mesh.is_some()
+            && let Some([threads, 1, 1]) = self.threads
+        {
+            let joined = self.m.weave(lanes, threads);
+            super::count_woven(joined.is_ok());
+            if joined.is_ok() {
+                self.threads = Some([threads / lanes as u32, 1, 1]);
+                self.m.optimise(passes);
+            }
+        }
+    }
+
     pub fn finish_with_flags(mut self) -> (Vec<u8>, u64) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
@@ -890,6 +911,7 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            self.join_mesh_lanes(passes);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -1223,6 +1245,9 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if self.even_waits {
+            self.m.even_waits();
+        }
         self.m.single_latches();
         self.m.shape_loops();
         let bitcode = self.m.write();

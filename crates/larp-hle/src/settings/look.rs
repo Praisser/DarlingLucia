@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
 
 use larp_game::settings::{Page, When};
 
@@ -32,6 +31,7 @@ pub(super) struct Place {
     keys_cat_focus: bool,
     ask_reset: bool,
     pub(super) choosing: Option<usize>,
+    pub(super) hovered_row: Option<usize>,
     pub(super) pad: bool,
     before: Option<(usize, Vec<usize>, Vec<f32>)>,
 }
@@ -61,6 +61,16 @@ pub(super) enum Item {
     See,
     /// The size of the new look's text.
     Text,
+    /// Frosted-glass blur toggle (`interface_blur`).
+    Blur,
+    /// Tier 3 Expert HUD docking (`Adjacent` vs `Split`).
+    ExpertLayout,
+    /// Opt-in CSV telemetry logging (`Shift+F3`, never persisted `on`).
+    TelemetryLog,
+    /// In-game controller chords (`RB + D-Pad Up`, `RB + D-Pad Down`, `RB + X`).
+    ControllerShortcuts,
+    /// Fixed-8 GB hot-hash DirectStorage SSD cache toggle (`dstorage_disk_cache`).
+    DiskCache,
     /// NVIDIA's shader heap.
     Heap,
     /// One of `super::extra::STARTS`.
@@ -102,7 +112,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.fixes", &["+weather_fix"]),
+            ("look.section.fixes", &["+weather_fix", "+rain_fix"]),
+            ("look.section.overlay", &["*blur", "*expert_layout", "*logging"]),
             ("look.section.menu", &["*style", "*see", "*restart"]),
         ],
     ),
@@ -120,21 +131,34 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ),
             ("look.section.keyboard", &["+keyboard_layout"]),
             ("look.section.camera", &["first_person"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts", "+pad_vibration", "*controller_shortcuts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
         "look.tab.hud",
-        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
+        &[("look.section.indicators", &["+perf_overlay", "*logging", "*controller_shortcuts", "+advisor"])],
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[("look.section.memory", &["+stream_budget", "+card_budget", "*disk_cache", "*heap", "nvapi_cvv"])],
     ),
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "+fsr_version", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            (
+                "look.section.upscaler",
+                &[
+                    "upscaler",
+                    "+fsr_version",
+                    "scaling_mode",
+                    "upscaler_mode",
+                    "upscaler_sharpening",
+                    "+ray_denoiser",
+                    "+rr_preset",
+                    "+dlss_rr_scope",
+                    "+denoise_skip_title",
+                ],
+            ),
             ("look.section.detail", &["taa", "texture_detail", "draw_scale", "crowd_density", "traffic_density"]),
         ],
     ),
@@ -338,6 +362,17 @@ fn found(s: &State, item: Item, section: &str, deep: bool) -> bool {
         Item::Console => message("console"),
         Item::See => message("see"),
         Item::Text => message("text"),
+        Item::Blur => (tr("look.blur.label", "Interface blur"), tr("look.blur.about", "Dual-Filter Kawase frosted glass.")),
+        Item::ExpertLayout => (tr("look.expert_layout.label", "Expert HUD layout"), tr("look.expert_layout.about", "Adjacent or Split Tier 3 docking.")),
+        Item::TelemetryLog => (tr("look.logging.label", "Telemetry logging"), tr("look.logging.about", "Writes opt-in CSV logs (Shift+F3). Always starts off.")),
+        Item::ControllerShortcuts => (
+            tr("look.controller_shortcuts.label", "Controller overlay shortcuts"),
+            tr("look.controller_shortcuts.about", "Hold RB + D-Pad Up (F3), RB + D-Pad Down (Settings), RB + X (CSV)."),
+        ),
+        Item::DiskCache => (
+            tr("look.disk_cache.label", "Disk decompression cache"),
+            tr("look.disk_cache.about", "Fixed-8 GB one-time hot-hash DirectStorage SSD cache (zero NVMe writes once full) or Off."),
+        ),
         Item::Heap => message("heap"),
         Item::Restart => message("restart"),
     };
@@ -526,7 +561,7 @@ pub(super) fn fold_all(s: &mut State, titles: &[&str]) {
 /// Goes to the tab `tab`.
 pub(super) fn open_tab(s: &mut State, tab: usize) {
     let place = &mut s.menu.look;
-    (place.tab, place.choosing, place.ask_reset) = (tab, None, false);
+    (place.tab, place.choosing, place.hovered_row, place.ask_reset) = (tab, None, None, false);
 }
 
 pub(super) fn go_to(s: &mut State, row: usize) {
@@ -586,6 +621,21 @@ fn all_tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*text" {
                                 return Some(Item::Text);
+                            }
+                            if k == "*blur" {
+                                return Some(Item::Blur);
+                            }
+                            if k == "*expert_layout" {
+                                return Some(Item::ExpertLayout);
+                            }
+                            if k == "*logging" {
+                                return Some(Item::TelemetryLog);
+                            }
+                            if k == "*controller_shortcuts" {
+                                return Some(Item::ControllerShortcuts);
+                            }
+                            if k == "*disk_cache" {
+                                return Some(Item::DiskCache);
                             }
                             if k == "*heap" {
                                 return Some(Item::Heap);
@@ -685,6 +735,11 @@ fn t(key: &str) -> &str {
     larp_core::i18n::text(key)
 }
 
+fn tr(key: &str, fallback: &str) -> String {
+    let val = larp_core::i18n::text(key);
+    if val == key { fallback.to_owned() } else { val.to_owned() }
+}
+
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
@@ -693,6 +748,18 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Opt(o) if !s.opts[o].is_env_locked() => Some((s.opts[o].choice_count() + 1, menu::index(s.opts[o].wanted).min(s.opts[o].choice_count()))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
+        Item::Blur => Some((2, usize::from(larp_gpu::overlay::scene::interface_blur_on()))),
+        Item::ExpertLayout => Some((2, larp_gpu::overlay::scene::expert_layout() as usize)),
+        Item::TelemetryLog => Some((2, usize::from(larp_gpu::overlay::scene::telemetry_logging_on()))),
+        Item::ControllerShortcuts => Some((2, usize::from(super::controller_shortcuts_on()))),
+        Item::DiskCache => {
+            let st = crate::modules::dstorage::disk_cache_ui_state();
+            if st.capture_mode || st.locked_by_env.is_some() {
+                None
+            } else {
+                Some((2, usize::from(st.enabled)))
+            }
+        }
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
@@ -724,6 +791,32 @@ fn choose_profile(s: &mut State, p: mouse::Profile) {
     });
 }
 
+fn apply_disk_cache_toggle(s: &mut State, enable: bool) {
+    match crate::modules::dstorage::set_disk_cache_enabled(enable) {
+        Ok(()) => {
+            let val = if enable { "hot_hash" } else { "off" };
+            menu::set_value(s, "dstorage_disk_cache", Some(val));
+            s.menu.note = None;
+        }
+        Err("missing_manifest") => {
+            s.menu.note = Some(tr(
+                "look.disk_cache.missing_manifest",
+                "No hot_hashes.bin found — run once with LARP_DSTORAGE_HOT_PROFILE=1 to capture hot entries, or use Off.",
+            ));
+        }
+        Err("needs_restart") => {
+            menu::set_value(s, "dstorage_disk_cache", Some("hot_hash"));
+            s.menu.note = Some(tr(
+                "look.disk_cache.needs_restart",
+                "Saved Hot-Hash 8 GB — restart once to replace the active legacy store.",
+            ));
+        }
+        Err(why) => {
+            s.menu.note = Some(why.to_owned());
+        }
+    }
+}
+
 /// The row given its value `to`, an index as [`values_of`] counts.
 fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
@@ -738,6 +831,25 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
+        Item::Blur => {
+            let on = to == 1;
+            menu::set_value(s, "interface_blur", Some(if on { "1" } else { "0" }));
+            larp_gpu::overlay::scene::set_interface_blur(on);
+        }
+        Item::ExpertLayout => {
+            let layout = larp_gpu::overlay::scene::ExpertLayout::from_u8(to as u8);
+            menu::set_value(s, "expert_layout", Some(layout.as_setting()));
+            larp_gpu::overlay::scene::set_expert_layout(layout);
+        }
+        Item::TelemetryLog => {
+            larp_gpu::overlay::perf::set_logging(to == 1);
+        }
+        Item::ControllerShortcuts => {
+            let on = to == 1;
+            menu::set_value(s, "controller_overlay_shortcuts", Some(if on { "1" } else { "0" }));
+            super::set_controller_shortcuts(on);
+        }
+        Item::DiskCache => apply_disk_cache_toggle(s, to == 1),
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
             let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -804,7 +916,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.choosing = None;
             return;
         };
-        if act & UP != 0 {
+        if act & super::menu::FAST_UP != 0 {
+            s.menu.look.choosing = Some(k.saturating_sub(3));
+        } else if act & super::menu::FAST_DOWN != 0 {
+            s.menu.look.choosing = Some((k + 3).min(n - 1));
+        } else if act & UP != 0 {
             s.menu.look.choosing = Some((k + n - 1) % n);
         } else if act & DOWN != 0 {
             s.menu.look.choosing = Some((k + 1) % n);
@@ -863,6 +979,12 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         ensure_visible(s);
     } else if act & DOWN != 0 {
         s.menu.look.row[tab] = (at + 1) % list.len();
+        ensure_visible(s);
+    } else if act & super::menu::FAST_UP != 0 {
+        s.menu.look.row[tab] = at.saturating_sub(4);
+        ensure_visible(s);
+    } else if act & super::menu::FAST_DOWN != 0 {
+        s.menu.look.row[tab] = (at + 4).min(list.len() - 1);
         ensure_visible(s);
     } else if act & (PREV_SECTION | NEXT_SECTION) != 0 {
         if !s.menu.search.active() && tabs[tab].name == KEYS_TAB {
@@ -970,6 +1092,38 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             Some(Item::Text) if act & RESET != 0 => menu::set_value(s, "text", None),
             Some(Item::Text) => step_text_size(s, back),
+            Some(Item::Blur) => {
+                let next = if act & RESET != 0 { true } else { !larp_gpu::overlay::scene::interface_blur_on() };
+                menu::set_value(s, "interface_blur", Some(if next { "1" } else { "0" }));
+                larp_gpu::overlay::scene::set_interface_blur(next);
+            }
+            Some(Item::ExpertLayout) => {
+                let cur = larp_gpu::overlay::scene::expert_layout();
+                let next = if act & RESET != 0 || cur == larp_gpu::overlay::scene::ExpertLayout::Split {
+                    larp_gpu::overlay::scene::ExpertLayout::Adjacent
+                } else {
+                    larp_gpu::overlay::scene::ExpertLayout::Split
+                };
+                menu::set_value(s, "expert_layout", Some(next.as_setting()));
+                larp_gpu::overlay::scene::set_expert_layout(next);
+            }
+            Some(Item::TelemetryLog) => {
+                if act & RESET != 0 {
+                    larp_gpu::overlay::perf::set_logging(false);
+                } else {
+                    larp_gpu::overlay::perf::toggle_logging();
+                }
+            }
+            Some(Item::ControllerShortcuts) => {
+                let next = if act & RESET != 0 { true } else { !super::controller_shortcuts_on() };
+                menu::set_value(s, "controller_overlay_shortcuts", Some(if next { "1" } else { "0" }));
+                super::set_controller_shortcuts(next);
+            }
+            Some(Item::DiskCache) => {
+                let st = crate::modules::dstorage::disk_cache_ui_state();
+                let next = if act & RESET != 0 { false } else { !st.enabled };
+                apply_disk_cache_toggle(s, next);
+            }
             Some(Item::Heap) => {
                 if act & RESET == 0 {
                     let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -1039,6 +1193,7 @@ enum Control {
 
 /// A line of the list as it is laid out.
 #[derive(Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
 enum Line {
     Heading(String, Option<bool>),
     Row {
@@ -1054,6 +1209,7 @@ enum Line {
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
 struct View {
     chinese: bool,
     title: String,
@@ -1088,6 +1244,7 @@ struct View {
 
 /// The look's own words in the language shown.
 #[derive(Clone)]
+#[cfg_attr(not(test), allow(dead_code))]
 struct Words {
     options: String,
     buttons: Vec<(String, char)>,
@@ -1269,6 +1426,84 @@ fn view(s: &State) -> View {
                     conflict: false,
                     glyph: None,
                 },
+                Item::Blur => {
+                    let on = larp_gpu::overlay::scene::interface_blur_on();
+                    Line::Row {
+                        label: tr("look.blur.label", "Interface blur"),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                        conflict: false,
+                        glyph: None,
+                    }
+                }
+                Item::ExpertLayout => {
+                    let layout = larp_gpu::overlay::scene::expert_layout();
+                    let adj = tr("look.expert_layout.adjacent", "Adjacent");
+                    let spl = tr("look.expert_layout.split", "Split");
+                    Line::Row {
+                        label: tr("look.expert_layout.label", "Expert HUD layout"),
+                        value: if layout == larp_gpu::overlay::scene::ExpertLayout::Split { spl.clone() } else { adj.clone() },
+                        values: vec![adj, spl],
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                        conflict: false,
+                        glyph: None,
+                    }
+                }
+                Item::TelemetryLog => {
+                    let on = larp_gpu::overlay::scene::telemetry_logging_on();
+                    Line::Row {
+                        label: tr("look.logging.label", "Telemetry logging"),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                        conflict: false,
+                        glyph: None,
+                    }
+                }
+                Item::ControllerShortcuts => {
+                    let on = super::controller_shortcuts_on();
+                    Line::Row {
+                        label: tr("look.controller_shortcuts.label", "Controller overlay shortcuts"),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                        conflict: false,
+                        glyph: None,
+                    }
+                }
+                Item::DiskCache => {
+                    let st = crate::modules::dstorage::disk_cache_ui_state();
+                    let off_label = tr("look.disk_cache.off", "Off (Zero SSD)");
+                    let hot_label = tr("look.disk_cache.hot_hash", "Hot-Hash 8 GB");
+                    let value = if st.capture_mode {
+                        tr("look.disk_cache.capture", "Capture Profile")
+                    } else if st.enabled {
+                        hot_label.clone()
+                    } else if st.legacy_ro {
+                        tr("look.disk_cache.legacy_ro", "Legacy Read-Only")
+                    } else {
+                        off_label.clone()
+                    };
+                    Line::Row {
+                        label: tr("look.disk_cache.label", "Disk decompression cache"),
+                        value,
+                        values: vec![off_label, hot_label],
+                        control: Control::Choice,
+                        dim: st.capture_mode || st.locked_by_env.is_some(),
+                        pending: st.needs_restart,
+                        conflict: false,
+                        glyph: None,
+                    }
+                }
                 Item::Heap => {
                     let read = super::extra::heap();
                     let pending = super::extra::asked().is_some_and(|a| Some(Some(a)) != read);
@@ -1418,6 +1653,67 @@ fn view(s: &State) -> View {
             TEXTS.iter().map(|x| (t(x.1).to_owned(), x.0 == text_size(s).0)).collect(),
             Vec::new(),
         ),
+        Some(Item::Blur) => {
+            let on = larp_gpu::overlay::scene::interface_blur_on();
+            (
+                tr("look.blur.label", "Interface blur"),
+                tr("look.blur.about", "Dual-Filter Kawase frosted glass behind Standard HUD, Expert HUD, and Settings."),
+                vec![(t("menu.choice.off").to_owned(), !on), (t("menu.choice.on").to_owned(), on)],
+                vec![super::file::when_localized(When::Now)],
+            )
+        }
+        Some(Item::ExpertLayout) => {
+            let split = larp_gpu::overlay::scene::expert_layout() == larp_gpu::overlay::scene::ExpertLayout::Split;
+            (
+                tr("look.expert_layout.label", "Expert HUD layout"),
+                tr("look.expert_layout.about", "Places the Tier 3 Diagnostic module beside the Standard HUD (Adjacent) or at top-right (Split)."),
+                vec![
+                    (tr("look.expert_layout.adjacent", "Adjacent"), !split),
+                    (tr("look.expert_layout.split", "Split"), split),
+                ],
+                vec![super::file::when_localized(When::Now)],
+            )
+        }
+        Some(Item::TelemetryLog) => {
+            let on = larp_gpu::overlay::scene::telemetry_logging_on();
+            (
+                tr("look.logging.label", "Telemetry logging"),
+                tr("look.logging.about", "Writes opt-in 4 Hz CSV telemetry into logs/perf-*.csv beside the executable (Shift+F3 or RB + X). Always starts off."),
+                vec![(t("menu.choice.off").to_owned(), !on), (t("menu.choice.on").to_owned(), on)],
+                vec![super::file::when_localized(When::Now)],
+            )
+        }
+        Some(Item::ControllerShortcuts) => {
+            let on = super::controller_shortcuts_on();
+            (
+                tr("look.controller_shortcuts.label", "Controller overlay shortcuts"),
+                tr("look.controller_shortcuts.about", "Enables hold chords on any controller: RB + D-Pad Up cycles F3 overlay, RB + D-Pad Down toggles Settings, RB + X toggles CSV telemetry."),
+                vec![(t("menu.choice.off").to_owned(), !on), (t("menu.choice.on").to_owned(), on)],
+                vec![super::file::when_localized(When::Now)],
+            )
+        }
+        Some(Item::DiskCache) => {
+            let st = crate::modules::dstorage::disk_cache_ui_state();
+            let off_label = tr("look.disk_cache.off", "Off (Zero SSD)");
+            let hot_label = tr("look.disk_cache.hot_hash", "Hot-Hash 8 GB");
+            let mut notes = vec![super::file::when_localized(When::Now)];
+            if st.capture_mode {
+                notes.push("Capture mode active (LARP_DSTORAGE_HOT_PROFILE=1).".to_owned());
+            } else if let Some(v) = st.locked_by_env {
+                notes.push(format!("Locked by LARP_DSTORAGE_HOT_HASH={}.", if v { "1" } else { "0" }));
+            } else if st.missing_manifest {
+                notes.push(tr(
+                    "look.disk_cache.missing_manifest",
+                    "No hot_hashes.bin found — run once with LARP_DSTORAGE_HOT_PROFILE=1 to capture hot entries, or use Off.",
+                ));
+            }
+            (
+                tr("look.disk_cache.label", "Disk decompression cache"),
+                tr("look.disk_cache.about", "Fixed-8 GB one-time hot-hash DirectStorage SSD cache (zero NVMe writes once full) or Off."),
+                vec![(off_label, !st.enabled), (hot_label, st.enabled)],
+                notes,
+            )
+        }
         Some(Item::Heap) => {
             let read = super::extra::heap();
             let mut notes = vec![t("look.heap.admin").to_owned()];
@@ -1655,23 +1951,430 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
     }
 }
 
-/// Shows the menu as it stands in the new look, from the next present on.
-/// False if it cannot be (the caller shows the classic panel).
+/// Builds concise single-word pill (`NOW` / `RESETS` / `RESTART`) + effect explanation
+/// for the upper hover/focus status strip and picker sub-modal header.
+fn describe_item_effect(
+    s: &State,
+    item: Item,
+) -> (Option<(String, larp_gpu::overlay::scene::MenuTiming)>, Option<String>) {
+    use larp_gpu::overlay::scene::MenuTiming;
+    match item {
+        Item::Opt(o) => {
+            let opt = &s.opts[o];
+            if let Some((val, _)) = &opt.env && opt.is_env_locked() {
+                let var = opt.def.env.unwrap_or("ENV");
+                return (
+                    Some(("LOCKED".to_owned(), MenuTiming::NextStart)),
+                    Some(format!("Overridden by {var}={val}.")),
+                );
+            }
+            match opt.when(s.live) {
+                When::Now => (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some("Applies immediately.".to_owned()),
+                ),
+                When::Reset => (
+                    Some(("RESETS".to_owned(), MenuTiming::NowResets)),
+                    Some("Applies immediately — recreates renderer resources briefly.".to_owned()),
+                ),
+                When::Start(_) => {
+                    let env_hint = opt.def.env.map(|v| format!(" ({v})")).unwrap_or_default();
+                    (
+                        Some(("RESTART".to_owned(), MenuTiming::NextStart)),
+                        Some(format!("Applies on next launch{env_hint}.")),
+                    )
+                }
+            }
+        }
+        Item::Blur
+        | Item::ExpertLayout
+        | Item::TelemetryLog
+        | Item::ControllerShortcuts
+        | Item::Text
+        | Item::See
+        | Item::Profile
+        | Item::Style => (
+            Some(("NOW".to_owned(), MenuTiming::Now)),
+            Some("Applies immediately.".to_owned()),
+        ),
+        Item::Control(_) | Item::ResetControls | Item::AdoptSharedUi => (
+            Some(("NOW".to_owned(), MenuTiming::Now)),
+            Some("Applies immediately and saves to controls.ini.".to_owned()),
+        ),
+        Item::DiskCache => {
+            let st = crate::modules::dstorage::disk_cache_ui_state();
+            if st.capture_mode {
+                (
+                    Some(("CAPTURE".to_owned(), MenuTiming::NowResets)),
+                    Some("Capture Mode active (LARP_DSTORAGE_HOT_PROFILE=1) — 0 SSD store I/O; collecting hot hashes.".to_owned()),
+                )
+            } else if st.locked_by_env == Some(false) {
+                (
+                    Some(("LOCKED".to_owned(), MenuTiming::NextStart)),
+                    Some("Overridden by LARP_DSTORAGE_HOT_HASH=0 (0 SSD I/O).".to_owned()),
+                )
+            } else if st.missing_manifest {
+                (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some("No hot_hashes.bin found — run once with LARP_DSTORAGE_HOT_PROFILE=1 to capture hot entries, or use Off.".to_owned()),
+                )
+            } else if st.needs_restart {
+                (
+                    Some(("RESTART".to_owned(), MenuTiming::NextStart)),
+                    Some("Restart once to replace the active legacy store with Hot-Hash 8 GB.".to_owned()),
+                )
+            } else if st.enabled && st.locked_read_only {
+                (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some(format!(
+                        "Hot-Hash 8 GB active — complete & locked read-only ({}/{} entries, {} MB, 0 NVMe writes).",
+                        st.stored, st.manifest_total, st.store_mb
+                    )),
+                )
+            } else if st.enabled {
+                (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some(format!(
+                        "Hot-Hash 8 GB active — populating one-time hot entries ({}/{} entries, {} MB).",
+                        st.stored, st.manifest_total, st.store_mb
+                    )),
+                )
+            } else if st.legacy_ro {
+                (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some("Legacy store read-only fallback (no hot_hashes.bin yet). Switch to Off for 0 SSD I/O.".to_owned()),
+                )
+            } else {
+                (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some("Applies immediately — Off uses pure RAM cache with 0 SSD store I/O.".to_owned()),
+                )
+            }
+        }
+        Item::Console => (
+            Some(("RESTART".to_owned(), MenuTiming::NextStart)),
+            Some("Applies on next launch (--console).".to_owned()),
+        ),
+        Item::Heap | Item::Restart => (
+            Some(("RESTART".to_owned(), MenuTiming::NextStart)),
+            Some("Applies on next launch.".to_owned()),
+        ),
+        Item::Start(idx) => {
+            let o = &super::extra::STARTS[idx];
+            if o.key == "ray_denoiser" {
+                let m = larp_gpu::denoise::mode();
+                let (pill, timing) = if m == larp_gpu::denoise::RayDenoiserMode::DlssRr {
+                    ("RESETS".to_owned(), MenuTiming::NowResets)
+                } else {
+                    ("NOW".to_owned(), MenuTiming::Now)
+                };
+                (Some((pill, timing)), Some(larp_gpu::denoise::hover_status()))
+            } else if o.key == "rr_preset" {
+                let status = if larp_gpu::dlss::rr_dll_present() {
+                    format!(
+                        "Active RR preset {} · nvngx_dlssd.dll detected (recreates NGX RR live).",
+                        larp_gpu::rr::preset_letter()
+                    )
+                } else {
+                    "nvngx_dlssd.dll missing in bin\\ or bin\\dlss\\ — DLSS-RR unavailable.".to_owned()
+                };
+                (Some(("RESETS".to_owned(), MenuTiming::NowResets)), Some(status))
+            } else if o.key == "dlss_rr_scope" {
+                (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some("Applies immediately — Reflections Only avoids indirect lighting flicker.".to_owned()),
+                )
+            } else if o.key == "denoise_skip_title" {
+                (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some("Applies immediately — Auto keeps TemporalResolve2 active for safe camera/stat extraction.".to_owned()),
+                )
+            } else if super::extra::live_now(o) {
+                (
+                    Some(("NOW".to_owned(), MenuTiming::Now)),
+                    Some("Applies immediately.".to_owned()),
+                )
+            } else {
+                let env_hint = o.first.map(|v| format!(" ({v})")).unwrap_or_default();
+                (
+                    Some(("RESTART".to_owned(), MenuTiming::NextStart)),
+                    Some(format!("Applies on next launch{env_hint}.")),
+                )
+            }
+        }
+        Item::Heading(_) => (None, None),
+    }
+}
+
+/// Converts `View` + `State` into a typed native D3D12 `MenuScene` rendered
+/// directly by `larp_gpu::overlay::gpu` ("Smoked Obsidian & Lucia Terracotta").
+fn to_menu_scene(v: &View, s: &State) -> larp_gpu::overlay::scene::MenuScene {
+    use larp_gpu::overlay::scene::{
+        Accent, MenuCategoryItem, MenuChoiceItem, MenuControl, MenuInputDevice, MenuPromptItem,
+        MenuRowKind, MenuScene,
+    };
+
+    let tabs_data = tabs(s);
+    let tab_items = tabs_data.get(v.tab).map(rows).unwrap_or_default();
+    let active_item_idx = s.menu.look.row.get(v.tab).copied().unwrap_or(0);
+    let (_, _, _, max_scroll) = tabs_data
+        .get(v.tab)
+        .map(|tab| tab_layout(tab, active_item_idx))
+        .unwrap_or_else(|| (Vec::new(), 0, false, 0.0));
+    let scroll_frac = if max_scroll > 0.0 {
+        (v.scroll / max_scroll).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let hovered_item_idx = s.menu.look.hovered_row;
+
+    // Map every item in `v.lines` to a clean 2-column row (zero timing pills on rows).
+    let mut item_cursor = 0usize;
+    let mut full_rows: Vec<(MenuRowKind, Option<usize>)> = Vec::with_capacity(v.lines.len());
+    for (line_idx, line) in v.lines.iter().enumerate() {
+        match line {
+            Line::Heading(title, None) => {
+                full_rows.push((MenuRowKind::Section { title: title.clone(), folded: None }, None));
+            }
+            Line::Heading(title, Some(folded)) => {
+                let ii = item_cursor;
+                item_cursor += 1;
+                full_rows.push((MenuRowKind::Section { title: title.clone(), folded: Some(*folded) }, Some(ii)));
+            }
+            Line::Row { label, value, control, dim, pending, conflict, .. } => {
+                let ii = item_cursor;
+                item_cursor += 1;
+                let item = tab_items.get(ii).copied();
+                let mc = match item {
+                    Some(Item::Control(_)) => MenuControl::Keybind {
+                        value: value.clone(),
+                        listening: menu::rebinding_control(s).is_some() && line_idx == v.picked,
+                        conflict: *conflict,
+                    },
+                    Some(Item::Restart | Item::ResetControls | Item::AdoptSharedUi) => {
+                        MenuControl::Action { value: value.clone() }
+                    }
+                    _ => match control {
+                        Control::Switch(on) => MenuControl::Switch(*on),
+                        Control::Choice => MenuControl::Stepper { value: value.clone() },
+                    },
+                };
+                full_rows.push((
+                    MenuRowKind::Option {
+                        label: label.clone(),
+                        control: mc,
+                        dim: *dim,
+                        selected: line_idx == v.picked,
+                        hovered: hovered_item_idx == Some(ii),
+                        pending: *pending,
+                    },
+                    Some(ii),
+                ));
+            }
+        }
+    }
+
+    // Window visible rows cleanly around `scroll_frac` (~8 generous rows fit inside 720 dp modal).
+    const VISIBLE_WINDOW: usize = 8;
+    let total_lines = full_rows.len();
+    let max_start = total_lines.saturating_sub(VISIBLE_WINDOW);
+    let mut start = ((scroll_frac * max_start as f32).round() as usize).min(max_start);
+    if v.picked < start {
+        start = v.picked;
+    } else if v.picked >= start + VISIBLE_WINDOW {
+        start = v.picked + 1 - VISIBLE_WINDOW;
+    }
+    let end = (start + VISIBLE_WINDOW).min(total_lines);
+    let mut rows_out = Vec::with_capacity(end - start);
+    let mut indices_out = Vec::with_capacity(end - start);
+    for (r, idx) in full_rows.into_iter().skip(start).take(end - start) {
+        rows_out.push(r);
+        indices_out.push(idx);
+    }
+
+    let option_total = tab_items.len().max(1);
+    let counter_cur = (active_item_idx + 1).min(option_total);
+    let counter_text = format!("{counter_cur} / {option_total}");
+
+    let search_count = if s.menu.search.active() {
+        let matched = full_rows_count_options(&tab_items);
+        let all_opts: usize = all_tabs(s).iter().map(|t| rows(t).len()).sum();
+        Some((matched, all_opts))
+    } else {
+        None
+    };
+
+    let categories: Vec<MenuCategoryItem> = v
+        .categories
+        .iter()
+        .enumerate()
+        .map(|(i, (label, conflict))| MenuCategoryItem {
+            label: label.clone(),
+            selected: i == v.category,
+            conflict: *conflict,
+        })
+        .collect();
+
+    let is_keys_tab = !categories.is_empty();
+    let filter_pills = if is_keys_tab {
+        menu::ControlsFilter::ALL
+            .iter()
+            .map(|&f| (f.label().to_owned(), f == v.filter))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let find_key_label = is_keys_tab.then(|| {
+        let active = s.menu.find_key_listening || v.find_vk.is_some();
+        let label = if let Some(vk) = v.find_vk {
+            format!("VK {vk:#04x}")
+        } else {
+            tr("look.controls.find_key", "Find Key")
+        };
+        (label, active)
+    });
+    let undo_label = (is_keys_tab && mouse::can_undo()).then(|| tr("look.controls.undo", "Undo"));
+    let reset_cat_label = is_keys_tab.then(|| tr("look.controls.reset_cat", "Reset Category"));
+
+    let focused_item = tab_items.get(active_item_idx).copied();
+    let effect_item = hovered_item_idx
+        .and_then(|ii| tab_items.get(ii).copied())
+        .or_else(|| (!s.menu.search.typing).then_some(focused_item).flatten());
+    let (effect_pill, effect_text) = match effect_item {
+        Some(item) => describe_item_effect(s, item),
+        None => (None, None),
+    };
+
+    let mut status_line = v.foot_note.as_ref().map(|n| (n.clone(), Accent::Warning));
+    if status_line.is_none()
+        && let Some(active_csv) = larp_gpu::overlay::scene::telemetry_logging_path()
+    {
+        status_line = Some((format!("CSV active: {active_csv}"), Accent::Healthy));
+    } else if status_line.is_none()
+        && matches!(focused_item, Some(Item::TelemetryLog))
+    {
+        let dir = larp_gpu::overlay::scene::default_telemetry_log_dir_display();
+        status_line = Some((format!("CSV output folder: {dir}"), Accent::Secondary));
+    }
+
+    let input_device = if !v.pad {
+        MenuInputDevice::KeyCaps
+    } else if larp_game::prompts::active_style() == larp_game::prompts::Style::PlayStation {
+        MenuInputDevice::PlayStation
+    } else {
+        MenuInputDevice::Xbox
+    };
+
+    let prompts = match input_device {
+        MenuInputDevice::Xbox => vec![
+            MenuPromptItem { keys: "D-Pad".into(), action: tr("look.foot.move", "Move") },
+            MenuPromptItem { keys: "LB/RB".into(), action: tr("look.foot.switch_tab", "Tab") },
+            MenuPromptItem { keys: "A".into(), action: tr("look.foot.select", "Select") },
+            MenuPromptItem { keys: "B".into(), action: tr("look.foot.back", "Back") },
+            MenuPromptItem { keys: "X".into(), action: tr("look.foot.reset", "Reset") },
+            MenuPromptItem { keys: "Y".into(), action: tr("look.foot.search", "Search") },
+            MenuPromptItem { keys: "LT".into(), action: tr("look.foot.peek", "Peek") },
+        ],
+        MenuInputDevice::PlayStation => vec![
+            MenuPromptItem { keys: "D-Pad".into(), action: tr("look.foot.move", "Move") },
+            MenuPromptItem { keys: "L1/R1".into(), action: tr("look.foot.switch_tab", "Tab") },
+            MenuPromptItem { keys: "Cross".into(), action: tr("look.foot.select", "Select") },
+            MenuPromptItem { keys: "Circle".into(), action: tr("look.foot.back", "Back") },
+            MenuPromptItem { keys: "Square".into(), action: tr("look.foot.reset", "Reset") },
+            MenuPromptItem { keys: "Triangle".into(), action: tr("look.foot.search", "Search") },
+            MenuPromptItem { keys: "L2".into(), action: tr("look.foot.peek", "Peek") },
+        ],
+        MenuInputDevice::KeyCaps => vec![
+            MenuPromptItem { keys: "↑/↓".into(), action: tr("look.foot.move", "Move") },
+            MenuPromptItem { keys: "←/→".into(), action: tr("look.foot.adjust", "Adjust") },
+            MenuPromptItem { keys: "Q/E".into(), action: tr("look.foot.switch_tab", "Tab") },
+            MenuPromptItem { keys: "Enter".into(), action: tr("look.foot.select", "Edit") },
+            MenuPromptItem { keys: "Alt".into(), action: tr("look.foot.peek", "Peek") },
+            MenuPromptItem { keys: "Esc".into(), action: tr("look.foot.back", "Close") },
+        ],
+    };
+
+    let (picker_title, choices) = if let Some(choosing_idx) = v.choosing {
+        let sel = choosing_idx.min(v.options.len().saturating_sub(1));
+        let items = v
+            .options
+            .iter()
+            .enumerate()
+            .map(|(idx, (label, current))| MenuChoiceItem {
+                label: label.clone(),
+                current: *current,
+                selected: idx == sel,
+            })
+            .collect();
+        (Some(v.help_title.clone()), items)
+    } else {
+        (None, Vec::new())
+    };
+
+    let ask_reset = v.ask_reset.then(|| {
+        (
+            v.words.reset_title.clone(),
+            v.words.reset_text.clone(),
+            v.words.yes.clone(),
+            v.words.no.clone(),
+        )
+    });
+
+    MenuScene {
+        title: "DarlingLucia".to_owned(),
+        subtitle: tr("look.subtitle", "Settings"),
+        version_badge: larp_gpu::overlay::perf::build_version_badge(),
+        input_device,
+        tabs: v.tabs.clone(),
+        active_tab: v.tab,
+        pad: v.pad,
+        blur: larp_gpu::overlay::scene::interface_blur_on(),
+        peek: menu::preview_peek(),
+        text_scale: v.text,
+        search_query: s.menu.search.query.clone(),
+        search_placeholder: tr("look.search.start", "Search settings..."),
+        search_focused: s.menu.search.typing,
+        search_count,
+        source_caption: tr("look.source_caption", "Read in the title's code."),
+        effect_pill,
+        effect_text,
+        fold_all_label: v.fold_all.clone(),
+        categories,
+        categories_focused: v.cat_focus,
+        filter_pills,
+        find_key_label,
+        undo_label,
+        reset_cat_label,
+        rows: rows_out,
+        scroll_frac,
+        visible_fraction: (VISIBLE_WINDOW as f32 / total_lines.max(1) as f32).clamp(0.12, 1.0),
+        has_scrollbar: total_lines > VISIBLE_WINDOW,
+        help_title: v.help_title.clone(),
+        help_text: v.help_text.clone(),
+        status_line,
+        empty_text: (total_lines == 0).then(|| t("look.search.none").to_owned()),
+        prompts,
+        counter_text,
+        picker_title,
+        choices,
+        ask_reset,
+        row_item_indices: indices_out,
+    }
+}
+
+fn full_rows_count_options(items: &[Item]) -> usize {
+    items.iter().filter(|i| !matches!(i, Item::Heading(_))).count()
+}
+
+/// Shows the menu as it stands in the native D3D12 frosted-glass UI from the next present on.
 pub(super) fn show(s: &State) -> bool {
     if s.opts.is_empty() {
         return false;
     }
     let v = view(s);
-    if paint(&v, 320, 180, &mut Vec::new()).0.is_none() {
-        return false;
-    }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
-        let mut places = Vec::new();
-        let (picture, scroll_track) = paint(&v, w, h, &mut places);
-        pointer::show(places);
-        pointer::set_scroll_track(scroll_track);
-        picture
-    }));
+    larp_gpu::overlay::show_menu_scene(to_menu_scene(&v, s));
     true
 }
 
@@ -1679,20 +2382,33 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
+#[cfg_attr(not(test), allow(dead_code))]
 const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
+#[cfg_attr(not(test), allow(dead_code))]
 const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
+#[cfg_attr(not(test), allow(dead_code))]
 const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
+#[cfg_attr(not(test), allow(dead_code))]
 const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
+#[cfg_attr(not(test), allow(dead_code))]
 const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
+#[cfg_attr(not(test), allow(dead_code))]
 const IVORY: Rgb = (0xFB, 0xF3, 0xED);
+#[cfg_attr(not(test), allow(dead_code))]
 const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
+#[cfg_attr(not(test), allow(dead_code))]
 const INK: Rgb = (0x24, 0x00, 0x38);
+#[cfg_attr(not(test), allow(dead_code))]
 const PINK: Rgb = (0xFD, 0x74, 0xAF);
+#[cfg_attr(not(test), allow(dead_code))]
 const WARN: Rgb = (0xF5, 0xB7, 0x42);
+#[cfg_attr(not(test), allow(dead_code))]
 const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 
+#[cfg_attr(not(test), allow(dead_code))]
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
+#[cfg_attr(not(test), allow(dead_code))]
 const BODY_FACE: &str = "Verdana";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
@@ -1781,6 +2497,7 @@ struct Canvas {
     chinese: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Canvas {
     fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
         let info = BitmapInfo {
@@ -2070,6 +2787,7 @@ fn mix(a: u8, b: u8, t: f32) -> u8 {
     (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (mix(a.0, b.0, t), mix(a.1, b.1, t), mix(a.2, b.2, t))
 }
@@ -2077,6 +2795,7 @@ fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
 /// The reference's measures scaled into the picture: `k` reference pixels to one, and the
 /// 16:9 area's corner.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(test), allow(dead_code))]
 struct Geo {
     k: f32,
     ox: f32,
@@ -2085,6 +2804,7 @@ struct Geo {
     text: f32,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Geo {
     fn x(&self, v: f32) -> f32 {
         self.ox + v * self.k
@@ -2100,6 +2820,7 @@ impl Geo {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn value_left(
     c: &mut Canvas,
     geo: Geo,
@@ -2124,6 +2845,7 @@ fn value_left(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn row_font(
     c: &mut Canvas,
     geo: Geo,
@@ -2145,6 +2867,7 @@ fn row_font(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn draw_control(
     c: &mut Canvas,
     geo: Geo,
@@ -2195,6 +2918,7 @@ fn draw_control(
 
 /// A button's word and its key at the foot, ending at `right`. Where it begins.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
     let r = geo.s(17.0) * geo.text;
     let gap = geo.s(14.0) * geo.text;
@@ -2235,6 +2959,7 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
 }
 
 /// What the button `key` at the foot does.
+#[cfg_attr(not(test), allow(dead_code))]
 fn foot_act(key: char) -> u32 {
     match key {
         'Y' => RESET_ALL,
@@ -2289,11 +3014,13 @@ pub(super) fn paint_slot_keys(keys: &[String; 8], w: u32, h: u32) -> Option<(u32
 }
 
 /// Where things are clicked, and what makes a place of its edges.
+#[cfg_attr(not(test), allow(dead_code))]
 type Places<'a> = (&'a mut Vec<(Area, Hit)>, &'a dyn Fn(f32, f32, f32, f32) -> Area);
 
 /// The help on the right with its text `size` times as large: the title level
 /// with the first heading, a pink line under it, then the text 39 a line.
 /// Where it ends; drawn only with somewhere to put its places.
+#[cfg_attr(not(test), allow(dead_code))]
 fn help(c: &mut Canvas, geo: Geo, v: &View, size: f32, mut draw: Option<Places>) -> f32 {
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let room = geo.s(hx1 - hx0);
@@ -2399,6 +3126,7 @@ fn help(c: &mut Canvas, geo: Geo, v: &View, size: f32, mut draw: Option<Places>)
     hy - step
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn category_font(c: &mut Canvas, geo: Geo, name: &str, room: f32, active: bool) -> Font {
     let weight = if active { 600 } else { 400 };
     let mut font = (BODY_FACE, geo.px(8.0), weight);
@@ -2412,6 +3140,7 @@ fn category_font(c: &mut Canvas, geo: Geo, name: &str, room: f32, active: bool) 
     font
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn paint(
     v: &View,
     w: u32,
@@ -3352,5 +4081,50 @@ mod tests {
             ppm.extend_from_slice(&p[..3]);
         }
         std::fs::write(path, ppm).unwrap();
+    }
+
+    #[test]
+    fn to_menu_scene_picker_effect_strip_and_dynamic_prompts() {
+        with_controls("profile = enhanced\nformat = 2\n", |s, _| {
+            use larp_gpu::overlay::scene::{MenuInputDevice, MenuRowKind, MenuTiming};
+
+            // Add realistic options from Display & Upscaling so view/to_menu_scene exercise them.
+            s.opts = super::super::test_opts();
+            s.menu.look.pad = true;
+            s.menu.look.tab = 0;
+            let scene = to_menu_scene(&view(s), s);
+
+            // Rows have no embedded timing pill fields anymore; Upper Strip holds the pill.
+            assert!(matches!(scene.rows.first(), Some(MenuRowKind::Section { .. } | MenuRowKind::Option { .. })));
+            assert!(scene.effect_pill.is_some());
+            assert!(scene.effect_text.is_some());
+            assert_eq!(scene.input_device, MenuInputDevice::Xbox);
+            assert!(scene.prompts.iter().any(|p| p.keys == "A" && p.action == "Select"));
+
+            // Keyboard mode switches prompts cleanly to KeyCaps.
+            s.menu.look.pad = false;
+            let kb_scene = to_menu_scene(&view(s), s);
+            assert_eq!(kb_scene.input_device, MenuInputDevice::KeyCaps);
+            assert!(kb_scene.prompts.iter().any(|p| p.keys == "Enter"));
+
+            // Opening a multi-choice picker (e.g. Text size) reflects D-Pad Down inside choices.
+            let tabs_list = tabs(s);
+            let text_row = rows(&tabs_list[0]).iter().position(|i| matches!(i, Item::Text)).unwrap();
+            go_to(s, text_row);
+            act_on(s, CONFIRM);
+            let init_sel = s.menu.look.choosing.unwrap();
+            act_on(s, DOWN);
+            let next_sel = s.menu.look.choosing.unwrap();
+            assert_ne!(init_sel, next_sel);
+            let picker_scene = to_menu_scene(&view(s), s);
+            assert!(picker_scene.picker_title.is_some());
+            assert!(picker_scene.choices[next_sel].selected);
+            assert!(!picker_scene.choices[init_sel].selected);
+            assert_eq!(picker_scene.effect_pill.as_ref().map(|p| p.1), Some(MenuTiming::Now));
+
+            // B cancels picker without applying.
+            act_on(s, BACK);
+            assert!(s.menu.look.choosing.is_none());
+        });
     }
 }

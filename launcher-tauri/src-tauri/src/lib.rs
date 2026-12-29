@@ -1,3 +1,4 @@
+mod cache_move;
 mod config;
 mod settings_store;
 mod f10sync;
@@ -5,10 +6,14 @@ mod f10sync;
 mod folder_trust;
 mod hardware;
 mod metrics;
+mod mod_sets;
+mod page_file;
 mod portwatch;
 mod preflight;
+mod preset_file;
 mod runner;
 mod sampler;
+mod saves;
 mod telemetry;
 mod uac;
 mod updater;
@@ -73,15 +78,27 @@ pub fn run() {
             telemetry::read_raw_log,
             telemetry::export_support_zip,
             uac::apply_nv_shader_heap,
+            page_file::repair_page_file,
             preflight::run_preflight,
             preflight::read_cache_sizes,
             preflight::toggle_mod,
+            mod_sets::list_mod_sets,
+            mod_sets::save_mod_set,
+            mod_sets::apply_mod_set,
+            mod_sets::delete_mod_set,
             preflight::clean_pipeline_cache,
+            cache_move::move_shader_cache,
             preflight::uninstall_sdk,
             preflight::install_xess_sdk,
             preflight::import_latewarp_dll,
             preflight::open_folder,
             preflight::open_external_url,
+            preset_file::export_preset,
+            preset_file::import_preset,
+            saves::list_save_backups,
+            saves::create_save_backup,
+            saves::restore_save_backup,
+            saves::import_saves,
             runner::launch_game,
             runner::stop_game,
             runner::run_runtime_tool,

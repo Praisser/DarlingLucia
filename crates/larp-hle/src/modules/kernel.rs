@@ -239,6 +239,7 @@ pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     larp_gpu::pipeline::save_pipeline_cache();
     super::gameinput::shutdown();
+    super::dstorage::flush_hot_profile();
     host::exit(code)
 }
 
@@ -325,6 +326,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         larp_gpu::pipeline::save_pipeline_cache();
         super::gameinput::shutdown();
+        super::dstorage::flush_hot_profile();
     }
     host::terminate_process(process, code)
 }

@@ -34,8 +34,9 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CLEAR_KEYS, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, NEXT_SECTION, PREV_PAGE, PREV_SECTION, REMOVE_KEY, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open, is_rebind_active,
+    BACK, CLEAR_KEYS, CONFIRM, DOWN, FAST_DOWN, FAST_UP, FIRST_PERSON, LEFT, NEXT_PAGE,
+    NEXT_SECTION, PREV_PAGE, PREV_SECTION, REMOVE_KEY, RESET, RESET_ALL, RIGHT, SEARCH, TOGGLE,
+    UP, from_pad, input_with_state, is_open, is_rebind_active, set_preview_peek,
 };
 /// Every option, as of a file that sets none.
 #[cfg(test)]
@@ -99,8 +100,18 @@ impl Opt {
         }
     }
 
+    /// Whether the title keeps something here that is no level of a hidden
+    /// quality field, so the place is not ours to write.
+    fn no_level(&self) -> bool {
+        larp_game::settings::HIDDEN_QUALITY.contains(&self.def.key)
+            && self.title.is_some_and(|v| ![0.0, 1.0, 2.0, 3.0].contains(&v))
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        if self.no_level() {
+            return None;
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -205,6 +216,27 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F1 / F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+/// Whether `frame_render_phases_create` was hooked for this build, and whether
+/// it has returned at least once (so `When::Reset` changes can safely reset the
+/// renderer without dereferencing unbuilt render phases at `+0x577d480`).
+static RENDER_PHASES_HOOKED: AtomicBool = AtomicBool::new(false);
+static RENDER_PHASES_BUILT: AtomicBool = AtomicBool::new(false);
+
+/// Marks that `frame_render_phases_create` is hooked so `When::Reset` live
+/// settings wait until [`note_render_phases_built`] is called.
+pub fn render_phases_hooked() {
+    RENDER_PHASES_HOOKED.store(true, Ordering::Release);
+}
+
+/// Marks that `frame_render_phases_create` has completed and the title can now
+/// safely accept `When::Reset` settings changes.
+pub fn note_render_phases_built() {
+    RENDER_PHASES_BUILT.store(true, Ordering::Release);
+}
+
+fn reset_ready() -> bool {
+    !RENDER_PHASES_HOOKED.load(Ordering::Acquire) || RENDER_PHASES_BUILT.load(Ordering::Acquire)
+}
 
 fn live_option_text(opt: &Opt) -> String {
     opt.queued
@@ -462,7 +494,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
-        Target::DlssRr => larp_gpu::dlss::ask_rr(value.is_some_and(|v| v >= 0.5)),
+        Target::DlssRr => larp_gpu::dlss::ask_rr_from_legacy_setting(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::Language => {
@@ -741,6 +773,31 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let saved_menu = menu_values(&path);
+    if let Some(v) = saved_menu.get("interface_blur") {
+        larp_gpu::overlay::scene::set_interface_blur(v != "0");
+    }
+    if let Some(v) = saved_menu.get("expert_layout") {
+        larp_gpu::overlay::scene::set_expert_layout(
+            larp_gpu::overlay::scene::ExpertLayout::from_setting(Some(v)),
+        );
+    }
+    if let Some(v) = saved_menu.get("controller_overlay_shortcuts") {
+        set_controller_shortcuts(v != "0");
+    }
+    if std::env::var_os("LARP_PERF_OVERLAY").is_none_or(|v| v.is_empty())
+        && let Some(t) = saved_menu
+            .get("perf_overlay")
+            .and_then(|v| larp_gpu::overlay::scene::PerfTier::from_setting(Some(v)))
+    {
+        larp_gpu::overlay::perf::set_tier(t);
+    }
+    crate::modules::dstorage::init_disk_cache_from_settings(
+        saved_menu.get("dstorage_disk_cache").map(String::as_str),
+    );
+    // Telemetry logging never persists across restarts.
+    larp_gpu::overlay::scene::set_telemetry_logging_state(false, 0);
+
     let sync = sync::SyncLog::new(&path, sync_on);
     *state() = Some(State {
         path,
@@ -758,6 +815,25 @@ pub fn load(path: PathBuf) {
             crate::modules::gameinput::mouse::handle_window_message,
         ));
     }
+}
+
+/// Persists the F3 overlay tier to `menu_style.ini` when toggled in play.
+pub fn persist_perf_tier(tier: larp_gpu::overlay::scene::PerfTier) {
+    if let Some(mut guard) = state().as_mut() {
+        let val = (tier != larp_gpu::overlay::scene::PerfTier::Off).then_some(tier.as_setting());
+        menu::set_value(&mut guard, "perf_overlay", val);
+    }
+}
+
+static CONTROLLER_SHORTCUTS_ON: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn controller_shortcuts_on() -> bool {
+    CONTROLLER_SHORTCUTS_ON.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_controller_shortcuts(on: bool) {
+    CONTROLLER_SHORTCUTS_ON.store(on, std::sync::atomic::Ordering::Release);
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -1156,18 +1232,18 @@ unsafe fn applying_state(s: &mut State, block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first {
+            o.title = Some(was);
+        }
         match o.written() {
             // (a field the draw scale moves keeps the title's value it was
             // scaled from, not the scaled one the block holds since)
             None => {
-                if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                if o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
                     o.title = Some(was);
                 }
             }
             Some(v) => {
-                if first {
-                    o.title = Some(was);
-                }
                 if o.def.key == "taa"
                     && v == 0.0
                     && upscaler_active
@@ -1272,7 +1348,19 @@ pub unsafe fn updating(manager: usize) {
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
     hold::frame(LOD_WANT.load(Ordering::Relaxed));
+    // SAFETY: caller's settings manager at the entry of its update condition.
+    unsafe { hand_over(manager, reset_ready()) };
     lod_scale_once();
+}
+
+/// [`asking`]'s hand-over of queued changes to the title's settings manager.
+/// Changes that trigger a renderer reset (`When::Reset`) remain queued until
+/// `reset_ready` is true (render phases built), avoiding a null deref at
+/// `+0x577d480` if changed before world entry.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hand_over(manager: usize, reset_ready: bool) {
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1302,9 +1390,14 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let mut waits = false;
     let mut redraw_scale = false;
     let mut live_frame_rate = None;
     for o in &mut s.opts {
+        if !reset_ready && o.def.when == When::Reset && o.queued.is_some() {
+            waits = true;
+            continue;
+        }
         let Some(pick) = o.queued.take() else {
             continue;
         };
@@ -1317,6 +1410,7 @@ pub unsafe fn asking(manager: usize) {
             redraw_scale = true;
             given.push(format!("draw_scale={}", pick.map_or("default", |i| o.def.choices[i].text)));
         } else if o.def.target.in_block()
+            && !o.no_level()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
@@ -1335,7 +1429,7 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
-    QUEUED.store(false, Ordering::Release);
+    QUEUED.store(waits, Ordering::Release);
     drop(guard);
     if let Some(fps) = live_frame_rate {
         larp_gpu::frame::apply_live_fps(fps);
@@ -1462,6 +1556,28 @@ mod tests {
         assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+        }
+    }
+
+    #[test]
+    fn a_hidden_quality_field_is_written_only_over_one_of_its_levels() {
+        for key in larp_game::settings::HIDDEN_QUALITY {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let opt = |title| Opt {
+                def,
+                wanted: Some(3),
+                running: Some(3),
+                queued: None,
+                title,
+                env: None,
+                env_locked: false,
+            };
+            for own in [None, Some(0.0), Some(1.0), Some(2.0), Some(3.0)] {
+                assert_eq!(opt(own).written(), Some(3.0), "{key} over {own:?}");
+            }
+            for own in [-1.0, 4.0, 640.0] {
+                assert_eq!(opt(Some(own)).written(), None, "{key} over {own}");
+            }
         }
     }
 

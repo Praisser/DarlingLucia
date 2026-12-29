@@ -35,6 +35,9 @@ const ARENA: u64 = 16 << 20;
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Milliseconds an idle spare arena stays warm before [`Staging::trim`] returns it.
 const IDLE_MS: u64 = 5_000;
+/// Milliseconds the last idle arena stays warm under memory pressure before
+/// [`Staging::trim`] drops it too.
+const LAST_IDLE_MS: u64 = 10_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -72,8 +75,12 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    fn expired_after(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
+    }
+
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.expired_after(finished, now, IDLE_MS)
     }
 }
 
@@ -200,12 +207,37 @@ impl Staging {
     }
 
     /// Takes spare arenas no upload has used for a while. Keeps the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// arena ready for the next cut unless the host is under RAM/commit
+    /// pressure and the last arena has been idle for [`LAST_IDLE_MS`].
+    /// The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let drop_last = crate::cardmem::ram::giving()
+            || crate::cardmem::commit_pressure::tier()
+                != crate::cardmem::commit_pressure::PressureTier::Normal;
+        self.trim_with_pressure(finished, now, drop_last)
+    }
+
+    fn trim_with_pressure(
+        &mut self,
+        finished: u64,
+        now: u64,
+        drop_last_idle: bool,
+    ) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            let is_current = Some(i) == self.current;
+            let expired = if is_current {
+                drop_last_idle
+                    && slot
+                        .as_mut()
+                        .is_some_and(|a| a.usage.expired_after(finished, now, LAST_IDLE_MS))
+            } else {
+                slot.as_mut().is_some_and(|a| a.usage.expired(finished, now))
+            };
+            if expired {
+                if is_current {
+                    self.current = None;
+                }
                 released.push(slot.take().unwrap().buffer);
             }
         }
@@ -291,17 +323,26 @@ pub(crate) struct Want {
 
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
-    /// call may wait). `None` if the host made no upload buffer.
+    /// call may wait). Falls back to an exact-size upload buffer if a full
+    /// `16 MiB` arena fails under memory pressure. `None` if both fail.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
-            let name = self.name;
-            crate::host::name(&buffer, || name.into());
+            if let Some((buffer, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA) {
+                let name = self.name;
+                crate::host::name(&buffer, || name.into());
+                (self.made)(true, ARENA);
+                return Some(Made { buffer, data, own: false, len: ARENA });
+            }
+            // Exact-size fallback when a 16 MiB arena fails under low commit/RAM.
+            let exact = self.len.max(1).next_multiple_of(16);
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, exact)?;
+            (self.made)(false, exact);
+            return Some(Made { buffer, data, own: true, len: exact });
         }
-        (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, self.len)?;
+        (self.made)(false, self.len);
+        Some(Made { buffer, data, own: true, len: self.len })
     }
 }
 

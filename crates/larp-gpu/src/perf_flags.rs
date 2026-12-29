@@ -144,6 +144,18 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// Default ON (`LARP_PIPELINE_READY_FAST=0|off|false` to disable): lock-free
+/// ready fast-path check in `pipeline::make::ready`. Default: ON.
+#[inline]
+pub(crate) fn pipeline_ready_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(
+        &ON,
+        "LARP_PIPELINE_READY_FAST",
+        "lock-free pipeline ready fast path",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{parse_default_on_flag, parse_opt_in_flag};

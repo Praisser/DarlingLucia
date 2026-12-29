@@ -468,6 +468,13 @@ fn background_targets(reason: &'static str) -> &'static [u32] {
     targets
 }
 
+pub(crate) fn background_ideal_cpu_count() -> usize {
+    background_targets(
+        "thread placement: background workers prefer tail SMT siblings (SetThreadIdealProcessor)",
+    )
+    .len()
+}
+
 /// Applies a soft `SetThreadIdealProcessor` hint for background DirectStorage
 /// workers on uniform SMT CPUs (e.g. 6C/12T or 8C/16T where [`bound_to`] is `None`).
 pub(crate) fn prefer_background_ideal_core(worker_idx: usize) {

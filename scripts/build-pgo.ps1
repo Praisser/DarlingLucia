@@ -7,6 +7,8 @@ param(
     [switch]$InstallTools,
     [switch]$ExportZst,
     [switch]$StageForLauncher,
+    [switch]$ThinLto,
+    [switch]$FatLto,
 
     [string]$TargetCpu = "",
     [string]$ProfileDir = "target\pgo-data",
@@ -122,20 +124,31 @@ $prevEncoded = $env:CARGO_ENCODED_RUSTFLAGS
 try {
     New-Item -ItemType Directory -Force -Path $absProfileDir | Out-Null
 
+    if ($ThinLto -and $FatLto) {
+        throw "Specify at most one of -ThinLto or -FatLto."
+    }
+    $ltoArgs = @()
+    if ($ThinLto) {
+        $ltoArgs = @("-C", "lto=thin")
+    } elseif ($FatLto) {
+        $ltoArgs = @("-C", "lto=fat")
+    }
+    $ltoLabel = if ($ThinLto) { "Thin LTO" } elseif ($FatLto) { "Fat LTO" } else { "Default LTO" }
+
     if ($Stage -eq "Instrument") {
         $null = Ensure-LlvmProfdata
         Get-ChildItem -Path $absProfileDir -Filter "*.profraw" -ErrorAction SilentlyContinue | Remove-Item -Force
         if (Test-Path $mergedDefault) { Remove-Item -Force $mergedDefault }
 
-        $encoded = Build-EncodedRustflags @(
+        $encoded = Build-EncodedRustflags (@(
             "-Cprofile-generate=$absProfileDir",
             "--cfg",
             "larp_pgo_gen"
-        )
+        ) + $ltoArgs)
         Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
         $env:CARGO_ENCODED_RUSTFLAGS = $encoded
 
-        Write-Host "Building instrumented DarlingLucia.exe (Fat LTO + x86-64-v3)..." -ForegroundColor Cyan
+        Write-Host "Building instrumented DarlingLucia.exe ($ltoLabel + x86-64-v3)..." -ForegroundColor Cyan
         & cargo build --release --locked -p larp --bin DarlingLucia
         if ($LASTEXITCODE -ne 0) {
             throw "Instrumented cargo build failed with exit code $LASTEXITCODE."
@@ -178,14 +191,16 @@ try {
         (Get-Item $buildRs).LastWriteTime = Get-Date
     }
 
-    $encoded = Build-EncodedRustflags @(
+    $encoded = Build-EncodedRustflags (@(
         "-Cprofile-use=$resolvedProfile",
-        "-Cllvm-args=-pgo-warn-missing-function"
-    )
+        "-Cllvm-args=-pgo-warn-missing-function",
+        "-Cllvm-args=-enable-ext-tsp-block-placement=true",
+        "-Cllvm-args=-hot-callsite-threshold=1000"
+    ) + $ltoArgs)
     Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
     $env:CARGO_ENCODED_RUSTFLAGS = $encoded
 
-    Write-Host "Building PGO-optimized DarlingLucia.exe (Fat LTO + x86-64-v3)..." -ForegroundColor Cyan
+    Write-Host "Building PGO-optimized DarlingLucia.exe ($ltoLabel + x86-64-v3 + ext-tsp)..." -ForegroundColor Cyan
     & cargo build --release --locked -p larp --bin DarlingLucia
     if ($LASTEXITCODE -ne 0) {
         throw "PGO-use cargo build failed with exit code $LASTEXITCODE."

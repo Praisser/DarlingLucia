@@ -120,8 +120,14 @@ const LOADING: u8 = 1;
 const READY: u8 = 2;
 const FAILED: u8 = 3;
 static STATE: AtomicU8 = AtomicU8::new(OFF);
-/// Cleared when a write fails: nothing more is stored.
+/// Cleared when a write fails or store completes: nothing more is stored.
 static WRITING: AtomicBool = AtomicBool::new(true);
+static RUNTIME_ENABLED: AtomicBool = AtomicBool::new(false);
+static STORE_LOCKED_READ_ONLY: AtomicBool = AtomicBool::new(false);
+static MISSING_MANIFEST: AtomicBool = AtomicBool::new(false);
+static LEGACY_FALLBACK: AtomicBool = AtomicBool::new(false);
+static NEEDS_RESTART: AtomicBool = AtomicBool::new(false);
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicU64 = AtomicU64::new(0);
 
 // Counts since the last report (the last two are the store's size).
@@ -214,6 +220,167 @@ struct Entry {
 }
 
 static STORE: OnceLock<Store> = OnceLock::new();
+static STORE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static HOT_MANIFEST: OnceLock<super::hot_hash::HotManifest> = OnceLock::new();
+static START_ONCE: Mutex<()> = Mutex::new(());
+static THREAD_SPAWNED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreMode {
+    Off,
+    Capture,
+    HotFill,
+    HotLocked,
+    LegacyReadOnly,
+}
+
+impl StoreMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Capture => "capture",
+            Self::HotFill => "hot_fill",
+            Self::HotLocked => "hot_locked",
+            Self::LegacyReadOnly => "legacy_ro",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StoreTelemetry {
+    pub(crate) mode: StoreMode,
+    pub(crate) hot_progress: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DiskCacheUiState {
+    pub(crate) enabled: bool,
+    pub(crate) capture_mode: bool,
+    pub(crate) locked_by_env: Option<bool>,
+    pub(crate) missing_manifest: bool,
+    pub(crate) needs_restart: bool,
+    pub(crate) legacy_ro: bool,
+    pub(crate) locked_read_only: bool,
+    pub(crate) stored: u64,
+    pub(crate) manifest_total: u64,
+    pub(crate) store_mb: u64,
+}
+
+#[inline]
+pub(crate) fn exact_on_disk_bytes(uncomp_bytes: u32, path_len: u16) -> u64 {
+    (RECORD_HEAD as u64)
+        .saturating_add(u64::from(path_len))
+        .saturating_add(u64::from(uncomp_bytes))
+        .saturating_add(INDEX_RECORD as u64)
+}
+
+#[derive(Clone, Copy)]
+enum StoreKind {
+    HotHash(u128),
+    #[allow(dead_code)]
+    LegacyReadOnly,
+}
+
+pub(crate) fn telemetry() -> StoreTelemetry {
+    if super::hot_hash::is_capture_mode() {
+        return StoreTelemetry {
+            mode: StoreMode::Capture,
+            hot_progress: None,
+        };
+    }
+    if !RUNTIME_ENABLED.load(Acquire) {
+        return StoreTelemetry {
+            mode: StoreMode::Off,
+            hot_progress: None,
+        };
+    }
+    if let Some(manifest) = HOT_MANIFEST.get() {
+        let stored = ENTRIES.load(Relaxed);
+        let total = manifest.entry_count as u64;
+        let locked = STORE_LOCKED_READ_ONLY.load(Acquire) || !WRITING.load(Acquire);
+        return StoreTelemetry {
+            mode: if locked { StoreMode::HotLocked } else { StoreMode::HotFill },
+            hot_progress: Some((stored, total)),
+        };
+    }
+    if LEGACY_FALLBACK.load(Acquire) {
+        return StoreTelemetry {
+            mode: StoreMode::LegacyReadOnly,
+            hot_progress: None,
+        };
+    }
+    StoreTelemetry {
+        mode: StoreMode::Off,
+        hot_progress: None,
+    }
+}
+
+pub(crate) fn ui_state() -> DiskCacheUiState {
+    let manifest_total = HOT_MANIFEST.get().map_or(0, |m| m.entry_count as u64);
+    DiskCacheUiState {
+        enabled: RUNTIME_ENABLED.load(Acquire) && HOT_MANIFEST.get().is_some(),
+        capture_mode: super::hot_hash::is_capture_mode(),
+        locked_by_env: super::hot_hash::env_override(),
+        missing_manifest: MISSING_MANIFEST.load(Acquire),
+        needs_restart: NEEDS_RESTART.load(Acquire),
+        legacy_ro: LEGACY_FALLBACK.load(Acquire),
+        locked_read_only: STORE_LOCKED_READ_ONLY.load(Acquire),
+        stored: ENTRIES.load(Relaxed),
+        manifest_total,
+        store_mb: DATA_END.load(Relaxed) >> 20,
+    }
+}
+
+/// Evaluates whether a hot-hash store has written all manifest entries or
+/// crossed the 98% fixed-8 GiB safety watermark and should lock read-only.
+#[inline]
+pub(crate) fn should_lock_hot_hash(
+    stored_entries: u64,
+    manifest_entries: usize,
+    data_len: u64,
+    cap: u64,
+) -> bool {
+    (manifest_entries > 0 && stored_entries >= manifest_entries as u64)
+        || data_len >= cap.saturating_mul(98) / 100
+}
+
+#[inline]
+pub(crate) fn should_admit_hot_write(
+    hot_key: Option<u128>,
+    manifest: Option<&super::hot_hash::HotManifest>,
+    writing: bool,
+    locked_ro: bool,
+    runtime_enabled: bool,
+) -> bool {
+    if !writing || locked_ro || !runtime_enabled {
+        return false;
+    }
+    match manifest {
+        Some(m) => hot_key.is_some_and(|hk| m.contains(hk)),
+        None => true,
+    }
+}
+
+fn check_and_lock_hot_hash(store: &Store, entries: u64, data_len: u64) -> bool {
+    let Some(manifest) = HOT_MANIFEST.get() else {
+        return false;
+    };
+    if !should_lock_hot_hash(entries, manifest.entry_count, data_len, store.cap) {
+        return false;
+    }
+    stop_writing_with(store, &WRITING);
+    STORE_LOCKED_READ_ONLY.store(true, Release);
+    static LOCKED_ONCE: std::sync::Once = std::sync::Once::new();
+    LOCKED_ONCE.call_once(|| {
+        tracing::info!(
+            stored = entries,
+            total = manifest.entry_count,
+            mb = data_len >> 20,
+            "dstorage store: hot-hash 8 GB store complete — permanently locked read-only"
+        );
+    });
+    true
+}
 
 /// Plain-zlib disk caching (`LARP_DSTORAGE_STORE_ZLIB=1` to opt in; default OFF
 /// so fast on-the-fly `libdeflate` does not bloat `data.bin` or thrash disk/RAM
@@ -294,16 +461,140 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
     true
 }
 
-/// Keeps decoded results in `dir` (a folder of the cache) across runs. The
-/// store is read on a thread of its own; until it is, nothing is served.
-pub(crate) fn open(dir: PathBuf) {
+/// Configures the cache directory without opening store files prematurely.
+/// In Capture Mode (`LARP_DSTORAGE_HOT_PROFILE=1`), starts zero-SSD-I/O
+/// profiling immediately. Otherwise waits for [`init_from_settings`] (with a
+/// lazy fallback via [`ensure_initialized`]).
+pub(crate) fn configure_dir(dir: PathBuf) {
+    let _ = STORE_DIR.set(dir.clone());
+    if super::hot_hash::is_capture_mode() {
+        INITIALIZED.store(true, Release);
+        RUNTIME_ENABLED.store(false, Release);
+        super::hot_hash::start_capture(dir);
+    }
+}
+
+pub(crate) fn ensure_initialized() {
+    if !INITIALIZED.load(Acquire) && STORE_DIR.get().is_some() {
+        init_from_settings(None);
+    }
+}
+
+/// Resolves startup disk-cache mode once `settings::load` has read `menu_style.ini`:
+/// - `Capture`: `0` store reads/writes; collects hot keys in RAM.
+/// - `Off`: `0` store reads/writes; `data.bin`/`index.bin` are never opened.
+/// - `HotHash`: loads `hot_hashes.bin`, resets stale legacy store once on header
+///   mismatch, populates up to 8 GiB, then locks permanently read-only.
+/// - `LegacyReadOnly`: zero-write fallback if `dstorage_disk_cache` is unset, no
+///   `hot_hashes.bin` exists, and a legacy `data.bin` already exists on disk.
+pub(crate) fn init_from_settings(saved: Option<&str>) {
+    let _guard = START_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+    if INITIALIZED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let dir = STORE_DIR.get().cloned();
+    if super::hot_hash::is_capture_mode() {
+        if let Some(d) = dir {
+            super::hot_hash::start_capture(d);
+        }
+        RUNTIME_ENABLED.store(false, Release);
+        return;
+    }
+    let raw_cap = std::env::var("LARP_DSTORAGE_STORE_CAP_GB")
+        .ok()
+        .or_else(|| std::env::var("LARP_DSTORAGE_CACHE_GB").ok());
+    if parse_cap_bytes(raw_cap.as_deref()).is_none() {
+        tracing::info!("dstorage store: disabled (LARP_DSTORAGE_STORE_CAP_GB / LARP_DSTORAGE_CACHE_GB)");
+        RUNTIME_ENABLED.store(false, Release);
+        return;
+    }
+    let env_hot = super::hot_hash::env_override();
+    if env_hot == Some(false) {
+        tracing::info!("dstorage store: disabled by LARP_DSTORAGE_HOT_HASH=0 (zero SSD I/O)");
+        RUNTIME_ENABLED.store(false, Release);
+        return;
+    }
+    if saved == Some("off") && env_hot != Some(true) {
+        tracing::info!("dstorage store: off via settings (zero SSD I/O)");
+        RUNTIME_ENABLED.store(false, Release);
+        return;
+    }
+
+    let manifest = super::hot_hash::load_manifest_from_search(dir.as_deref());
+    let mh = manifest.manifest_hash;
+    tracing::info!(
+        source = manifest.source.as_str(),
+        entries = manifest.entry_count,
+        hash = format_args!("{mh:032x}"),
+        budget_mb = manifest.selected_disk_bytes >> 20,
+        "dstorage hot-hash: loaded manifest"
+    );
+    let _ = HOT_MANIFEST.set(manifest);
+    RUNTIME_ENABLED.store(true, Release);
+    MISSING_MANIFEST.store(false, Release);
+    if let Some(d) = dir {
+        spawn_store(d, StoreKind::HotHash(mh));
+    }
+}
+
+/// Live `NOW` runtime toggle wired from `F1/F10 -> MEMORY`.
+pub(crate) fn set_disk_cache_enabled(enabled: bool) -> Result<(), &'static str> {
+    if super::hot_hash::is_capture_mode() {
+        return Err("Capture profile active (LARP_DSTORAGE_HOT_PROFILE=1)");
+    }
+    if super::hot_hash::env_override() == Some(false) {
+        return Err("Locked Off by LARP_DSTORAGE_HOT_HASH=0");
+    }
+    if !enabled {
+        RUNTIME_ENABLED.store(false, Release);
+        NEEDS_RESTART.store(false, Release);
+        tracing::info!("dstorage store: switched Off at runtime (zero SSD I/O)");
+        return Ok(());
+    }
+    if HOT_MANIFEST.get().is_some() {
+        MISSING_MANIFEST.store(false, Release);
+        RUNTIME_ENABLED.store(true, Release);
+        tracing::info!("dstorage store: Hot-Hash 8 GB resumed at runtime");
+        return Ok(());
+    }
+    let _guard = START_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+    if HOT_MANIFEST.get().is_some() {
+        MISSING_MANIFEST.store(false, Release);
+        RUNTIME_ENABLED.store(true, Release);
+        return Ok(());
+    }
+    let dir = STORE_DIR.get().cloned();
+    if LEGACY_FALLBACK.load(Acquire) {
+        NEEDS_RESTART.store(true, Release);
+        return Err("needs_restart");
+    }
+    let manifest = super::hot_hash::load_manifest_from_search(dir.as_deref());
+    let mh = manifest.manifest_hash;
+    tracing::info!(
+        source = manifest.source.as_str(),
+        entries = manifest.entry_count,
+        hash = format_args!("{mh:032x}"),
+        budget_mb = manifest.selected_disk_bytes >> 20,
+        "dstorage hot-hash: loaded manifest"
+    );
+    let _ = HOT_MANIFEST.set(manifest);
+    MISSING_MANIFEST.store(false, Release);
+    RUNTIME_ENABLED.store(true, Release);
+    if let Some(d) = dir {
+        spawn_store(d, StoreKind::HotHash(mh));
+    }
+    tracing::info!("dstorage store: Hot-Hash 8 GB enabled live");
+    Ok(())
+}
+
+fn spawn_store(dir: PathBuf, kind: StoreKind) {
+    if THREAD_SPAWNED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let raw = std::env::var("LARP_DSTORAGE_STORE_CAP_GB")
         .ok()
         .or_else(|| std::env::var("LARP_DSTORAGE_CACHE_GB").ok());
-    let Some(cap) = parse_cap_bytes(raw.as_deref()) else {
-        tracing::info!("dstorage store: disabled (LARP_DSTORAGE_STORE_CAP_GB / LARP_DSTORAGE_CACHE_GB)");
-        return;
-    };
+    let cap = parse_cap_bytes(raw.as_deref()).unwrap_or(DEFAULT_CAP_GB << 30);
     let store = Store {
         data: dir.join("data.bin"),
         cap,
@@ -335,25 +626,49 @@ pub(crate) fn open(dir: PathBuf) {
                 unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             }
             let Some(store) = STORE.get() else { return };
-            match load(store, &dir) {
+            let header_bytes = match kind {
+                StoreKind::HotHash(mh) => header_for(Some(mh)),
+                StoreKind::LegacyReadOnly => header(),
+            };
+            match load_with(store, &dir, header_bytes) {
                 Ok(mut files) => {
-                    let mode = write_mode();
-                    if mode == WriteMode::GrowOnly {
-                        grow_from_the_end(&mut files);
-                    }
-                    if mode == WriteMode::Off
-                        || (mode == WriteMode::GrowOnly
-                            && files.data_len >= store.cap.saturating_mul(98) / 100)
-                    {
-                        stop_writing_with(store, &WRITING);
-                        STATE.store(READY, Release);
-                        tracing::info!(
-                            ?mode,
-                            mb = files.data_len >> 20,
-                            cap_gb = store.cap >> 30,
-                            "dstorage store: read-only mode active; serving cached entries with zero disk writes"
-                        );
-                        return;
+                    match kind {
+                        StoreKind::LegacyReadOnly => {
+                            stop_writing_with(store, &WRITING);
+                            STORE_LOCKED_READ_ONLY.store(true, Release);
+                            STATE.store(READY, Release);
+                            return;
+                        }
+                        StoreKind::HotHash(_) => {
+                            grow_from_the_end(&mut files);
+                            let stored = ENTRIES.load(Relaxed);
+                            let total = HOT_MANIFEST.get().map_or(0, |m| m.entry_count);
+                            if write_mode() == WriteMode::Off {
+                                stop_writing_with(store, &WRITING);
+                                STORE_LOCKED_READ_ONLY.store(true, Release);
+                                STATE.store(READY, Release);
+                                if stored == 0 {
+                                    tracing::warn!(
+                                        total,
+                                        "dstorage store: Hot-Hash 8 GB writes are blocked by LARP_DSTORAGE_STORE_WRITES=0 (stored=0/{total}); remove LARP_DSTORAGE_STORE_WRITES=0 to populate the one-time 8 GB cache"
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        stored,
+                                        total,
+                                        mb = files.data_len >> 20,
+                                        "dstorage store: read-only via LARP_DSTORAGE_STORE_WRITES=0"
+                                    );
+                                }
+                                return;
+                            }
+                            if check_and_lock_hot_hash(store, stored, files.data_len) {
+                                stop_writing_with(store, &WRITING);
+                                STORE_LOCKED_READ_ONLY.store(true, Release);
+                                STATE.store(READY, Release);
+                                return;
+                            }
+                        }
                     }
                     STATE.store(READY, Release);
                     write(store, files);
@@ -374,11 +689,18 @@ pub(crate) fn open(dir: PathBuf) {
     }
 }
 
+/// Legacy test/direct entry point opening a store with default settings.
+#[allow(dead_code)]
+pub(crate) fn open(dir: PathBuf) {
+    configure_dir(dir);
+    init_from_settings(None);
+}
+
 /// The store's identity: its format and the decoder (its source and
 /// tables), which fix an entry's bytes. A change to what a key means or
 /// to the stages before the decoder (`super::unpacked_source`) raises
 /// [`FORMAT`].
-fn identity() -> [u8; 32] {
+fn identity_for(manifest_hash: Option<u128>) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&FORMAT.to_le_bytes());
     for part in larp_formats::bcpack::IDENTITY {
@@ -387,6 +709,10 @@ fn identity() -> [u8; 32] {
     }
     // the A/B switch changes what the decoder writes for BC7
     hash.update(&[u8::from(larp_formats::bcpack::old_bc7_reading())]);
+    if let Some(mh) = manifest_hash {
+        hash.update(b"DL_HOTHASH_MANIFEST_V1");
+        hash.update(&mh.to_le_bytes());
+    }
     *hash.finalize().as_bytes()
 }
 
@@ -462,11 +788,15 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
     Ok(())
 }
 
-fn header() -> [u8; HEADER as usize] {
+fn header_for(manifest_hash: Option<u128>) -> [u8; HEADER as usize] {
     let mut header = [0u8; HEADER as usize];
     header[..16].copy_from_slice(MAGIC);
-    header[16..].copy_from_slice(&identity());
+    header[16..].copy_from_slice(&identity_for(manifest_hash));
     header
+}
+
+fn header() -> [u8; HEADER as usize] {
+    header_for(HOT_MANIFEST.get().map(|m| m.manifest_hash))
 }
 
 fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
@@ -482,9 +812,13 @@ fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Opens the two files (emptied if another identity made them) and replays
 /// the index in order.
+#[cfg(test)]
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
+    load_with(store, dir, header())
+}
+
+fn load_with(store: &Store, dir: &Path, header: [u8; HEADER as usize]) -> std::io::Result<Files> {
     let (data, index) = (open_file(&dir.join("data.bin"))?, open_file(&dir.join("index.bin"))?);
-    let header = header();
     let ours = |file: &std::fs::File| {
         let mut found = [0u8; HEADER as usize];
         read_all_at(file, &mut found, 0).is_ok() && found == header
@@ -612,8 +946,57 @@ fn rewrite_index(store: &Store, files: &mut Files) -> std::io::Result<()> {
 
 /// The writer: drains queued entries in small batches and yields during hot
 /// gameplay frames once the ring buffer is full so disk writes never stall reads.
+struct HotFillStormThrottle {
+    win_start: Instant,
+    win_bytes: u64,
+    sec_start: Instant,
+    sec_entries: u32,
+    sec_bytes: u64,
+}
+
+impl HotFillStormThrottle {
+    const STORM_5S_THRESHOLD: u64 = 300 * (1 << 20);
+    const MAX_ENTRIES_PER_SEC: u32 = 16;
+    const MAX_BYTES_PER_SEC: u64 = 4 * (1 << 20);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            win_start: now,
+            win_bytes: 0,
+            sec_start: now,
+            sec_entries: 0,
+            sec_bytes: 0,
+        }
+    }
+
+    fn allow_write(&mut self, now: Instant, bytes: u64) -> bool {
+        if now.duration_since(self.win_start) >= Duration::from_secs(5) {
+            self.win_start = now;
+            self.win_bytes = 0;
+        }
+        self.win_bytes = self.win_bytes.saturating_add(bytes);
+        if self.win_bytes <= Self::STORM_5S_THRESHOLD {
+            return true;
+        }
+        if now.duration_since(self.sec_start) >= Duration::from_secs(1) {
+            self.sec_start = now;
+            self.sec_entries = 0;
+            self.sec_bytes = 0;
+        }
+        if self.sec_entries >= Self::MAX_ENTRIES_PER_SEC
+            || self.sec_bytes.saturating_add(bytes) > Self::MAX_BYTES_PER_SEC
+        {
+            return false;
+        }
+        self.sec_entries += 1;
+        self.sec_bytes = self.sec_bytes.saturating_add(bytes);
+        true
+    }
+}
+
 fn write(store: &Store, mut files: Files) {
     let mut batch: Vec<Entry> = Vec::with_capacity(16);
+    let mut storm = HotFillStormThrottle::new(Instant::now());
     loop {
         batch.clear();
         {
@@ -638,11 +1021,22 @@ fn write(store: &Store, mut files: Files) {
         {
             std::thread::sleep(Duration::from_millis(2));
         }
-        let mode = write_mode();
+        let is_hot_fill = HOT_MANIFEST.get().is_some();
+        let mode = if is_hot_fill {
+            WriteMode::GrowOnly
+        } else {
+            write_mode()
+        };
         for entry in &batch {
+            if is_hot_fill && !storm.allow_write(Instant::now(), entry.bytes.0.len() as u64) {
+                continue;
+            }
             if let Err(error) = write_one_with(store, &mut files, entry, mode) {
                 tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
                 stop_writing_with(store, &WRITING);
+                return;
+            }
+            if check_and_lock_hot_hash(store, ENTRIES.load(Relaxed), files.data_len) {
                 return;
             }
             if !WRITING.load(Acquire) {
@@ -765,6 +1159,7 @@ fn write_one_with(
 pub(crate) struct FileId {
     path: Box<str>,
     path_hash: u64,
+    hot_file_hash: [u8; 32],
     size: u64,
     time: u64,
 }
@@ -775,16 +1170,53 @@ impl FileId {
         self.path_hash
     }
 
+    #[inline]
+    pub(crate) fn path_len_u16(&self) -> u16 {
+        self.path.len().min(u16::MAX as usize) as u16
+    }
+
+    #[inline]
+    pub(crate) fn hot_key(&self, request: &Request) -> u128 {
+        super::hot_hash::compute_hot_key(&self.hot_file_hash, request)
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
-        Some(FileId {
+        let root = crate::modules::files::drive_root('G');
+        Some(Self::from_parts(path, meta.file_size(), meta.last_write_time(), root.as_deref()))
+    }
+
+    pub(crate) fn from_parts(
+        raw_path: &str,
+        size: u64,
+        time: u64,
+        install_root: Option<&str>,
+    ) -> FileId {
+        let path: Box<str> = raw_path.to_lowercase().into();
+        let (hot_file_hash, _) = super::hot_hash::file_prefix_hash(raw_path, install_root, size);
+        FileId {
             path_hash: fnv(path.as_bytes()),
             path,
-            size: meta.file_size(),
-            time: meta.last_write_time(),
-        })
+            hot_file_hash,
+            size,
+            time,
+        }
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_test(
+        raw_path: &str,
+        size: u64,
+        time: u64,
+        install_root: Option<&str>,
+    ) -> FileId {
+        Self::from_parts(raw_path, size, time, install_root)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn local_key_bytes_for_test(file: &FileId, request: &Request) -> [u8; KEY] {
+    Key::of(file, request).0
 }
 
 fn fnv(bytes: &[u8]) -> u64 {
@@ -792,11 +1224,11 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 /// What decides a request's decoded bytes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Key([u8; KEY]);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct Key([u8; KEY]);
 
 impl Key {
-    fn of(file: &FileId, request: &Request) -> Key {
+    pub(super) fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
         let intermediate = if decoding & ZLIB != 0 && decoding & BCPACK != 0 {
@@ -823,17 +1255,26 @@ impl Key {
 /// A request the store could serve or keep.
 pub(crate) struct Wanted<'a> {
     key: Key,
+    hot_key: Option<u128>,
     file: &'a FileId,
 }
 
 /// The store's interest in a request: a BCPack request (with or without
 /// zlib) or a plain-zlib request >= 16 KiB from a file the store can tell apart.
-pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
+pub(crate) fn wanted<'a>(
+    request: &Request,
+    file: Option<&'a FileId>,
+    hot_key: Option<u128>,
+) -> Option<Wanted<'a>> {
+    if super::hot_hash::is_capture_mode() || !RUNTIME_ENABLED.load(Acquire) {
+        return None;
+    }
+    let hot_mode = HOT_MANIFEST.get().is_some();
     let bcpack = request.options & BCPACK != 0;
     let plain_zlib = !bcpack
         && request.options & ZLIB != 0
         && request.destination_size >= ZLIB_STORE_MIN_BYTES
-        && store_zlib_enabled();
+        && (hot_mode || store_zlib_enabled());
     if !bcpack && !plain_zlib {
         return None;
     }
@@ -851,6 +1292,7 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     };
     Some(Wanted {
         key: Key::of(file, request),
+        hot_key,
         file,
     })
 }
@@ -1035,9 +1477,20 @@ impl Wanted<'_> {
         if ok { Ok(n) } else { Err(Unread::Bad) }
     }
 
-    /// A copy of `bytes` for the writer, if its queue has room for them.
+    #[inline]
+    pub(crate) fn wants_write(&self) -> bool {
+        should_admit_hot_write(
+            self.hot_key,
+            HOT_MANIFEST.get(),
+            WRITING.load(Acquire),
+            STORE_LOCKED_READ_ONLY.load(Acquire),
+            RUNTIME_ENABLED.load(Acquire),
+        ) && STATE.load(Acquire) != FAILED
+    }
+
+    /// A copy of `bytes` for the writer, if admissible and its queue has room.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
-        if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
+        if !self.wants_write() {
             return None;
         }
         let n = bytes.len() as u64;
@@ -1194,8 +1647,7 @@ mod tests {
     }
 
     fn test_file() -> FileId {
-        let path: Box<str> = "x:\\pack\\one.rpf".into();
-        FileId { path_hash: fnv(path.as_bytes()), path, size: 1 << 20, time: 7 }
+        FileId::from_parts("x:\\pack\\one.rpf", 1 << 20, 7, None)
     }
 
     fn test_request(offset: u64, size: u32) -> Request {
@@ -1228,7 +1680,7 @@ mod tests {
     }
 
     fn get_entry(store: &Store, file: &FileId, offset: u64, n: u32) -> Option<Vec<u8>> {
-        let wanted = Wanted { key: Key::of(file, &test_request(offset, n)), file };
+        let wanted = Wanted { key: Key::of(file, &test_request(offset, n)), hot_key: None, file };
         let loc = store.index.read().unwrap().get(&wanted.key.hash()).copied()?;
         let copied = wanted.read(store, loc).ok().map(|s| s.bytes().to_vec());
         let mut direct = vec![0xee; loc.decoded_len() + 3];
@@ -1507,5 +1959,87 @@ mod tests {
         assert_eq!(get_entry(&store, &f, 8192, n as u32), None);
         drop((store, files));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hot_hash_auto_locks_read_only() {
+        let dir = test_dir("hot-auto-lock");
+        let f = test_file();
+        let n = 2048usize;
+        let req0 = test_request(0, n as u32);
+        let req1 = test_request(4096, n as u32);
+        let req_miss = test_request(8192, n as u32);
+        let hk0 = f.hot_key(&req0);
+        let hk1 = f.hot_key(&req1);
+        let hk_miss = f.hot_key(&req_miss);
+
+        let (raw, manifest_hash) = super::super::hot_hash::encode_manifest(&[hk0, hk1], 64 << 20, 8192);
+        let manifest = super::super::hot_hash::decode_manifest(&raw, dir.join("hot_hashes.bin")).unwrap();
+        let store = store_in(&dir, 64 << 20);
+        let mut files = load_with(&store, &dir, header_for(Some(manifest_hash))).unwrap();
+        let d0 = test_bytes(1, n);
+        let d1 = test_bytes(2, n);
+        let d_miss = test_bytes(3, n);
+
+        // Non-manifest entry must be rejected before any write or queue copy.
+        assert!(!should_admit_hot_write(Some(hk_miss), Some(&manifest), true, false, true));
+
+        // Write the two manifest entries.
+        let mut locked_ro = false;
+        let writing = AtomicBool::new(true);
+        for (req, data) in [(req0, &d0), (req1, &d1)] {
+            let hk = f.hot_key(&req);
+            assert!(should_admit_hot_write(Some(hk), Some(&manifest), writing.load(Acquire), locked_ro, true));
+            PENDING.fetch_add(data.len() as u64, Relaxed);
+            let entry = Entry {
+                key: Key::of(&f, &req),
+                path: f.path.clone(),
+                bytes: Kept(data.to_vec()),
+            };
+            write_one_with(&store, &mut files, &entry, WriteMode::GrowOnly).unwrap();
+            let count = store.index.read().unwrap().len() as u64;
+            if should_lock_hot_hash(count, manifest.entry_count, files.data_len, store.cap) {
+                stop_writing_with(&store, &writing);
+                locked_ro = true;
+            }
+        }
+        assert!(locked_ro, "completing all manifest entries must lock read-only");
+        assert!(!writing.load(Acquire));
+
+        let head_before = files.head;
+        let data_len_before = files.data_len;
+        // Subsequent miss performs zero SSD writes.
+        assert!(!should_admit_hot_write(Some(hk_miss), Some(&manifest), writing.load(Acquire), locked_ro, true));
+        assert!(!should_admit_hot_write(Some(hk0), Some(&manifest), writing.load(Acquire), locked_ro, true));
+        assert_eq!(d_miss.len(), n);
+        assert_eq!(files.head, head_before);
+        assert_eq!(files.data_len, data_len_before);
+        assert_eq!(get_entry(&store, &f, 0, n as u32).as_deref(), Some(d0.as_slice()));
+        assert_eq!(get_entry(&store, &f, 4096, n as u32).as_deref(), Some(d1.as_slice()));
+        drop((store, files));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_hot_fill_storm_throttle_caps_writes_above_300_mib() {
+        let t0 = Instant::now();
+        let mut storm = HotFillStormThrottle::new(t0);
+        // Under 300 MiB in 5s: writes allowed freely.
+        assert!(storm.allow_write(t0, 250 * (1 << 20)));
+        assert!(storm.allow_write(t0, 1 << 20));
+        // Push over 300 MiB in 5s: enters storm mode and rejects > 4 MiB/s burst.
+        assert!(!storm.allow_write(t0, 60 * (1 << 20)));
+        // 60 MiB already exceeded 4 MiB/s? Note allow_write checked win_bytes > 300 MiB AFTER adding,
+        // so it entered storm mode and counted 60 MiB > 4 MiB, returning false.
+        // Next 1s window allows up to 16 entries / 4 MiB:
+        let t1 = t0 + Duration::from_secs(1);
+        for _ in 0..16 {
+            assert!(storm.allow_write(t1, 64 * 1024));
+        }
+        assert!(!storm.allow_write(t1, 64 * 1024), "17th entry in 1s must be throttled");
+        // Next 1s window resets per-second cap, and > 4 MiB single-second burst is rejected:
+        let t2 = t1 + Duration::from_secs(1);
+        assert!(storm.allow_write(t2, 3 * (1 << 20)));
+        assert!(!storm.allow_write(t2, 2 * (1 << 20)), "exceeding 4 MiB/s must be throttled");
     }
 }

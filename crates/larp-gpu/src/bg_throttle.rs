@@ -23,10 +23,13 @@ pub(crate) const MIN_IN_WORLD_FRAMES: u64 = 120;
 /// Minimum draw count in a frame for it to count as an in-world frame.
 pub(crate) const MIN_IN_WORLD_DRAWS: u64 = 100;
 /// Sweep interval once in-world (milliseconds).
-const SWEEP_INTERVAL_MS: u64 = 4_000;
+const SWEEP_INTERVAL_MS: u64 = 10_000;
+/// Stop background thread scanning after this many consecutive clean sweeps.
+const CLEAN_SWEEPS_TO_STOP: u32 = 2;
 
 static SWEEPS: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
 static WARMUP_DONE: AtomicBool = AtomicBool::new(false);
+static SCAN_DONE: AtomicBool = AtomicBool::new(false);
 static IN_WORLD_FRAMES: AtomicU64 = AtomicU64::new(0);
 static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
 static THROTTLED_ONCE: AtomicBool = AtomicBool::new(false);
@@ -62,17 +65,31 @@ pub(crate) fn mark_warmup_done() {
 }
 
 fn scan_loop(rx: mpsc::Receiver<()>) {
+    let mut clean_sweeps = 0u32;
     while !crate::pipeline::exiting() {
-        match rx.recv_timeout(Duration::from_secs(4)) {
+        match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(()) if !crate::pipeline::exiting() => {
                 let start = Instant::now();
-                sweep_priorities();
+                let newly = sweep_priorities();
                 let priorities = start.elapsed();
                 crate::driverthreads::sweep_and_pin();
                 let elapsed = start.elapsed();
-                tracing::info!(priority_ms = priorities.as_millis() as u64,
+                if newly == 0 {
+                    clean_sweeps += 1;
+                } else {
+                    clean_sweeps = 0;
+                }
+                tracing::info!(
+                    priority_ms = priorities.as_millis() as u64,
                     pin_ms = (elapsed - priorities).as_millis() as u64,
-                    "driver thread scans completed in background");
+                    clean_sweeps,
+                    "driver thread scans completed in background"
+                );
+                if clean_sweeps >= CLEAN_SWEEPS_TO_STOP {
+                    SCAN_DONE.store(true, Ordering::Release);
+                    tracing::info!("driver thread scans settled after {clean_sweeps} clean sweeps; stopping background scanner");
+                    break;
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             _ => break,
@@ -128,7 +145,7 @@ pub(crate) fn ready_to_throttle(warmup_done: bool, in_world_frames: u64) -> bool
 
 /// Called once per `Host::present`.
 pub(crate) fn tick_present() {
-    if !enabled() {
+    if !enabled() || SCAN_DONE.load(Ordering::Relaxed) {
         return;
     }
     let warmup_done = WARMUP_DONE.load(Ordering::Acquire);
@@ -154,7 +171,7 @@ pub(crate) fn tick_present() {
     }
 }
 
-fn sweep_priorities() {
+fn sweep_priorities() -> usize {
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
         use std::collections::HashSet;
@@ -197,7 +214,7 @@ fn sweep_priorities() {
         let me = unsafe { GetCurrentProcessId() };
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return;
+            return 0;
         }
 
         let mut tids: Vec<u32> = Vec::with_capacity(64);
@@ -218,7 +235,7 @@ fn sweep_priorities() {
 
         let state = SEEN.get_or_init(|| Mutex::new((HashSet::new(), HashSet::new())));
         let Ok(mut guard) = state.try_lock() else {
-            return;
+            return 0;
         };
         let (throttled, skipped) = &mut *guard;
         if skipped.len() > 4096 {
@@ -323,6 +340,11 @@ fn sweep_priorities() {
                 "driver shader compiler threads throttled (LARP_THROTTLE_D3D_BG=1)"
             );
         }
+        newly_throttled
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        0
     }
 }
 

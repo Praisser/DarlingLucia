@@ -67,7 +67,7 @@ const MALFORMED: Why = "lane pairs: the paired module is not well formed";
 
 /// Immediate dominators of the graph `succ` from `root` (Cooper, Harvey and Kennedy;
 /// `usize::MAX` for nodes not reached).
-fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
+pub(super) fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
     let n = succ.len();
     let mut seen = vec![false; n];
     let mut post = Vec::new();
@@ -478,7 +478,7 @@ impl Module {
     /// reader, or its predecessor for a phi), every phi names each predecessor once, and every
     /// instruction stands in one block. The rewrite's own check: a module that fails it is
     /// not written.
-    fn well_formed(&self) -> Result<(), Why> {
+    pub(super) fn well_formed(&self) -> Result<(), Why> {
         let (rpo, preds, idom) = self.analyze();
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
         for &b in &rpo {

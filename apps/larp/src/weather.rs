@@ -924,6 +924,16 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
 /// Fix 3b (stale hold timer), Fix 6 (monotonic season sync), and Fix 7
 /// (free-roam orphaned-lock watchdog).
 extern "system" fn hook_update_dynamic() {
+    update_dynamic();
+    crate::rain::after_update();
+}
+
+/// Whether the title's weather update is followed here.
+pub(crate) fn follows_update() -> bool {
+    ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire) != 0
+}
+
+fn update_dynamic() {
     let t = at();
 
     // Fix 3b: Clear expired or mismatched hold timer before dynamic evaluation.

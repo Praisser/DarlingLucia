@@ -7,11 +7,11 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use larp_game::hooks::{Function, HeapEvents, ViewItems};
-use larp_hle::heapfeed::{self, Event};
+use larp_game::hooks::{FrameHeapGlobals, Function, HeapEvents, ViewItems};
+use larp_hle::heapfeed::{self, Event, Late};
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
@@ -130,12 +130,60 @@ impl Pool {
 /// the only releases of a page to the free list.
 struct Marks {
     heaps: Mutex<[(usize, usize); 3]>,
+    /// The job wrote the gpupool region back too, since the last flip.
+    region: AtomicBool,
+    /// The job of the frame the last flip ended has written everything back.
+    ended: AtomicBool,
     pool: OnceLock<Pool>,
 }
 
-static MARKS: Marks = Marks { heaps: Mutex::new([(0, 0); 3]), pool: OnceLock::new() };
+static MARKS: Marks = Marks::new();
+
+/// Whether the byte that says the frame's heaps are open
+/// (`FrameHeapGlobals::open`) has been seen at 0 and not at 0. Until both
+/// have been, its address may be wrong: no present sends the heaps
+/// ([`late_ranges`]) and no mark is withheld ([`job_range`]).
+struct Opens([AtomicBool; 2]);
+
+static OPENS: Opens = Opens::new();
+
+impl Opens {
+    const fn new() -> Opens {
+        Opens([const { AtomicBool::new(false) }; 2])
+    }
+
+    fn note(&self, open: bool) {
+        self.0[usize::from(open)].store(true, Ordering::Relaxed);
+    }
+
+    fn change(&self) -> bool {
+        self.0.iter().all(|seen| seen.load(Ordering::Relaxed))
+    }
+}
 
 impl Marks {
+    const fn new() -> Marks {
+        Marks {
+            heaps: Mutex::new([(0, 0); 3]),
+            region: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            pool: OnceLock::new(),
+        }
+    }
+
+    /// Whether the job wrote heap `i` back whole: `len` bytes from `base`.
+    fn job_did(&self, i: usize, (base, len): (usize, usize)) -> bool {
+        let (of, end) = self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i];
+        base == 0 || len == 0 || (of == base && end >= base + len)
+    }
+
+    /// At a flip, before the heaps' marks are taken: whether the job of the
+    /// frame that ends was done with these heaps and the region.
+    fn ends(&self, heaps: &[(usize, usize)]) {
+        let heaps = heaps.iter().enumerate().all(|(i, &range)| self.job_did(i, range));
+        self.ended.store(self.region.swap(false, Ordering::AcqRel) && heaps, Ordering::Release);
+    }
+
     /// The write-back job wrote heap `i` back from its base to `end`.
     fn job_wrote(&self, i: usize, base: usize, end: usize) {
         self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i] = (base, end);
@@ -175,7 +223,7 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark ([`job_range`]). Then the function.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -183,19 +231,129 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         return original(address, len);
     }
     if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
-        }
-        let f = &t.frame_heaps;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
-            }
+        // SAFETY: the table is of the image at `image`.
+        unsafe {
+            job_range(&t.frame_heaps, *image, (&MARKS, &OPENS), (address, len), |address, len| {
+                heapfeed::written(address, len, Event::WriteBack);
+            });
         }
     }
     original(address, len)
+}
+
+/// Sends one range of a write-back, and marks the heap it starts as written
+/// back up to its end, if the heaps were closed before the bytes were
+/// taken. A job that runs after the title has gone on reads the next
+/// frame's heaps while they are being filled: a mark from it would have the
+/// next flip leave out bytes that were not final when they went up. The
+/// heaps may close while the bytes are being taken, so the byte is read
+/// before.
+///
+/// # Safety
+/// `f` is the table of the image at `image`.
+unsafe fn job_range(
+    f: &FrameHeapGlobals,
+    image: usize,
+    (marks, opens): (&Marks, &Opens),
+    (address, len): (usize, usize),
+    send: impl FnOnce(usize, usize),
+) {
+    // SAFETY: by the contract.
+    let closed = unsafe { heaps_closed(f, image) };
+    fence(Ordering::Acquire);
+    if len > 0 {
+        send(address, len);
+    }
+    for (i, &heap) in f.written_back.iter().enumerate() {
+        // SAFETY: the title's global, eight bytes per heap.
+        let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+        if base != 0 && base == address {
+            opens.note(!closed);
+            if closed || !opens.change() {
+                marks.job_wrote(i, base, address + len);
+            }
+        }
+    }
+    // SAFETY: by the contract, eight bytes each.
+    let (region, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
+    if region != 0 && region == address && len >= bytes {
+        // With the next frame's heaps open it is the job of the frame before.
+        (if closed { &marks.region } else { &marks.ended }).store(true, Ordering::Release);
+    }
+}
+
+/// Whether the frame's heaps are closed: their bytes are final.
+///
+/// # Safety
+/// `f` is the table of the image at `image`.
+unsafe fn heaps_closed(f: &FrameHeapGlobals, image: usize) -> bool {
+    // SAFETY: by the contract, one byte.
+    unsafe { global::<u8>(image + f.open) == 0 }
+}
+
+/// The ranges the title's write-back job writes back, as they stand: heaps
+/// 1 to 3 from their base up to their bottom cursor, and the whole gpupool
+/// region.
+///
+/// # Safety
+/// `f` is the table of the image at `image`.
+unsafe fn job_ranges(f: &FrameHeapGlobals, image: usize) -> ([(usize, usize); 3], (usize, usize)) {
+    // SAFETY: by the contract, eight bytes each; the state's low dword is
+    // the bottom cursor.
+    unsafe {
+        let heaps = f.written_back.map(|heap| {
+            let at = image + size_of::<u64>() * heap;
+            (global(at + f.base), global::<u64>(at + f.state) as u32 as usize)
+        });
+        (heaps, (global(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize))
+    }
+}
+
+/// What a present that comes before the job sends in its place, without what
+/// the job has written back already, and whether the next frame's heaps were
+/// open. Then the heaps are left out: the flip announced what the job had
+/// not, and a copy of bytes still being filled could land after the final
+/// ones. The heaps count as closed only if they were so before and after
+/// their ranges were read, and only once the byte that says so has been seen
+/// to change ([`Opens`]).
+///
+/// # Safety
+/// `f` is the table of the image at `image`.
+unsafe fn late_ranges(f: &FrameHeapGlobals, image: usize, marks: &Marks, opens: &Opens) -> (Vec<(usize, usize)>, bool) {
+    // SAFETY: by the contract.
+    let ((heaps, region), closed) = unsafe {
+        let before = heaps_closed(f, image);
+        fence(Ordering::Acquire);
+        let ranges = job_ranges(f, image);
+        fence(Ordering::Acquire);
+        (ranges, before && heaps_closed(f, image))
+    };
+    let mut late = Vec::new();
+    if closed && opens.change() {
+        late.extend(heaps.iter().enumerate().filter(|&(i, &heap)| !marks.job_did(i, heap)).map(|(_, &heap)| heap));
+    }
+    let done = if closed { &marks.region } else { &marks.ended };
+    if region.0 != 0 && region.1 != 0 && !done.load(Ordering::Acquire) {
+        late.push(region);
+    }
+    (late, !closed)
+}
+
+/// For a present that comes before the title's write-back job
+/// (`heapfeed::set_late`): announces what that job would, but leaves the
+/// marks alone: the job is still to come and says itself how far it went.
+fn send_for_late_job() -> Option<Late> {
+    let (t, image) = TABLE.get()?;
+    // SAFETY: the table is of the image at `image`, whose heaps are laid
+    // out: the title has given a queue a list.
+    let (ranges, next_open) = unsafe { late_ranges(&t.frame_heaps, *image, &MARKS, &OPENS) };
+    if ranges.is_empty() {
+        return None;
+    }
+    for &(address, len) in &ranges {
+        heapfeed::written(address, len, Event::WriteBack);
+    }
+    Some(Late { next_open, bytes: ranges.iter().map(|r| r.1 as u64).sum() })
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -214,11 +372,28 @@ extern "system" fn flipping() -> u64 {
         // SAFETY: the table's globals of this image; the flip runs on the
         // update thread with the render thread idle, so each heap's base and
         // cursors are those of the ending frame.
-        unsafe { flip_ranges(t, *image) };
+        unsafe {
+            OPENS.note(!heaps_closed(&t.frame_heaps, *image));
+            flip_ranges(t, *image);
+        }
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
         }
+        let result = original();
+        // SAFETY: as above.
+        OPENS.note(!unsafe { heaps_closed(&t.frame_heaps, *image) });
+        if flips == FLIPS_PER_LINE {
+            if OPENS.change() {
+                tracing::info!("heap events: the byte that says the frame's heaps are open changes; a late frame's data is sent");
+            } else {
+                tracing::warn!(
+                    "heap events: the byte that says the frame's heaps are open never changes at a flip; a late frame's \
+                     heaps are not sent until it does"
+                );
+            }
+        }
+        return result;
     }
     original()
 }
@@ -239,6 +414,8 @@ const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
 /// laid out.
 unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     let f = &t.frame_heaps;
+    // SAFETY: by the contract.
+    MARKS.ends(&unsafe { job_ranges(f, image) }.0);
     for (i, &heap) in f.written_back.iter().enumerate() {
         // SAFETY: by the contract, eight bytes per heap each; the state's
         // low dword is the bottom cursor.
@@ -1090,6 +1267,20 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// (the title's stores and loads keep their order on x86-64, and the entry
 /// is a locked instruction). Once per draw: a load per named handle when
 /// there is nothing to copy, the fence, and a load of the count.
+fn batch_read_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_HEAP_EVENTS_BATCH_READ")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+fn parse_material_header(hdr: &[u8], bind_root_at: usize, bind_view_at: usize, bind_textures_at: usize) -> (u8, u8, usize) {
+    (hdr[bind_root_at], hdr[bind_view_at], usize::from(hdr[bind_textures_at]))
+}
+
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
@@ -1103,8 +1294,18 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         // the handles it names (which the function stamps).
         unsafe {
             if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
-                let root: u8 = load(descriptor + m.bind_root_at);
-                let view: u8 = load(descriptor + m.bind_view_at);
+                let hdr_len = m.bind_root_at.max(m.bind_view_at).max(m.bind_textures_at) + 1;
+                let (root, view, textures) = if batch_read_on() && hdr_len <= 64 {
+                    let mut hdr = [0u8; 64];
+                    std::ptr::copy_nonoverlapping(descriptor as *const u8, hdr.as_mut_ptr(), hdr_len);
+                    parse_material_header(&hdr[..hdr_len], m.bind_root_at, m.bind_view_at, m.bind_textures_at)
+                } else {
+                    (
+                        load(descriptor + m.bind_root_at),
+                        load(descriptor + m.bind_view_at),
+                        usize::from(load::<u8>(descriptor + m.bind_textures_at)),
+                    )
+                };
                 if (root != m.no_root_constant || view != 0) && of.slots != 0 {
                     #[cfg(feature = "diagnostics")]
                     table_looked(larp_hle::tableslots::BIND, material, &of);
@@ -1112,13 +1313,23 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
                         table_written(t, &of);
                     }
                 }
-                let textures = usize::from(load::<u8>(descriptor + m.bind_textures_at));
                 let blocks_at = descriptor + m.bind_textures_at + 1 + textures;
                 let named = usize::from(load::<u8>(blocks_at));
-                for j in 0..named {
-                    let k = usize::from(load::<u8>(blocks_at + 1 + j));
-                    if k < of.blocks && stamp(t, &of, k) == 0 {
-                        block_written(t, &of, k);
+                if batch_read_on() && named > 0 && named <= 64 {
+                    let mut block_indices = [0u8; 64];
+                    std::ptr::copy_nonoverlapping((blocks_at + 1) as *const u8, block_indices.as_mut_ptr(), named);
+                    for &raw_k in &block_indices[..named] {
+                        let k = usize::from(raw_k);
+                        if k < of.blocks && stamp(t, &of, k) == 0 {
+                            block_written(t, &of, k);
+                        }
+                    }
+                } else {
+                    for j in 0..named {
+                        let k = usize::from(load::<u8>(blocks_at + 1 + j));
+                        if k < of.blocks && stamp(t, &of, k) == 0 {
+                            block_written(t, &of, k);
+                        }
                     }
                 }
             }
@@ -1489,6 +1700,8 @@ extern "system" fn view_finished(vis: usize) -> u64 {
     let Some((t, image)) = TABLE.get() else {
         return result;
     };
+    // SAFETY: the table is of the image at `image`.
+    OPENS.note(!unsafe { heaps_closed(&t.frame_heaps, *image) });
     if vis == 0 {
         return result;
     }
@@ -1624,6 +1837,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    heapfeed::set_late(send_for_late_job);
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }
@@ -1663,5 +1877,111 @@ mod tests {
                 assert!(!found3 && empty3, "missing key should see empty 0x80 (cap={groups_n})");
             }
         }
+    }
+
+    /// Eight bytes a slot: bases at 0, states at 48, the region's address
+    /// and size at 96 and 104, and the byte at 114.
+    const LAYOUT: FrameHeapGlobals = FrameHeapGlobals {
+        base: 0,
+        state: 48,
+        buffers: 0,
+        buffer_stride: 0,
+        buffer_slots: 0,
+        sizes: 0,
+        counts: 0,
+        written_back: [1, 2, 3],
+        cards: [4],
+        gpupool: 96,
+        gpupool_size: 104,
+        open: 114,
+    };
+    const HEAPS: [(usize, usize); 3] = [(0x20_0000, 0x100), (0x30_0000, 0x200), (0x40_0000, 0x300)];
+    const REGION: (usize, usize) = (0x900_0000, 0x40_0000);
+
+    fn image() -> [AtomicU64; 15] {
+        let image = [const { AtomicU64::new(0) }; 15];
+        for heap in 0..6 {
+            image[heap].store(0x10_0000 * (heap as u64 + 1), Ordering::Relaxed);
+            image[6 + heap].store(0x7_0000_0000 | (0x100 * heap as u64), Ordering::Relaxed);
+        }
+        image[12].store(REGION.0 as u64, Ordering::Relaxed);
+        image[13].store(REGION.1 as u64, Ordering::Relaxed);
+        image
+    }
+
+    fn open(image: &[AtomicU64; 15], open: bool) {
+        // The bytes beside it are not 0.
+        image[14].store(!(0xFF << 16) | u64::from(open) << 16, Ordering::Relaxed);
+    }
+
+    fn changing() -> Opens {
+        let opens = Opens::new();
+        opens.note(false);
+        opens.note(true);
+        opens
+    }
+
+    #[test]
+    fn a_late_frame_sends_what_the_job_has_not() {
+        let (image, marks, opens) = (image(), Marks::new(), changing());
+        let at = image.as_ptr() as usize;
+        let late = |opens: &Opens| unsafe { late_ranges(&LAYOUT, at, &marks, opens) };
+        let job = |range| unsafe { job_range(&LAYOUT, at, (&marks, &opens), range, |_, _| ()) };
+        open(&image, false);
+        assert_eq!(late(&opens), (vec![HEAPS[0], HEAPS[1], HEAPS[2], REGION], false));
+        assert_eq!(late(&Opens::new()), (vec![REGION], false), "a byte not seen to change is not trusted");
+        job(HEAPS[0]);
+        job((HEAPS[1].0, HEAPS[1].1 - 8));
+        job(REGION);
+        assert_eq!(late(&opens).0, [HEAPS[1], HEAPS[2]], "a heap written back in part is sent whole");
+        job(HEAPS[1]);
+        job(HEAPS[2]);
+        assert_eq!(late(&opens).0, []);
+        // The flip: a present for the frame that ended has nothing left.
+        marks.ends(&HEAPS);
+        open(&image, true);
+        assert_eq!(late(&opens), (vec![], true));
+        // A job that had not run by the flip leaves the region to send.
+        marks.ends(&HEAPS);
+        assert_eq!(late(&opens).0, [REGION]);
+        job(REGION);
+        assert_eq!(late(&opens).0, []);
+    }
+
+    #[test]
+    fn a_job_that_reads_heaps_being_filled_leaves_no_mark() {
+        let (image, marks, opens) = (image(), Marks::new(), changing());
+        let at = image.as_ptr() as usize;
+        let sent = Cell::new(0);
+        let job = |opens: &Opens| unsafe { job_range(&LAYOUT, at, (&marks, opens), HEAPS[1], |_, _| sent.set(sent.get() + 1)) };
+        open(&image, true);
+        job(&opens);
+        assert_eq!(marks.job_end(1, HEAPS[1].0), None);
+        job(&Opens::new());
+        assert_eq!(marks.job_end(1, HEAPS[1].0), Some(0x30_0200), "a byte not seen to change withholds nothing");
+        open(&image, false);
+        job(&opens);
+        assert_eq!(marks.job_end(1, HEAPS[1].0), Some(0x30_0200));
+        assert_eq!(sent.get(), 3);
+    }
+
+    #[test]
+    fn material_binding_batch_read_matches_scalar_loads() {
+        let mut buf = [0u8; 64];
+        buf[4] = 0xAA;
+        buf[9] = 0x03;
+        buf[15] = 0x07;
+        let ptr = buf.as_ptr() as usize;
+        let scalar = unsafe {
+            (
+                load::<u8>(ptr + 4),
+                load::<u8>(ptr + 9),
+                usize::from(load::<u8>(ptr + 15)),
+            )
+        };
+        let mut hdr = [0u8; 64];
+        unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, hdr.as_mut_ptr(), 16) };
+        let batched = parse_material_header(&hdr[..16], 4, 9, 15);
+        assert_eq!(batched, scalar);
     }
 }

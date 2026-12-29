@@ -29,6 +29,19 @@ ByteAddressBuffer t_shifts : register(t253, space1);
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
 
+// Frames of the past kept wherever it is found on this very surface (0: the title's rule alone).
+// The rule drops to a frame or two where the bounced light is marked as changing or the open sky
+// above differs, and the next frame's few rays then show as a flash: a lamp-lit wall at night.
+// A real change of the light takes this many frames longer to show.
+// Default hold applies only to foliage (surfaceClass == 3u) so moving vehicles do not drag GI trails.
+// Define LIGHT_HOLD 0 to disable hold everywhere, or LIGHT_HOLD_ALL 1 to hold all surfaces.
+#ifndef LIGHT_HOLD
+#define LIGHT_HOLD 8
+#endif
+#ifndef LIGHT_HOLD_ALL
+#define LIGHT_HOLD_ALL 0
+#endif
+
 static const uint HEAP_VIEW_SLOT = 606783u;
 static const uint NULL_VIEW_SLOT = 999999u;
 static const uint SHIFT_MAX_SLOT = 2097151u;
@@ -345,7 +358,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         tapValid = and(tapValid, and(tapHist > 0.0f, relDz < 0.05f));
 #endif
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
-        float accNormalConf = 0.0f;
+        float accNormalConf = select(any(tapValid), 1.0f, 0.0f);
 
         if (normalRejParam > 0.0f)
         {
@@ -437,11 +450,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
             specHistFactor = specHistScale * roughMod4;
             effHistCount = min((int)max(1.0f, 16.0f * conf * specHistFactor), histCount);
+            bool holdSurface = (LIGHT_HOLD_ALL != 0) || (surfaceClass == 3u);
+            if (holdSurface && (LIGHT_HOLD > 0))
+            {
+                effHistCount = max(effHistCount, min(histCount, (int)(float(LIGHT_HOLD) * saturate(reprojConf))));
+            }
             int clampedHist = min(select(isMat1Or2, maxHistB, maxHistA), effHistCount);
-            // The rays' pattern repeats every 32 frames, longer than the 16 frames of history:
-            // the past weighs as more frames once the count is past 7, so the pattern does not
-            // show on a still view. The stored count stays as it is.
-            int weightHist = max(clampedHist, (clampedHist - 7) << 3);
+            // Amplify settled history only on held foliage surfaces; keep non-leaf surfaces responsive
+            // so moving vehicles do not leave dark GI trails on roads or buildings.
+            int weightHist = (holdSurface && (LIGHT_HOLD > 0)) ? max(clampedHist, (clampedHist - 7) << 3) : clampedHist;
             blendFactor = 1.0f - (1.0f / (float)weightHist);
 
             // Perceptually compressed HDR temporal blend for diffuse GI.

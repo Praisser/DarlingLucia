@@ -46,7 +46,15 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod commit_pressure;
+pub(crate) mod emptypages;
+pub(crate) mod outputdetail;
 pub(crate) mod placeline;
+pub(crate) mod ram;
+pub(crate) mod rescue;
+pub(crate) mod reserve;
+
+pub use outputdetail::{stream_distance, title_term_at};
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -181,20 +189,65 @@ pub(crate) fn placement_room() -> u64 {
     if r == u64::MAX { 0 } else { r }
 }
 
+/// Cards whose system budget is under this (`7680 MiB`, covering 6-8 GB cards)
+/// reserve [`small_card_headroom`] below the DXGI budget for unaccounted
+/// swapchain, upscaler, and driver allocations when no explicit `--card-budget`
+/// cap is set.
+const SMALL_CARD_BUDGET: u64 = 7680 << 20;
+const LEAST_PLANNED_BUDGET: u64 = 2048 << 20;
+
+fn small_card_headroom_mb(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(512)
+        .min(2048)
+}
+
+fn small_card_headroom() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        small_card_headroom_mb(std::env::var("LARP_SMALL_CARD_HEADROOM_MB").ok().as_deref()) << 20
+    })
+}
+
+fn planned_budget(system: u64, asked: u64, headroom: u64) -> u64 {
+    if asked != 0 {
+        return system.min(asked);
+    }
+    if system == 0 || system >= SMALL_CARD_BUDGET || headroom == 0 {
+        return system;
+    }
+    system
+        .saturating_sub(headroom)
+        .max(LEAST_PLANNED_BUDGET)
+        .min(system)
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
+    ram::start();
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    let headroom = small_card_headroom();
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| {
+        let budget = planned_budget(system, asked, headroom);
+        if asked == 0 && budget < system {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    system_mb = system >> 20,
+                    planned_mb = budget >> 20,
+                    "card memory: small-card headroom reserved (LARP_SMALL_CARD_HEADROOM_MB)"
+                );
+            });
+        }
+        Figures { budget, system, used }
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     ROOM.store(l.figures.map_or(u64::MAX, |f| f.target().saturating_sub(f.used)), Relaxed);
@@ -253,6 +306,9 @@ pub(crate) fn spare_blocks_for_block(figures: Option<Figures>, block: u64) -> us
     spare_blocks_for_block_with_rt(figures, block, crate::bvh::hooked())
 }
 
+/// Minimum empty heaps kept per pool on tight (`< 9 GiB`) cards when over target.
+const SPARES_TIGHT_OVER: usize = 1;
+
 pub(crate) fn spare_blocks_for_block_with_rt(figures: Option<Figures>, block: u64, hw_rt: bool) -> usize {
     let block = block.max(1);
     match figures {
@@ -263,8 +319,24 @@ pub(crate) fn spare_blocks_for_block_with_rt(figures: Option<Figures>, block: u6
             let headroom = f.target().saturating_sub(f.used);
             ((headroom / 2 / block) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
         }
+        Some(f) if f.budget > 0 && f.budget < PLACE_TIGHT_UNDER => SPARES_TIGHT_OVER,
         _ => SPARES_TIGHT,
     }
+}
+
+/// Whether the active card has a tight (`< 9 GiB`) DXGI VRAM budget.
+pub(crate) fn tight_budget() -> bool {
+    figures().is_some_and(|f| f.budget > 0 && f.budget < PLACE_TIGHT_UNDER)
+}
+
+/// Whether current VRAM usage exceeds the layer's target (cached without locking).
+pub(crate) fn over_target() -> bool {
+    room() == 0
+}
+
+/// Whether current VRAM usage exceeds the DXGI budget on a tight card.
+pub(crate) fn tight_over_budget() -> bool {
+    figures().is_some_and(|f| f.budget > 0 && f.budget < PLACE_TIGHT_UNDER && f.used > f.budget)
 }
 
 /// Computes the unbuffered target spare count for `figures` using the active
@@ -689,10 +761,12 @@ static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
 /// Steps the streaming pressure once per title frame (`crate::frame`).
 pub(crate) fn pressure_tick(frame: u64) {
+    ram::start();
     let last = PRESSURE_FRAME.load(Relaxed);
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    crate::bvh::room_tick(frame);
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
@@ -975,6 +1049,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let detail_note = outputdetail::note();
     let dyn_note = match dynamic_stage() {
         0 => String::new(),
         stage => format!(
@@ -987,7 +1062,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{dyn_note}",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{dyn_note}{detail_note}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },

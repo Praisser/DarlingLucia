@@ -265,7 +265,33 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
 /// may be called there and lives as long as the process; no thread is
 /// executing those bytes (they go in before the title runs).
 pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    if old[0] != 0xE8 {
+    // SAFETY: this function's contract.
+    unsafe { retarget(target, old, 0xE8, hook) }
+}
+
+/// Makes the direct jump at `target` (the five bytes `old`: `E9` and a
+/// 32-bit displacement) jump to `hook` in place of the function it named.
+/// For a tail jump: the jumping function has taken its frame down, so `hook`
+/// is entered as the destination would be and returns to the jumping
+/// function's caller. On an error the code is as it was.
+///
+/// # Safety
+/// `target` is a direct jump in mapped code whose bytes are `old`, a tail
+/// jump to a function's entry; `hook` has that function's signature, may run
+/// on every thread that takes the jump, and lives as long as the process; no
+/// thread is executing those bytes (they go in before the title runs).
+pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: this function's contract.
+    unsafe { retarget(target, old, 0xE9, hook) }
+}
+
+/// Aims the five-byte branch `old` at `target`, which must begin with
+/// `opcode`, at `hook`.
+///
+/// # Safety
+/// As [`call_site`] and [`jmp_site`].
+unsafe fn retarget(target: usize, old: &[u8; 5], opcode: u8, hook: usize) -> Result<(), DetourError> {
+    if old[0] != opcode {
         return Err(DetourError::OtherCode(target));
     }
     // SAFETY: mapped code, by contract.
@@ -273,7 +299,7 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
         return Err(DetourError::OtherCode(target));
     }
     let to = reach(target, hook)?;
-    let mut new = [0xE8u8; 5];
+    let mut new = [opcode; 5];
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }

@@ -64,7 +64,7 @@
 //! `k` levels starts at entry `E - k`. Branch labels are the title's addresses.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use larp_game::hooks::Function;
@@ -191,9 +191,13 @@ impl At {
         f(a, b, c, d)
     }
 
-    fn pool_release(&self, bytes: u64) {
-        // SAFETY: `xmem_stream_pool_release(bytes)`.
-        unsafe { self.call1(self.m.calls.pool_release, bytes) };
+    fn pool_release(&self, bytes: i64) {
+        // Not held over the call: the title's release takes its own pager lock.
+        let bytes = settle(&mut OWED.lock().unwrap_or_else(|e| e.into_inner()), bytes);
+        if let Some(bytes) = bytes {
+            // SAFETY: `xmem_stream_pool_release(bytes)`.
+            unsafe { self.call1(self.m.calls.pool_release, bytes) };
+        }
     }
     fn round_size(&self, bytes: u32) -> u32 {
         // SAFETY: `xmem_mip_round_alloc_size(bytes) -> bytes`.
@@ -560,6 +564,79 @@ fn hand_out_whole(t: &At, texinfo: usize, class: Class, first: u32, size: u32, h
     handle
 }
 
+/// Bytes handed out past what their jobs had set aside in the stream pool's
+/// count ([`settle`]).
+static OWED: Mutex<i64> = Mutex::new(0);
+
+/// Returns how many bytes to give back to the stream pool's count, if any.
+/// A job whose ranges came out larger than it had set aside yields a negative
+/// release, which the title's `xmem_stream_pool_release` would interpret as an
+/// unsigned underflow and abort at `+0x221c150`; instead the deficit is stored
+/// in `owed` and subtracted from subsequent positive releases.
+fn settle(owed: &mut i64, bytes: i64) -> Option<u64> {
+    let net = bytes.saturating_sub(*owed);
+    *owed = (-net).max(0);
+    u64::try_from(net).ok()
+}
+
+/// Distant tree imposter quality index (`0..4`; `4` = not yet set by title).
+const IMPOSTER_QUALITIES: u32 = 4;
+static IMPOSTER_QUALITY: AtomicU32 = AtomicU32::new(IMPOSTER_QUALITIES);
+/// Latest world texture mip bias (bits of `f32`) reported by upscaler mip-bias hook.
+static WORLD_MIP_BIAS_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Applies the negative upscaler mip bias to the title's distant tree imposter
+/// mip-level offset so distant trees stay sharp when DLSS/FSR/XeSS are active.
+fn apply_imposter_bias(t: &At) {
+    let quality = IMPOSTER_QUALITY.load(Ordering::Relaxed);
+    if quality >= IMPOSTER_QUALITIES {
+        return;
+    }
+    let bias = f32::from_bits(WORLD_MIP_BIAS_BITS.load(Ordering::Relaxed));
+    let bias = if bias.is_finite() { bias.min(0.0) } else { 0.0 };
+    let g = &t.m.globals;
+    let at_offset = t.g(g.imposter_level_offset);
+    // SAFETY: exact verified build globals for distant tree imposter mip offsets.
+    unsafe {
+        let base_offset = get::<f32>(t.g(g.imposter_level_offsets) + 4 * quality as usize);
+        let target = base_offset + bias;
+        if get::<f32>(at_offset) != target {
+            put(at_offset, target);
+        }
+    }
+}
+
+/// Records the active world texture mip bias from the upscaler hook and
+/// updates the distant tree imposter level offset if initialized.
+pub fn note_world_mip_bias(bias: f32) {
+    let clamped = if bias.is_finite() { bias.min(0.0) } else { 0.0 };
+    WORLD_MIP_BIAS_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    if let Some(t) = AT.get() {
+        apply_imposter_bias(t);
+    }
+}
+
+/// Replacement for `tex_imposter_quality_set_q(quality)` (`+0x5EB78D0`):
+/// preserves the title's unseen-offset write and adds the upscaler's negative
+/// mip bias to the imposter level offset.
+extern "system" fn set_imposter_quality(quality: u32) {
+    if quality >= IMPOSTER_QUALITIES {
+        return;
+    }
+    let t = at();
+    let g = &t.m.globals;
+    let row = 4 * quality as usize;
+    // SAFETY: exact verified build globals for distant tree imposter tables.
+    unsafe {
+        put(
+            t.g(g.imposter_unseen_offset),
+            get::<f32>(t.g(g.imposter_unseen_offsets) + row),
+        );
+    }
+    IMPOSTER_QUALITY.store(quality, Ordering::Relaxed);
+    apply_imposter_bias(t);
+}
+
 /// Releases `handle`, a whole range the title gives back at `size`
 /// (rounded) bytes: the bytes it was counted at if it is small, None if
 /// not.
@@ -643,7 +720,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
             // 0x140122DBB
-            t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
+            t.pool_release(i64::from(out.wrapping_mul(-65536)));
         }
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
@@ -715,7 +792,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         }
         // 0x14012308B
         let pages_in = get::<i32>(job + 0x78);
-        t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
+        t.pool_release(i64::from(pages_in.wrapping_shl(16)) - i64::from(counter));
         put::<u64>(job + 0x58, u64::MAX);
         let pending = t.g(t.m.globals.jobs_pending);
         put::<usize>(pending, get::<usize>(get::<usize>(pending)));
@@ -958,7 +1035,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         // 0x140121EE7: `xmem_mip_free_gpu_only`; 0x140121F02 the count.
         if let Some(bytes) = release_whole(entry.memory(), size).or((!small(size)).then_some(size)) {
             if bytes != 0 {
-                t.pool_release(u64::from(bytes));
+                t.pool_release(i64::from(bytes));
             }
         }
     } else if n >= w {
@@ -975,7 +1052,7 @@ extern "system" fn release_levels(texinfo: u64, entry: u64) -> u64 {
         // 0x140121E56, 0x140121E62: the unmap and the address space's free.
         release_in_place(entry.memory());
         // 0x140121E73
-        t.pool_release(u64::from(bytes));
+        t.pool_release(i64::from(bytes));
     }
     0
 }
@@ -1128,7 +1205,7 @@ extern "system" fn slot_free_memory(texinfo: u64, at_texture: u64) -> u64 {
             if let Some(bytes) = given {
                 if bytes != 0 {
                     // 0x14516B69D
-                    t.pool_release(u64::from(bytes));
+                    t.pool_release(i64::from(bytes));
                 }
             }
         }
@@ -2654,6 +2731,7 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ("tex_bc_readback_sync_level0_q", &m.bc_level0, bc_level0 as *const () as usize),
         ("tex_wind_entry_level_readbacks_create_q", &m.wind_levels, wind_levels as *const () as usize),
         ("tex_rows_u32_read_from_memory_q", &m.rows_from_memory, rows_from_memory as *const () as usize),
+        ("tex_imposter_quality_set_q", &m.imposter_quality, set_imposter_quality as *const () as usize),
     ];
     for ((name, hook), f) in FILLS.iter().zip(&m.fills) {
         replacements.push((*name, &f.function, *hook as *const () as usize));
@@ -2752,5 +2830,21 @@ mod row_tests {
         let recovered = rows_memory(handle, 32);
         layer::field_names(handle, false);
         assert_eq!(&*recovered, bytes.as_slice());
+    }
+
+    #[test]
+    fn settle_absorbs_negative_releases_without_underflow() {
+        let mut owed = 0i64;
+        assert_eq!(settle(&mut owed, 4096), Some(4096));
+        assert_eq!(owed, 0);
+        // Negative release does not reach xmem_stream_pool_release; debt is carried.
+        assert_eq!(settle(&mut owed, -8192), None);
+        assert_eq!(owed, 8192);
+        // Partial repayment stays held.
+        assert_eq!(settle(&mut owed, 4096), None);
+        assert_eq!(owed, 4096);
+        // Surplus after paying debt is released cleanly.
+        assert_eq!(settle(&mut owed, 12288), Some(8192));
+        assert_eq!(owed, 0);
     }
 }

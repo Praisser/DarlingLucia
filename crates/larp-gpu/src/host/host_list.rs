@@ -2,6 +2,31 @@
 
 use super::*;
 
+fn hold_once_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HOLD_ONCE")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "list views: a list holds each resource its views show once (LARP_HOLD_ONCE)"
+        );
+        on
+    })
+}
+
+#[derive(Default)]
+struct HoldCache {
+    list_id: u64,
+    last_kept: usize,
+    seen: std::collections::HashSet<usize>,
+}
+
+thread_local! {
+    static HOLD_CACHE: std::cell::RefCell<HoldCache> = std::cell::RefCell::new(HoldCache::default());
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -194,7 +219,13 @@ impl HostList {
     /// list's last submission finished.
     pub(super) fn clear(&self) {
         self._alive.used();
-        self.id.store(fresh_id(), Ordering::Relaxed);
+        let old_id = self.id.swap(fresh_id(), Ordering::Relaxed);
+        HOLD_CACHE.with_borrow_mut(|c| {
+            if c.list_id == old_id {
+                c.last_kept = 0;
+                c.seen.clear();
+            }
+        });
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -808,6 +839,13 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+        self.barrier_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// What the arguments of an indirect draw on this list hold with: it changes with an indirect
+    /// dispatch, a barrier and a refresh of the host's copies.
+    pub(crate) fn arguments_epoch(&self) -> (u64, u64, u64) {
+        (self.indirect_epoch(), self.barrier_epoch.load(Ordering::Relaxed), self.refresh_key().1)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -1579,13 +1617,44 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let raw = object.as_raw() as usize;
+        if hold_once_on() {
+            let lid = self.id.load(Ordering::Relaxed);
+            let hit = HOLD_CACHE.with_borrow_mut(|c| {
+                if c.list_id != lid {
+                    c.list_id = lid;
+                    c.last_kept = 0;
+                    c.seen.clear();
+                }
+                if c.last_kept == raw {
+                    return true;
+                }
+                if c.seen.contains(&raw) {
+                    c.last_kept = raw;
+                    return true;
+                }
+                false
+            });
+            if hit {
+                return;
+            }
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        if deferred.kept_ids.insert(raw)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
+        }
+        if hold_once_on() {
+            let lid = self.id.load(Ordering::Relaxed);
+            HOLD_CACHE.with_borrow_mut(|c| {
+                if c.list_id == lid {
+                    c.last_kept = raw;
+                    c.seen.insert(raw);
+                }
+            });
         }
     }
 

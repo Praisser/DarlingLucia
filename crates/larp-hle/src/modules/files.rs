@@ -82,6 +82,14 @@ pub fn mount_at(letter: char, root: &Path) {
     drives.push((letter as u16, root_wide(root)));
 }
 
+/// Returns the host root directory mounted at virtual drive `letter`, if any.
+pub(crate) fn drive_root(letter: char) -> Option<String> {
+    let target = u16::from(letter.to_ascii_uppercase() as u8);
+    let drives = drives();
+    let (_, wide) = drives.iter().find(|&&(l, _)| l == target)?;
+    Some(String::from_utf16_lossy(wide))
+}
+
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
 /// keeps its own).
 fn root_wide(root: &Path) -> Vec<u16> {

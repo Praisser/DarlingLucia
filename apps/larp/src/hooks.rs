@@ -961,6 +961,19 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
 /// calls.
 static PAGER_GLOBALS: std::sync::OnceLock<PagerGlobals> = std::sync::OnceLock::new();
 
+/// The title's allocation of a mip job, as it was.
+static MIP_JOB_ALLOC: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's allocation of a mip job: the same call, told of no
+/// more free bytes than the job can hold (`larp_gpu::pager::raise`).
+extern "system" fn mip_job_alloc(free: i64, b: u64, c: u64, d: u64) -> usize {
+    // SAFETY: the address the detour stored, of the function's moved start,
+    // with its arguments as they came.
+    let alloc: extern "system" fn(i64, u64, u64, u64) -> usize =
+        unsafe { std::mem::transmute(MIP_JOB_ALLOC.load(Ordering::Acquire)) };
+    alloc(larp_hle::pager::raise::job_free_bytes(free), b, c, d)
+}
+
 struct PagerGlobals {
     window_a: usize,
     window_size: usize,
@@ -1206,6 +1219,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             peak: base + p.peak,
             categories: base + p.categories,
             pause: base + p.pause,
+            watch: base + p.watch,
         },
         larp_hle::modules::dstorage::destination_in_flight,
         budget,
@@ -1219,6 +1233,15 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             // go to two allocators.
             Err(e) => panic!("{name} at title+{:#x} not replaced after its entry was compared: {e}; the pager would be \
                               half replaced", f.rva),
+        }
+    }
+    if larp_hle::pager::raise::asked() {
+        let f = &p.mip_job_alloc;
+        let hook = mip_job_alloc as *const () as usize;
+        // SAFETY: as above; `detour` compares the entry's bytes itself.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_JOB_ALLOC) } {
+            Ok(()) => larp_hle::pager::raise::hooked(),
+            Err(e) => tracing::warn!("hook: the mip job's allocation at title+{:#x} not placed: {e}", f.rva),
         }
     }
     Ok(())
@@ -1293,6 +1316,7 @@ extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
+    larp_hle::settings::note_render_phases_built();
     larp_hle::modules::d3d12x::wait_until_all_made();
     result
 }
@@ -1313,6 +1337,7 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
         Ok(()) => {
             // Only a successfully installed loading barrier can replace the menu input hold.
             larp_gpu::pipeline::render_phase_wait_installed();
+            larp_hle::settings::render_phases_hooked();
             tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
         }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
@@ -1333,6 +1358,8 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     // A weapon wheel slot hotkey's equip, before the tick's simulation.
     larp_hle::weapon_equip::on_tick();
     larp_hle::vehicle::sync_control_scheme_on_tick();
+    // Room for the streaming pool, before the tick looks whether it is starved.
+    larp_hle::pager::relieve();
     let result = original(state);
     larp_hle::reflex::tick_end();
     result
@@ -1453,6 +1480,8 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if is_block_written(index) || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
+    // A part of a split lighting may leave the block to an earlier one; not with the lock held.
+    crate::lighting_split::before_first_bind(index);
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -1485,7 +1514,13 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     GLOBAL_TABLE_INSIDE.set(false);
     drop(drained);
     drop(held);
+    crate::lighting_split::after_first_bind(index);
     result
+}
+
+/// This thread is inside a global block's first bind, with the lock held.
+pub fn in_global_table_bind() -> bool {
+    GLOBAL_TABLE_INSIDE.get()
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -1534,6 +1569,10 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+    // A graphics context's; async compute is off where the lighting is split.
+    if N == 0 {
+        crate::lighting_split::before_fill(block, layout);
+    }
     let result = original(block, layout, table);
     larp_hle::tablefill::filled(table, layout);
     result
@@ -2031,6 +2070,34 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     h
 }
 
+const SAMPLER_KEY_BIAS_RVA: usize = 0x12B_9680;
+const SAMPLER_KEY_BIAS_ENTRY: &[u8] = &[
+    0x80, 0x39, 0x00, 0x74, 0x14, 0xC5, 0xFA, 0x10, 0x05, 0x93, 0x9A, 0x2F, 0x06,
+];
+static SAMPLER_TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn upscaler_mip_bias_hook(render_w: u32, output_w: u32) -> f32 {
+    let bias = larp_gpu::sampler::upscaler_mip_bias(render_w, output_w);
+    crate::mips::note_world_mip_bias(bias);
+    bias
+}
+
+unsafe extern "system" fn sampler_key_bias(key: *mut u8) {
+    let base = SAMPLER_TITLE_BASE.load(Ordering::Relaxed);
+    // SAFETY: the matched title function receives a writable 36-byte key,
+    // and the global flag at `base + 0x75B_311C` matches the original operand.
+    unsafe {
+        if key.read() == 0
+            || ((base + 0x75B_311C) as *const u8).read_volatile() == 1 && key.add(8).read() & 0x20 == 0
+        {
+            return;
+        }
+        let global = ((base + 0x75B_3120) as *const f32).read_volatile();
+        let secondary = key.add(4).cast::<f32>();
+        secondary.write_unaligned(larp_gpu::sampler::sampler_key_bias(secondary.read_unaligned(), global));
+    }
+}
+
 /// Detours the title's upscaler pick in the image at `base` so that the
 /// FidelityFX path is taken (`LARP_UPSCALER`), and that path's render size;
 /// false if not placed, which leaves the pick as it was. Call before the
@@ -2083,6 +2150,31 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
                     f.rva
                 ),
             }
+            let f = &mode.mip_bias;
+            let mip_hook = upscaler_mip_bias_hook as *const () as usize;
+            // SAFETY: exact build match at `base`, no title threads running yet.
+            match unsafe { larp_loader::replace(base + f.rva, f.entry, mip_hook) } {
+                Ok(()) => {
+                    tracing::info!(rva = f.rva, "upscaler mip bias: title function replaced");
+                    if f.rva == 0x28F_19D0 {
+                        SAMPLER_TITLE_BASE.store(base, Ordering::Relaxed);
+                        // SAFETY: verified build and entry bytes before title threads start.
+                        if let Err(error) = unsafe {
+                            larp_loader::replace(
+                                base + SAMPLER_KEY_BIAS_RVA,
+                                SAMPLER_KEY_BIAS_ENTRY,
+                                sampler_key_bias as *const () as usize,
+                            )
+                        } {
+                            tracing::warn!(%error, "upscaler mip bias: native sampler easing unavailable");
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(rva = f.rva, %error, "upscaler mip bias: title function not replaced");
+                }
+            }
+            crate::upscaler_masks::install(base, &mode.masks);
             true
         }
         Err(e) => {
@@ -2123,6 +2215,23 @@ extern "system" fn bvh_freed(memory: u64) -> u64 {
     original(memory)
 }
 
+/// The title's choice of its ray-tracing sizes as it was, and the address of the arena's.
+static BVH_ROOM: AtomicUsize = AtomicUsize::new(0);
+static BVH_ROOM_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's choice of its ray-tracing sizes: the choice as it was, then the
+/// arena's size as `larp_gpu::bvh::arena_size` has it.
+extern "system" fn bvh_room(quality: u32) {
+    // SAFETY: the function as it was, which takes the quality level and returns nothing; the
+    // size is an aligned qword of the title's image that it stores on this thread.
+    unsafe {
+        let original: extern "system" fn(u32) = std::mem::transmute(BVH_ROOM.load(Ordering::Acquire));
+        original(quality);
+        let size = BVH_ROOM_SIZE.load(Ordering::Acquire) as *mut u64;
+        size.write(larp_hle::bvh::arena_size(size.read()));
+    }
+}
+
 /// Detours `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` in the image at `base`, both or
 /// neither (both entries compared first), and gives `larp_gpu::bvh` the structure arena's
 /// global and the allocation-failure counts. True when both are in place: only then may the
@@ -2160,6 +2269,16 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
                 tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
                 return false;
             }
+        }
+    }
+    // The arena's size too; without it the title's own size stands.
+    if let Some(room) = hooks.and_then(|h| h.bvh_room) {
+        BVH_ROOM_SIZE.store(base + room.size, Ordering::Release);
+        let f = room.choose;
+        // SAFETY: as above; the detour compares the entry itself before it writes.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, bvh_room as *const () as usize, &BVH_ROOM) } {
+            Ok(()) => tracing::debug!("hook: the ray-tracing sizes at title+{:#x} (host ray tracing)", f.rva),
+            Err(e) => tracing::warn!("hook: the ray-tracing sizes at title+{:#x} not placed: {e}", f.rva),
         }
     }
     true
@@ -2221,8 +2340,11 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
+///
+/// Behind an upscaler the distance is first put back to the output's
+/// (`larp_hle::cardmem::stream_distance`).
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let x = d2 * scale * larp_hle::cardmem::stream_distance();
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0
@@ -2243,7 +2365,8 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
 /// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the texture detail option does nothing";
-    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
+    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let Some(f) = hooks.and_then(|h| h.stream_band) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
         return;
     };
@@ -2252,6 +2375,11 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
         Ok(()) => {
             larp_hle::cardmem::texture_drop_placed();
+            if let Some(m) = hooks.and_then(|h| h.mip_counts) {
+                // SAFETY: the fourth of the title's four scales, its bands' own for an upscaler, in the
+                // image of this exact build, which stays mapped.
+                unsafe { larp_hle::cardmem::title_term_at(base + m.scales + 3 * size_of::<f32>()) };
+            }
             tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);
         }
         Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),

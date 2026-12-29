@@ -928,6 +928,63 @@ fn mark_copies_fg(copies: &Arc<InputCopies>, fence: &ID3D12Fence, value: u64) {
 /// (`crate::cardzones`).
 pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth and motion vectors";
 
+/// Camera pose summary `(position, back_axis, fov_radians)` for camera-cut reset filtering.
+type Pose = ([f64; 3], [f64; 3], f64);
+
+static LAST_DISPATCH_POSE: Mutex<Option<(u64, Option<Pose>)>> = Mutex::new(None);
+
+/// Kill switch: `LARP_FG_RESET_CUTS` (default ON). Filters spurious title history-reset
+/// flags so frame generation only resets on genuine camera cuts (>25m jump, >45° rotation,
+/// >25% FOV change, or skipped frame).
+fn reset_cuts_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::perf_flags::parse_default_on_flag(std::env::var_os("LARP_FG_RESET_CUTS").as_deref())
+    })
+}
+
+fn is_camera_cut(a: &Pose, b: &Pose) -> bool {
+    let dist_sq: f64 = (0..3).map(|i| (b.0[i] - a.0[i]).powi(2)).sum();
+    let dot_back: f64 = (0..3).map(|i| a.1[i] * b.1[i]).sum();
+    dist_sq > 25.0 * 25.0
+        || dot_back < std::f64::consts::FRAC_1_SQRT_2
+        || (b.2 - a.2).abs() > 0.25 * a.2
+}
+
+fn kept_reset(asked: bool, before: Option<(u64, Option<Pose>)>, frame: u64, now: Option<Pose>) -> bool {
+    match (before, now) {
+        (Some((then, Some(a))), Some(b)) => asked && (frame > then.saturating_add(1) || is_camera_cut(&a, &b)),
+        _ => asked,
+    }
+}
+
+fn pose_of(camera: &Camera) -> Option<Pose> {
+    let m = camera.matrix;
+    let pos = [f64::from(m[3][0]), f64::from(m[3][1]), f64::from(m[3][2])];
+    let back = [f64::from(m[2][0]), f64::from(m[2][1]), f64::from(m[2][2])];
+    let fov = f64::from(camera.fov_degrees).to_radians();
+    (pos.iter().chain(&back).all(|v| v.is_finite()) && fov.is_finite() && fov > 0.01)
+        .then_some((pos, back, fov))
+}
+
+#[cfg(test)]
+#[test]
+fn fg_camera_cut_filter_suppresses_spurious_resets_and_keeps_real_cuts() {
+    let at = |x: f64| -> Pose { ([x, 0.0, 0.0], [0.0, 0.0, 1.0], 1.0) };
+    let before = Some((10, Some(at(0.0))));
+    // Smooth motion at 200 km/h (~0.5 m/frame) must NOT reset FG history.
+    assert!(!kept_reset(true, before, 11, Some(at(0.5))));
+    assert!(!kept_reset(false, before, 11, Some(at(50.0))));
+    // Genuine cuts (>25m jump, >45° turn, >25% FOV shift, or frame gap) keep reset.
+    let turned: Pose = ([0.0; 3], [0.8, 0.0, 0.6], 1.0);
+    let zoomed: Pose = ([0.0; 3], [0.0, 0.0, 1.0], 0.7);
+    assert!(kept_reset(true, before, 11, Some(at(50.0))));
+    assert!(kept_reset(true, before, 11, Some(turned)));
+    assert!(kept_reset(true, before, 11, Some(zoomed)));
+    assert!(kept_reset(true, before, 12, Some(at(0.5))));
+    assert!(kept_reset(true, None, 11, Some(at(0.5))));
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
@@ -966,19 +1023,32 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
+    let camera = CAMERA_SOURCE.get().and_then(|read| read());
+    let pose = camera.as_ref().and_then(pose_of);
+    let frame_num = crate::frame::current();
+    let fg_reset = {
+        let mut last = held(&LAST_DISPATCH_POSE);
+        let prev = *last;
+        *last = Some((frame_num, pose));
+        if reset_cuts_enabled() {
+            kept_reset(d.reset, prev, frame_num, pose)
+        } else {
+            d.reset
+        }
+    };
     let inputs = Inputs {
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
         jitter: d.jitter,
-        reset: d.reset,
+        reset: fg_reset,
         planes: d.planes,
         fov: d.fov,
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera,
         consumed: crate::framewarp::snapshot_consumed(),
     };
     if let Some(slot) = crate::list::recording_inputs(crate::list::submitted_as(title_list)) {
@@ -1034,6 +1104,7 @@ impl BatchInputs {
 pub(crate) struct XefgInputs {
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,
+    pub(crate) render: [u32; 2],
     pub(crate) vectors_size: [u32; 2],
     pub(crate) vectors_scale: [f32; 2],
     pub(crate) jitter: [f32; 2],
@@ -1042,6 +1113,7 @@ pub(crate) struct XefgInputs {
     pub(crate) vectors_jittered: bool,
     pub(crate) vectors_at_output: bool,
     pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+    pub(crate) keep: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
@@ -1055,6 +1127,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     Some(XefgInputs {
         depth: i.copies.depth.clone(),
         vectors: i.copies.vectors.clone(),
+        render: i.render,
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
         jitter: i.jitter,
@@ -1063,6 +1136,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_jittered: i.vectors_jittered,
         vectors_at_output: i.vectors_at_output,
         camera,
+        keep: i.copies,
     })
 }
 
@@ -1910,6 +1984,7 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
 fn forget_inputs() {
     INPUT_EPOCH.fetch_add(1, Relaxed);
     *held(&SUBMITTED) = None;
+    *held(&LAST_DISPATCH_POSE) = None;
     held(&COPIES).clear();
 }
 
