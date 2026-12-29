@@ -358,7 +358,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         tapValid = and(tapValid, and(tapHist > 0.0f, relDz < 0.05f));
 #endif
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
-        float accNormalConf = select(any(tapValid), 1.0f, 0.0f);
+        float accNormalConf = 0.0f;
 
         if (normalRejParam > 0.0f)
         {

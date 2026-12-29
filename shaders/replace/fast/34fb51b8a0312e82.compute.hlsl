@@ -299,9 +299,8 @@ void main(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID)
         float4 gap = was - z;
         float4 off = min(abs(gap), abs(edge.w + gap)) * unit;
         bool4 good = and(found, (notes >> 6) == kind);
-        // When normal rejection tolerance is 0 (e.g. Low GI), keep full normal confidence rather
-        // than wiping temporal history every frame.
-        float alike = any(found) ? 1.0 : 0.0;
+        // With the rule off the title gives the past no trust at all.
+        float alike = 0.0;
         if (0.0 < rule.w) {
             alike = 1.0;
             float4 x = mad(wasX, 2.0, -1.0);
