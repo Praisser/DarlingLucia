@@ -293,6 +293,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_INFLATE_CACHE_DYNAMIC",
     "LARP_DSTORAGE_IC_ADMIT_2HIT",
     "LARP_DSTORAGE_STORE_DYNAMIC_AGAIN",
+    "LARP_STAGE_RETIRE_BATCH",
+    "LARP_READABLE_EPOCH_SKIP",
     "LARP_DSTORAGE_BURST",
     "LARP_DSTORAGE_HOT_PROFILE",
     "LARP_DSTORAGE_HOT_HASH",
@@ -1322,6 +1324,8 @@ mod tests {
             "LARP_ASYNC_DRAIN_HELD",
             "LARP_DSTORAGE_IC_ADMIT_2HIT",
             "LARP_DSTORAGE_STORE_DYNAMIC_AGAIN",
+            "LARP_STAGE_RETIRE_BATCH",
+            "LARP_READABLE_EPOCH_SKIP",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must not affect Parts::env");
         }

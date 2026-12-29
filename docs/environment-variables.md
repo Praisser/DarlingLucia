@@ -368,3 +368,5 @@ Keep the save, route, camera, weather and time fixed. Compare LOD 0.5 with 1.0 f
 | `LARP_ASYNC_DRAIN_HELD` | `0`, `1` | `1` | Offloads speculative `queue::drain_held` work (`Releaser::Queue`/`Helper`) to `larp-drain-held` with bounded backpressure (`0` runs synchronously). |
 | `LARP_DSTORAGE_IC_ADMIT_2HIT` | `0`, `1` | `1` | 2-hit ghost-filter admission for `inflate_cache` so one-shot streaming reads do not evict hot downtown chunks (`0` admits on 1st miss). |
 | `LARP_DSTORAGE_STORE_DYNAMIC_AGAIN` | `0`, `1` | `1` | Admits non-manifest chunks seen `>= 2` times within 60 s (`again_in_a_minute`) to the persistent DirectStorage store while below `cap_gb` (`0` restricts to manifest). |
+| `LARP_STAGE_RETIRE_BATCH` | `0`, `1` | `1` | Batches per-entry `stage::ORDER` retires on active command lists and flushes in one lock at `Live::end()` or 256 items (`0` locks immediately). |
+| `LARP_READABLE_EPOCH_SKIP` | `0`, `1` | `1` | Extends per-list `ReadDedup` across `list_barrier_epoch`, `buffer_seq`, `texture_seq`, `stage_moved`, and mirror/byte-view call sites while keeping UAVs uncached (`0` disables). |

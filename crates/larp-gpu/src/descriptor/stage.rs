@@ -597,10 +597,56 @@ impl Drop for Ended {
 /// caller made it so before this call: the module notes, "The order of
 /// lists"), waits from now on: stamped with the last serial given, it is
 /// given back once no live list has a serial at or below the stamp (at
-/// once if none has). An `Arc<Kept>` that leaves the last place a look
-/// finds it is let go here and nowhere else.
+const STAGE_RETIRE_BATCH_CAP: usize = 256;
+
+fn stage_retire_batch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_STAGE_RETIRE_BATCH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[derive(Default)]
+struct TlsRetireBatch {
+    live_depth: usize,
+    pending: Vec<Ended>,
+}
+
+thread_local! {
+    static TLS_RETIRE_BATCH: std::cell::RefCell<TlsRetireBatch> = const {
+        std::cell::RefCell::new(TlsRetireBatch { live_depth: 0, pending: Vec::new() })
+    };
+}
+
+/// [`Ended`] is retired at once (or batched per live list when
+/// `LARP_STAGE_RETIRE_BATCH=1`), and flushed when the live list ends or
+/// reaches [`STAGE_RETIRE_BATCH_CAP`].
 fn retire(ended: Ended) {
-    retire_all(std::iter::once(ended));
+    retire_with(ended, stage_retire_batch_enabled());
+}
+
+fn retire_with(ended: Ended, batch_on: bool) {
+    if !batch_on {
+        retire_all(std::iter::once(ended));
+        return;
+    }
+    let flush = TLS_RETIRE_BATCH.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.live_depth == 0 {
+            return Some(vec![ended]);
+        }
+        state.pending.push(ended);
+        if state.pending.len() >= STAGE_RETIRE_BATCH_CAP {
+            Some(std::mem::take(&mut state.pending))
+        } else {
+            None
+        }
+    });
+    if let Some(batch) = flush {
+        retire_all(batch);
+    }
 }
 
 /// [`retire`] of each of `ended`, under one lock.
@@ -657,6 +703,9 @@ impl Live {
         if self.0 == 0 {
             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
             self.0 = order.begin_live();
+            TLS_RETIRE_BATCH.with(|cell| {
+                cell.borrow_mut().live_depth += 1;
+            });
         }
         self.0
     }
@@ -673,13 +722,26 @@ impl Live {
             return;
         }
         self.0 = 0;
-        let ready = {
-            let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            if order.end_live(serial) {
-                order.ready()
+        let batch = TLS_RETIRE_BATCH.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.live_depth = state.live_depth.saturating_sub(1);
+            if state.live_depth == 0 && !state.pending.is_empty() {
+                std::mem::take(&mut state.pending)
             } else {
                 Vec::new()
             }
+        });
+        let ready = {
+            let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ready = if batch.is_empty() {
+                Vec::new()
+            } else {
+                order.retire_batch(batch)
+            };
+            if order.end_live(serial) {
+                ready.extend(order.ready());
+            }
+            ready
         };
         let_go(ready);
     }
@@ -3112,5 +3174,32 @@ mod tests {
         assert!(!heap_pressed(1024, 512, || 0));
         assert!(heap_pressed(1024, 960, || 0));
         assert!(!heap_pressed(1024, 960, || 200));
+    }
+
+    #[test]
+    fn stage_retire_batch_respects_toggle_threshold_and_live_end_flush() {
+        let make_kept = |id: u32| -> Ended { Ended::Kept(fake_kept(id as u64, None)) };
+        // With batch_on=false, retires bypass TLS batch immediately.
+        retire_with(make_kept(1), false);
+        TLS_RETIRE_BATCH.with(|cell| {
+            assert_eq!(cell.borrow().live_depth, 0);
+            assert!(cell.borrow().pending.is_empty());
+        });
+
+        // Inside a live list with batch_on=true, retires buffer until Live::end().
+        let mut live = Live::default();
+        assert_ne!(live.begin(), 0);
+        for i in 0..10 {
+            retire_with(make_kept(100 + i), true);
+        }
+        TLS_RETIRE_BATCH.with(|cell| {
+            assert_eq!(cell.borrow().live_depth, 1);
+            assert_eq!(cell.borrow().pending.len(), 10);
+        });
+        live.end();
+        TLS_RETIRE_BATCH.with(|cell| {
+            assert_eq!(cell.borrow().live_depth, 0);
+            assert!(cell.borrow().pending.is_empty());
+        });
     }
 }

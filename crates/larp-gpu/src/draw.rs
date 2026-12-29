@@ -1792,8 +1792,18 @@ struct ReadDedupEntry {
     _pad: u32,
 }
 
+fn readable_epoch_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_READABLE_EPOCH_SKIP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// Per-command-list L1 open-addressed cache for steady `readable()` calls on
-/// non-staged or repeat-checked views. Invalidated on list/refresh/tex_writes/bufobj epoch change.
+/// non-staged or repeat-checked views. Invalidated on list/refresh/tex_writes/bufobj
+/// and (when `LARP_READABLE_EPOCH_SKIP=1`) barrier/buffer_seq/texture_seq/stage_moved epochs.
 struct ReadDedup {
     entries: Box<[ReadDedupEntry; READ_DEDUP_LEN]>,
     epoch: u16,
@@ -1801,7 +1811,12 @@ struct ReadDedup {
     refresh_epoch: u64,
     tex_writes: u64,
     opened: u64,
+    barrier_epoch: u64,
+    buffer_seq: u64,
+    texture_seq: u64,
+    stage_moved: u64,
     enabled: bool,
+    epoch_skip: bool,
 }
 
 impl Default for ReadDedup {
@@ -1813,7 +1828,12 @@ impl Default for ReadDedup {
             refresh_epoch: 0,
             tex_writes: 0,
             opened: 0,
+            barrier_epoch: 0,
+            buffer_seq: 0,
+            texture_seq: 0,
+            stage_moved: 0,
             enabled: read_dedup_enabled(),
+            epoch_skip: readable_epoch_skip_enabled(),
         }
     }
 }
@@ -1834,18 +1854,55 @@ impl ReadDedup {
     }
 
     #[inline]
-    fn sync(&mut self, list: &HostList) {
-        let id = list.id();
-        let refresh = list.refresh_key().1;
-        let tex = list.texture_writes();
-        let opened = crate::bufobj::opened();
-        if self.list_id != id || self.refresh_epoch != refresh || self.tex_writes != tex || self.opened != opened {
+    fn sync_epochs(
+        &mut self,
+        id: u64,
+        refresh: u64,
+        tex: u64,
+        opened: u64,
+        barrier_epoch: u64,
+        buffer_seq: u64,
+        texture_seq: u64,
+        stage_moved: u64,
+    ) {
+        if self.list_id != id
+            || self.refresh_epoch != refresh
+            || self.tex_writes != tex
+            || self.opened != opened
+            || (self.epoch_skip
+                && (self.barrier_epoch != barrier_epoch
+                    || self.buffer_seq != buffer_seq
+                    || self.texture_seq != texture_seq
+                    || self.stage_moved != stage_moved))
+        {
             self.list_id = id;
             self.refresh_epoch = refresh;
             self.tex_writes = tex;
             self.opened = opened;
+            self.barrier_epoch = barrier_epoch;
+            self.buffer_seq = buffer_seq;
+            self.texture_seq = texture_seq;
+            self.stage_moved = stage_moved;
             self.bump();
         }
+    }
+
+    #[inline]
+    fn sync(&mut self, list: &HostList, barrier_epoch: u64) {
+        let id = list.id();
+        let refresh = list.refresh_key().1;
+        let tex = list.texture_writes();
+        let opened = crate::bufobj::opened();
+        let (buf_seq, tex_seq, moved) = if self.epoch_skip {
+            (
+                crate::descriptor::stage::buffer_seq(),
+                crate::descriptor::stage::seq(),
+                crate::descriptor::stage::moved(),
+            )
+        } else {
+            (0, 0, 0)
+        };
+        self.sync_epochs(id, refresh, tex, opened, barrier_epoch, buf_seq, tex_seq, moved);
     }
 
     #[inline]
@@ -1884,11 +1941,47 @@ impl ReadDedup {
     }
 
     #[inline]
-    fn get(&mut self, list: &HostList, key: u64, kind: ResourceType) -> Option<Steady> {
-        if cfg!(feature = "diagnostics") || !self.enabled || key == 0 {
+    fn get_with_epochs(
+        &mut self,
+        id: u64,
+        refresh: u64,
+        tex: u64,
+        opened: u64,
+        barrier_epoch: u64,
+        buffer_seq: u64,
+        texture_seq: u64,
+        stage_moved: u64,
+        key: u64,
+        kind: ResourceType,
+    ) -> Option<Steady> {
+        if cfg!(feature = "diagnostics")
+            || !self.enabled
+            || key == 0
+            || (self.epoch_skip && kind == ResourceType::Uav)
+        {
             return None;
         }
-        self.sync(list);
+        self.sync_epochs(id, refresh, tex, opened, barrier_epoch, buffer_seq, texture_seq, stage_moved);
+        let kt = Self::kind_tag(kind);
+        let idx = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(kt)) >> (64 - READ_DEDUP_LEN.ilog2())) as usize;
+        let e = self.entries[idx];
+        if e.epoch == self.epoch && e.key == key && e.kind_tag == kt {
+            Self::decode_steady(e.steady_tag)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn get(&mut self, list: &HostList, barrier_epoch: u64, key: u64, kind: ResourceType) -> Option<Steady> {
+        if cfg!(feature = "diagnostics")
+            || !self.enabled
+            || key == 0
+            || (self.epoch_skip && kind == ResourceType::Uav)
+        {
+            return None;
+        }
+        self.sync(list, barrier_epoch);
         let kt = Self::kind_tag(kind);
         let idx = ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(kt)) >> (64 - READ_DEDUP_LEN.ilog2())) as usize;
         let e = self.entries[idx];
@@ -1901,7 +1994,11 @@ impl ReadDedup {
 
     #[inline]
     fn insert(&mut self, key: u64, kind: ResourceType, steady: Steady) {
-        if cfg!(feature = "diagnostics") || !self.enabled || key == 0 {
+        if cfg!(feature = "diagnostics")
+            || !self.enabled
+            || key == 0
+            || (self.epoch_skip && kind == ResourceType::Uav)
+        {
             return;
         }
         let kt = Self::kind_tag(kind);
@@ -9735,7 +9832,7 @@ impl State {
                 if let Some(taken) = stage::find(&r, &self.live)
                     && taken.index() == word
                 {
-                    let steady = self.read_dedup.get(list, key, kind).or_else(|| {
+                    let steady = self.read_dedup.get(list, self.list_barrier_epoch, key, kind).or_else(|| {
                         let s = readable(list, kind, taken.view(), Some(&taken))?;
                         self.read_dedup.insert(key, kind, s);
                         Some(s)
@@ -9758,7 +9855,7 @@ impl State {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => {
                 let dkey = (handle ^ (u64::from(word) << 32)) | 1;
-                if let Some(steady) = self.read_dedup.get(list, dkey, kind) {
+                if let Some(steady) = self.read_dedup.get(list, self.list_barrier_epoch, dkey, kind) {
                     return Some(steady.lasts());
                 }
                 let steady = readable(list, kind, &view, None)?;
@@ -10205,7 +10302,12 @@ impl State {
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, &view, None);
+        let bkey = (handle ^ (u64::from(words[0]) << 32)) | 4;
+        if self.read_dedup.get(list, self.list_barrier_epoch, bkey, kind).is_none()
+            && let Some(steady) = readable(list, kind, &view, None)
+        {
+            self.read_dedup.insert(bkey, kind, steady);
+        }
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
         if cache_bytes {
             self.byte_views.insert(key, index);
@@ -13013,5 +13115,33 @@ mod spatial_filter_target_tests {
         state.host_compute_lost();
         assert!(state.indirect_fast_key.is_none());
         assert_eq!(state.list_barrier_epoch, 1);
+    }
+
+    #[test]
+    fn readable_epoch_skip_invalidates_on_barrier_seq_uav_and_reset() {
+        let mut dedup = super::ReadDedup {
+            enabled: true,
+            epoch_skip: true,
+            ..Default::default()
+        };
+        assert!(dedup.get_with_epochs(1, 0, 0, 0, 0, 10, 20, 30, 0xABCD, super::ResourceType::Srv).is_none());
+        dedup.insert(0xABCD, super::ResourceType::Srv, super::Steady::Read);
+        assert!(dedup.get_with_epochs(1, 0, 0, 0, 0, 10, 20, 30, 0xABCD, super::ResourceType::Srv).is_some());
+
+        // UAVs are never cached or skipped.
+        dedup.insert(0xBEEF, super::ResourceType::Uav, super::Steady::Read);
+        assert!(dedup.get_with_epochs(1, 0, 0, 0, 0, 10, 20, 30, 0xBEEF, super::ResourceType::Uav).is_none());
+
+        // Bumping barrier_epoch invalidates immediately.
+        assert!(dedup.get_with_epochs(1, 0, 0, 0, 1, 10, 20, 30, 0xABCD, super::ResourceType::Srv).is_none());
+
+        // Re-insert at barrier_epoch=1, then bump buffer_seq -> invalidates.
+        dedup.insert(0xABCD, super::ResourceType::Srv, super::Steady::Read);
+        assert!(dedup.get_with_epochs(1, 0, 0, 0, 1, 11, 20, 30, 0xABCD, super::ResourceType::Srv).is_none());
+
+        // Re-insert and call invalidate() (list reset) -> invalidates.
+        dedup.insert(0xABCD, super::ResourceType::Srv, super::Steady::Read);
+        dedup.invalidate();
+        assert!(dedup.get_with_epochs(1, 0, 0, 0, 1, 11, 20, 30, 0xABCD, super::ResourceType::Srv).is_none());
     }
 }
