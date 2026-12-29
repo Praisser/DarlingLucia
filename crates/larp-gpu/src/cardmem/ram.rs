@@ -241,16 +241,28 @@ fn step_once() {
     super::emptypages::second(headroom);
     crate::drivercache::second();
 
+    let now_ms = crate::host::now_ms();
+    static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_SHED_MS: AtomicU64 = AtomicU64::new(0);
+    const TRIM_COOLDOWN_MS: u64 = 30_000;
+    const SHED_COOLDOWN_MS: u64 = 10_000;
+
     let (own, cur_level, before, due) = {
         let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let (relief, said) = &mut *guard;
         let (own, cur_level) = relief.step(headroom, || {
-            crate::drivercache::trim_now();
-            true
+            let last = LAST_TRIM_MS.load(Relaxed);
+            if last == 0 || now_ms.saturating_sub(last) >= TRIM_COOLDOWN_MS {
+                LAST_TRIM_MS.store(now_ms, Relaxed);
+                crate::drivercache::trim_now();
+                true
+            } else {
+                false
+            }
         });
         let before = said.level;
         let due = said
-            .due(cur_level, given(), crate::host::now_ms())
+            .due(cur_level, given(), now_ms)
             .then_some(cur_level);
         (own, cur_level, before, due)
     };
@@ -259,16 +271,23 @@ fn step_once() {
     CRITICAL_NOW.store(cur_level == Level::Critical, Relaxed);
 
     if own {
-        crate::pager::settle_idle();
-        let freed = if cur_level == Level::Critical {
-            crate::heaps::let_go_of_empty()
-                .saturating_add(crate::ownedslab::let_go_of_empty())
-        } else {
-            crate::ownedslab::sweep();
-            crate::heaps::trim_empty_spares()
-        };
-        if freed > 0 {
-            gave(Source::Heaps, freed);
+        let last_shed = LAST_SHED_MS.load(Relaxed);
+        let can_shed = cur_level == Level::Critical
+            || last_shed == 0
+            || now_ms.saturating_sub(last_shed) >= SHED_COOLDOWN_MS;
+        if can_shed {
+            LAST_SHED_MS.store(now_ms, Relaxed);
+            crate::pager::settle_idle();
+            let freed = if cur_level == Level::Critical {
+                crate::heaps::let_go_of_empty()
+                    .saturating_add(crate::ownedslab::let_go_of_empty())
+            } else {
+                crate::ownedslab::sweep();
+                crate::heaps::trim_empty_spares()
+            };
+            if freed > 0 {
+                gave(Source::Heaps, freed);
+            }
         }
     } else {
         crate::ownedslab::sweep();

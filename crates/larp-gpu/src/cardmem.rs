@@ -190,16 +190,17 @@ pub(crate) fn placement_room() -> u64 {
 }
 
 /// Cards whose system budget is under this (`7680 MiB`, covering 6-8 GB cards)
-/// reserve [`small_card_headroom`] below the DXGI budget for unaccounted
-/// swapchain, upscaler, and driver allocations when no explicit `--card-budget`
-/// cap is set.
+/// can reserve [`small_card_headroom`] below the DXGI budget via
+/// `LARP_SMALL_CARD_HEADROOM_MB` when no explicit `--card-budget` cap is set.
+/// Defaults to `0` so 8 GB cards use the real DXGI budget without prematurely
+/// triggering streaming refusals or dropping texture resolution while driving.
 const SMALL_CARD_BUDGET: u64 = 7680 << 20;
 const LEAST_PLANNED_BUDGET: u64 = 2048 << 20;
 
 fn small_card_headroom_mb(value: Option<&str>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(512)
+        .unwrap_or(0)
         .min(2048)
 }
 

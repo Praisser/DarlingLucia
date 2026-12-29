@@ -106,9 +106,25 @@ fn switch_enabled(name: &str) -> bool {
     }
 }
 
+fn opt_in_enabled(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let v = v.trim();
+            v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+        }
+        Err(_) => false,
+    }
+}
+
+/// Off by default (`LARP_COMPILE_MEMORY=1` opts in): `pipeline::make` already
+/// throttles worker concurrency cleanly under memory pressure without failing
+/// background `Create*PipelineState` calls with synthetic `E_OUTOFMEMORY`.
 fn guard_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch_enabled("LARP_COMPILE_MEMORY"))
+    *ON.get_or_init(|| opt_in_enabled("LARP_COMPILE_MEMORY"))
 }
 
 fn commit_growth_enabled() -> bool {

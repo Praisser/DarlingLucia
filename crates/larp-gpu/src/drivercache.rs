@@ -28,8 +28,8 @@ const BURST_WINDOW_SECS: u64 = 75;
 const DEFAULT_EVERY: u64 = 60;
 /// Scans after which newly discovered views are logged as mapped late.
 const LOOKS: u32 = 5;
-/// Available memory threshold under which views are re-trimmed, in MiB (6 GiB).
-const DEFAULT_LOW_MB: u64 = 6144;
+/// Available memory threshold under which views are re-trimmed, in MiB (3 GiB).
+const DEFAULT_LOW_MB: u64 = 3072;
 /// `VirtualUnlock` chunk size (4 MiB) to keep working-set lock hold times
 /// hitch-free (`<= 2 ms` per slice) on 16 GiB RAM systems.
 const PIECE: usize = 4 << 20;
@@ -78,12 +78,13 @@ fn is_driver_cache(path: &str) -> bool {
 }
 
 /// Computes next scan interval: 4 s initial, 8 s startup burst during the first
-/// 75 s or under RAM pressure, steady `steady_secs` afterwards.
-fn next_interval_secs(adaptive: bool, steady_secs: u64, elapsed_secs: u64, low_ram: bool) -> u64 {
+/// 75 s, steady `steady_secs` afterwards (avoiding 8 s working-set trim churn
+/// during gameplay on 16 GiB RAM systems).
+fn next_interval_secs(adaptive: bool, steady_secs: u64, elapsed_secs: u64, _low_ram: bool) -> u64 {
     if !adaptive {
         return steady_secs;
     }
-    if low_ram || elapsed_secs < BURST_WINDOW_SECS {
+    if elapsed_secs < BURST_WINDOW_SECS {
         BURST_EVERY_SECS
     } else {
         steady_secs
@@ -484,8 +485,8 @@ mod tests {
 
     #[test]
     fn views_are_taken_out_again_only_when_short() {
-        assert!(short_of_memory(5 << 30, DEFAULT_LOW_MB));
-        assert!(!short_of_memory(7 << 30, DEFAULT_LOW_MB));
+        assert!(short_of_memory(2 << 30, DEFAULT_LOW_MB));
+        assert!(!short_of_memory(4 << 30, DEFAULT_LOW_MB));
         assert!(!short_of_memory(0, 0));
     }
 
@@ -511,12 +512,12 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_schedule_bursts_at_startup_and_under_pressure() {
+    fn adaptive_schedule_bursts_at_startup_and_settles_in_gameplay() {
         assert_eq!(INITIAL_DELAY_SECS, 4);
         assert_eq!(PIECE, 4 << 20);
         assert_eq!(next_interval_secs(true, 60, 10, false), BURST_EVERY_SECS);
         assert_eq!(next_interval_secs(true, 60, 80, false), 60);
-        assert_eq!(next_interval_secs(true, 60, 80, true), BURST_EVERY_SECS);
+        assert_eq!(next_interval_secs(true, 60, 80, true), 60);
         assert_eq!(next_interval_secs(false, 30, 10, true), 30);
     }
 
