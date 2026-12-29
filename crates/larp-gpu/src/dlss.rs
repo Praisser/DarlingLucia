@@ -467,10 +467,31 @@ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_E`: CNN preset.
 #[cfg_attr(not(test), allow(dead_code))]
 const PRESET_E: u32 = 5;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_F`: CNN preset that reads the binary SR bias mask.
+const PRESET_F: u32 = 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: Transformer preset defaulted on pre-Ada NVIDIA GPUs.
 const PRESET_K: u32 = 11;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: Transformer v2 preset defaulted on Ada+ NVIDIA GPUs.
 const PRESET_M: u32 = 13;
+
+/// Whether DLSS Super Resolution should bind `DLSS.Input.Bias.Current.Color.Mask`
+/// for `preset`. Preset F is the only SR preset that reads the binary bias mask
+/// cleanly; `LARP_DLSS_SR_MASK=force` forces it on any preset, `0`/`off` disables.
+fn sr_bias_mask_wanted(preset: u32) -> bool {
+    static FORCE: OnceLock<Option<bool>> = OnceLock::new();
+    let mode = *FORCE.get_or_init(|| {
+        let raw = std::env::var("LARP_DLSS_SR_MASK").ok()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "force" | "all" | "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }
+    });
+    match mode {
+        Some(v) => v,
+        None => preset == PRESET_F,
+    }
+}
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -1333,8 +1354,14 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            // As FSR: 8 times the ratio of pixel areas, with NVIDIA's DLSS minimum floor
+            // (16 phases for DLSS SR, 32 phases for Ray Reconstruction).
+            let by_size = (8.0f32 * (display as f32 / render as f32).powf(2.0)).ceil() as i32;
+            let count = if crate::rr::ready() {
+                by_size.max(32)
+            } else {
+                by_size.max(16)
+            };
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2341,12 +2368,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        let sr_bias_mask = mask_combine::record_sr(
-            list,
-            (reactive, reactive_state),
-            (transparency, transparency_state),
-            render,
-        );
+        let sr_bias_mask = if sr_bias_mask_wanted(sr_request.sr_preset) {
+            mask_combine::record_sr(
+                list,
+                (reactive, reactive_state),
+                (transparency, transparency_state),
+                render,
+            )
+        } else {
+            std::ptr::null_mut()
+        };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
         let capture = crate::neon::inspect(dispatch_id, [title_color,title_depth,title_vectors,title_out],
