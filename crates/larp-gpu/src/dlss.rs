@@ -2301,7 +2301,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     RESETS.fetch_add(u64::from(rr_reset), Relaxed);
                     code = FFX_OK;
                     crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
-                    crate::dlssfg::dispatched(
+                    crate::dlssfg::dispatched_with_vectors(
                         list,
                         title_list,
                         &crate::dlssfg::Dispatched {
@@ -2318,6 +2318,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                             vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                         },
+                        clean_vectors_res.as_ref(),
                     );
                     crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
                     return;
@@ -2445,7 +2446,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
-            crate::dlssfg::dispatched(
+            crate::dlssfg::dispatched_with_vectors(
                 list,
                 title_list,
                 &crate::dlssfg::Dispatched {
@@ -2462,6 +2463,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
+                clean_vectors_res.as_ref(),
             );
         } else {
             once_failed("evaluating", result);
