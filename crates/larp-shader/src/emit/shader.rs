@@ -262,6 +262,10 @@ pub const USER_ZERO: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// EnableMinPrecision (metadata `ShaderFlags` bit 5, paired with `NATIVE_LOW_PRECISION`).
+    pub const MIN_PRECISION: u64 = 1 << 5;
+    /// NativeLowPrecision (metadata bit 23; `SFI0` `0x4_0000`).
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
@@ -880,10 +884,24 @@ impl Shader {
             && self.mesh.is_some()
             && let Some([threads, 1, 1]) = self.threads
         {
-            let joined = self.m.weave(lanes, threads);
+            let ext = super::by_hash::mesh_pack_ext_on();
+            let chosen = if ext && lanes == 4 && threads % 4 != 0 && threads % 2 == 0 {
+                2
+            } else {
+                lanes
+            };
+            let mut joined_lanes = chosen;
+            let mut joined = self.m.weave(chosen, threads);
+            if ext && joined.is_err() && chosen == 4 && threads % 2 == 0 {
+                let retry = self.m.weave(2, threads);
+                if retry.is_ok() {
+                    joined_lanes = 2;
+                    joined = retry;
+                }
+            }
             super::count_woven(joined.is_ok());
             if joined.is_ok() {
-                self.threads = Some([threads / lanes as u32, 1, 1]);
+                self.threads = Some([threads / joined_lanes as u32, 1, 1]);
                 self.m.optimise(passes);
             }
         }
@@ -921,6 +939,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION, used.native_fp16),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -928,6 +947,9 @@ impl Shader {
             }
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
+            }
+            if used.native_fp16 {
+                self.flags |= flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION;
             }
             if self.can_recover_early_depth(&used) && early_depth_recover() {
                 self.flags |= flags::EARLY_DEPTH;
@@ -1296,6 +1318,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = program_signature(&self.inputs, true);

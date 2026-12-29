@@ -93,6 +93,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -369,6 +370,10 @@ impl Module {
         }
         self.ty(TypeDef::Int(bits))
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
+
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
             return t;
@@ -1263,6 +1268,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -1291,11 +1297,12 @@ impl Module {
         w.exit();
 
         w.record_bytes(2, &[], b"dxil-ms-dx");
-        w.record_bytes(
-            3,
-            &[],
-            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-        );
+        let datalayout: &[u8] = if self.uses_native_16bit() {
+            b"e-m:e-p:32:32-i1:32-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-n8:16:32:64"
+        } else {
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64"
+        };
+        w.record_bytes(3, &[], datalayout);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id

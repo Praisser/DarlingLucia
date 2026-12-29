@@ -82,8 +82,17 @@ const OVERLAP: Why = "weave: regions that overlap";
 const THREADS: Why = "weave: a group that does not divide";
 
 /// Behind a branch: at most this many instructions without memory reads are run for every copy
-/// rather than branched around.
+/// rather than branched around (`24` when `LARP_SHADER_MESH_PACK_EXT=1`).
 const FLAT: usize = 10;
+const FLAT_EXT: usize = 24;
+
+fn flat_limit() -> usize {
+    if crate::emit::by_hash::mesh_pack_ext_on() {
+        FLAT_EXT
+    } else {
+        FLAT
+    }
+}
 
 struct Loop {
     header: usize,
@@ -1373,7 +1382,7 @@ impl Weave<'_> {
     fn cheap(&self, q: usize) -> bool {
         self.s.children[q].iter().all(|&c| !self.units[self.unit].inside[c])
             && self.s.header(q).is_none()
-            && self.old[q].body.len() <= FLAT
+            && self.old[q].body.len() <= flat_limit()
             && self.old[q].body.iter().all(|&i| match &self.m.insts[i as usize].op {
                 Op::Call(f, _) => {
                     effect(&self.m.funcs[*f as usize]) == Effect::Pure

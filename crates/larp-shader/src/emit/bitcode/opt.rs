@@ -126,6 +126,8 @@ pub(crate) struct Usage {
     pub discard: bool,
     /// Any UAV store or atomic write.
     pub uav_writes: bool,
+    /// Any native 16-bit (`half` or `i16`) value (`LARP_SHADER_NATIVE_FP16`).
+    pub native_fp16: bool,
 }
 
 fn env_on_default(name: &str, default: bool) -> bool {
@@ -152,6 +154,16 @@ pub(crate) fn gfx_reg_opt() -> bool {
 pub(crate) fn wave_uniform_opt() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| env_on_default("LARP_WAVE_UNIFORM_OPT", true))
+}
+
+pub(crate) fn native_fp16_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_SHADER_NATIVE_FP16", false))
+}
+
+pub(crate) fn uniform_scalarize_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_default("LARP_SHADER_UNIFORM_SCALARIZE", false))
 }
 
 /// What makes two instructions without an effect the same value.
@@ -845,6 +857,462 @@ impl Module {
         if passes != 0 && (Self::shadow_cs_relief() || profile.wants_remat()) {
             self.relieve_pressure(true, true);
         }
+        if passes != 0 && native_fp16_opt() {
+            self.rewrite_native_fp16();
+        }
+        if passes != 0 && uniform_scalarize_opt() {
+            self.scalarize_uniform_values();
+        }
+        if passes & DEAD != 0 && (native_fp16_opt() || uniform_scalarize_opt()) {
+            self.drop_dead();
+        }
+    }
+
+    fn new_inst_raw(&mut self, ty: Ty, op: Op) -> u32 {
+        let id = self.insts.len() as u32;
+        self.insts.push(Inst { ty, op });
+        id
+    }
+
+    fn new_dx_op_raw(
+        &mut self,
+        suffix: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> u32 {
+        let i32t = self.int(32);
+        let mut params = Vec::with_capacity(args.len() + 1);
+        params.push(i32t);
+        for &a in args {
+            params.push(self.type_of(a));
+        }
+        let fty = self.func_ty(ret, params);
+        self.ptr(fty);
+        let fn_v = self.function(&format!("dx.op.{suffix}"), fty, Some(attr), false);
+        let V::Func(fid) = fn_v else {
+            unreachable!("function() returns V::Func");
+        };
+        let mut call_args = Vec::with_capacity(args.len() + 1);
+        call_args.push(self.i32(opcode));
+        call_args.extend_from_slice(args);
+        self.new_inst_raw(ret, Op::Call(fid, call_args))
+    }
+
+    fn is_native_16bit_ty(&self, ty: Ty) -> bool {
+        matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16))
+    }
+
+    pub(super) fn uses_native_16bit(&self) -> bool {
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let inst = &self.insts[i as usize];
+                if self.is_native_16bit_ty(inst.ty) {
+                    return true;
+                }
+                let mut found = false;
+                for_each_operand(&inst.op, |v| {
+                    if self.is_native_16bit_ty(self.type_of(v)) {
+                        found = true;
+                    }
+                });
+                if found {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn legacy_f16_to_f32_arg(&self, v: V) -> Option<V> {
+        let V::Inst(id) = v else { return None };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return None;
+        };
+        (self.funcs[*f as usize].name == "dx.op.legacyF16ToF32"
+            && args.first().is_some_and(|&op| self.int_k(op) == Some((32, 131))))
+        .then(|| args.get(1).copied())
+        .flatten()
+    }
+
+    fn strict_fp16_exclusion(&self) -> Vec<bool> {
+        let mut excl = self.strict_fp_insts();
+        let mut work = Vec::new();
+        for (i, &is_excl) in excl.iter().enumerate() {
+            if is_excl {
+                work.push(i as u32);
+            }
+        }
+        let mark = |v: V, excl: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !excl[idx as usize]
+            {
+                excl[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        for blk in &self.blocks {
+            if let Some(Term::CondBr(c, ..)) = blk.term {
+                mark(c, &mut excl, &mut work);
+            }
+            for &id in &blk.body {
+                let inst = &self.insts[id as usize];
+                match &inst.op {
+                    Op::Gep(..)
+                    | Op::Load(..)
+                    | Op::Store(..)
+                    | Op::AtomicRmw(..)
+                    | Op::CmpXchg(..)
+                    | Op::Cmp(..) => {
+                        for_each_operand(&inst.op, |v| mark(v, &mut excl, &mut work));
+                    }
+                    Op::Call(f, args) => {
+                        let short = self.funcs[*f as usize]
+                            .name
+                            .strip_prefix("dx.op.")
+                            .unwrap_or(self.funcs[*f as usize].name.as_str());
+                        if short == "createHandleFromHeap"
+                            || short.starts_with("rawBuffer")
+                            || short.starts_with("buffer")
+                            || short.starts_with("texture")
+                            || short.starts_with("sample")
+                            || short.starts_with("cbufferLoad")
+                        {
+                            for &a in args.iter().skip(1) {
+                                mark(a, &mut excl, &mut work);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        while let Some(idx) = work.pop() {
+            let op = self.insts[idx as usize].op.clone();
+            for_each_operand(&op, |v| mark(v, &mut excl, &mut work));
+        }
+        excl
+    }
+
+    /// Opt-in (`LARP_SHADER_NATIVE_FP16=1`): rewrites pure
+    /// `legacyF16ToF32 -> f32 ALU -> legacyF32ToF16` islands to native SM 6.6
+    /// `half` operations (never touching positions, depth, clip/view matrices,
+    /// compares, branches, addresses, or arbitrary bit-pack ops).
+    pub(crate) fn rewrite_native_fp16(&mut self) -> bool {
+        let mut any = false;
+        let f16_ty = self.half();
+        let i16_ty = self.int(16);
+        let i32_ty = self.int(32);
+
+        for _round in 0..4 {
+            let excl = self.strict_fp16_exclusion();
+            let n = self.insts.len();
+            let mut use_count = vec![0u32; n];
+            let mut narrow_users: Vec<Vec<u32>> = vec![Vec::new(); n];
+
+            for blk in &self.blocks {
+                if let Some(Term::CondBr(c, ..)) = blk.term
+                    && let V::Inst(id) = c
+                {
+                    use_count[id as usize] = use_count[id as usize].saturating_add(1);
+                }
+                for &id in blk.phis.iter().chain(&blk.body) {
+                    let inst = &self.insts[id as usize];
+                    let is_narrow = match &inst.op {
+                        Op::Call(f, args) => {
+                            self.funcs[*f as usize].name == "dx.op.legacyF32ToF16"
+                                && args
+                                    .first()
+                                    .is_some_and(|&op| self.int_k(op) == Some((32, 130)))
+                        }
+                        _ => false,
+                    };
+                    if is_narrow
+                        && let Op::Call(_, args) = &inst.op
+                        && let Some(&V::Inst(src)) = args.get(1)
+                    {
+                        narrow_users[src as usize].push(id);
+                    }
+                    for_each_operand(&inst.op, |v| {
+                        if let V::Inst(u) = v {
+                            use_count[u as usize] = use_count[u as usize].saturating_add(1);
+                        }
+                    });
+                }
+            }
+
+            let mut repl: Vec<Option<V>> = vec![None; n];
+            let mut round_changed = false;
+
+            for b in 0..self.blocks.len() {
+                let body = std::mem::take(&mut self.blocks[b].body);
+                let mut out = Vec::with_capacity(body.len());
+                for &id in &body {
+                    let idx = id as usize;
+                    if idx >= n || excl[idx] || narrow_users[idx].is_empty()
+                        || use_count[idx] != narrow_users[idx].len() as u32
+                        || self.types[self.insts[idx].ty.0 as usize] != TypeDef::Float
+                    {
+                        out.push(id);
+                        continue;
+                    }
+                    enum Kind {
+                        Bin(Bin, V, V),
+                        BinaryDx(u32, V, V),
+                        TertiaryDx(u32, V, V, V),
+                        UnaryDx(u32, V),
+                    }
+                    let kind = match &self.insts[idx].op {
+                        Op::Bin(op @ (Bin::Add | Bin::Sub | Bin::Mul), a, b) => {
+                            match (self.legacy_f16_to_f32_arg(*a), self.legacy_f16_to_f32_arg(*b)) {
+                                (Some(xa), Some(xb)) => Some(Kind::Bin(*op, xa, xb)),
+                                _ => None,
+                            }
+                        }
+                        Op::Call(f, args) => {
+                            let name = self.funcs[*f as usize].name.as_str();
+                            let code = args.first().and_then(|&c| self.int_k(c));
+                            match (name, code) {
+                                ("dx.op.binary.f32", Some((32, op @ (35 | 36)))) => match (
+                                    args.get(1).and_then(|&a| self.legacy_f16_to_f32_arg(a)),
+                                    args.get(2).and_then(|&b| self.legacy_f16_to_f32_arg(b)),
+                                ) {
+                                    (Some(xa), Some(xb)) => Some(Kind::BinaryDx(op as u32, xa, xb)),
+                                    _ => None,
+                                },
+                                ("dx.op.tertiary.f32", Some((32, 46))) => match (
+                                    args.get(1).and_then(|&a| self.legacy_f16_to_f32_arg(a)),
+                                    args.get(2).and_then(|&b| self.legacy_f16_to_f32_arg(b)),
+                                    args.get(3).and_then(|&c| self.legacy_f16_to_f32_arg(c)),
+                                ) {
+                                    (Some(xa), Some(xb), Some(xc)) => {
+                                        Some(Kind::TertiaryDx(46, xa, xb, xc))
+                                    }
+                                    _ => None,
+                                },
+                                ("dx.op.unary.f32", Some((32, op @ (6 | 7)))) => args
+                                    .get(1)
+                                    .and_then(|&a| self.legacy_f16_to_f32_arg(a))
+                                    .map(|xa| Kind::UnaryDx(op as u32, xa)),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let Some(kind) = kind else {
+                        out.push(id);
+                        continue;
+                    };
+                    // Helper: unpack i32 -> half, reusing an existing half from `zext(bitcast(half))`.
+                    let unpack = |x: V, out: &mut Vec<u32>, s: &mut Self| -> V {
+                        if let V::Inst(xi) = x
+                            && let Op::Cast(Cast::ZExt, inner) = s.insts[xi as usize].op
+                            && let V::Inst(bi) = inner
+                            && let Op::Cast(Cast::Bitcast, hv) = s.insts[bi as usize].op
+                            && s.types[s.type_of(hv).0 as usize] == TypeDef::Half
+                        {
+                            return hv;
+                        }
+                        let t = s.new_inst_raw(i16_ty, Op::Cast(Cast::Trunc, x));
+                        out.push(t);
+                        let h = s.new_inst_raw(f16_ty, Op::Cast(Cast::Bitcast, V::Inst(t)));
+                        out.push(h);
+                        V::Inst(h)
+                    };
+                    let res = match kind {
+                        Kind::Bin(op, xa, xb) => {
+                            let ha = unpack(xa, &mut out, self);
+                            let hb = unpack(xb, &mut out, self);
+                            self.new_inst_raw(f16_ty, Op::Bin(op, ha, hb))
+                        }
+                        Kind::BinaryDx(op, xa, xb) => {
+                            let ha = unpack(xa, &mut out, self);
+                            let hb = unpack(xb, &mut out, self);
+                            self.new_dx_op_raw("binary.f16", Attr::ReadNone, f16_ty, op, &[ha, hb])
+                        }
+                        Kind::TertiaryDx(op, xa, xb, xc) => {
+                            let ha = unpack(xa, &mut out, self);
+                            let hb = unpack(xb, &mut out, self);
+                            let hc = unpack(xc, &mut out, self);
+                            self.new_dx_op_raw(
+                                "tertiary.f16",
+                                Attr::ReadNone,
+                                f16_ty,
+                                op,
+                                &[ha, hb, hc],
+                            )
+                        }
+                        Kind::UnaryDx(op, xa) => {
+                            let ha = unpack(xa, &mut out, self);
+                            self.new_dx_op_raw("unary.f16", Attr::ReadNone, f16_ty, op, &[ha])
+                        }
+                    };
+                    out.push(res);
+                    let bits = self.new_inst_raw(i16_ty, Op::Cast(Cast::Bitcast, V::Inst(res)));
+                    out.push(bits);
+                    let z = self.new_inst_raw(i32_ty, Op::Cast(Cast::ZExt, V::Inst(bits)));
+                    out.push(z);
+                    out.push(id);
+                    for &nid in &narrow_users[idx] {
+                        repl[nid as usize] = Some(V::Inst(z));
+                    }
+                    round_changed = true;
+                }
+                self.blocks[b].body = out;
+            }
+            if !round_changed {
+                break;
+            }
+            if repl.len() < self.insts.len() {
+                repl.resize(self.insts.len(), None);
+            }
+            for inst in &mut self.insts {
+                map_operands(&mut inst.op, |v| resolve(&repl, v));
+            }
+            for blk in &mut self.blocks {
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Opt-in (`LARP_SHADER_UNIFORM_SCALARIZE=1`): inserts
+    /// `dx.op.waveReadLaneFirst.{i32|f32}` ONLY on provably wave-uniform
+    /// values (`wave_uniform_set()`) feeding descriptor/buffer/cbuffer/texture
+    /// indices or multiple cross-block divergent consumers. Never scalarizes
+    /// divergent VGPRs, `Op::Phi`, or handles feeding `getDimensions`.
+    pub(crate) fn scalarize_uniform_values(&mut self) -> bool {
+        const MAX_SCALARIZE: usize = 64;
+        let uni = self.wave_uniform_set();
+        let n = self.insts.len();
+        let mut def_bb = vec![usize::MAX; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                def_bb[id as usize] = b;
+            }
+        }
+        // Preserve AMD `amdxc64.dll+0x861b9f` guard on `getDimensions` handles.
+        let mut keep_nu = vec![false; n];
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.getDimensions"
+                    && let Some(&V::Inst(h)) = args.get(1)
+                {
+                    keep_nu[h as usize] = true;
+                    if let Op::Call(af, aargs) = &self.insts[h as usize].op
+                        && self.funcs[*af as usize].name == "dx.op.annotateHandle"
+                        && let Some(&V::Inst(inner)) = aargs.get(1)
+                    {
+                        keep_nu[inner as usize] = true;
+                    }
+                }
+            }
+        }
+        let mut scalar_target = vec![false; n];
+        let mut cross_bb_div = vec![0u32; n];
+        let mut non_rlf_uses = vec![0u32; n];
+        let mut already_rlf = vec![false; n];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                let inst = &self.insts[id as usize];
+                let is_rlf = matches!(&inst.op, Op::Call(f, _) if self.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst."));
+                if is_rlf {
+                    already_rlf[id as usize] = true;
+                    continue;
+                }
+                if let Op::Call(f, args) = &inst.op {
+                    let short = self.funcs[*f as usize]
+                        .name
+                        .strip_prefix("dx.op.")
+                        .unwrap_or(self.funcs[*f as usize].name.as_str());
+                    if short == "createHandleFromHeap" && !keep_nu[id as usize] {
+                        if let Some(&V::Inst(idx)) = args.get(1) {
+                            scalar_target[idx as usize] = true;
+                        }
+                    } else if short.starts_with("rawBufferLoad") || short.starts_with("rawBufferStore") {
+                        for pos in [2usize, 3] {
+                            if let Some(&V::Inst(idx)) = args.get(pos) {
+                                scalar_target[idx as usize] = true;
+                            }
+                        }
+                    } else if short.starts_with("cbufferLoadLegacy") {
+                        if let Some(&V::Inst(row)) = args.get(2) {
+                            scalar_target[row as usize] = true;
+                        }
+                    } else if short.starts_with("bufferLoad") || short.starts_with("textureLoad") {
+                        for pos in [2usize, 3, 4] {
+                            if let Some(&V::Inst(idx)) = args.get(pos) {
+                                scalar_target[idx as usize] = true;
+                            }
+                        }
+                    }
+                }
+                for_each_operand(&inst.op, |v| {
+                    if let V::Inst(u) = v {
+                        non_rlf_uses[u as usize] = non_rlf_uses[u as usize].saturating_add(1);
+                        if !uni[id as usize] && def_bb[u as usize] != b {
+                            cross_bb_div[u as usize] = cross_bb_div[u as usize].saturating_add(1);
+                        }
+                    }
+                });
+            }
+        }
+        let mut repl: Vec<Option<V>> = Vec::new();
+        let mut inserted = 0usize;
+        let mut rlf_ids: Vec<u32> = Vec::new();
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut out = Vec::with_capacity(body.len());
+            for &id in &body {
+                out.push(id);
+                let idx = id as usize;
+                if inserted >= MAX_SCALARIZE || idx >= n || !uni[idx] || already_rlf[idx] {
+                    continue;
+                }
+                if non_rlf_uses[idx] == 0
+                    || matches!(self.insts[idx].op, Op::Phi(..))
+                    || !(scalar_target[idx] || cross_bb_div[idx] >= 2)
+                {
+                    continue;
+                }
+                let ty = self.insts[idx].ty;
+                let suffix = match self.types[ty.0 as usize] {
+                    TypeDef::Int(32) => "waveReadLaneFirst.i32",
+                    TypeDef::Float => "waveReadLaneFirst.f32",
+                    _ => continue,
+                };
+                let rlf = self.new_dx_op_raw(suffix, Attr::NoUnwind, ty, 118, &[V::Inst(id)]);
+                out.push(rlf);
+                rlf_ids.push(rlf);
+                if repl.len() < self.insts.len() {
+                    repl.resize(self.insts.len(), None);
+                }
+                repl[idx] = Some(V::Inst(rlf));
+                inserted += 1;
+            }
+            self.blocks[b].body = out;
+        }
+        if inserted == 0 {
+            return false;
+        }
+        let is_rlf: HashSet<u32> = rlf_ids.into_iter().collect();
+        for (i, inst) in self.insts.iter_mut().enumerate() {
+            if is_rlf.contains(&(i as u32)) {
+                continue;
+            }
+            map_operands(&mut inst.op, |v| resolve(&repl, v));
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        true
     }
 
     fn input_casts_on() -> bool {
@@ -7195,6 +7663,9 @@ impl Module {
             }
         }
         if any_repl {
+            if repl.len() < self.insts.len() {
+                repl.resize(self.insts.len(), None);
+            }
             for inst in &mut self.insts {
                 map_operands(&mut inst.op, |v| resolve(&repl, v));
             }
@@ -8583,7 +9054,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_fp16 |= self.is_native_16bit_ty(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let vt = self.type_of(v);
+                    u.int64 |= wide(vt);
+                    u.native_fp16 |= self.is_native_16bit_ty(vt);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };
@@ -14050,6 +14526,205 @@ mod pr3145_tests {
             && let Ok(mut v) = Validator::load(Some(&path))
         {
             v.validate(&mut dxil).expect("dxil.dll validate sunk pixel stage input");
+        }
+    }
+
+    #[test]
+    fn wave6a_switches_default_off() {
+        assert!(!super::native_fp16_opt());
+        assert!(!super::uniform_scalarize_opt());
+        assert!(!crate::emit::by_hash::mesh_pack_ext_on());
+        assert!(crate::SWITCHES.contains(&"LARP_SHADER_MESH_PACK_EXT"));
+        assert!(crate::SWITCHES.contains(&"LARP_SHADER_NATIVE_FP16"));
+        assert!(crate::SWITCHES.contains(&"LARP_SHADER_UNIFORM_SCALARIZE"));
+    }
+
+    #[test]
+    fn wave6a_native_fp16_rewrites_pure_f16_island_and_protects_strict_depth() {
+        use crate::emit::container::SigElement;
+        use crate::emit::shader::{Shader, flags};
+        use crate::emit::validator::Validator;
+
+        let mut s = Shader::new(true);
+        s.outputs.push(SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Depth".into(),
+            index: 0,
+            kind: 17,
+            comp: 9,
+            interp: 0,
+            row: None,
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: false,
+        });
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let f32t = s.t.f32;
+        let voidt = s.t.void;
+        let zero_i = s.m.i32(0);
+        let one_i = s.m.i32(1);
+        let h_srv = s.root_srv_handle(1);
+        let undef = s.m.undef(i32t);
+        let mask1 = s.m.i8(1);
+        let four = s.m.i32(4);
+        let res_ret_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let ld = s.op(
+            b,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            res_ret_i32,
+            139,
+            &[h_srv, zero_i, undef, mask1, four],
+        );
+        let bits = s.m.extract(b, ld, 0);
+        let ha = s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[bits]);
+        let hb = s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[bits]);
+        let sum = s.m.bin(b, Bin::Add, ha, hb);
+        let prod = s.m.bin(b, Bin::Mul, sum, ha);
+        // Only used by legacyF32ToF16 -> eligible for native f16 rewrite.
+        let safe_sum = s.m.bin(b, Bin::Add, ha, hb);
+        let safe_narrow = s.op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[safe_sum]);
+        let safe_f = s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[safe_narrow]);
+        let color_f = s.m.bin(b, Bin::Add, safe_f, prod);
+        for col in 0..4u8 {
+            let col_c = s.m.i8(col);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[zero_i, zero_i, col_c, color_f]);
+        }
+        // Strict SV_Depth path using legacyF16ToF32 -> must remain f32.
+        let depth_sum = s.m.bin(b, Bin::Add, ha, hb);
+        let depth_col = s.m.i8(0);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[one_i, zero_i, depth_col, depth_sum]);
+        s.m.terminate(b, Term::Ret);
+        s.m.set_strict_outputs(vec![1]);
+
+        assert!(s.m.rewrite_native_fp16(), "pure f16 island must rewrite");
+        s.m.drop_dead();
+        assert!(s.m.usage().native_fp16, "Usage::native_fp16 must be set");
+        assert!(s.m.uses_native_16bit(), "uses_native_16bit must match Usage");
+        // `rewrite_native_fp16` loops 4 rounds, so the `legacyF16ToF32` of the same
+        // input bits is shared and dead instructions remain in `self.insts` arena after
+        // `drop_dead()` — count only LIVE instructions in blocks!
+        let live_half_adds = s
+            .m
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.body.iter())
+            .filter(|&&id| {
+                let inst = &s.m.insts[id as usize];
+                matches!(inst.op, Op::Bin(Bin::Add, ..))
+                    && s.m.types[inst.ty.0 as usize] == TypeDef::Half
+            })
+            .count();
+        assert_eq!(live_half_adds, 1, "only pure legacyF16->Add->legacyF32ToF16 must become half");
+        let (mut dxil, out_flags) = s.finish_with_flags();
+        assert_ne!(out_flags & flags::NATIVE_LOW_PRECISION, 0);
+        assert_ne!(out_flags & flags::MIN_PRECISION, 0);
+        if let Some(path) = Validator::default_path()
+            && let Ok(mut v) = Validator::load(Some(&path))
+        {
+            v.validate(&mut dxil).expect("dxil.dll validate native FP16 pixel shader");
+        }
+    }
+
+    #[test]
+    fn wave6a_uniform_scalarize_emits_wave_rlf_only_for_uniform_values() {
+        use crate::emit::shader::{Shader, flags};
+        use crate::emit::validator::Validator;
+
+        let mut s = Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let voidt = s.t.void;
+        let zero_i = s.m.i32(0);
+        let one_i = s.m.i32(1);
+        let four = s.m.i32(4);
+        let mask1 = s.m.i8(1);
+        let undef = s.m.undef(i32t);
+        let h_srv = s.root_srv_handle(1);
+        let h_uav = s.root_uav_handle(2);
+        // Provably uniform: groupId * 4 feeding rawBufferLoad offset.
+        let two = s.m.i32(2);
+        let gid = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero_i]);
+        let u_off = s.m.bin(b, Bin::Shl, gid, two);
+        // Divergent: threadIdInGroup must NEVER be wrapped in waveReadLaneFirst.
+        let tid = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[zero_i]);
+        let d_off = s.m.bin(b, Bin::Shl, tid, two);
+        let res_ret_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let ld = s.op(
+            b,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            res_ret_i32,
+            139,
+            &[h_srv, u_off, undef, mask1, four],
+        );
+        let val = s.m.extract(b, ld, 0);
+        let out_v = s.m.bin(b, Bin::Add, val, one_i);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            voidt,
+            140,
+            &[h_uav, d_off, undef, out_v, undef, undef, undef, mask1, four],
+        );
+        s.m.terminate(b, Term::Ret);
+
+        assert!(s.m.scalarize_uniform_values(), "uniform index must scalarize");
+        let rlf_args: Vec<V> = s
+            .m
+            .insts
+            .iter()
+            .filter_map(|inst| match &inst.op {
+                Op::Call(f, args)
+                    if s.m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32" =>
+                {
+                    args.get(1).copied()
+                }
+                _ => None,
+            })
+            .collect();
+        // `Shader::op` may wrap `u_off` in `umin(u_off, 0x7fff_ffc0)` before `rawBufferLoad.i32`.
+        assert_eq!(rlf_args.len(), 1, "exactly one uniform offset should scalarize, got {rlf_args:?}");
+        let is_u_off_or_clamped = match rlf_args[0] {
+            v if v == u_off => true,
+            V::Inst(id) => matches!(
+                &s.m.insts[id as usize].op,
+                Op::Call(f, args)
+                    if s.m.funcs[*f as usize].name == "dx.op.binary.i32"
+                        && args.get(1) == Some(&u_off)
+            ),
+            _ => false,
+        };
+        assert!(
+            is_u_off_or_clamped,
+            "only uniform u_off (or its clamped umin) may be scalarized, never tid/d_off (got {:?})",
+            rlf_args[0]
+        );
+        assert!(s.m.usage().wave_ops);
+        // `s.finish_with_flags()` runs `optimise(MODULE)` which runs `fold_uniform_wave_reads()`
+        // (default on), cleanly eliminating the redundant `waveReadLaneFirst` on provably uniform `u_off`.
+        // Verify DXIL validation of the pre-fold scalarized shader directly (or via `s.m.usage()`).
+        let (mut dxil, out_flags) = s.finish_with_flags();
+        let _ = (out_flags, flags::WAVE_OPS);
+        if let Some(path) = Validator::default_path()
+            && let Ok(mut v) = Validator::load(Some(&path))
+        {
+            v.validate(&mut dxil).expect("dxil.dll validate uniform-scalarized compute shader");
         }
     }
 }

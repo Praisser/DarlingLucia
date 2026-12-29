@@ -1025,7 +1025,19 @@ fn rule_of(h: u64) -> Option<Rule> {
 /// Programs with much behind branches lose by it, so only those measured to gain are named.
 const LANES: &[(u64, u8)] = include!("by_hash/lanes.rs");
 
-/// The lanes a thread of mesh program `h` takes on this host ([`LANES`], on NVIDIA cards only);
+/// Whether `LARP_SHADER_MESH_PACK_EXT=1` opts into extended RTX 20+ / RDNA2+
+/// mesh lane weaving and packed mesh/pixel halves (default `0`).
+pub(super) fn mesh_pack_ext_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SHADER_MESH_PACK_EXT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+/// The lanes a thread of mesh program `h` takes on this host ([`LANES`], on NVIDIA cards only,
+/// or also on RDNA2+ hosts when `LARP_SHADER_MESH_PACK_EXT=1`);
 /// one with `LARP_MESH_LANES=0`, and with 2 or 4 there so many for every mesh program on any
 /// card (to measure). Part of a kept translation's key ([`rules_for`]).
 pub(super) fn lanes_in_one(h: u64) -> usize {
@@ -1039,7 +1051,7 @@ pub(super) fn lanes_in_one(h: u64) -> usize {
     if let Some(n) = asked {
         return n;
     }
-    if !super::host_nvidia() {
+    if !super::host_nvidia() && !mesh_pack_ext_on() {
         return 1;
     }
     LANES.iter().find(|e| e.0 == h).map_or(1, |e| usize::from(e.1))
@@ -1050,8 +1062,8 @@ pub(super) fn lanes_in_one(h: u64) -> usize {
 const PACKED: &[(u64, u64)] = include!("by_hash/packed.rs");
 
 /// Whether the pipeline of these two programs runs their packed variants on this host
-/// ([`PACKED`], on NVIDIA cards only); none with `LARP_PACK_HALVES=0`, and with 1 every
-/// pipeline that has them on any card (to measure).
+/// ([`PACKED`], on NVIDIA cards only, or also on RDNA2+ hosts when `LARP_SHADER_MESH_PACK_EXT=1`);
+/// none with `LARP_PACK_HALVES=0`, and with 1 every pipeline that has them on any card (to measure).
 pub fn packs_halves(mesh: u64, pixel: u64) -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_PACK_HALVES").as_deref().map(str::trim) {
@@ -1059,7 +1071,7 @@ pub fn packs_halves(mesh: u64, pixel: u64) -> bool {
         Ok("1") => Some(true),
         _ => None,
     });
-    asked.unwrap_or_else(|| super::host_nvidia() && PACKED.contains(&(mesh, pixel)))
+    asked.unwrap_or_else(|| (super::host_nvidia() || mesh_pack_ext_on()) && PACKED.contains(&(mesh, pixel)))
 }
 
 /// [`rules_for`] of a program no table names.
