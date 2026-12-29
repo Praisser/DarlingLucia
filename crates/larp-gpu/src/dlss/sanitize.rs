@@ -341,8 +341,9 @@ fn acquire_copy(
         ..Default::default()
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let mut textures = Vec::with_capacity(RING);
-    for _ in 0..RING {
+    let copies = if compute { RING } else { 1 };
+    let mut textures = Vec::with_capacity(copies);
+    for _ in 0..copies {
         let mut made: Option<ID3D12Resource> = None;
         // SAFETY: plain committed texture creation in REST.
         unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made) }.ok()?;

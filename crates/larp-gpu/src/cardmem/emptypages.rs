@@ -45,9 +45,9 @@ enum Mode {
 
 fn parse_mode(raw: Option<&str>) -> Mode {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("auto") => Mode::Auto,
         Some("1" | "on" | "true" | "yes") => Mode::On,
-        _ => Mode::Auto,
+        _ => Mode::Off,
     }
 }
 
@@ -378,7 +378,7 @@ mod tests {
         assert!(wanted(false, ram(WANT - 1)));
         assert!(wanted(true, ram(ENOUGH - 1)));
         assert!(!wanted(true, ram(ENOUGH)));
-        assert_eq!(parse_mode(None), Mode::Auto);
+        assert_eq!(parse_mode(None), Mode::Off);
         assert_eq!(parse_mode(Some("auto")), Mode::Auto);
         assert_eq!(parse_mode(Some("1")), Mode::On);
         assert_eq!(parse_mode(Some("0")), Mode::Off);

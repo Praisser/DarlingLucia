@@ -3106,13 +3106,13 @@ fn memory_cap(total_phys_bytes: Option<u64>) -> usize {
 
 /// Below this much Windows commit headroom or free physical RAM, bulk
 /// compilation throttles to 2 workers (`worker >= 2` waits).
-const COMPILE_LOW_BYTES: u64 = 4 << 30;
+const COMPILE_LOW_BYTES: u64 = 2 << 30;
 /// Below this much Windows commit headroom or free physical RAM, bulk
 /// compilation throttles further to 1 worker (`worker >= 1` waits).
-const COMPILE_CRITICAL_BYTES: u64 = 3 << 30;
-/// Throttled workers resume once physical RAM is above 5 GiB and commit
-/// headroom is above 3 GiB.
-const COMPILE_RESUME_PHYS_BYTES: u64 = 5 << 30;
+const COMPILE_CRITICAL_BYTES: u64 = 1 << 30;
+/// Throttled workers resume once physical RAM and commit headroom are both
+/// above 3 GiB.
+const COMPILE_RESUME_PHYS_BYTES: u64 = 3 << 30;
 const COMPILE_RESUME_COMMIT_BYTES: u64 = 3 << 30;
 /// Worker count allowed under moderate / critical memory pressure.
 const THROTTLED_WORKERS: usize = 2;
@@ -4008,17 +4008,17 @@ mod tests {
     fn compile_memory_guard_watches_commit_and_physical_ram() {
         const GIB: u64 = 1024 * 1024 * 1024;
         assert_eq!(allowed_compile_workers(Some(8 * GIB), Some(8 * GIB), false), None);
-        // Under 4 GiB -> 2 workers; under 3 GiB -> 1 worker.
-        assert_eq!(allowed_compile_workers(Some(8 * GIB), Some(7 * GIB / 2), false), Some(2));
-        assert_eq!(allowed_compile_workers(Some(7 * GIB / 2), Some(8 * GIB), false), Some(2));
-        assert_eq!(allowed_compile_workers(Some(8 * GIB), Some(2 * GIB), false), Some(1));
-        assert_eq!(allowed_compile_workers(Some(2 * GIB), Some(8 * GIB), false), Some(1));
+        // Under 2 GiB -> 2 workers; under 1 GiB -> 1 worker.
+        assert_eq!(allowed_compile_workers(Some(8 * GIB), Some(3 * GIB / 2), false), Some(2));
+        assert_eq!(allowed_compile_workers(Some(3 * GIB / 2), Some(8 * GIB), false), Some(2));
+        assert_eq!(allowed_compile_workers(Some(8 * GIB), Some(GIB / 2), false), Some(1));
+        assert_eq!(allowed_compile_workers(Some(GIB / 2), Some(8 * GIB), false), Some(1));
         // Unknown figures never throttle.
         assert_eq!(allowed_compile_workers(None, None, false), None);
-        // Hysteresis: 4.5 GiB phys is not low initially, but stays throttled until 5 GiB phys & 3 GiB commit.
-        assert_eq!(allowed_compile_workers(Some(4 * GIB), Some(9 * GIB / 2), false), None);
-        assert_eq!(allowed_compile_workers(Some(4 * GIB), Some(9 * GIB / 2), true), Some(2));
-        assert_eq!(allowed_compile_workers(Some(4 * GIB), Some(5 * GIB), true), None);
+        // Hysteresis: 2.5 GiB phys is not low initially, but stays throttled until 3 GiB phys & 3 GiB commit.
+        assert_eq!(allowed_compile_workers(Some(4 * GIB), Some(5 * GIB / 2), false), None);
+        assert_eq!(allowed_compile_workers(Some(4 * GIB), Some(5 * GIB / 2), true), Some(2));
+        assert_eq!(allowed_compile_workers(Some(4 * GIB), Some(3 * GIB), true), None);
     }
 
     #[test]
