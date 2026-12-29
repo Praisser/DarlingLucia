@@ -27,6 +27,21 @@ thread_local! {
     static HOLD_CACHE: std::cell::RefCell<HoldCache> = std::cell::RefCell::new(HoldCache::default());
 }
 
+fn depth_twin_dirty_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_OPT_DEPTH_TWIN_DIRTY")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -533,6 +548,17 @@ impl HostList {
         true
     }
 
+    /// Records an audited write/invalidation against `depth`'s twin sync epoch
+    /// on this command list (`LARP_OPT_DEPTH_TWIN_DIRTY`).
+    pub(crate) fn note_depth_write(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        kind: crate::barriers::DepthWriteKind,
+    ) {
+        let key = std::sync::Arc::as_ptr(depth) as usize;
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).twin_sync.note_write(key, kind);
+    }
+
     /// Behind a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` into UNORDERED_ACCESS: its twin, which the
     /// shaders write and read from here, is given what the texture holds.
@@ -542,7 +568,16 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        let key = std::sync::Arc::as_ptr(depth) as usize;
+        {
+            let mut rec = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            if rec.twin_sync.should_skip_twin_in(key, sub, depth_twin_dirty_on()) {
+                rec.twin_sync.record_twin_in(key, sub);
+                return;
+            }
+        }
         if self.twin_copy(depth, twin, sub, true) {
+            self.record.lock().unwrap_or_else(|e| e.into_inner()).twin_sync.record_twin_in(key, sub);
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
@@ -570,6 +605,8 @@ impl HostList {
         if !self.twin_copy(depth, twin, sub, false) {
             return;
         }
+        let key = std::sync::Arc::as_ptr(depth) as usize;
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).twin_sync.record_twin_out(key, sub);
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = twin.plane_if_made() else { return };

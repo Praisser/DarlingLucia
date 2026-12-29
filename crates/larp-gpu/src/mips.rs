@@ -715,9 +715,167 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
+fn parse_mip_copy_batch(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// `LARP_OPT_MIP_COPY_BATCH=0|off|false|no` disables hazard-safe batching of
+/// contiguous/compatible mip handle `Upload` and `Copy` ops per submission
+/// (default ON).
+fn mip_copy_batch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_mip_copy_batch(std::env::var("LARP_OPT_MIP_COPY_BATCH").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MipOpKind {
+    Upload { into: usize, buffer: usize },
+    Copy { from: usize, into: usize },
+    Shows,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MipBatchStep {
+    Emit(usize),
+    MergeInto { src: usize, dst: usize },
+}
+
+/// Computes a hazard-safe per-submission batch plan for mip handle ops:
+/// merges repeated `Upload` ops sharing `(into, buffer)` and repeated `Copy`
+/// ops sharing `(from, into)` whenever no intervening read/write hazard on
+/// those textures exists, and moves `Shows` entries to the tail in their exact
+/// original order (since `Host::mips_send` emits all GPU copies before applying
+/// `shows`).
+fn plan_mip_batch(kinds: &[MipOpKind], enabled: bool) -> Vec<MipBatchStep> {
+    if !enabled || kinds.len() <= 1 {
+        return (0..kinds.len()).map(MipBatchStep::Emit).collect();
+    }
+    let mut out_meta: Vec<(usize, MipOpKind)> = Vec::with_capacity(kinds.len());
+    let mut last_write: HashMap<usize, usize> = HashMap::new();
+    let mut last_read: HashMap<usize, usize> = HashMap::new();
+    let mut pending_shows: Vec<usize> = Vec::new();
+    let mut plan: Vec<MipBatchStep> = Vec::with_capacity(kinds.len());
+    for (orig_idx, &kind) in kinds.iter().enumerate() {
+        match kind {
+            MipOpKind::Upload { into, buffer } => {
+                let can_merge = last_write.get(&into).copied().filter(|&pos| {
+                    matches!(out_meta[pos].1, MipOpKind::Upload { into: prev_into, buffer: prev_buf } if prev_into == into && prev_buf == buffer)
+                        && last_read.get(&into).is_none_or(|&r| r < pos)
+                });
+                if let Some(pos) = can_merge {
+                    plan.push(MipBatchStep::MergeInto { src: orig_idx, dst: out_meta[pos].0 });
+                } else {
+                    let pos = out_meta.len();
+                    out_meta.push((orig_idx, kind));
+                    last_write.insert(into, pos);
+                    plan.push(MipBatchStep::Emit(orig_idx));
+                }
+            }
+            MipOpKind::Copy { from, into } => {
+                if from == into {
+                    let pos = out_meta.len();
+                    out_meta.push((orig_idx, kind));
+                    last_read.insert(from, pos);
+                    last_write.insert(into, pos);
+                    plan.push(MipBatchStep::Emit(orig_idx));
+                    continue;
+                }
+                let can_merge = last_write.get(&into).copied().filter(|&pos| {
+                    matches!(out_meta[pos].1, MipOpKind::Copy { from: prev_from, into: prev_into } if prev_from == from && prev_into == into)
+                        && last_read.get(&into).is_none_or(|&r| r < pos)
+                        && last_write.get(&from).is_none_or(|&w| w < pos)
+                });
+                if let Some(pos) = can_merge {
+                    plan.push(MipBatchStep::MergeInto { src: orig_idx, dst: out_meta[pos].0 });
+                    // Refresh `last_read[from]` only when no newer write to `from` exists.
+                    last_read.entry(from).and_modify(|r| {
+                        if *r < pos {
+                            *r = pos;
+                        }
+                    }).or_insert(pos);
+                } else {
+                    let pos = out_meta.len();
+                    out_meta.push((orig_idx, kind));
+                    last_read.insert(from, pos);
+                    last_write.insert(into, pos);
+                    plan.push(MipBatchStep::Emit(orig_idx));
+                }
+            }
+            MipOpKind::Shows => {
+                pending_shows.push(orig_idx);
+            }
+        }
+    }
+    plan.extend(pending_shows.into_iter().map(MipBatchStep::Emit));
+    plan
+}
+
+fn batch_ops(ops: Vec<Op>, enabled: bool) -> Vec<Op> {
+    if !enabled || ops.len() <= 1 {
+        return ops;
+    }
+    use windows::core::Interface;
+    let kinds: Vec<MipOpKind> = ops
+        .iter()
+        .map(|op| match op {
+            Op::Upload { into, buffer, .. } => MipOpKind::Upload {
+                into: Arc::as_ptr(into) as usize,
+                buffer: buffer.as_raw() as usize,
+            },
+            Op::Copy { from, into, .. } => MipOpKind::Copy {
+                from: Arc::as_ptr(from) as usize,
+                into: Arc::as_ptr(into) as usize,
+            },
+            Op::Shows { .. } => MipOpKind::Shows,
+        })
+        .collect();
+    let plan = plan_mip_batch(&kinds, true);
+    if plan.iter().all(|s| matches!(s, MipBatchStep::Emit(_)))
+        && plan.windows(2).all(|w| matches!((w[0], w[1]), (MipBatchStep::Emit(a), MipBatchStep::Emit(b)) if a < b))
+    {
+        return ops;
+    }
+    let mut slots: Vec<Option<Op>> = ops.into_iter().map(Some).collect();
+    let mut out: Vec<Op> = Vec::with_capacity(slots.len());
+    let mut emit_pos: HashMap<usize, usize> = HashMap::with_capacity(slots.len());
+    for step in plan {
+        match step {
+            MipBatchStep::Emit(idx) => {
+                if let Some(op) = slots[idx].take() {
+                    emit_pos.insert(idx, out.len());
+                    out.push(op);
+                }
+            }
+            MipBatchStep::MergeInto { src, dst } => {
+                let (Some(src_op), Some(&out_idx)) = (slots[src].take(), emit_pos.get(&dst)) else {
+                    continue;
+                };
+                match (src_op, &mut out[out_idx]) {
+                    (Op::Upload { copies, .. }, Op::Upload { copies: dst_copies, .. }) => {
+                        dst_copies.extend(copies);
+                    }
+                    (Op::Copy { subresources, .. }, Op::Copy { subresources: dst_subs, .. }) => {
+                        for pair in subresources {
+                            if !dst_subs.contains(&pair) {
+                                dst_subs.push(pair);
+                            }
+                        }
+                    }
+                    (unmatched, _) => out.push(unmatched),
+                }
+            }
+        }
+    }
+    out
+}
+
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let ops = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    batch_ops(ops, mip_copy_batch_on())
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -3813,5 +3971,72 @@ mod max_tex_dim_tests {
         });
 
         release(handle);
+    }
+
+    #[test]
+    fn mip_copy_batch_merges_compatible_ops_and_respects_hazards() {
+        assert!(parse_mip_copy_batch(None));
+        assert!(!parse_mip_copy_batch(Some("0")));
+        assert!(!parse_mip_copy_batch(Some("off")));
+
+        // Interleaved compatible uploads/copies separated by Shows merge safely;
+        // Shows remain at the tail in their exact original order.
+        let kinds = [
+            MipOpKind::Upload { into: 1, buffer: 10 },
+            MipOpKind::Shows,
+            MipOpKind::Copy { from: 2, into: 3 },
+            MipOpKind::Upload { into: 1, buffer: 10 },
+            MipOpKind::Copy { from: 2, into: 3 },
+            MipOpKind::Shows,
+        ];
+        assert_eq!(
+            plan_mip_batch(&kinds, true),
+            vec![
+                MipBatchStep::Emit(0),
+                MipBatchStep::Emit(2),
+                MipBatchStep::MergeInto { src: 3, dst: 0 },
+                MipBatchStep::MergeInto { src: 4, dst: 2 },
+                MipBatchStep::Emit(1),
+                MipBatchStep::Emit(5),
+            ]
+        );
+        // Disabled: identity plan in original order.
+        assert_eq!(
+            plan_mip_batch(&kinds, false),
+            (0..kinds.len()).map(MipBatchStep::Emit).collect::<Vec<_>>()
+        );
+
+        // RAW/WAR hazard: Upload(1) -> Copy(1 -> 2) -> Upload(1) must NOT merge across the Copy.
+        let raw_hazard = [
+            MipOpKind::Upload { into: 1, buffer: 10 },
+            MipOpKind::Copy { from: 1, into: 2 },
+            MipOpKind::Upload { into: 1, buffer: 10 },
+        ];
+        assert_eq!(
+            plan_mip_batch(&raw_hazard, true),
+            vec![MipBatchStep::Emit(0), MipBatchStep::Emit(1), MipBatchStep::Emit(2)]
+        );
+
+        // Write hazard on Copy source: Copy(1 -> 2) -> Upload(1) -> Copy(1 -> 2) must NOT merge.
+        let copy_src_hazard = [
+            MipOpKind::Copy { from: 1, into: 2 },
+            MipOpKind::Upload { into: 1, buffer: 10 },
+            MipOpKind::Copy { from: 1, into: 2 },
+        ];
+        assert_eq!(
+            plan_mip_batch(&copy_src_hazard, true),
+            vec![MipBatchStep::Emit(0), MipBatchStep::Emit(1), MipBatchStep::Emit(2)]
+        );
+
+        // Different upload buffers for the same destination must NOT merge.
+        let diff_buf = [
+            MipOpKind::Upload { into: 1, buffer: 10 },
+            MipOpKind::Upload { into: 1, buffer: 11 },
+            MipOpKind::Upload { into: 1, buffer: 10 },
+        ];
+        assert_eq!(
+            plan_mip_batch(&diff_buf, true),
+            vec![MipBatchStep::Emit(0), MipBatchStep::Emit(1), MipBatchStep::Emit(2)]
+        );
     }
 }

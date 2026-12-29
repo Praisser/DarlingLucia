@@ -358,6 +358,51 @@ pub(crate) struct Back {
     frame: u64,
 }
 
+/// Coalesces overlapping and directly adjacent copy-back intervals per
+/// submission without ever bridging an unwritten gap. When `coalesce` is true,
+/// empty (`from >= to`) intervals are also discarded so zero-byte ranges never
+/// allocate barriers or copies.
+pub(super) fn coalesce_copyback_ranges(
+    mut ranges: Vec<(usize, usize)>,
+    coalesce: bool,
+) -> Vec<(usize, usize)> {
+    if !coalesce {
+        return joined(ranges);
+    }
+    ranges.retain(|&(from, to)| from < to);
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_by_key(|&(from, to)| (from, to));
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (from, to) in ranges {
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+/// Returns indices of unique non-empty `shadow.buffer` pointers requiring
+/// targeted UAV barriers, or `None` when the unique count exceeds `limit`
+/// (caller falls back to a single global UAV barrier).
+fn unique_uav_barrier_indices(ptrs: &[usize], empty: &[bool], limit: usize) -> Option<Vec<usize>> {
+    let mut seen: Vec<usize> = Vec::with_capacity(ptrs.len().min(limit));
+    let mut indices: Vec<usize> = Vec::with_capacity(ptrs.len().min(limit));
+    for (i, (&ptr, &is_empty)) in ptrs.iter().zip(empty.iter()).enumerate() {
+        if is_empty || seen.contains(&ptr) {
+            continue;
+        }
+        if seen.len() >= limit {
+            return None;
+        }
+        seen.push(ptr);
+        indices.push(i);
+    }
+    Some(indices)
+}
+
 /// The ranges of readback objects the lists of `runs` declared written
 /// (`HostList::readback_writes`), joined per object generation, with one
 /// read-back buffer per object; with the check,
@@ -400,11 +445,15 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             add(NO_BUFFER, 1);
             continue;
         };
+        let coalesced = coalesce_copyback_ranges(ranges, super::copyback_coalesce_on());
+        if coalesced.is_empty() && super::copyback_coalesce_on() {
+            continue;
+        }
         out.push(Copy {
             rb,
             shadow,
             buffer,
-            ranges: joined(ranges),
+            ranges: coalesced,
             #[cfg(feature = "diagnostics")]
             verify: None,
         });
@@ -439,7 +488,37 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        if super::fold_copyback_on() && copies.len() <= 16 {
+        let coalesce = super::copyback_coalesce_on();
+        let fold = super::fold_copyback_on();
+        if coalesce && fold {
+            const MAX_TARGETED_UAV_BARRIERS: usize = 64;
+            let ptrs: Vec<usize> = copies.iter().map(|c| std::ptr::from_ref(&c.shadow.buffer) as usize).collect();
+            let empty: Vec<bool> = copies.iter().map(Copy::is_empty).collect();
+            match unique_uav_barrier_indices(&ptrs, &empty, MAX_TARGETED_UAV_BARRIERS) {
+                Some(indices) if indices.is_empty() => return,
+                Some(indices) => {
+                    let barriers: Vec<D3D12_RESOURCE_BARRIER> = indices
+                        .into_iter()
+                        .map(|i| D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::transmute_copy(&copies[i].shadow.buffer),
+                                }),
+                            },
+                        })
+                        .collect();
+                    list.ResourceBarrier(&barriers);
+                }
+                None => {
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    }]);
+                }
+            }
+        } else if fold && copies.len() <= 16 {
             let mut seen = [0usize; 16];
             let mut unique = 0usize;
             let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
@@ -468,6 +547,9 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
         }
         for c in copies {
             for &(from, to) in &c.ranges {
+                if coalesce && from >= to {
+                    continue;
+                }
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
             }
         }
@@ -545,8 +627,11 @@ pub(crate) fn land(backs: Vec<Back>) {
             add(GONE, 1);
             continue;
         }
+        let (Some(first_range), Some(last_range)) = (c.ranges.first(), c.ranges.last()) else {
+            continue;
+        };
         let mut data = std::ptr::null_mut();
-        let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
+        let read = D3D12_RANGE { Begin: first_range.0, End: last_range.1 };
         // SAFETY: our read-back buffer, written by the submission that has
         // run; the range lies inside it.
         if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
@@ -882,4 +967,35 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
         ever[VERIFY_DIFFERENT],
     );
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::{coalesce_copyback_ranges, unique_uav_barrier_indices};
+
+    #[test]
+    fn coalesces_overlapping_and_adjacent_without_bridging_gaps() {
+        let input = vec![(64, 128), (16, 16), (0, 32), (32, 48), (40, 64), (192, 256), (256, 256)];
+        assert_eq!(coalesce_copyback_ranges(input, true), vec![(0, 128), (192, 256)]);
+    }
+
+    #[test]
+    fn preserves_single_range_and_drops_only_empty_ranges() {
+        assert_eq!(coalesce_copyback_ranges(vec![(8, 8), (16, 16)], true), Vec::<(usize, usize)>::new());
+        assert_eq!(coalesce_copyback_ranges(vec![(8, 16)], true), vec![(8, 16)]);
+        assert_eq!(coalesce_copyback_ranges(vec![(8, 8), (16, 24)], false), vec![(8, 8), (16, 24)]);
+    }
+
+    #[test]
+    fn unique_uav_barrier_indices_skips_empty_dedups_and_respects_limit() {
+        let ptrs = [10, 20, 10, 30, 40];
+        let empty = [false, true, false, false, false];
+        assert_eq!(unique_uav_barrier_indices(&ptrs, &empty, 64), Some(vec![0, 3, 4]));
+        assert_eq!(unique_uav_barrier_indices(&[10, 20], &[true, true], 64), Some(vec![]));
+        assert_eq!(unique_uav_barrier_indices(&ptrs, &empty, 2), None);
+        let many_ptrs: Vec<usize> = (1..=65).collect();
+        let many_empty = vec![false; 65];
+        assert_eq!(unique_uav_barrier_indices(&many_ptrs[..64], &many_empty[..64], 64).map(|v| v.len()), Some(64));
+        assert_eq!(unique_uav_barrier_indices(&many_ptrs, &many_empty, 64), None);
+    }
 }

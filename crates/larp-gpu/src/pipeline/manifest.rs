@@ -363,6 +363,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INDIRECT_FAST_PATH",
     "LARP_HEAP_EVENTS_BATCH_READ",
     "LARP_ASYNC_DRAIN_HELD",
+    // Wave 5A (Cache: NONE)
+    "LARP_OPT_COPYBACK_COALESCE",
+    "LARP_OPT_MIP_COPY_BATCH",
+    "LARP_OPT_DEPTH_TWIN_DIRTY",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

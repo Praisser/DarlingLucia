@@ -216,6 +216,64 @@ pub(crate) struct Texture {
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
+/// Audited write kinds that invalidate a depth texture's twin sync epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DepthWriteKind {
+    Dsv,
+    Rtv,
+    ClearOrDiscard,
+    CopyDest,
+    ResolveDest,
+    Uav,
+    Common,
+}
+
+/// Returns `Some((write_kind, also_invalidate_after_twin_in))` when a barrier
+/// transition on a depth-twin texture can modify (or discard/redefine) the
+/// depth texture's contents and must invalidate `DepthTwinTracker`.
+fn classify_depth_twin_write(
+    layout: [u32; 2],
+    flags: u32,
+    zeros: bool,
+) -> Option<(DepthWriteKind, bool)> {
+    let [from, to] = layout;
+    let is_uav = |l| {
+        matches!(
+            l,
+            LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+        )
+    };
+    if zeros || from == LAYOUT_UNDEFINED || flags != 0 {
+        return Some((DepthWriteKind::ClearOrDiscard, true));
+    }
+    if is_uav(to) && !is_uav(from) {
+        // Entering UAV triggers `twin_in`, which checks the prior write epoch.
+        return None;
+    }
+    let kind = match to {
+        LAYOUT_GENERIC_READ
+        | LAYOUT_DEPTH_STENCIL_READ
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_RESOLVE_SOURCE
+        | LAYOUT_SHADING_RATE_SOURCE
+        | LAYOUT_DIRECT_GENERIC_READ
+        | LAYOUT_DIRECT_SHADER_RESOURCE
+        | LAYOUT_COMPUTE_GENERIC_READ
+        | LAYOUT_COMPUTE_SHADER_RESOURCE
+        | LAYOUT_COMPUTE_COPY_SOURCE => return None,
+        LAYOUT_DEPTH_STENCIL_WRITE => DepthWriteKind::Dsv,
+        LAYOUT_RENDER_TARGET => DepthWriteKind::Rtv,
+        LAYOUT_COPY_DEST | LAYOUT_COMPUTE_COPY_DEST => DepthWriteKind::CopyDest,
+        LAYOUT_RESOLVE_DEST => DepthWriteKind::ResolveDest,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS => {
+            DepthWriteKind::Uav
+        }
+        _ => DepthWriteKind::Common,
+    };
+    Some((kind, true))
+}
+
 /// The title layouts in which the title writes a texture (target,
 /// unordered access, depth write, copy and resolve destination, the direct
 /// queue's of these): a list whose entry takes a texture to one names it
@@ -898,6 +956,9 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// Audited write/invalidation events on depth-twin textures in this call:
+    /// `(copies_index, write_kind, also_invalidate_after_twin_in)`.
+    depth_invalidates: Vec<(usize, DepthWriteKind, bool)>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -941,6 +1002,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
+    read.depth_invalidates.clear();
     read.refused = 0;
     read.zeroed.clear();
     read.copied.clear();
@@ -1421,6 +1483,11 @@ impl Read {
                 zeros = list.is_some();
                 list.into_iter().for_each(|list| list.push(self.textures.len()));
             }
+        }
+        if is_twin
+            && let Some((kind, after_twin_in)) = classify_depth_twin_write(r.layout, r.flags, zeros)
+        {
+            self.depth_invalidates.push((at, kind, after_twin_in));
         }
         self.textures.push(Texture {
             sync: [before.2, after.2],
@@ -2105,6 +2172,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        for &(at, kind, _) in &read.depth_invalidates {
+            list.note_depth_write(&read.copies[at], kind);
+        }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
                 list.noted_barrier();
@@ -2123,10 +2193,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
+        for &(at, kind, after_twin_in) in &read.depth_invalidates {
+            if after_twin_in {
+                list.note_depth_write(&read.copies[at], kind);
+            }
+        }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.depth_invalidates.clear();
         read.last_tex = None;
         read.orders_indirect
     })
@@ -4668,5 +4744,64 @@ mod sync_access_tests {
         assert_eq!(r2.kept.len(), 2);
         assert_eq!(r2.kept[0].sync, [0x2, 0x2]);
         assert_eq!(r2.kept[1].sync, [0x8000_0000 | SYNC_ALL, SYNC_ALL]);
+    }
+
+    #[test]
+    fn classify_depth_twin_write_covers_all_write_and_read_layouts() {
+        // Strict read-only transitions keep the clean epoch intact.
+        for read_layout in [
+            LAYOUT_GENERIC_READ,
+            LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_RESOLVE_SOURCE,
+            LAYOUT_SHADING_RATE_SOURCE,
+            LAYOUT_DIRECT_GENERIC_READ,
+            LAYOUT_DIRECT_SHADER_RESOURCE,
+            LAYOUT_COMPUTE_GENERIC_READ,
+            LAYOUT_COMPUTE_SHADER_RESOURCE,
+            LAYOUT_COMPUTE_COPY_SOURCE,
+        ] {
+            assert_eq!(classify_depth_twin_write([LAYOUT_UNORDERED_ACCESS, read_layout], 0, false), None);
+        }
+        // Entering UAV delegates epoch checking to `twin_in` (unless discard/clear/undefined).
+        assert_eq!(classify_depth_twin_write([LAYOUT_DEPTH_STENCIL_READ, LAYOUT_UNORDERED_ACCESS], 0, false), None);
+        assert_eq!(
+            classify_depth_twin_write([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 0, false),
+            Some((DepthWriteKind::ClearOrDiscard, true))
+        );
+        assert_eq!(
+            classify_depth_twin_write([LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE], 1, false),
+            Some((DepthWriteKind::ClearOrDiscard, true))
+        );
+        assert_eq!(
+            classify_depth_twin_write([LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE], 0, true),
+            Some((DepthWriteKind::ClearOrDiscard, true))
+        );
+        // Every writable / common layout invalidates both before and after `twin_in`.
+        assert_eq!(
+            classify_depth_twin_write([LAYOUT_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE], 0, false),
+            Some((DepthWriteKind::Dsv, true))
+        );
+        assert_eq!(
+            classify_depth_twin_write([LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET], 0, false),
+            Some((DepthWriteKind::Rtv, true))
+        );
+        assert_eq!(
+            classify_depth_twin_write([LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_DEST], 0, false),
+            Some((DepthWriteKind::CopyDest, true))
+        );
+        assert_eq!(
+            classify_depth_twin_write([LAYOUT_SHADER_RESOURCE, LAYOUT_RESOLVE_DEST], 0, false),
+            Some((DepthWriteKind::ResolveDest, true))
+        );
+        assert_eq!(
+            classify_depth_twin_write([LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS], 0, false),
+            Some((DepthWriteKind::Uav, true))
+        );
+        assert_eq!(
+            classify_depth_twin_write([LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON], 0, false),
+            Some((DepthWriteKind::Common, true))
+        );
     }
 }

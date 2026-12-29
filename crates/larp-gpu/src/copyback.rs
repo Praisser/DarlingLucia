@@ -77,6 +77,21 @@ pub(super) fn fold_copyback_on() -> bool {
     })
 }
 
+fn parse_copyback_coalesce(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// `LARP_OPT_COPYBACK_COALESCE=0|off|false|no` disables per-submission
+/// adjacent/overlapping copy-back range coalescing, empty-copy skipping, and
+/// extended per-buffer UAV barrier deduplication (default ON).
+pub(super) fn copyback_coalesce_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_copyback_coalesce(std::env::var("LARP_OPT_COPYBACK_COALESCE").ok().as_deref()))
+}
+
 /// Whether host state `state` writes the texture: render target,
 /// unordered access, depth write, copy or resolve destination.
 pub(crate) fn writes(state: u32) -> bool {
@@ -251,7 +266,11 @@ pub(crate) fn behind(
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
-    let buffer_copies = readbacks::copies(host, runs, number);
+    let mut buffer_copies = readbacks::copies(host, runs, number);
+    let coalesce = copyback_coalesce_on();
+    if coalesce {
+        buffer_copies.retain(|c| !c.is_empty());
+    }
     let no_buffer_work = buffer_copies.is_empty()
         || (fold_copyback_on() && buffer_copies.iter().all(|c| c.is_empty()));
     if kept.is_empty() && no_buffer_work {
@@ -418,7 +437,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod source_dedup_tests {
-    use super::first_pointer;
+    use super::{first_pointer, parse_copyback_coalesce, writes};
     use std::sync::Arc;
 
     #[test]
@@ -430,5 +449,22 @@ mod source_dedup_tests {
         assert!(first_pointer(&items, 0, pointer));
         assert!(first_pointer(&items, 1, pointer));
         assert!(!first_pointer(&items, 2, pointer));
+    }
+
+    #[test]
+    fn copyback_coalesce_defaults_on_and_writes_covers_all_write_states() {
+        assert!(parse_copyback_coalesce(None));
+        assert!(parse_copyback_coalesce(Some("1")));
+        assert!(!parse_copyback_coalesce(Some("0")));
+        assert!(!parse_copyback_coalesce(Some("off")));
+        assert!(!parse_copyback_coalesce(Some(" FALSE ")));
+        // RTV (0x4), UAV (0x8), DSV_WRITE (0x10), COPY_DEST (0x400), RESOLVE_DEST (0x1000).
+        for state in [0x4, 0x8, 0x10, 0x400, 0x1000] {
+            assert!(writes(state), "write state {state:#x} must trigger copyback");
+        }
+        // Read-only states: COMMON (0), SRV (0x40/0x80), COPY_SOURCE (0x800), DSV_READ (0x20).
+        for state in [0x0, 0x20, 0x40, 0x80, 0x800] {
+            assert!(!writes(state), "read state {state:#x} must not trigger copyback");
+        }
     }
 }
