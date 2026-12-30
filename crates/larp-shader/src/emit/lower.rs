@@ -4515,13 +4515,7 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        let r = if float { self.as_int(r) } else { r };
-        // Only where a lane's own value may stand for the result: a loop over the wave's
-        // smallest value (the lanes that hold it run and leave) never ended in a helper lane
-        // alone in it. A sum, a count or a prefix of one lane would be wrong.
-        let own_will_do = prefix.is_none()
-            && matches!(op, Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF | Op::Or | Op::And);
-        Ok(if own_will_do { self.helper_reads_own(x, r) } else { r })
+        Ok(if float { self.as_int(r) } else { r })
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
@@ -12340,7 +12334,6 @@ impl<'a> Lower<'a> {
                     lane
                 };
                 let r = self.read_lane(a, lane);
-                let r = self.helper_reads_own(a, r);
                 int(self, r)
             }
             "v_writelane_b32" => {
@@ -14762,8 +14755,6 @@ impl<'a> Lower<'a> {
                     // length of 0 gives minus infinity, which the sampler
                     // clamps to level 0.
                     let lod = self.unary(23, texels);
-                    // (The least level the sample names holds here too.)
-                    let lod = if has_cl { self.binary(35, lod, clamp) } else { lod }; // maximum
                     args.extend(&os);
                     args.push(lod);
                     Some(("sampleLevel.f32", 62))

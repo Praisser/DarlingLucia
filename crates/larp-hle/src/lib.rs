@@ -40,7 +40,6 @@ pub mod mousehook;
 pub mod modules;
 mod registry;
 pub mod lists_of_returns;
-pub mod picturefaults;
 pub mod population;
 pub mod rainrange;
 pub mod repairguard;

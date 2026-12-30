@@ -342,9 +342,6 @@ pub fn run(
     // An object new to the scene has no speed: no dots in its ray-traced sun shadow.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::first_speed::install(&hash, image.base()) };
-    // Faults of the title's own in the picture: fast turns, glass under water, the phone, near detail.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::picturefaults::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
