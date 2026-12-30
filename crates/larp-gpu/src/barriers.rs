@@ -325,6 +325,18 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     }
 }
 
+/// [`side`] for the before-side of a title texture's entry. One out of
+/// UNDEFINED that waits for nothing takes a member of the title's alias pool
+/// up: its memory was another member's until now, and where that one was let
+/// go in another list of the same submission no other barrier orders the two,
+/// so the first writes of the new could run beside the last of the old, in the
+/// same bytes. It waits for all work ahead of it.
+fn before_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    let (layout, access, sync) = side(layout, access, sync, depth_unordered);
+    let taken_up = layout == LAYOUT_UNDEFINED && sync == SYNC_NONE;
+    (layout, access, if taken_up { SYNC_ALL } else { sync })
+}
+
 /// The layout a title texture's host texture is made in for the layout the
 /// title creates it with ([`side`]'s; a texture the title creates in no
 /// layout, a member of its alias pool, in the common one: the first
@@ -1569,7 +1581,8 @@ impl Read {
                 *cached_twin = twin.clone();
             }
         }
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let before = before_side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
+        let after = side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
         let is_twin = twin.is_some();
         if let Some(twin) = twin {
             // The shaders' unordered access is the twin's, a texture the
@@ -1996,6 +2009,8 @@ fn sanitize_compute_global(b: &Global) -> Global {
 fn sanitize_compute_texture(b: &Texture) -> Texture {
     let (sb, ab, lb) = compute_texture_side(b.sync[0], b.access[0], b.layout[0]);
     let (sa, aa, la) = compute_texture_side(b.sync[1], b.access[1], b.layout[1]);
+    // A member of the alias pool taken up waits for the one before ([`before_side`]).
+    let sb = if lb == LAYOUT_UNDEFINED && b.sync[0] & SYNC_ALL != 0 { SYNC_ALL } else { sb };
     Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
 }
 

@@ -4326,11 +4326,23 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _k, slot), &(at, _need)) in descs.iter_mut().zip(scratch_at.iter()) {
+        let mut active_scratch: Vec<(u64, u64)> = Vec::new();
+        let mut last_kind = None;
+        for ((desc, _k, slot), &(at, need)) in descs.iter_mut().zip(scratch_at.iter()) {
             let cur_start = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
+            let cur_end = cur_start.saturating_add(need.max(1));
+            if waits_for_kind(&mut last_kind, desc.Inputs.Type)
+                || active_scratch
+                    .iter()
+                    .any(|&(s, e)| s == cur_start || (s < cur_end && cur_start < e))
+            {
+                l4.ResourceBarrier(&[uav_barrier()]);
+                active_scratch.clear();
+            }
+            active_scratch.push((cur_start, cur_end));
             desc.ScratchAccelerationStructureData = cur_start;
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -4390,6 +4402,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     l.note_rt_write();
     drop(jobs);
     passes
+}
+
+/// Whether a build of `kind` waits for the build before it in its batch: one of the other kind.
+/// (A top level reads the bottom levels it names; the card may build them side by side.)
+fn waits_for_kind(
+    last: &mut Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE>,
+    kind: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE,
+) -> bool {
+    last.replace(kind).is_some_and(|before| before != kind)
 }
 
 /// Own scratch: a bottom level the title asks to update, but that stands nowhere or was built
