@@ -172,8 +172,8 @@ const BURST_SETTLE_MS: u64 = 45_000;
 /// Default rest period between bursts when VRAM is tight (`LARP_BURST_REST_MS` overrides; `0` disables).
 const BURST_REST_DEFAULT_MS: u64 = 60_000;
 /// Shorter rest period when the card still has at least [`BURST_ROOMY_BYTES`] of free headroom.
-const BURST_REST_ROOMY_MS: u64 = 10_000;
-const BURST_ROOMY_BYTES: u64 = 128 << 20;
+const BURST_REST_ROOMY_MS: u64 = 15_000;
+const BURST_ROOMY_BYTES: u64 = 256 << 20;
 
 fn burst_rest_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();

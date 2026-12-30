@@ -8727,6 +8727,8 @@ impl State {
         }
         let (u0, u1) = list.uses_key();
         let (r0, r1) = list.refresh_key();
+        let tex_writes = list.texture_writes();
+        let obj_epoch = self.seen.objects_emptied;
         Some(TableListKey {
             list_id: list.id(),
             stage_id: fnv1a_bytes(shader_hash.as_bytes()) ^ u64::from(compute),
@@ -8735,7 +8737,13 @@ impl State {
             buffer_seq: crate::descriptor::stage::buffer_seq(),
             texture_seq: crate::descriptor::stage::seq(),
             stage_moved: crate::descriptor::stage::moved(),
-            list_barrier_epoch: self.list_barrier_epoch ^ u0.rotate_left(13) ^ u1.rotate_left(23) ^ r0.rotate_left(29) ^ r1.rotate_left(41),
+            list_barrier_epoch: self.list_barrier_epoch
+                ^ u0.rotate_left(13)
+                ^ u1.rotate_left(23)
+                ^ r0.rotate_left(29)
+                ^ r1.rotate_left(41)
+                ^ tex_writes.rotate_left(7)
+                ^ obj_epoch.rotate_left(53),
         })
     }
 
@@ -9161,6 +9169,9 @@ impl State {
                 texture_seq: now.textures,
                 staging_moved_seq: now.moved,
                 write_lock_epoch: now.objects,
+                barrier_epoch: self.list_barrier_epoch,
+                texture_writes: list.texture_writes(),
+                refresh_epoch: list.refresh_key().1,
             };
             let inplace_count = if inplace_static_ok {
                 // SAFETY: transient fill layout header verified live by `tablefill::noted`.
@@ -9257,6 +9268,15 @@ impl State {
             let (built_chunk, built_offset) = (built.chunk, built.offset);
             let built_count = built.count;
             let built_bytes_empty = built.bytes.is_empty();
+            // Only cache tables whose every entry is a plain staged/null view
+            // (`Own::None`, `Lasts::List`, not owed). Constant buffers (`Own::Place`)
+            // can change CPU bytes in place while keeping identical descriptor
+            // words, and transient views (`Own::View`) or refused entries must
+            // never be replayed across fills.
+            let built_all_carry_safe = built
+                .entries
+                .iter()
+                .all(|&e| Own::of(e) == Own::None && Lasts::of(e) == Lasts::List && (e & OWED) == 0);
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
@@ -9277,7 +9297,7 @@ impl State {
             }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built_chunk, offset: built_offset });
-                if inplace_static_ok && !still_owed && built_bytes_empty {
+                if inplace_static_ok && !still_owed && built_bytes_empty && built_all_carry_safe {
                     self.inplace_reuse[usize::from(compute)].record_with(
                         inplace_on,
                         inplace_scope,

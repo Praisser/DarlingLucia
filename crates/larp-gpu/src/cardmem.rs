@@ -267,7 +267,10 @@ pub(crate) fn spare_blocks_for_block_with_rt(figures: Option<Figures>, block: u6
             let headroom = f.target().saturating_sub(f.used);
             ((headroom / 2 / block) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
         }
-        _ => SPARES_TIGHT,
+        // Over VRAM target: release empty streamed-texture heaps back to WDDM
+        // immediately so idle empty blocks do not push the card over budget.
+        Some(_) => 0,
+        None => SPARES_TIGHT,
     }
 }
 
@@ -294,7 +297,7 @@ pub(crate) fn spare_blocks_with_hysteresis_for_block(
         return SPARES_TIGHT;
     };
     if f.used > f.target() {
-        return SPARES_TIGHT;
+        return 0;
     }
     let headroom = f.target().saturating_sub(f.used);
     let padded = (((headroom + SPARE_HYSTERESIS_BYTES) / 2 / block) as usize)
@@ -474,8 +477,14 @@ impl DynamicGovernor {
         if f.used > target {
             self.over_budget_since = None;
             self.under_recovery_since = None;
+            self.calm_since = None;
+            if recovery_on
+                && self.last_trial_down.is_some_and(|t| now.saturating_duration_since(t) <= TRIAL_FAIL_WINDOW)
+            {
+                self.trial_backoff = (self.trial_backoff.saturating_mul(2)).min(4);
+                self.last_trial_down = None;
+            }
             if self.stage < SOFT_MAX_DYNAMIC_STAGE {
-                self.calm_since = None;
                 let since = *self.over_target_since.get_or_insert(now);
                 if now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
                     && self.cooldown_elapsed(now, SOFT_OVER_TARGET_COOLDOWN)
@@ -487,9 +496,10 @@ impl DynamicGovernor {
                     self.last_change = Some(now);
                     return Some((old, self.stage, "sustained over VRAM target"));
                 }
-                return None;
+            } else {
+                self.over_target_since = None;
             }
-            self.over_target_since = None;
+            return None;
         } else {
             self.over_budget_since = None;
             self.over_target_since = None;
@@ -1118,8 +1128,8 @@ mod tests {
     fn few_heaps_are_kept_once_the_use_passes_the_target_or_without_figures() {
         let target = figures(16 * GB, 0).unwrap().target();
         assert_eq!(spare_blocks(figures(16 * GB, target)), SPARES_TIGHT);
-        assert_eq!(spare_blocks(figures(16 * GB, target + 1)), SPARES_TIGHT);
-        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB)), SPARES_TIGHT);
+        assert_eq!(spare_blocks(figures(16 * GB, target + 1)), 0);
+        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB)), 0);
         assert_eq!(spare_blocks(None), SPARES_TIGHT);
     }
 
@@ -1140,9 +1150,9 @@ mod tests {
         cur = spare_blocks_with_hysteresis(figures(16 * GB, target - 1350 * MB), cur);
         assert_eq!(cur, 11);
 
-        // Crossing over target immediately drops to SPARES_TIGHT.
+        // Crossing over target immediately drops spares to 0 so empty heaps return to WDDM.
         cur = spare_blocks_with_hysteresis(figures(16 * GB, target + 1), cur);
-        assert_eq!(cur, SPARES_TIGHT);
+        assert_eq!(cur, 0);
     }
 
     #[test]
@@ -1417,6 +1427,25 @@ mod tests {
             Some((1, 0, "VRAM governor trial recovery"))
         );
         assert_eq!(trial_gov.stage, 0);
+
+        // Trial recovery must NEVER step down while VRAM is still over target,
+        // even after 60+ seconds at stage 1.
+        let mut over_target_gov = DynamicGovernor::new();
+        let over_target_under_budget = figures(budget, target + 64 * MB);
+        assert_eq!(over_target_gov.step_inner(over_target_under_budget, t0, true), None);
+        assert_eq!(
+            over_target_gov.step_inner(over_target_under_budget, t0 + Duration::from_secs(6), true),
+            Some((0, 1, "sustained over VRAM target"))
+        );
+        assert_eq!(
+            over_target_gov.step_inner(over_target_under_budget, t0 + Duration::from_secs(60), true),
+            None
+        );
+        assert_eq!(
+            over_target_gov.step_inner(over_target_under_budget, t0 + Duration::from_secs(120), true),
+            None
+        );
+        assert_eq!(over_target_gov.stage, 1);
 
         // Zero or missing figures clear sustained timers and do nothing.
         assert_eq!(gov.step(None, rec_t + Duration::from_secs(1)), None);

@@ -289,8 +289,11 @@ fn written_layout(layout: u32) -> bool {
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
-    // access.)
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    // access. SPLIT, half of a split barrier, must stand alone in D3D12.)
+    const SYNC_SPLIT: u32 = 0x8000_0000;
+    let with_copy = |sync: u32| {
+        if sync & SYNC_ALL != 0 || matches!(sync, SYNC_NONE | SYNC_SPLIT) { sync } else { sync | SYNC_COPY }
+    };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_COMPUTE_COMMON => (LAYOUT_COMMON, access, sync),
@@ -4807,6 +4810,22 @@ mod window_visibility_tests {
 #[cfg(test)]
 mod sync_access_tests {
     use super::*;
+
+    #[test]
+    fn sync_split_stays_alone_in_side() {
+        const SYNC_SPLIT: u32 = 0x8000_0000;
+        for (layout, access, depth_unordered) in [
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, false),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, true),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
+        ] {
+            let half = side(layout, access, SYNC_SPLIT, depth_unordered);
+            let whole = side(layout, access, SYNC_COMPUTE_SHADING, depth_unordered);
+            assert_eq!(half, (whole.0, whole.1, SYNC_SPLIT));
+            assert_eq!(whole.2, SYNC_COMPUTE_SHADING | SYNC_COPY);
+        }
+    }
 
     #[test]
     fn global_barrier_sanitizes_depth_stencil_sync_with_shader_resource_access_id1331() {

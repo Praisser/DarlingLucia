@@ -132,6 +132,9 @@ pub(crate) struct InPlaceScope {
     pub texture_seq: u64,
     pub staging_moved_seq: u64,
     pub write_lock_epoch: u64,
+    pub barrier_epoch: u64,
+    pub texture_writes: u64,
+    pub refresh_epoch: u64,
 }
 
 /// Existing GPU descriptor-list placement returned on an in-place reuse hit.
@@ -948,6 +951,9 @@ mod tests {
             texture_seq: 200,
             staging_moved_seq: 300,
             write_lock_epoch: 400,
+            barrier_epoch: 500,
+            texture_writes: 600,
+            refresh_epoch: 700,
         };
         let placement = InPlacePlacement { chunk: 3, offset: 0x400, len: 16 };
         let mask = [0b1010u64]; // static slots 1 and 3 only
@@ -1021,6 +1027,9 @@ mod tests {
             InPlaceScope { texture_seq: 201, ..base_scope },
             InPlaceScope { staging_moved_seq: 301, ..base_scope },
             InPlaceScope { write_lock_epoch: 401, ..base_scope },
+            InPlaceScope { barrier_epoch: 501, ..base_scope },
+            InPlaceScope { texture_writes: 601, ..base_scope },
+            InPlaceScope { refresh_epoch: 701, ..base_scope },
         ] {
             assert_eq!(
                 cache.try_reuse_with(true, changed, 2, 0x5000, 8, false, &mask, |s| table.get(s as usize).copied()),
