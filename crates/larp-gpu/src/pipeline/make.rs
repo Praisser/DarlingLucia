@@ -3174,7 +3174,7 @@ fn worker_stack() -> Option<usize> {
     match mb {
         Some(0) => None,
         Some(mb) => Some(mb.min(1024) << 20),
-        None => crate::host::on_wine().then_some(64 << 20),
+        None => Some(if crate::host::on_wine() { 64 << 20 } else { 8 << 20 }),
     }
 }
 

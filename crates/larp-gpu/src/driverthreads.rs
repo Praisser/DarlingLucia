@@ -25,7 +25,11 @@ static FLIP_TRACKERS: std::sync::Mutex<Vec<(usize, i32, usize)>> = std::sync::Mu
 /// and affinity immediately when frame generation turns on.
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn quiet_flip_tracker(aside: bool) {
-    if QUIET_FLIP_TRACKER.swap(aside, Ordering::Relaxed) != aside {
+    let changed = QUIET_FLIP_TRACKER.swap(aside, Ordering::Relaxed) != aside;
+    let empty = FLIP_TRACKERS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    if empty && aside {
+        sweep_and_pin();
+    } else if changed {
         place_flip_trackers(aside);
     }
 }

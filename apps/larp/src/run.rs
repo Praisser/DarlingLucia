@@ -324,6 +324,12 @@ pub fn run(
     // Skips repeated SET_VEHICLE_FIXED calls on an undamaged vehicle.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::repairguard::install(&hash, image.base()) };
+    // Expands end-of-frame return lists and guards vehicle search against unloaded models.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe {
+        larp_hle::lists_of_returns::install(&hash, image.base());
+        larp_hle::vehicle_search::install(&hash, image.base());
+    }
     if larp_hle::modules::lifecycle::pgo_reset_after_compile_enabled() {
         larp_gpu::pipeline::on_warmup_done(|| {
             static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
