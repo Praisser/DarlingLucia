@@ -1062,16 +1062,29 @@ pub(super) fn lanes_in_one(h: u64) -> usize {
 const PACKED: &[(u64, u64)] = include!("by_hash/packed.rs");
 
 /// Whether the pipeline of these two programs runs their packed variants on this host
-/// ([`PACKED`], on NVIDIA cards only, or also on RDNA2+ hosts when `LARP_SHADER_MESH_PACK_EXT=1`);
-/// none with `LARP_PACK_HALVES=0`, and with 1 every pipeline that has them on any card (to measure).
+/// (all compatible mesh+pixel pairs on NVIDIA cards, or RDNA2+ hosts when
+/// `LARP_SHADER_MESH_PACK_EXT=1`): `LARP_PACK_HALVES=0` disables, `listed` restricts to
+/// [`PACKED`], and `1` enables on any card.
 pub fn packs_halves(mesh: u64, pixel: u64) -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_PACK_HALVES").as_deref().map(str::trim) {
-        Ok("0") => Some(false),
-        Ok("1") => Some(true),
-        _ => None,
-    });
-    asked.unwrap_or_else(|| (super::host_nvidia() || mesh_pack_ext_on()) && PACKED.contains(&(mesh, pixel)))
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Off,
+        All,
+        Listed,
+        Default,
+    }
+    static ASKED: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    match *ASKED.get_or_init(|| match std::env::var("LARP_PACK_HALVES").as_deref().map(str::trim) {
+        Ok("0") => Mode::Off,
+        Ok("1") => Mode::All,
+        Ok("listed") => Mode::Listed,
+        _ => Mode::Default,
+    }) {
+        Mode::Off => false,
+        Mode::All => true,
+        Mode::Listed => (super::host_nvidia() || mesh_pack_ext_on()) && PACKED.contains(&(mesh, pixel)),
+        Mode::Default => super::host_nvidia() || mesh_pack_ext_on(),
+    }
 }
 
 /// [`rules_for`] of a program no table names.

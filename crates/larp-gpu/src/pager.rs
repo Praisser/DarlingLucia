@@ -169,8 +169,11 @@ const BURST_HOLD_MS: u64 = 15_000;
 /// Initial settle window before any burst is allowed so fixed card memory
 /// (alias pool, render targets, upscaler) lands first.
 const BURST_SETTLE_MS: u64 = 45_000;
-/// Default rest period between bursts (`LARP_BURST_REST_MS` overrides; `0` disables).
+/// Default rest period between bursts when VRAM is tight (`LARP_BURST_REST_MS` overrides; `0` disables).
 const BURST_REST_DEFAULT_MS: u64 = 60_000;
+/// Shorter rest period when the card still has at least [`BURST_ROOMY_BYTES`] of free headroom.
+const BURST_REST_ROOMY_MS: u64 = 10_000;
+const BURST_ROOMY_BYTES: u64 = 128 << 20;
 
 fn burst_rest_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
@@ -251,8 +254,8 @@ static LOANS: AtomicU64 = AtomicU64::new(0);
 /// Until when ([`burst_now`]) a burst's budget stands; 0: no burst.
 /// Written under the title's lock.
 static BURST_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// Earliest [`burst_now`] when another burst may start after the previous one ended.
-static BURST_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Timestamp (`burst_now`) when the previous burst ended; 0 if none has ended yet.
+static BURST_LAST_END: AtomicU64 = AtomicU64::new(0);
 /// Whether the launch explicitly asked for an uncapped pool (`budget == Some(0)`),
 /// suppressing auto-lowering.
 static EXPLICIT_UNCAPPED: AtomicBool = AtomicBool::new(false);
@@ -961,8 +964,21 @@ impl Locked {
     /// before) where that is not enough or the system gives no figures.
     fn burst(&self, asked: u64, room: u64, now: u64) -> bool {
         let rest = burst_rest_ms();
-        if rest > 0 && (now < BURST_SETTLE_MS || now < BURST_COOLDOWN_UNTIL.load(Relaxed)) {
-            return false;
+        if rest > 0 {
+            if now < BURST_SETTLE_MS {
+                return false;
+            }
+            let last_end = BURST_LAST_END.load(Relaxed);
+            if last_end != 0 {
+                let needed_rest = if room != u64::MAX && room >= BURST_ROOMY_BYTES {
+                    rest.min(BURST_REST_ROOMY_MS)
+                } else {
+                    rest
+                };
+                if now < last_end.saturating_add(needed_rest) {
+                    return false;
+                }
+            }
         }
         let (lowered, budget) = (LOWERED.load(Relaxed), self.budget());
         let to = burst_budget(lowered, OWN.load(Relaxed), budget, room);
@@ -993,9 +1009,8 @@ impl Locked {
                 return;
             }
             BURST_UNTIL.store(0, Relaxed);
-            let rest = burst_rest_ms();
-            if rest > 0 {
-                BURST_COOLDOWN_UNTIL.store(now.saturating_add(rest), Relaxed);
+            if burst_rest_ms() > 0 {
+                BURST_LAST_END.store(now, Relaxed);
             }
         }
         let lowered = LOWERED.load(Relaxed);
