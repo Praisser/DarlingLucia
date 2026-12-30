@@ -236,7 +236,7 @@ fn isolate_fmt26() -> bool {
 
 fn alias_overlap_limit_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_ALIAS_OVERLAP_LIMIT").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("LARP_ALIAS_OVERLAP_LIMIT").as_deref() != Ok("0"))
 }
 
 /// Max host bytes `(a, b)` may overlap, scaled conservatively from shared console bytes.
