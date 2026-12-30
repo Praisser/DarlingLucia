@@ -1,8 +1,7 @@
 //! 64 KiB page-bucketed watch index for `HeapPass` (`LARP_HEAP_WATCH_INDEX`, default ON).
 //!
-//! Ported from Korok `submission/draw/heap/watch.rs`. Avoids linear scanning of
-//! `Picks::by_watch` (~80k watched descriptor ranges) on every `HeapPass` when
-//! only a few memory pages changed.
+//! Avoids linear scanning of `Picks::by_watch` (~80k watched descriptor ranges)
+//! on every `HeapPass` when only a few memory pages changed.
 
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;

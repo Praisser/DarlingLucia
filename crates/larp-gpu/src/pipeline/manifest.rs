@@ -271,7 +271,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_EXPOSURE_WAIT",
     // Room for ray-tracing structures: no program
     "LARP_RT_ROOM",
-    // v2.5.7 Korok CPU ports (Cache: NONE)
+    // Runtime CPU & scheduler toggles (Cache: NONE)
     "LARP_JOB_FUTEX",
     "LARP_CAS_TO_LOCK_ADD",
     "LARP_DIV4_PATCH",
@@ -316,6 +316,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LISTS_OF_RETURNS",
     "LARP_VEHICLE_SEARCH",
     "LARP_WINE_UPLOAD_HVV",
+    "LARP_STREAM_BUDGET_RENDER_SIZE",
+    "LARP_BURST_REST_MS",
+    "LARP_GOVERNOR_RECOVERY",
+    "LARP_CLOSE_LIMIT_MS",
+    "LARP_HIT_RECORD_ENDS",
     "LARP_RECOMP_OCCLUSION",
     "LARP_RT_COLLECTOR_PREFETCH",
     "LARP_WORLD_LOADER_PRIORITY",

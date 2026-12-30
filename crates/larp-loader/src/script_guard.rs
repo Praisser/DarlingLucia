@@ -466,7 +466,7 @@ pub fn script_guard(base: usize) -> bool {
 }
 
 /// `N` bytes at `at`, or `None` where nothing is mapped.
-fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
+pub(crate) fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
     let mut bytes = [0; N];
     let mut done = 0;
     // SAFETY: the system checks the source; the destination is `N` live bytes.

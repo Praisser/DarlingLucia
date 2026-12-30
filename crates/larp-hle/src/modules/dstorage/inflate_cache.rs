@@ -4,7 +4,7 @@
 //! - Unset: `256` MiB when total RAM `< 20 GiB`, `512` MiB when total RAM `>= 20 GiB`.
 //! - `0`: disabled.
 //!
-//! Low-RAM hysteresis (matching Korok `low_ram.rs`) refreshes at most once every `250 ms`
+//! Low-RAM hysteresis refreshes at most once every `250 ms`
 //! via `AtomicBool` + `AtomicU64` timestamp, entering low-RAM only when `ullAvailPhys < 1 GiB`
 //! or `ullAvailPageFile < 2 GiB` and exiting only when `ullAvailPhys >= 2 GiB` and
 //! `ullAvailPageFile >= 3 GiB`. Misses reuse worker-local `Spares` buffers so zero

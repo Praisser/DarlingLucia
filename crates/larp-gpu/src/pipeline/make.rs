@@ -1170,7 +1170,8 @@ fn wait_guarded(p: &Pending, frame: u64, budget: Duration) {
     }
     let us = started.elapsed().as_micros() as u64;
     BLOCKED_US.fetch_add(us, Ordering::Relaxed);
-    crate::host::hitches::pipeline_completed(frame, us, &p.key, p.warmed.load(Ordering::Relaxed), None);
+    let kind = if p.graphics.is_some() { "graphics" } else { "compute" };
+    crate::host::hitches::pipeline_completed(frame, us, &p.key, kind, p.warmed.load(Ordering::Relaxed), None);
 }
 
 /// A draw with `p` is left out from here until it is made.
@@ -1490,8 +1491,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    let kind = if p.graphics.is_some() { "graphics" } else { "compute" };
     crate::host::hitches::pipeline_completed(
-        frame, waited.as_micros() as u64, &p.key, p.warmed.load(Ordering::Relaxed), creation,
+        frame, waited.as_micros() as u64, &p.key, kind, p.warmed.load(Ordering::Relaxed), creation,
     );
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());

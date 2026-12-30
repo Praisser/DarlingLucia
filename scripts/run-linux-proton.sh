@@ -97,6 +97,10 @@ for candidate in \
   "$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamapps/common/Proton - Experimental/proton" \
   "$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamapps/common/Proton 10.0/proton" \
   "$STEAM_COMPAT_CLIENT_INSTALL_PATH/steamapps/common/Proton 9.0/proton" \
+  "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Proton - Experimental/proton" \
+  "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Proton 10.0/proton" \
+  "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Proton 9.0/proton" \
+  "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"/*/proton \
   /usr/share/steam/compatibilitytools.d/*/proton \
   "$HOME/.local/share/Steam/compatibilitytools.d"/*/proton; do
   if [[ -x "$candidate" ]]; then

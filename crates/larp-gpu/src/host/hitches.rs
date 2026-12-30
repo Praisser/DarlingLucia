@@ -42,6 +42,7 @@ pub(crate) fn pipeline_completed(
     frame: u64,
     us: u64,
     key: &str,
+    kind: &'static str,
     warmed: bool,
     creation: Option<crate::pipeline::blobs::CreationTiming>,
 ) {
@@ -51,7 +52,7 @@ pub(crate) fn pipeline_completed(
     PIPELINES.record(local, us);
     if us > limit {
         let timing = creation.filter(|t| t.from_blob.is_some());
-        tracing::info!(frame, local, us, key, warmed,
+        tracing::info!(frame, local, us, key, kind, warmed,
             from_blob = timing.and_then(|t| t.from_blob),
             blob_lookup_us = timing.map(|t| t.lookup.as_micros() as u64),
             driver_us = timing.map(|t| t.driver.as_micros() as u64),

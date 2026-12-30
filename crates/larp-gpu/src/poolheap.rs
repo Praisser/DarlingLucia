@@ -236,7 +236,7 @@ fn isolate_fmt26() -> bool {
 
 fn alias_overlap_limit_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_ALIAS_OVERLAP_LIMIT").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("LARP_ALIAS_OVERLAP_LIMIT").as_deref() == Ok("1"))
 }
 
 /// Max host bytes `(a, b)` may overlap, scaled conservatively from shared console bytes.
@@ -581,11 +581,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         baseline_held >> 20,
         saved_mb,
     );
-    if saved_mb > 0 {
-        tracing::info!("{msg}");
-    } else {
-        tracing::debug!("{msg}");
-    }
+    tracing::info!("{msg}");
     let places = ones
         .iter()
         .enumerate()

@@ -284,9 +284,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A user close (close button, Alt+F4, window or taskbar menu, or direct WM_CLOSE);
+    // hide the window at once so teardown never leaves a frozen frame on screen.
+    if message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+    {
+        // SAFETY: hiding our own top-level title window as the user closes it.
+        unsafe { wm::ShowWindow(hwnd, wm::SW_HIDE) };
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -333,6 +337,22 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         return;
     }
     tracing::info!("title: constraining then suspending ({why})");
+    // Hard process-exit watchdog outside all locks so a stalled writer or
+    // suspend callback can never leave the process hanging after close.
+    let hard_limit = Duration::from_millis(
+        std::env::var("LARP_CLOSE_LIMIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms >= 500)
+            .unwrap_or(4_000),
+    );
+    let _ = std::thread::Builder::new()
+        .name("larp-close-watchdog".into())
+        .spawn(move || {
+            std::thread::sleep(hard_limit);
+            // SAFETY: hard process-exit backstop after close timeout.
+            unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        });
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
@@ -434,7 +454,7 @@ fn end() {
     super::dstorage::flush_hot_profile();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
-    larp_gpu::pipeline::blobs::flush_and_join(std::time::Duration::from_secs(3));
+    larp_gpu::pipeline::blobs::flush_and_join(std::time::Duration::from_secs(1));
     write_profile();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };

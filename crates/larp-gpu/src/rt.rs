@@ -114,11 +114,21 @@ use crate::sparse::{Class, Span, Sparse};
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
+    let default_mb = if crate::host::on_wine()
+        && crate::host::host().is_some_and(|h| {
+            let mem = h.adapter_memory();
+            mem > 0 && mem <= (9u64 << 30)
+        })
+    {
+        256
+    } else {
+        POOL_MB
+    };
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(POOL_MB);
+        .unwrap_or(default_mb);
     mb << 20
 }
 

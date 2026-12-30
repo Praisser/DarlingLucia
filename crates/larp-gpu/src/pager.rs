@@ -163,9 +163,43 @@ const LOAN_STEP: u64 = 64 << 20;
 
 /// The most a burst ([`Locked::burst`]) raises the lowered budget by.
 const BURST: u64 = 512 << 20;
-/// How long a burst's budget stands after it was last raised, in
-/// milliseconds; then it steps back with the use, as a loan does.
+/// How long a burst's budget stands after it was raised, in milliseconds;
+/// then it steps back with the use, as a loan does.
 const BURST_HOLD_MS: u64 = 15_000;
+/// Initial settle window before any burst is allowed so fixed card memory
+/// (alias pool, render targets, upscaler) lands first.
+const BURST_SETTLE_MS: u64 = 45_000;
+/// Default rest period between bursts (`LARP_BURST_REST_MS` overrides; `0` disables).
+const BURST_REST_DEFAULT_MS: u64 = 60_000;
+
+fn burst_rest_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_BURST_REST_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(BURST_REST_DEFAULT_MS)
+    })
+}
+
+fn stream_budget_render_size_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_STREAM_BUDGET_RENDER_SIZE").as_deref() != Ok("0"))
+}
+
+fn env_upscaler_render_scale() -> f64 {
+    if let Ok(raw) = std::env::var("LARP_UPSCALER_SCALE") {
+        if let Ok(v) = raw.trim().parse::<f64>() {
+            if v.is_finite() && v > 0.0 {
+                return v.clamp(0.33, 1.0);
+            }
+        }
+    }
+    let upscaler_on = std::env::var("LARP_UPSCALER")
+        .ok()
+        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "none"));
+    if upscaler_on { 0.67 } else { 1.0 }
+}
 
 /// The title's streaming categories, each with a budget of its own.
 const CATEGORIES: usize = 10;
@@ -217,6 +251,8 @@ static LOANS: AtomicU64 = AtomicU64::new(0);
 /// Until when ([`burst_now`]) a burst's budget stands; 0: no burst.
 /// Written under the title's lock.
 static BURST_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Earliest [`burst_now`] when another burst may start after the previous one ended.
+static BURST_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Whether the launch explicitly asked for an uncapped pool (`budget == Some(0)`),
 /// suppressing auto-lowering.
 static EXPLICIT_UNCAPPED: AtomicBool = AtomicBool::new(false);
@@ -382,6 +418,38 @@ pub fn compute_auto_stream_budget_bytes(
     };
     let pool = ((headroom * share) / 100).max(floor);
     (pool.min(u128::from(u64::MAX)) as u64) & !0xFFFF
+}
+
+/// Extends [`compute_auto_stream_budget_bytes`] with Series X profile overhead
+/// and internal render-resolution target overhead so 8 GB cards stay within
+/// their DXGI budget at 4K/Series X (`LARP_STREAM_BUDGET_RENDER_SIZE=0` reverts).
+fn compute_auto_stream_budget_profile_bytes(
+    available_vram_bytes: u64,
+    hw_rt_enabled: bool,
+    output_pixels: u64,
+    render_scale: f64,
+    series_x: bool,
+) -> u64 {
+    if !stream_budget_render_size_on() {
+        return compute_auto_stream_budget_bytes(available_vram_bytes, hw_rt_enabled, output_pixels);
+    }
+    const MIB: u64 = 1 << 20;
+    const BASELINE_PIXELS: f64 = (1920 * 1080) as f64;
+    let eff_output = if output_pixels == 0 { 1920 * 1080 } else { output_pixels } as f64;
+    let scale = render_scale.clamp(0.33, 1.0);
+    let render_pixels = eff_output * scale * scale;
+    let extra_render_mb = if render_pixels > BASELINE_PIXELS {
+        (((render_pixels - BASELINE_PIXELS) * 280.0) / 1_000_000.0) as u64
+    } else {
+        0
+    };
+    let series_x_mb = if series_x { 350 } else { 0 };
+    let extra_fixed = (extra_render_mb + series_x_mb).saturating_mul(MIB);
+    compute_auto_stream_budget_bytes(
+        available_vram_bytes.saturating_sub(extra_fixed),
+        hw_rt_enabled,
+        output_pixels,
+    )
 }
 
 /// What the desktop and small programs hold beside a game on a PC where the
@@ -626,14 +694,25 @@ fn lower_budget() {
         }
         return;
     }
-    let target = resolve_auto_or_asked_target(
-        asked_raw,
-        auto_marked,
-        process,
-        physical,
-        hw_rt_enabled,
-        pixels,
-    );
+    let series_x = own >= (4u64 << 30);
+    let render_scale = env_upscaler_render_scale();
+    let target = if asked_raw != 0 && !auto_marked {
+        asked_raw
+    } else if process > 0 {
+        compute_auto_stream_budget_profile_bytes(process, hw_rt_enabled, pixels, render_scale, series_x)
+    } else if asked_raw != 0 {
+        asked_raw
+    } else if physical > 0 {
+        compute_auto_stream_budget_profile_bytes(
+            physical.saturating_mul(85) / 100,
+            hw_rt_enabled,
+            pixels,
+            render_scale,
+            series_x,
+        )
+    } else {
+        0
+    };
     let is_auto = asked_raw == 0 || auto_marked;
     let room = resolve_auto_or_asked_target(0, false, process, physical, hw_rt_enabled, pixels);
     if raise::raise(own, if is_auto { 0 } else { asked_raw }, physical, room) {
@@ -892,13 +971,17 @@ impl Locked {
     /// so the title's fit still brings the use back down. False (refused as
     /// before) where that is not enough or the system gives no figures.
     fn burst(&self, asked: u64, room: u64, now: u64) -> bool {
+        let rest = burst_rest_ms();
+        if rest > 0 && (now < BURST_SETTLE_MS || now < BURST_COOLDOWN_UNTIL.load(Relaxed)) {
+            return false;
+        }
         let (lowered, budget) = (LOWERED.load(Relaxed), self.budget());
         let to = burst_budget(lowered, OWN.load(Relaxed), budget, room);
         if to <= budget || self.used().checked_add(asked).is_none_or(|need| need > to) {
             return false;
         }
         self.set_budget(to);
-        if BURST_UNTIL.swap(now + BURST_HOLD_MS, Relaxed) == 0 {
+        if BURST_UNTIL.compare_exchange(0, now + BURST_HOLD_MS, Relaxed, Relaxed).is_ok() {
             tracing::info!(
                 used_mb = self.used() >> 20,
                 room_mb = room >> 20,
@@ -916,10 +999,15 @@ impl Locked {
     fn repay(&self) {
         let until = BURST_UNTIL.load(Relaxed);
         if until != 0 {
-            if burst_now() < until {
+            let now = burst_now();
+            if now < until {
                 return;
             }
             BURST_UNTIL.store(0, Relaxed);
+            let rest = burst_rest_ms();
+            if rest > 0 {
+                BURST_COOLDOWN_UNTIL.store(now.saturating_add(rest), Relaxed);
+            }
         }
         let lowered = LOWERED.load(Relaxed);
         if lowered == 0 || (CEILING.load(Relaxed) == 0 && self.budget() <= lowered) || self.streaming_pause() {
@@ -2476,19 +2564,21 @@ mod tests {
         USED.store(1900 * MIB, Relaxed);
         t.repay();
         assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
-        // The pool full while the game runs: a burst, held for its time.
+        // The pool full while the game runs: refused during settle window, then a burst held for its time.
         USED.store(2000 * MIB, Relaxed);
-        assert!(!t.burst(4 * MIB, u64::MAX, burst_now()), "no figures, no burst");
-        assert!(!t.burst(4 * MIB, 2 * MIB, burst_now()), "no room on the card");
+        let settled = burst_now().saturating_add(BURST_SETTLE_MS);
+        assert!(!t.burst(4 * MIB, 3000 * MIB, 1), "no burst before settle window");
+        assert!(!t.burst(4 * MIB, u64::MAX, settled), "no figures, no burst");
+        assert!(!t.burst(4 * MIB, 2 * MIB, settled), "no room on the card");
         assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
-        assert!(t.burst(4 * MIB, 3000 * MIB, burst_now()));
+        assert!(t.burst(4 * MIB, 3000 * MIB, settled));
         assert_eq!(BUDGET.load(Relaxed), 2512 * MIB);
         USED.store(1900 * MIB, Relaxed);
         t.repay();
         assert_eq!(BUDGET.load(Relaxed), 2512 * MIB);
         // Past the most a burst gives: refused.
         USED.store(2510 * MIB, Relaxed);
-        assert!(!t.burst(4 * MIB, 3000 * MIB, burst_now()));
+        assert!(!t.burst(4 * MIB, 3000 * MIB, settled));
         // Its time over: down with the use to the lowered budget.
         BURST_UNTIL.store(1, Relaxed);
         std::thread::sleep(Duration::from_millis(2));

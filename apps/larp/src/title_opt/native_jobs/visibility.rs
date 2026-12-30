@@ -1,4 +1,4 @@
-//! AVX2 culling & scatter loops for `0x0009_6f50..0x000a_dbb1` (ported from Korok).
+//! AVX2 culling & scatter loops for `0x0009_6f50..0x000a_dbb1`.
 
 use std::arch::x86_64::*;
 
