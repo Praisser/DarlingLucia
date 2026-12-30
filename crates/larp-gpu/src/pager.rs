@@ -184,7 +184,7 @@ fn burst_rest_ms() -> u64 {
 
 fn stream_budget_render_size_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_STREAM_BUDGET_RENDER_SIZE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("LARP_OPT_PROFILE_BUDGET").as_deref() == Ok("1"))
 }
 
 fn env_upscaler_render_scale() -> f64 {
@@ -753,26 +753,15 @@ fn lower_budget() {
         }
         return;
     }
-    let Some((effective, effective_source)) = resolve_effective_budget(
-        asked_raw,
-        explicit_uncapped,
-        auto_marked,
-        process,
-        physical,
-        hw_rt_enabled,
-        pixels,
-        own,
-    ) else {
-        return;
-    };
+    let effective_source = if is_auto { BudgetSource::Auto } else { BudgetSource::Set };
     // SAFETY: the title's live pool usage, eight bytes in its mapped image.
     let live_used = unsafe { (t.used as *const u64).read_volatile() };
     let live_floor = live_used.saturating_add(192 * 1024 * 1024).min(own);
-    let effective = effective.max(live_floor);
+    let effective = target.max(live_floor);
     if auto_marked && asked_raw != 0 && effective != asked_raw {
         tracing::info!(
             estimate_mb = asked_raw >> 20,
-            live_dxgi_mb = effective >> 20,
+            effective_mb = effective >> 20,
             process_budget_mb = process >> 20,
             "streamed memory: auto stream budget refined from {} MB startup estimate to {} MB for live DXGI process budget ({} MB)",
             asked_raw >> 20,

@@ -755,16 +755,17 @@ mod sampler {
                 "-".to_owned()
             };
 
-            let resident = crate::host::private_resident();
-            let commit = crate::host::private_bytes();
+            let (resident, commit, vram, target) = if panel_thread_enabled() {
+                sample_panel_memory_cached()
+            } else {
+                sample_panel_memory_live()
+            };
             let ram_text = if commit > 0 {
                 format!("{:.1} GB ({:.1} cmt)", gb(resident), gb(commit))
             } else {
                 format!("{:.1} GB", gb(resident))
             };
 
-            let vram = crate::host::host().and_then(|h| h.video_memory_groups());
-            let target = vram.map(|g| crate::cardmem::figures().map_or(g[0][0], |f| f.target()));
             let dyn_stage = crate::cardmem::dynamic_stage();
             let (bar_vram_text, vram_text, vram_over_budget) = match (vram, target) {
                 (Some(g), Some(t)) => (
@@ -1083,6 +1084,44 @@ mod sampler {
                 lbl_fps_unit: fps_unit,
             }
         }
+    }
+
+    type PanelMemSample = (u64, u64, Option<[[u64; 4]; 2]>, Option<u64>);
+
+    fn panel_thread_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_OPT_PANEL_THREAD").as_deref() != Ok("0"))
+    }
+
+    fn sample_panel_memory_live() -> PanelMemSample {
+        let resident = crate::host::private_resident();
+        let commit = crate::host::private_bytes();
+        let vram = crate::host::host().and_then(|h| h.video_memory_groups());
+        let target = vram.map(|g| crate::cardmem::figures().map_or(g[0][0], |f| f.target()));
+        (resident, commit, vram, target)
+    }
+
+    /// Reads the latest RAM & DXGI VRAM figures sampled off the Present thread
+    /// (`LARP_OPT_PANEL_THREAD=0` reverts to synchronous Present-thread polling).
+    fn sample_panel_memory_cached() -> PanelMemSample {
+        static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        static CACHE: Mutex<PanelMemSample> = Mutex::new((0, 0, None, None));
+
+        STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("larp-panel-mem".into())
+                .spawn(|| loop {
+                    if STATE.load(Ordering::Relaxed) == 0 {
+                        std::thread::sleep(Duration::from_millis(500));
+                        continue;
+                    }
+                    let sample = sample_panel_memory_live();
+                    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = sample;
+                    std::thread::sleep(Duration::from_millis(250));
+                });
+        });
+
+        *CACHE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[cfg(test)]

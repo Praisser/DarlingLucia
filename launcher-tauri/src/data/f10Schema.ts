@@ -973,6 +973,7 @@ export function buildPresetF10Values(
     base.frame_rate = '1000'
     base.upscaler_mode = 'quality'
     base.dlss_rr = 'off'
+    base.directional_shadow_quality = 'default'
   }
   base.desired_fps = ['30', '40', '60'].includes(base.frame_rate) ? base.frame_rate : 'default'
   return base

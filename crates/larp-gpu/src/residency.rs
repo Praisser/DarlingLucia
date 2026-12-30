@@ -73,18 +73,24 @@ pub(crate) fn priority_enabled() -> bool {
     })
 }
 
+#[inline]
+fn written_first_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| priority_flag_on(std::env::var_os("LARP_OPT_WRITTEN_FIRST").as_deref()))
+}
+
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
 /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
 /// default `NORMAL` priority.
 #[inline]
-pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
+pub(crate) fn for_texture_flags(flags: u32) -> Option<Priority> {
     const ALLOW_RENDER_TARGET: u32 = 1;
     const ALLOW_DEPTH_STENCIL: u32 = 2;
     const ALLOW_UNORDERED_ACCESS: u32 = 4;
     if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
         Some(Priority::Critical)
     } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
-        Some(Priority::Elevated)
+        Some(if written_first_enabled() { Priority::Critical } else { Priority::Elevated })
     } else {
         None
     }
@@ -106,7 +112,6 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
 /// Sets the WDDM residency priority of the title's graphics heap
 /// (`LARP_RESIDENCY_TITLE_HEAP`, default ON; `0`/`off`/`false`/`no` disables)
 /// so Windows does not page it to system RAM under VRAM pressure.
-#[allow(dead_code)]
 pub(crate) fn title_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
     if !title_heap_enabled() {
         return;
@@ -244,7 +249,10 @@ mod priority_tests {
         assert_eq!(for_texture_flags(0x2), Some(Priority::Critical));
         assert_eq!(for_texture_flags(0x1 | 0x4), Some(Priority::Critical));
         assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+        assert_eq!(
+            for_texture_flags(0x4),
+            Some(if written_first_enabled() { Priority::Critical } else { Priority::Elevated })
+        );
     }
 
     #[test]

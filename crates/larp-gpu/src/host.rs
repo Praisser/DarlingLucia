@@ -3871,8 +3871,27 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them.
+/// The most bytes of chunks kept while no list holds them (32 MiB on <9 GiB GPUs,
+/// 128 MiB otherwise; `LARP_OPT_BIND_SPARE_MB` overrides).
 const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST_SMALL_CARD: u64 = 32 << 20;
+
+fn bind_spare_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        if let Some(mb) = std::env::var("LARP_OPT_BIND_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            return mb.min(512) << 20;
+        }
+        let small = host().is_some_and(|h| {
+            let mem = h.adapter_memory();
+            mem > 0 && mem < (9u64 << 30)
+        });
+        if small { SPARE_MOST_SMALL_CARD } else { SPARE_MOST }
+    })
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3973,7 +3992,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, bind_spare_most()) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);

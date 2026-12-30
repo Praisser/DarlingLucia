@@ -2471,6 +2471,7 @@ impl Shadow {
                 (buffer, heap, 0)
             }
         };
+        crate::residency::title_heap(&host.device, &heap);
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
