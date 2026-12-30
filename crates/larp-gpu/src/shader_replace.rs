@@ -462,9 +462,37 @@ fn skipped(hash: &str) -> bool {
     !list.is_empty() && list.split(',').any(|h| h.trim().eq_ignore_ascii_case(hash))
 }
 
+/// Legacy hand-written replacements retired because NVIDIA drivers can return
+/// stale constant rows in mesh pipelines (causing black objects, foliage
+/// flicker, and vehicle artifacts) or bright blocks/speckles in volumetric fog
+/// (`6697dff15287e544`). `LARP_RETIRED_SHADERS=0` re-enables them.
+const RETIRED: &[&str] = &[
+    "6697dff15287e544",
+    "64ea0f3428db6a24",
+    "6539386abadf88c7",
+    "43e24028d4a1faef",
+    "43fc2af1f70920f1",
+    "456f02b52910aabc",
+    "e732a8b4bea4c0dd",
+    "2d0cace65bc05bb2",
+    "1d7b30217b395cd8",
+    "23f70fe3863757dc",
+    "25ebc92075b62822",
+    "72c739b61097456d",
+    "f841ad74ec6e7367",
+    "5bd95fdec765c0d6",
+];
+
+fn retired(hash: &str) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("LARP_RETIRED_SHADERS").as_deref() != Ok("0"));
+    on && RETIRED.contains(&hash)
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     if skipped(hash)
+        || retired(hash)
         || fog_left_out(hash)
         || (NVIDIA_ONLY.contains(&hash) && !larp_shader::emit::host_nvidia())
     {
