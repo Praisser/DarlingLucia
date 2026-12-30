@@ -103,6 +103,11 @@ fn parse_bool_default_on(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+fn dstorage_evict_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bool_default_on(std::env::var("LARP_DSTORAGE_EVICT").ok().as_deref()))
+}
+
 fn compact_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_bool_default_on(std::env::var("LARP_DSTORAGE_STORE_COMPACT").ok().as_deref()))
@@ -2283,9 +2288,10 @@ impl Wanted<'_> {
 
     #[inline]
     pub(crate) fn wants_write(&self) -> bool {
-        let under_cap = STORE
-            .get()
-            .is_some_and(|s| DATA_END.load(Relaxed) < s.cap.saturating_mul(98) / 100);
+        let under_cap = dstorage_evict_on()
+            || STORE
+                .get()
+                .is_some_and(|s| DATA_END.load(Relaxed) < s.cap.saturating_mul(98) / 100);
         should_admit_hot_write_with(
             self.hot_key,
             HOT_MANIFEST.get(),

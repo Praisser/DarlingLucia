@@ -606,7 +606,9 @@ pub(super) fn lookup(key: &Key) -> Option<Arc<Vec<u8>>> {
         return None;
     }
     if is_low_ram() {
-        release_all();
+        if CACHED_BYTES.load(Relaxed) > 0 || SPARE_TOTAL.load(Relaxed) > 0 {
+            release_all();
+        }
         return None;
     }
     let releases = RELEASES.load(Relaxed);
@@ -644,9 +646,12 @@ pub(super) fn insert_owned(key: Key, mut data: Vec<u8>, len: usize) {
     let budget = shard_budget();
     let releases = RELEASES.load(Relaxed);
     data.truncate(len);
-    if budget == 0 || data.capacity().max(data.len()) > budget || is_low_ram() {
-        if is_low_ram() {
-            release_all();
+    let low_ram = is_low_ram();
+    if budget == 0 || data.capacity().max(data.len()) > budget || low_ram {
+        if low_ram {
+            if CACHED_BYTES.load(Relaxed) > 0 || SPARE_TOTAL.load(Relaxed) > 0 {
+                release_all();
+            }
         } else {
             keep_spares(releases, std::iter::once(data));
         }

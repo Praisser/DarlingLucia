@@ -1135,12 +1135,17 @@ fn freeze_guard() -> Option<Duration> {
     })
 }
 
+fn freeze_guard_cold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FREEZE_GUARD_COLD").as_deref() != Ok("0"))
+}
+
 /// Whether the freeze guard may leave out a draw whose pipeline is not made
-/// yet: in play, the scene's own geometry, and a pipeline known from before
-/// (`warmed`: its blob is on disk, so it is soon made). One met for the first
-/// time is still waited for, so a first run on an empty cache draws whole.
+/// yet: in play, the scene's own geometry, and either a warmed pipeline or a
+/// cold scene-geometry pipeline when `LARP_FREEZE_GUARD_COLD` is on (default).
+/// Shadow, bake, screen, and compute passes (`scene == false`) are never skipped.
 fn freeze_guarded(in_world: bool, warmed: bool, quad_variant: bool, scene: bool) -> bool {
-    in_world && warmed && !quad_variant && scene
+    in_world && (warmed || freeze_guard_cold()) && !quad_variant && scene
 }
 
 /// What is left of frame `frame`'s budget. One end for every thread: they
@@ -3790,7 +3795,7 @@ mod tests {
     fn the_freeze_guard_leaves_out_only_known_scene_geometry_in_play() {
         assert!(freeze_guarded(true, true, false, true));
         assert!(!freeze_guarded(false, true, false, true), "at the menu or while loading");
-        assert!(!freeze_guarded(true, false, false, true), "first met in this cache");
+        assert_eq!(freeze_guarded(true, false, false, true), freeze_guard_cold(), "cold scene geometry follows LARP_FREEZE_GUARD_COLD");
         assert!(!freeze_guarded(true, true, true, true), "a quad mask variant has its base");
         assert!(!freeze_guarded(true, true, false, false), "a shadow map, bake or screen pass");
     }

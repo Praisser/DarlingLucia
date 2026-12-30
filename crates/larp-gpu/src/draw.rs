@@ -9288,20 +9288,20 @@ impl State {
                         },
                     );
                     if crate::tablefill::tablefill_delta_patch_on() {
-                        let built_words = &self.built_ref(compute, at).words;
-                        let delta_slot = u32::from(slot);
-                        let delta_ok = built_words.len() >= inplace_count as usize;
-                        if delta_ok {
-                            let words_snapshot = built_words.clone();
+                        let built_words: &[u32] = match at {
+                            At::Slot(s) => &self.table_slots[usize::from(compute)][usize::from(s)].built.words,
+                            At::Persistent(i) => &self.persistent[&i].words,
+                        };
+                        if built_words.len() >= inplace_count as usize {
                             self.inplace_reuse[usize::from(compute)].record_resolved_with(
                                 true,
                                 inplace_scope,
-                                delta_slot,
+                                u32::from(slot),
                                 inplace_layout,
                                 built_count,
                                 table_plan.every_slot,
                                 &table_plan.named_bits,
-                                |k| words_snapshot.get(k as usize).copied(),
+                                |k| built_words.get(k as usize).copied(),
                             );
                         }
                     }
