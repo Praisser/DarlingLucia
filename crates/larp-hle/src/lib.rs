@@ -40,7 +40,6 @@ pub mod population;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
-pub mod modmenu;
 mod minigames;
 pub mod settings;
 pub mod vehicle;

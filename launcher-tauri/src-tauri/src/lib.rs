@@ -12,6 +12,7 @@ mod sampler;
 mod telemetry;
 mod uac;
 mod updater;
+mod virage;
 
 #[tauri::command]
 fn minimize_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
@@ -41,6 +42,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(runner::RunnerState::default())
+        .manage(virage::VirageState::default())
         .setup(|app| {
             use tauri::Manager;
             let backdrops = config::backdrop_dir();
@@ -100,6 +102,16 @@ pub fn run() {
             portwatch::start_presentmon_capture,
             portwatch::stop_presentmon_capture,
             portwatch::validate_frametime_log,
+            virage::get_virage_status,
+            virage::install_virage_bundle,
+            virage::check_virage_idle,
+            virage::run_virage_benchmark,
+            virage::stop_virage_benchmark,
+            virage::list_virage_results,
+            virage::verify_virage_result,
+            virage::open_virage_report,
+            virage::export_virage_zip,
+            virage::delete_virage_result,
         ])
         .run(context)
         .expect("error while running DarlingLucia Launcher");

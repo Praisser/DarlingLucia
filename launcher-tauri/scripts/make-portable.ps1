@@ -18,6 +18,14 @@ $files = [ordered]@{
     'bin/DarlingLucia.exe'      = Join-Path $BinDir 'DarlingLucia.exe'
     'bin/SDL3.dll'              = Join-Path $BinDir 'SDL3.dll'
 }
+$virageDir = Join-Path $BinDir 'virage'
+if (Test-Path -LiteralPath (Join-Path $virageDir 'VIrage-App.exe')) {
+    $virageRoot = (Resolve-Path -LiteralPath $virageDir).Path
+    Get-ChildItem -LiteralPath $virageRoot -File -Recurse | Sort-Object FullName | ForEach-Object {
+        $rel = $_.FullName.Substring($virageRoot.Length).TrimStart('\', '/').Replace('\', '/')
+        $files["bin/virage/$rel"] = $_.FullName
+    }
+}
 $hashes = @{}
 foreach ($name in $files.Keys) {
     $file = Get-Item -LiteralPath $files[$name]

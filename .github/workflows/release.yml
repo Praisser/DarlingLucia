@@ -272,6 +272,21 @@ jobs:
           $sdlDll = Get-ChildItem -Path $sdlDir -Recurse -Filter 'SDL3.dll' | Select-Object -First 1
           if (-not $sdlDll) { throw 'SDL3.dll not found in the SDL3 archive' }
           Copy-Item $sdlDll.FullName 'launcher-tauri\src-tauri\resources\bin\SDL3.dll' -Force
+          # VIrage v1.1.2 headless bundle (GPL-3.0-or-later): bundled into bin\virage\ so testers need no separate install.
+          $virageZip = Join-Path $env:RUNNER_TEMP 'virage-v1.1.2-headless-win-x64.zip'
+          curl.exe -sSL --retry 3 -o $virageZip 'https://github.com/VIrage-bench/VIrage/releases/download/v1.1.2/virage-v1.1.2-headless-win-x64.zip'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $virageHash = (Get-FileHash -Algorithm SHA256 $virageZip).Hash.ToLowerInvariant()
+          if ($virageHash -ne 'ad61aef92d75afbdf7e4d49d50f48e9afc232d759b5cf028362a84e3d6b9a0d3') { throw "VIrage zip checksum mismatch: $virageHash" }
+          $virageTmp = Join-Path $env:RUNNER_TEMP 'virage'
+          Expand-Archive -Path $virageZip -DestinationPath $virageTmp -Force
+          $virageRoot = if (Test-Path (Join-Path $virageTmp 'VIrage-App.exe')) { $virageTmp } else {
+            (Get-ChildItem -Path $virageTmp -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'VIrage-App.exe') } | Select-Object -First 1).FullName
+          }
+          if (-not $virageRoot) { throw 'VIrage-App.exe not found in VIrage headless archive' }
+          $virageStage = 'launcher-tauri\src-tauri\resources\bin\virage'
+          New-Item -ItemType Directory -Force -Path $virageStage | Out-Null
+          Copy-Item -Path (Join-Path $virageRoot '*') -Destination $virageStage -Recurse -Force
           $stage = 'launcher-tauri\src-tauri\resources\bin'
           cargo xtask verify-stage --runtime 'target\release\DarlingLucia.exe' --bin $stage --sdl $sdlDll.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
