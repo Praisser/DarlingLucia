@@ -1773,6 +1773,9 @@ pub(crate) enum Wait {
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
+    /// Before a copy on the card whose source shaders may have written,
+    /// behind the legacy UAV barrier (`card_copy_before`, `card_copy_before_on`).
+    CardCopyBefore,
     /// Between the two copies through a list buffer of `copy_owned`.
     CopyBetween,
     /// After a copy on the card.
@@ -1809,12 +1812,28 @@ impl Wait {
     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
+        self.global_with(copy_source_barrier())
+    }
+
+    fn global_with(self, copy_source: bool) -> Global {
+        const COPY_SOURCE_WAIT: Global = Global {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+        };
+        const SYNC_RAYTRACING_BIT: u32 = 0x100;
+        const SYNC_CLEAR_UAV_BIT: u32 = 0x8000;
+        const CARD_COPY_WAIT: Global = Global {
+            sync: [SYNC_ALL_SHADING | SYNC_RAYTRACING_BIT | SYNC_CLEAR_UAV_BIT | SYNC_COPY, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
+        };
         match self {
             Wait::ClampAfter => Global {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
+            Wait::CopyBefore if copy_source => COPY_SOURCE_WAIT,
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::CardCopyBefore => CARD_COPY_WAIT,
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
             Wait::WindowVisibility => Global {
@@ -1831,6 +1850,8 @@ impl Wait {
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
             },
             #[cfg(feature = "diagnostics")]
+            Wait::Dump if copy_source => COPY_SOURCE_WAIT,
+            #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
     }
@@ -1840,6 +1861,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
+            Wait::CardCopyBefore => "before a copy on the card of what shaders wrote",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
             Wait::WindowVisibility => "after the window visibility dispatch",
@@ -1853,7 +1875,7 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::CopyBefore | Wait::CardCopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
@@ -1879,6 +1901,41 @@ pub(crate) fn window_mask(hash: &str) -> bool {
 pub(crate) fn exposure_sums(hash: &str) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     hash == "214cae4f6e1ef745" && *ON.get_or_init(|| crate::switch_on("LARP_EXPOSURE_WAIT"))
+}
+
+/// `LARP_COPY_SOURCE_BARRIER` (default ON; `0` restores legacy `ACCESS_COMMON`
+/// copy waits). On NVIDIA D3D12 Enhanced Barriers, `SYNC_ALL/ACCESS_COMMON ->
+/// SYNC_COPY/ACCESS_COMMON` and legacy UAV barriers do not order `CopyBufferRegion`
+/// behind preceding shader UAV writes; explicit UAV/COPY_DEST -> COPY_SOURCE/COPY_DEST
+/// global waits enforce ordering.
+pub(crate) fn copy_source_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch_on("LARP_COPY_SOURCE_BARRIER"))
+}
+
+/// Orders a card-side copy on `list` behind preceding shader UAV writes, at most
+/// once per draw/dispatch bind (`HostList::owe_card_copy_wait`).
+pub(crate) fn card_copy_before(list: &HostList) {
+    if copy_source_barrier() && list.take_card_copy_wait() {
+        let g = if list.is_compute() && crate::queues::async_compute_enabled() {
+            sanitize_compute_global(&Wait::CardCopyBefore.global_with(true))
+        } else {
+            Wait::CardCopyBefore.global_with(true)
+        };
+        list.noted_barrier();
+        record(&list.list7, &[g], &[]);
+    }
+}
+
+/// Orders a card-side copy on an owned command list (`list`) behind preceding
+/// shader UAV writes when `LARP_COPY_SOURCE_BARRIER` is enabled.
+pub(crate) fn card_copy_before_on(list: &ID3D12GraphicsCommandList) {
+    if !copy_source_barrier() {
+        return;
+    }
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        record(&list7, &[Wait::CardCopyBefore.global_with(true)], &[]);
+    }
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -4810,6 +4867,23 @@ mod window_visibility_tests {
 #[cfg(test)]
 mod sync_access_tests {
     use super::*;
+
+    #[test]
+    fn copy_source_wait_orders_uav_writes_before_copy_and_respects_opt_out() {
+        let on = Wait::CopyBefore.global_with(true);
+        assert_eq!(on.sync, [SYNC_ALL, SYNC_COPY]);
+        assert_eq!(on.access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST]);
+        assert!(on.global_takes());
+
+        let card = Wait::CardCopyBefore.global_with(true);
+        assert_eq!(card.sync[1], SYNC_COPY);
+        assert_eq!(card.access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST]);
+        assert!(card.global_takes());
+
+        let off = Wait::CopyBefore.global_with(false);
+        assert_eq!(off.sync, [SYNC_ALL, SYNC_COPY]);
+        assert_eq!(off.access, [ACCESS_COMMON, ACCESS_COMMON]);
+    }
 
     #[test]
     fn sync_split_stays_alone_in_side() {

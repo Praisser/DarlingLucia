@@ -5183,6 +5183,7 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
+        list.owe_card_copy_wait();
         let timing = crate::prep_meter::wave10::options();
         if timing.active() && (!timing.passes || !crate::prep_meter::wave10::sample(crate::frame::current())) {
             crate::cardzones::own(list, if compute { "w10 dispatch" } else { "w10 draws" });

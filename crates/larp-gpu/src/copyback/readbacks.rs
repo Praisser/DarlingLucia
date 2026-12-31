@@ -554,6 +554,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
                 }],
             );
         }
+        crate::barriers::card_copy_before_on(list);
         for c in copies {
             for &(from, to) in &c.ranges {
                 if coalesce && from >= to {

@@ -269,6 +269,7 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.last_used_pipeline.store(0, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_copy_wait.store(true, Ordering::Relaxed);
         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).reuse();
@@ -980,6 +981,19 @@ impl HostList {
         Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
     }
 
+    /// Marks that shaders bound on this list may write buffers before the next
+    /// card-side copy, so [`crate::barriers::card_copy_before`] emits one wait.
+    #[inline]
+    pub(crate) fn owe_card_copy_wait(&self) {
+        self.card_copy_wait.store(true, Ordering::Relaxed);
+    }
+
+    /// Consumes the pending card-copy wait flag for [`crate::barriers::card_copy_before`].
+    #[inline]
+    pub(crate) fn take_card_copy_wait(&self) -> bool {
+        self.card_copy_wait.swap(false, Ordering::Relaxed)
+    }
+
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
     /// bytes) the copy is at: what a raw view of the bytes is made from (a
     /// table's constants, `crate::draw`).
@@ -1034,6 +1048,7 @@ impl HostList {
             } else {
                 crate::barriers::record_legacy_barriers(&self.list, &[uav]);
             }
+            crate::barriers::card_copy_before(self);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             crate::barriers::record_legacy_barriers(
                 &self.list,

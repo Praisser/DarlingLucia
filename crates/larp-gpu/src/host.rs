@@ -3089,6 +3089,9 @@ pub(crate) struct HostList {
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
     card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// Whether the next card-side copy on this list owes an Enhanced Barrier
+    /// ordering preceding shader UAV writes (`barriers::card_copy_before`).
+    card_copy_wait: std::sync::atomic::AtomicBool,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -7670,6 +7673,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
+                card_copy_wait: std::sync::atomic::AtomicBool::new(true),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
@@ -13923,6 +13927,7 @@ unsafe fn record_targeted_uav_barriers<'a>(
     if n > 0 {
         unsafe { list.ResourceBarrier(&barriers[..n]) };
     }
+    crate::barriers::card_copy_before_on(list);
 }
 
 #[inline]

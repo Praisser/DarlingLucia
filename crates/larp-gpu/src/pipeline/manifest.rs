@@ -388,6 +388,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Wave 5B (Cache: NONE)
     "LARP_QUEUE_WAIT_DEDUP",
     "LARP_BARRIER_REDUNDANT_FOLD",
+    "LARP_COPY_SOURCE_BARRIER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
