@@ -5371,7 +5371,7 @@ fn raw_thread_input(lparam: isize) {
     if !raw_thread_counts(is_captured(), cap, foreground) {
         return;
     }
-    if MAP_OPEN_HINT.load(Ordering::Relaxed) || crate::settings::is_open() || crate::modmenu::is_open() {
+    if MAP_OPEN_HINT.load(Ordering::Relaxed) || crate::settings::is_open() {
         let now = super::now();
         let last = RAW_THREAD_WAKE_US.load(Ordering::Relaxed);
         if now.saturating_sub(last) >= 50_000 {
@@ -5880,7 +5880,7 @@ pub fn handle_window_message(
     } else {
         crate::mapmouse::is_map_active()
     };
-    let menu_open = crate::settings::is_open() || crate::modmenu::is_open();
+    let menu_open = crate::settings::is_open();
     if menu_open {
         if owns_capture(target) {
             set_capture(hwnd, false);

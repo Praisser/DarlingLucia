@@ -374,7 +374,6 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     if crate::settings::is_open()
-        || crate::modmenu::is_open()
         || !mouse::map_mouse_enabled()
         || !CURSOR_ACTIVE.load(Ordering::Relaxed)
     {

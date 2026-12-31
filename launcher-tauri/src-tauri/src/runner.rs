@@ -428,6 +428,37 @@ pub(crate) fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSe
                 let _ = fs::write(&ini_path, updated);
             }
         }
+        // Default MFG Unlocker overlay hotkey to End (VK_END = 35) instead of Backspace.
+        let ui40_path = mfg_cfg_dir.join("RTX40MFG-UI.ini");
+        let ui40_raw = fs::read_to_string(&ui40_path).unwrap_or_default();
+        let has_toggle = {
+            let mut inside = false;
+            let mut found = false;
+            for line in ui40_raw.lines() {
+                let t = line.trim();
+                if t.starts_with('[') {
+                    inside = t.eq_ignore_ascii_case("[Overlay]");
+                } else if inside {
+                    if let Some((k, _)) = t.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("ToggleKey") {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        };
+        if !has_toggle {
+            let mut lines: Vec<String> = ui40_raw.lines().map(String::from).collect();
+            if let Some(pos) = lines.iter().position(|l| l.trim().eq_ignore_ascii_case("[Overlay]")) {
+                lines.insert(pos + 1, "ToggleKey=35".to_string());
+            } else {
+                lines.push("[Overlay]".to_string());
+                lines.push("ToggleKey=35".to_string());
+            }
+            let _ = fs::write(&ui40_path, lines.join("\r\n") + "\r\n");
+        }
     }
     apply_frame_generation(cmd, settings, mfg_ready);
     if g.skip_intro {

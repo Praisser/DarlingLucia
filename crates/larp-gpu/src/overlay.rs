@@ -14,9 +14,13 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+pub mod atlas;
 mod font;
 mod glyphs;
+pub mod gpu;
+pub mod layout;
 pub mod perf;
+pub mod scene;
 
 pub use glyphs::{PadGlyph, draw_pad_glyph};
 
@@ -165,12 +169,48 @@ enum Content {
 }
 
 static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
-/// Whether any panel shows: the one thing the present reads while none does.
+/// Whether any legacy panel shows: read lock-free while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
-/// Held while a place's flag and [`SHOWN`] change together, so that one
-/// place hiding does not clear [`SHOWN`] while the other is being shown.
+/// Whether any native D3D12 scene (F3 HUD or F1/F10 Settings) is visible.
+static NATIVE_SHOWN: AtomicBool = AtomicBool::new(false);
+static NATIVE_PERF: Mutex<Option<scene::PerfScene>> = Mutex::new(None);
+static NATIVE_MENU: Mutex<Option<scene::MenuScene>> = Mutex::new(None);
+static NATIVE_HITS: Mutex<scene::MenuHitLayout> = Mutex::new(scene::MenuHitLayout { rects: Vec::new(), scrollbar: None });
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
+
+fn sync_native_shown() {
+    let perf = NATIVE_PERF.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let menu = NATIVE_MENU.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    NATIVE_SHOWN.store(perf || menu, Ordering::Release);
+}
+
+pub fn show_perf_scene(scene: scene::PerfScene) {
+    *NATIVE_PERF.lock().unwrap_or_else(|e| e.into_inner()) = Some(scene);
+    sync_native_shown();
+}
+
+pub fn hide_perf_scene() {
+    *NATIVE_PERF.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    sync_native_shown();
+}
+
+pub fn show_menu_scene(scene: scene::MenuScene) {
+    take_away(Place::Middle);
+    *NATIVE_MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some(scene);
+    sync_native_shown();
+}
+
+pub fn hide_menu_scene() {
+    *NATIVE_MENU.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    NATIVE_HITS.lock().unwrap_or_else(|e| e.into_inner()).rects.clear();
+    NATIVE_HITS.lock().unwrap_or_else(|e| e.into_inner()).scrollbar = None;
+    sync_native_shown();
+}
+
+pub fn menu_hit_layout() -> scene::MenuHitLayout {
+    NATIVE_HITS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 fn put(place: Place, panel: Panel) {
     put_content(place, Content::Panel(panel));
@@ -211,6 +251,7 @@ pub fn show_painted_aligned(painter: Painter, alignment: PaintedAlignment) {
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
     take_away(Place::Middle);
+    hide_menu_scene();
 }
 
 /// Shows over the title's weapon wheel, in the middle, the picture `painter`
@@ -226,6 +267,7 @@ pub fn hide_on_wheel() {
 
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
+#[allow(dead_code)]
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
 }
@@ -248,7 +290,7 @@ pub(crate) fn hide_top() {
 
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+    SHOWN.load(Ordering::Acquire) || NATIVE_SHOWN.load(Ordering::Acquire)
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -1164,11 +1206,76 @@ mod copy {
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
+        let mut buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
+        if super::NATIVE_SHOWN.load(std::sync::atomic::Ordering::Acquire) {
+            let perf_snap = super::NATIVE_PERF
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let menu_snap = super::NATIVE_MENU
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if perf_snap.is_some() || menu_snap.is_some() {
+                let mut r_guard = super::gpu::renderer().lock().unwrap_or_else(|e| e.into_inner());
+                let renderer = r_guard.get_or_insert_with(super::gpu::UiGpuRenderer::new);
+                let dpi = dpi_scale(height);
+                let super::gpu::UiGpuRenderer { atlas, cmds, .. } = renderer;
+                cmds.clear();
+                let mut trunc = String::new();
+                let mut draw = super::gpu::UiDraw {
+                    atlas,
+                    cmds,
+                    trunc_scratch: &mut trunc,
+                    alpha_mul: 1.0,
+                    clip: [0.0; 4],
+                };
+                let mut blur_rect: Option<[f32; 4]> = None;
+                let merge_rect = |cur: Option<[f32; 4]>, add: Option<[f32; 4]>| -> Option<[f32; 4]> {
+                    match (cur, add) {
+                        (None, x) | (x, None) => x,
+                        (Some(a), Some(b)) => Some([
+                            a[0].min(b[0]),
+                            a[1].min(b[1]),
+                            a[2].max(b[2]),
+                            a[3].max(b[3]),
+                        ]),
+                    }
+                };
+                if let Some(ref perf) = perf_snap {
+                    draw.alpha_mul = 1.0;
+                    let r = super::layout::build_perf_scene(perf, width, height, dpi, &mut draw);
+                    blur_rect = merge_rect(blur_rect, r);
+                }
+                if let Some(ref menu) = menu_snap {
+                    draw.alpha_mul = if menu.peek { 0.15 } else { 1.0 };
+                    let (r, hits) =
+                        super::layout::build_menu_scene(menu, width, height, dpi, &mut draw);
+                    blur_rect = merge_rect(blur_rect, r);
+                    *super::NATIVE_HITS.lock().unwrap_or_else(|e| e.into_inner()) = hits;
+                }
+                if let Some(held) = renderer.render(
+                    host,
+                    list,
+                    back,
+                    format,
+                    (width, height),
+                    blur_rect,
+                    1.0,
+                    &mut buffers,
+                ) {
+                    buffers.extend(held);
+                }
+            }
+        } else if let Ok(mut guard) = super::gpu::renderer().try_lock()
+            && let Some(renderer) = guard.as_mut()
+        {
+            renderer.drop_blur(&mut buffers);
+        }
         (!buffers.is_empty()).then_some(buffers)
     }
 
