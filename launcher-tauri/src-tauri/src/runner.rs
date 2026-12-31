@@ -295,7 +295,7 @@ fn apply_frame_generation(cmd: &mut Command, settings: &LauncherSettings, mfg_re
     }
 }
 
-fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
+pub(crate) fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
     let g = &settings.graphics;
     let base_dir = crate::config::effective_data_dir(settings);
     let cache_dir = crate::config::effective_cache_dir(settings);
@@ -442,6 +442,33 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     if ov.get("LARP_HOLD_FPS").is_some_and(|v| v.trim() == "1") {
         cmd.env("LARP_HOLD_FPS", "1");
     }
+    if ov.get("perf_overlay").is_some_and(|v| v.trim() == "1") {
+        cmd.env("LARP_PERF_OVERLAY", "1");
+    }
+    if ov.get("advisor").is_some_and(|v| v.trim() == "0") {
+        cmd.env("LARP_NO_ADVISOR", "1");
+    }
+    if ov.get("stretch").is_some_and(|v| v.trim() == "1") {
+        cmd.env("LARP_STRETCH", "1");
+    }
+    if let Some(v) = ov.get("fg_backend").map(|s| s.trim()).filter(|s| matches!(*s, "ngx" | "streamline")) {
+        cmd.env("LARP_FG_BACKEND", v);
+    }
+    if let Some(v) = ov.get("fsr_version").map(|s| s.trim()).filter(|s| matches!(*s, "3.1" | "4.0")) {
+        cmd.env("LARP_FSR_VERSION", v);
+    }
+    if let Some(v) = ov.get("fsr_fg_version").map(|s| s.trim()).filter(|s| matches!(*s, "3.1" | "4.0")) {
+        cmd.env("LARP_FSR_FG_VERSION", v);
+    }
+    if let Some(v) = ov.get("card_budget").map(|s| s.trim()).filter(|s| s.parse::<u64>().is_ok_and(|n| n > 0)) {
+        cmd.args(["--card-budget", v]);
+    }
+    if let Some(v) = ov.get("ds_trigger_strength").map(|s| s.trim()).filter(|s| matches!(*s, "strong" | "medium" | "weak" | "off")) {
+        cmd.env("LARP_DS_TRIGGER_STRENGTH", v);
+    }
+    if let Some(v) = ov.get("haptics_gain").map(|s| s.trim()).filter(|s| s.parse::<u32>().is_ok()) {
+        cmd.env("LARP_HAPTICS_GAIN_DB", v);
+    }
     if let Some(value) = ov.get("reflex_with_xefg") {
         cmd.env("LARP_REFLEX_WITH_XEFG", value);
     }
@@ -573,7 +600,7 @@ fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
 /// Creates/refreshes a zero-cost hardlink `victory.exe` beside `DarlingLucia.exe`
 /// (falling back to copy if needed) so PresentMon, CapFrameX, OCAT, and PortWatch
 /// all see the live game process as `victory.exe`.
-fn resolve_launch_exe(rt: &Path) -> std::path::PathBuf {
+pub(crate) fn resolve_launch_exe(rt: &Path) -> std::path::PathBuf {
     let Some(dir) = rt.parent() else {
         return rt.to_path_buf();
     };
