@@ -850,6 +850,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         state.on = on;
         state.generated = generated;
         ACTIVE.store(generated, Release);
+        crate::driverthreads::quiet_flip_tracker(!on);
         if !on {
             FG_PER.store(1, Relaxed);
         }

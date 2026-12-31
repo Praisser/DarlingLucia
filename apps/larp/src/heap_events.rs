@@ -7,11 +7,11 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use larp_game::hooks::{Function, HeapEvents, ViewItems};
-use larp_hle::heapfeed::{self, Event};
+use larp_game::hooks::{FrameHeapGlobals, Function, HeapEvents, ViewItems};
+use larp_hle::heapfeed::{self, Event, Late};
 
 /// The build's table and the image's base, set before the first detour is
 /// placed.
@@ -130,12 +130,60 @@ impl Pool {
 /// the only releases of a page to the free list.
 struct Marks {
     heaps: Mutex<[(usize, usize); 3]>,
+    /// The job wrote the gpupool region back too, since the last flip.
+    region: AtomicBool,
+    /// The job of the frame the last flip ended has written everything back.
+    ended: AtomicBool,
     pool: OnceLock<Pool>,
 }
 
-static MARKS: Marks = Marks { heaps: Mutex::new([(0, 0); 3]), pool: OnceLock::new() };
+static MARKS: Marks = Marks::new();
+
+/// Whether the byte that says the frame's heaps are open
+/// (`FrameHeapGlobals::open`) has been seen at 0 and not at 0. Until both
+/// have been, its address may be wrong: no present sends the heaps
+/// ([`late_ranges`]) and no mark is withheld ([`job_range`]).
+struct Opens([AtomicBool; 2]);
+
+static OPENS: Opens = Opens::new();
+
+impl Opens {
+    const fn new() -> Opens {
+        Opens([const { AtomicBool::new(false) }; 2])
+    }
+
+    fn note(&self, open: bool) {
+        self.0[usize::from(open)].store(true, Ordering::Relaxed);
+    }
+
+    fn change(&self) -> bool {
+        self.0.iter().all(|seen| seen.load(Ordering::Relaxed))
+    }
+}
 
 impl Marks {
+    const fn new() -> Marks {
+        Marks {
+            heaps: Mutex::new([(0, 0); 3]),
+            region: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            pool: OnceLock::new(),
+        }
+    }
+
+    /// Whether the job wrote heap `i` back whole: `len` bytes from `base`.
+    fn job_did(&self, i: usize, (base, len): (usize, usize)) -> bool {
+        let (of, end) = self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i];
+        base == 0 || len == 0 || (of == base && end >= base + len)
+    }
+
+    /// At a flip, before the heaps' marks are taken: whether the job of the
+    /// frame that ends was done with these heaps and the region.
+    fn ends(&self, heaps: &[(usize, usize)]) {
+        let heaps = heaps.iter().enumerate().all(|(i, &range)| self.job_did(i, range));
+        self.ended.store(self.region.swap(false, Ordering::AcqRel) && heaps, Ordering::Release);
+    }
+
     /// The write-back job wrote heap `i` back from its base to `end`.
     fn job_wrote(&self, i: usize, base: usize, end: usize) {
         self.heaps.lock().unwrap_or_else(PoisonError::into_inner)[i] = (base, end);
@@ -175,7 +223,7 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark ([`job_range`]). Then the function.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -183,19 +231,129 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         return original(address, len);
     }
     if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
-        }
-        let f = &t.frame_heaps;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
-            }
+        // SAFETY: the table is of the image at `image`.
+        unsafe {
+            job_range(&t.frame_heaps, *image, (&MARKS, &OPENS), (address, len), |address, len| {
+                heapfeed::written(address, len, Event::WriteBack);
+            });
         }
     }
     original(address, len)
+}
+
+/// Sends one range of a write-back, and marks the heap it starts as written
+/// back up to its end, if the heaps were closed before the bytes were
+/// taken. A job that runs after the title has gone on reads the next
+/// frame's heaps while they are being filled: a mark from it would have the
+/// next flip leave out bytes that were not final when they went up. The
+/// heaps may close while the bytes are being taken, so the byte is read
+/// before.
+///
+/// # Safety
+/// `f` is the table of the image at `image`.
+unsafe fn job_range(
+    f: &FrameHeapGlobals,
+    image: usize,
+    (marks, opens): (&Marks, &Opens),
+    (address, len): (usize, usize),
+    send: impl FnOnce(usize, usize),
+) {
+    // SAFETY: by the contract.
+    let closed = unsafe { heaps_closed(f, image) };
+    fence(Ordering::Acquire);
+    if len > 0 {
+        send(address, len);
+    }
+    for (i, &heap) in f.written_back.iter().enumerate() {
+        // SAFETY: the title's global, eight bytes per heap.
+        let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+        if base != 0 && base == address {
+            opens.note(!closed);
+            if closed || !opens.change() {
+                marks.job_wrote(i, base, address + len);
+            }
+        }
+    }
+    // SAFETY: by the contract, eight bytes each.
+    let (region, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
+    if region != 0 && region == address && len >= bytes {
+        // With the next frame's heaps open it is the job of the frame before.
+        (if closed { &marks.region } else { &marks.ended }).store(true, Ordering::Release);
+    }
+}
+
+/// Whether the frame's heaps are closed: their bytes are final.
+///
+/// # Safety
+/// `f` is the table of the image at `image`.
+unsafe fn heaps_closed(f: &FrameHeapGlobals, image: usize) -> bool {
+    // SAFETY: by the contract, one byte.
+    unsafe { global::<u8>(image + f.open) == 0 }
+}
+
+/// The ranges the title's write-back job writes back, as they stand: heaps
+/// 1 to 3 from their base up to their bottom cursor, and the whole gpupool
+/// region.
+///
+/// # Safety
+/// `f` is the table of the image at `image`.
+unsafe fn job_ranges(f: &FrameHeapGlobals, image: usize) -> ([(usize, usize); 3], (usize, usize)) {
+    // SAFETY: by the contract, eight bytes each; the state's low dword is
+    // the bottom cursor.
+    unsafe {
+        let heaps = f.written_back.map(|heap| {
+            let at = image + size_of::<u64>() * heap;
+            (global(at + f.base), global::<u64>(at + f.state) as u32 as usize)
+        });
+        (heaps, (global(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize))
+    }
+}
+
+/// What a present that comes before the job sends in its place, without what
+/// the job has written back already, and whether the next frame's heaps were
+/// open. Then the heaps are left out: the flip announced what the job had
+/// not, and a copy of bytes still being filled could land after the final
+/// ones. The heaps count as closed only if they were so before and after
+/// their ranges were read, and only once the byte that says so has been seen
+/// to change ([`Opens`]).
+///
+/// # Safety
+/// `f` is the table of the image at `image`.
+unsafe fn late_ranges(f: &FrameHeapGlobals, image: usize, marks: &Marks, opens: &Opens) -> (Vec<(usize, usize)>, bool) {
+    // SAFETY: by the contract.
+    let ((heaps, region), closed) = unsafe {
+        let before = heaps_closed(f, image);
+        fence(Ordering::Acquire);
+        let ranges = job_ranges(f, image);
+        fence(Ordering::Acquire);
+        (ranges, before && heaps_closed(f, image))
+    };
+    let mut late = Vec::new();
+    if closed && opens.change() {
+        late.extend(heaps.iter().enumerate().filter(|&(i, &heap)| !marks.job_did(i, heap)).map(|(_, &heap)| heap));
+    }
+    let done = if closed { &marks.region } else { &marks.ended };
+    if region.0 != 0 && region.1 != 0 && !done.load(Ordering::Acquire) {
+        late.push(region);
+    }
+    (late, !closed)
+}
+
+/// For a present that comes before the title's write-back job
+/// (`heapfeed::set_late`): announces what that job would, but leaves the
+/// marks alone: the job is still to come and says itself how far it went.
+fn send_for_late_job() -> Option<Late> {
+    let (t, image) = TABLE.get()?;
+    // SAFETY: the table is of the image at `image`, whose heaps are laid
+    // out: the title has given a queue a list.
+    let (ranges, next_open) = unsafe { late_ranges(&t.frame_heaps, *image, &MARKS, &OPENS) };
+    if ranges.is_empty() {
+        return None;
+    }
+    for &(address, len) in &ranges {
+        heapfeed::written(address, len, Event::WriteBack);
+    }
+    Some(Late { next_open, bytes: ranges.iter().map(|r| r.1 as u64).sum() })
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -214,11 +372,28 @@ extern "system" fn flipping() -> u64 {
         // SAFETY: the table's globals of this image; the flip runs on the
         // update thread with the render thread idle, so each heap's base and
         // cursors are those of the ending frame.
-        unsafe { flip_ranges(t, *image) };
+        unsafe {
+            OPENS.note(!heaps_closed(&t.frame_heaps, *image));
+            flip_ranges(t, *image);
+        }
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
         }
+        let result = original();
+        // SAFETY: as above.
+        OPENS.note(!unsafe { heaps_closed(&t.frame_heaps, *image) });
+        if flips == FLIPS_PER_LINE {
+            if OPENS.change() {
+                tracing::info!("heap events: the byte that says the frame's heaps are open changes; a late frame's data is sent");
+            } else {
+                tracing::warn!(
+                    "heap events: the byte that says the frame's heaps are open never changes at a flip; a late frame's \
+                     heaps are not sent until it does"
+                );
+            }
+        }
+        return result;
     }
     original()
 }
@@ -239,6 +414,8 @@ const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
 /// laid out.
 unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     let f = &t.frame_heaps;
+    // SAFETY: by the contract.
+    MARKS.ends(&unsafe { job_ranges(f, image) }.0);
     for (i, &heap) in f.written_back.iter().enumerate() {
         // SAFETY: by the contract, eight bytes per heap each; the state's
         // low dword is the bottom cursor.
@@ -337,6 +514,193 @@ unsafe fn walk_freed(t: &HeapEvents, image: usize, batch: usize, each: impl FnMu
 /// # Safety
 /// As [`walk_freed`]; the two offsets are those of one of an entry's page
 /// chains.
+const BATCH_SPAN_CAP: usize = 64;
+
+#[inline]
+fn read_guarded_usize(address: usize) -> Option<usize> {
+    let mut bytes = [0u8; size_of::<usize>()];
+    heapfeed::read_title_guarded(address, &mut bytes).then(|| usize::from_ne_bytes(bytes))
+}
+
+#[inline]
+fn read_guarded_u32(address: usize) -> Option<u32> {
+    let mut bytes = [0u8; size_of::<u32>()];
+    heapfeed::read_title_guarded(address, &mut bytes).then(|| u32::from_ne_bytes(bytes))
+}
+
+#[inline]
+fn span_bounds(fields: &[(usize, usize)]) -> (usize, usize) {
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    for &(off, size) in fields {
+        lo = lo.min(off);
+        hi = hi.max(off.saturating_add(size));
+    }
+    (lo, hi.saturating_sub(lo))
+}
+
+#[inline]
+fn decode_usize(buf: &[u8], base_off: usize, off: usize) -> usize {
+    let start = off - base_off;
+    let mut raw = [0u8; size_of::<usize>()];
+    raw.copy_from_slice(&buf[start..start + size_of::<usize>()]);
+    usize::from_ne_bytes(raw)
+}
+
+#[inline]
+fn decode_u32(buf: &[u8], base_off: usize, off: usize) -> u32 {
+    let start = off - base_off;
+    let mut raw = [0u8; size_of::<u32>()];
+    raw.copy_from_slice(&buf[start..start + size_of::<u32>()]);
+    u32::from_ne_bytes(raw)
+}
+
+/// Reads `(head_a, head_b, next)` from a submit-batch entry using a single
+/// SEH-guarded bulk copy into stack scratch when `batch_read_on()` is active,
+/// falling back to per-field guarded reads on a partial/unmapped fault.
+#[inline]
+unsafe fn read_entry_heads_batch(
+    entry: usize,
+    head_a_at: usize,
+    head_b_at: usize,
+    next_at: usize,
+    batched: bool,
+) -> Option<(usize, usize, usize)> {
+    if batched {
+        let (lo, len) = span_bounds(&[
+            (head_a_at, size_of::<usize>()),
+            (head_b_at, size_of::<usize>()),
+            (next_at, size_of::<usize>()),
+        ]);
+        if len <= BATCH_SPAN_CAP {
+            let mut scratch = [0u8; BATCH_SPAN_CAP];
+            if heapfeed::read_title_guarded(entry.checked_add(lo)?, &mut scratch[..len]) {
+                return Some((
+                    decode_usize(&scratch[..len], lo, head_a_at),
+                    decode_usize(&scratch[..len], lo, head_b_at),
+                    decode_usize(&scratch[..len], lo, next_at),
+                ));
+            }
+        }
+        return Some((
+            read_guarded_usize(entry.checked_add(head_a_at)?)?,
+            read_guarded_usize(entry.checked_add(head_b_at)?)?,
+            read_guarded_usize(entry.checked_add(next_at)?)?,
+        ));
+    }
+    // SAFETY: rollback path when `LARP_HEAP_EVENTS_BATCH_READ=0`.
+    unsafe {
+        Some((
+            load(entry + head_a_at),
+            load(entry + head_b_at),
+            load(entry + next_at),
+        ))
+    }
+}
+
+/// Reads `(memory, next)` from a transient page record using a single
+/// SEH-guarded bulk copy into stack scratch when `batched` is true, falling
+/// back to per-field guarded reads on a partial/unmapped fault.
+#[inline]
+unsafe fn read_page_record_batch(
+    record: usize,
+    memory_at: usize,
+    next_at: usize,
+    batched: bool,
+) -> Option<(usize, usize)> {
+    if batched {
+        let (lo, len) = span_bounds(&[
+            (memory_at, size_of::<usize>()),
+            (next_at, size_of::<usize>()),
+        ]);
+        if len <= BATCH_SPAN_CAP {
+            let mut scratch = [0u8; BATCH_SPAN_CAP];
+            if heapfeed::read_title_guarded(record.checked_add(lo)?, &mut scratch[..len]) {
+                return Some((
+                    decode_usize(&scratch[..len], lo, memory_at),
+                    decode_usize(&scratch[..len], lo, next_at),
+                ));
+            }
+        }
+        return Some((
+            read_guarded_usize(record.checked_add(memory_at)?)?,
+            read_guarded_usize(record.checked_add(next_at)?)?,
+        ));
+    }
+    // SAFETY: rollback path when `LARP_HEAP_EVENTS_BATCH_READ=0`.
+    unsafe { Some((load(record + memory_at), load(record + next_at))) }
+}
+
+/// Reads `(page_record, cursor, left)` from a context's page state using a
+/// single SEH-guarded bulk copy into stack scratch when `batched` is true.
+#[inline]
+unsafe fn read_page_state_batch(
+    cmdbuf: usize,
+    page_at: usize,
+    cursor_at: usize,
+    left_at: usize,
+    batched: bool,
+) -> Option<(usize, usize, usize)> {
+    if batched {
+        let (lo, len) = span_bounds(&[
+            (page_at, size_of::<usize>()),
+            (cursor_at, size_of::<usize>()),
+            (left_at, size_of::<u32>()),
+        ]);
+        if len <= BATCH_SPAN_CAP {
+            let mut scratch = [0u8; BATCH_SPAN_CAP];
+            if heapfeed::read_title_guarded(cmdbuf.checked_add(lo)?, &mut scratch[..len]) {
+                return Some((
+                    decode_usize(&scratch[..len], lo, page_at),
+                    decode_usize(&scratch[..len], lo, cursor_at),
+                    decode_u32(&scratch[..len], lo, left_at) as usize,
+                ));
+            }
+        }
+        return Some((
+            read_guarded_usize(cmdbuf.checked_add(page_at)?)?,
+            read_guarded_usize(cmdbuf.checked_add(cursor_at)?)?,
+            read_guarded_u32(cmdbuf.checked_add(left_at)?)? as usize,
+        ));
+    }
+    // SAFETY: rollback path when `LARP_HEAP_EVENTS_BATCH_READ=0`.
+    unsafe {
+        Some((
+            load(cmdbuf + page_at),
+            load(cmdbuf + cursor_at),
+            load::<u32>(cmdbuf + left_at) as usize,
+        ))
+    }
+}
+
+unsafe fn walk_record_chain(
+    pool: Option<&Pool>,
+    page: usize,
+    most: usize,
+    mut record: usize,
+    memory_at: usize,
+    next_at: usize,
+    pages: &mut usize,
+    batched: bool,
+    mut each: impl FnMut(Option<&Pool>, usize, usize),
+) -> bool {
+    while record != 0 {
+        *pages += 1;
+        if *pages > most {
+            seen(WALK_STOPPED, 1);
+            return false;
+        }
+        // SAFETY: by contract of caller (`walk_pages` / `enqueue_pages`).
+        let Some((memory, next)) = (unsafe { read_page_record_batch(record, memory_at, next_at, batched) }) else {
+            seen(WALK_STOPPED, 1);
+            return false;
+        };
+        each(pool, memory, page);
+        record = next;
+    }
+    true
+}
+
 unsafe fn walk_pages(
     t: &HeapEvents,
     image: usize,
@@ -355,27 +719,44 @@ unsafe fn walk_pages(
     // A page is on one chain at a time.
     let most = pool.map_or(WALK_GUARD, |p| p.marks.len());
     let (mut entries, mut pages) = (0, 0);
-    // SAFETY: by the contract: the batch's entries and their freed page
-    // chains, each ending at 0, every link read only when not 0.
+    let batched = batch_read_on();
+    // SAFETY: by the contract: the batch's entries and their page chains,
+    // each ending at 0, read with SEH-guarded bulk spans when `batched`.
     unsafe {
-        let mut entry: usize = load(batch + tp.batch_entries_at);
+        let Some(mut entry) = (if batched {
+            read_guarded_usize(batch + tp.batch_entries_at)
+        } else {
+            Some(load(batch + tp.batch_entries_at))
+        }) else {
+            seen(WALK_STOPPED, 1);
+            return;
+        };
         while entry != 0 {
             entries += 1;
             if entries > WALK_GUARD {
                 seen(WALK_STOPPED, 1);
                 return;
             }
-            let mut record: usize = load(entry + head_at);
-            while record != 0 {
-                pages += 1;
-                if pages > most {
-                    seen(WALK_STOPPED, 1);
-                    return;
-                }
-                each(pool, load(record + tp.page_memory_at), page);
-                record = load(record + next_at);
+            let Some((record, _, next_entry)) =
+                read_entry_heads_batch(entry, head_at, head_at, tp.entry_next_at, batched)
+            else {
+                seen(WALK_STOPPED, 1);
+                return;
+            };
+            if !walk_record_chain(
+                pool,
+                page,
+                most,
+                record,
+                tp.page_memory_at,
+                next_at,
+                &mut pages,
+                batched,
+                &mut each,
+            ) {
+                return;
             }
-            entry = load(entry + tp.entry_next_at);
+            entry = next_entry;
         }
     }
 }
@@ -405,6 +786,44 @@ struct Held {
 /// page's mark until the page is released.
 static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
 
+/// `LARP_COMPUTE_PAGES` (read once), on unless turned off: a compute batch's
+/// enqueue sends the pages its context retired and still holds too, as the
+/// graphics queue's does ([`enqueue_pages`]); off: only the freed ones.
+fn compute_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_COMPUTE_PAGES").ok().is_none_or(|v| {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no"))
+        })
+    })
+}
+
+/// The page the context at `cmdbuf` kept at its kick before, with its cursor
+/// there, if it has left that page since. What it keeps now (`now`, the same
+/// two) takes its place.
+fn left_since(cmdbuf: usize, now: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = match now {
+        Some(now) => last.insert(cmdbuf, now),
+        None => last.remove(&cmdbuf),
+    };
+    before.filter(|b| now.is_none_or(|n| n.0 != b.0))
+}
+
+/// What a context wrote after a kick in a page it has left since (`left`: the
+/// page's memory and the cursor at that kick): the bytes below that cursor, if
+/// the page is not released (its mark is still that cursor).
+fn send_left(t: &HeapEvents, image: usize, left: Option<(usize, usize)>) {
+    if let Some((memory, cursor)) = left
+        && cursor > memory
+        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
+        && mark.load(Ordering::Acquire) == cursor
+    {
+        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+    }
+}
+
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
 /// retired and still holds: a context changes page when the current one is
@@ -431,43 +850,132 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     thread_local! {
-        static FREED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        static SCRATCH: std::cell::RefCell<(Vec<usize>, Vec<usize>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
     let tp = &t.transient;
-    let mut fallback = Vec::new();
-    FREED.with(|cell| {
-        let mut borrowed = cell.try_borrow_mut().ok();
-        let freed = match borrowed.as_deref_mut() {
-            Some(v) => v,
-            None => &mut fallback,
-        };
-        freed.clear();
-        // SAFETY: by the contract.
-        unsafe {
-            walk_freed(t, image, batch, |pool, memory, page| {
-                freed.push(memory);
-                release_page(pool, memory, page);
-            });
-            walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-                if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                    heapfeed::written(memory, page, Event::TransientRetired);
+    let batched = batch_read_on();
+    if batched {
+        let pool = MARKS.pool(t, image);
+        // SAFETY: by the contract, the title's global.
+        let page = pool.map_or_else(|| unsafe { global::<u32>(image + tp.page_size) } as usize, |p| p.page);
+        if batch != 0 && page != 0 {
+            let most = pool.map_or(WALK_GUARD, |p| p.marks.len());
+            let mut fallback = (Vec::new(), Vec::new());
+            SCRATCH.with(|cell| {
+                let mut borrowed = cell.try_borrow_mut().ok();
+                let (freed, taken_heads) = match borrowed.as_deref_mut() {
+                    Some(v) => v,
+                    None => &mut fallback,
+                };
+                freed.clear();
+                taken_heads.clear();
+                let (mut entries, mut freed_pages, mut taken_pages) = (0, 0, 0);
+                // SAFETY: walks each batch entry once via a single SEH-guarded
+                // bulk span covering `(entry_taken_at, entry_freed_at, entry_next_at)`,
+                // deferring `taken` chains until all `freed` pages are collected.
+                unsafe {
+                    if let Some(mut entry) = read_guarded_usize(batch + tp.batch_entries_at) {
+                        while entry != 0 {
+                            entries += 1;
+                            if entries > WALK_GUARD {
+                                seen(WALK_STOPPED, 1);
+                                break;
+                            }
+                            let Some((freed_head, taken_head, next_entry)) = read_entry_heads_batch(
+                                entry,
+                                tp.entry_freed_at,
+                                tp.entry_taken_at,
+                                tp.entry_next_at,
+                                true,
+                            ) else {
+                                seen(WALK_STOPPED, 1);
+                                break;
+                            };
+                            if taken_head != 0 {
+                                taken_heads.push(taken_head);
+                            }
+                            if !walk_record_chain(
+                                pool,
+                                page,
+                                most,
+                                freed_head,
+                                tp.page_memory_at,
+                                tp.page_next_at,
+                                &mut freed_pages,
+                                true,
+                                |pool, memory, page| {
+                                    freed.push(memory);
+                                    release_page(pool, memory, page);
+                                },
+                            ) {
+                                break;
+                            }
+                            entry = next_entry;
+                        }
+                        for &taken_head in taken_heads.iter() {
+                            if !walk_record_chain(
+                                pool,
+                                page,
+                                most,
+                                taken_head,
+                                tp.page_memory_at,
+                                tp.page_next_taken_at,
+                                &mut taken_pages,
+                                true,
+                                |_, memory, page| {
+                                    if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+                                        heapfeed::written(memory, page, Event::TransientRetired);
+                                    }
+                                },
+                            ) {
+                                break;
+                            }
+                        }
+                    } else {
+                        seen(WALK_STOPPED, 1);
+                    }
+                }
+                freed.clear();
+                taken_heads.clear();
+                if freed.capacity() > 256 {
+                    freed.shrink_to(256);
+                }
+                if taken_heads.capacity() > 256 {
+                    taken_heads.shrink_to(256);
                 }
             });
         }
-        freed.clear();
-        if freed.capacity() > 256 {
-            freed.shrink_to(256);
-        }
-    });
+    } else {
+        let mut fallback = (Vec::new(), Vec::new());
+        SCRATCH.with(|cell| {
+            let mut borrowed = cell.try_borrow_mut().ok();
+            let (freed, _) = match borrowed.as_deref_mut() {
+                Some(v) => v,
+                None => &mut fallback,
+            };
+            freed.clear();
+            // SAFETY: by the contract (rollback path when `LARP_HEAP_EVENTS_BATCH_READ=0`).
+            unsafe {
+                walk_freed(t, image, batch, |pool, memory, page| {
+                    freed.push(memory);
+                    release_page(pool, memory, page);
+                });
+                walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
+                    if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+                        heapfeed::written(memory, page, Event::TransientRetired);
+                    }
+                });
+            }
+            freed.clear();
+            if freed.capacity() > 256 {
+                freed.shrink_to(256);
+            }
+        });
+    }
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
-    if let Some((memory, cursor)) = held.left
-        && cursor > memory
-        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
-        && mark.load(Ordering::Acquire) == cursor
-    {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
-    }
+    send_left(t, image, held.left);
 }
 
 /// One released page at `memory`, `page` bytes.
@@ -512,16 +1020,29 @@ struct PageState {
 /// `cmdbuf` is a context's page state, laid out as `t` says.
 unsafe fn page_state(t: &HeapEvents, cmdbuf: usize) -> PageState {
     let tp = &t.transient;
-    // SAFETY: by the contract; the record's memory read only when there is
-    // a record.
+    let batched = batch_read_on();
+    // SAFETY: by the contract; reads `(page_at, cursor_at, left_at)` in one
+    // SEH-guarded bulk span when `batched` is true, and `page_memory_at` only
+    // when `record != 0`.
     unsafe {
-        let record: usize = load(cmdbuf + tp.page_at);
-        PageState {
-            record,
-            memory: if record == 0 { 0 } else { load(record + tp.page_memory_at) },
-            cursor: load(cmdbuf + tp.cursor_at),
-            left: load::<u32>(cmdbuf + tp.left_at) as usize,
-        }
+        let Some((record, cursor, left)) =
+            read_page_state_batch(cmdbuf, tp.page_at, tp.cursor_at, tp.left_at, batched)
+        else {
+            seen(WALK_STOPPED, 1);
+            return PageState { record: 0, memory: 0, cursor: 0, left: 0 };
+        };
+        let memory = if record == 0 {
+            0
+        } else if batched {
+            let Some(m) = record.checked_add(tp.page_memory_at).and_then(read_guarded_usize) else {
+                seen(WALK_STOPPED, 1);
+                return PageState { record: 0, memory: 0, cursor: 0, left: 0 };
+            };
+            m
+        } else {
+            load(record + tp.page_memory_at)
+        };
+        PageState { record, memory, cursor, left }
     }
 }
 
@@ -660,7 +1181,12 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
 }
 
 /// In place of `frame_gpuqueue_enqueue_batch(queue, batch, ...)`: the
-/// batch's freed pages are final; then the function.
+/// batch's freed pages are final, and so are the pages its context retired
+/// and still holds: an async kick releases none of them, and the batch's
+/// lists read their constants there (stale constants from an earlier lifetime
+/// corrupt lighting/post-processing or hang the GPU). The page the context
+/// keeps is among them and goes up whole; what it writes there later goes up
+/// at its next kick or release. Then the function.
 extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_BATCH) };
@@ -669,7 +1195,13 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { release_freed(t, *image, batch) };
+        unsafe {
+            if compute_pages() {
+                enqueue_pages(t, *image, batch, Held::default());
+            } else {
+                release_freed(t, *image, batch);
+            }
+        }
     }
     original(queue, batch, c)
 }
@@ -749,6 +1281,9 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
     // SAFETY: the context's page state the title passed, alive for this
     // call and after it (its context's).
     let entry = unsafe { kept(t, *image, cmdbuf) };
+    if compute_pages() {
+        send_left(t, *image, left_since(cmdbuf, entry.map(|e| (e.memory, e.cursor))));
+    }
     let result = original(cmdbuf, token, cctx);
     if let Some(entry) = entry {
         // SAFETY: as above.
@@ -758,6 +1293,9 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
             heapfeed::written(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
             if let Some(mark) = MARKS.pool(t, *image).and_then(|p| p.mark(entry.memory)) {
                 mark.store(now.cursor, Ordering::Release);
+            }
+            if compute_pages() {
+                left_since(cmdbuf, Some((entry.memory, now.cursor)));
             }
             seen(ASYNC_KICK_ALLOCATED, (expected - now.cursor) as u64);
         }
@@ -1090,6 +1628,20 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// (the title's stores and loads keep their order on x86-64, and the entry
 /// is a locked instruction). Once per draw: a load per named handle when
 /// there is nothing to copy, the fence, and a load of the count.
+fn batch_read_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_HEAP_EVENTS_BATCH_READ")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+fn parse_material_header(hdr: &[u8], bind_root_at: usize, bind_view_at: usize, bind_textures_at: usize) -> (u8, u8, usize) {
+    (hdr[bind_root_at], hdr[bind_view_at], usize::from(hdr[bind_textures_at]))
+}
+
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
@@ -1103,8 +1655,18 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         // the handles it names (which the function stamps).
         unsafe {
             if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
-                let root: u8 = load(descriptor + m.bind_root_at);
-                let view: u8 = load(descriptor + m.bind_view_at);
+                let hdr_len = m.bind_root_at.max(m.bind_view_at).max(m.bind_textures_at) + 1;
+                let (root, view, textures) = if batch_read_on() && hdr_len <= 64 {
+                    let mut hdr = [0u8; 64];
+                    std::ptr::copy_nonoverlapping(descriptor as *const u8, hdr.as_mut_ptr(), hdr_len);
+                    parse_material_header(&hdr[..hdr_len], m.bind_root_at, m.bind_view_at, m.bind_textures_at)
+                } else {
+                    (
+                        load(descriptor + m.bind_root_at),
+                        load(descriptor + m.bind_view_at),
+                        usize::from(load::<u8>(descriptor + m.bind_textures_at)),
+                    )
+                };
                 if (root != m.no_root_constant || view != 0) && of.slots != 0 {
                     #[cfg(feature = "diagnostics")]
                     table_looked(larp_hle::tableslots::BIND, material, &of);
@@ -1112,13 +1674,23 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
                         table_written(t, &of);
                     }
                 }
-                let textures = usize::from(load::<u8>(descriptor + m.bind_textures_at));
                 let blocks_at = descriptor + m.bind_textures_at + 1 + textures;
                 let named = usize::from(load::<u8>(blocks_at));
-                for j in 0..named {
-                    let k = usize::from(load::<u8>(blocks_at + 1 + j));
-                    if k < of.blocks && stamp(t, &of, k) == 0 {
-                        block_written(t, &of, k);
+                if batch_read_on() && named > 0 && named <= 64 {
+                    let mut block_indices = [0u8; 64];
+                    std::ptr::copy_nonoverlapping((blocks_at + 1) as *const u8, block_indices.as_mut_ptr(), named);
+                    for &raw_k in &block_indices[..named] {
+                        let k = usize::from(raw_k);
+                        if k < of.blocks && stamp(t, &of, k) == 0 {
+                            block_written(t, &of, k);
+                        }
+                    }
+                } else {
+                    for j in 0..named {
+                        let k = usize::from(load::<u8>(blocks_at + 1 + j));
+                        if k < of.blocks && stamp(t, &of, k) == 0 {
+                            block_written(t, &of, k);
+                        }
                     }
                 }
             }
@@ -1489,6 +2061,8 @@ extern "system" fn view_finished(vis: usize) -> u64 {
     let Some((t, image)) = TABLE.get() else {
         return result;
     };
+    // SAFETY: the table is of the image at `image`.
+    OPENS.note(!unsafe { heaps_closed(&t.frame_heaps, *image) });
     if vis == 0 {
         return result;
     }
@@ -1624,6 +2198,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    heapfeed::set_late(send_for_late_job);
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }
@@ -1661,6 +2236,184 @@ mod tests {
                 assert!(found2, "wrapped probe should find key (cap={groups_n})");
                 let (found3, empty3) = unsafe { map_holds_group_sse2(buf.as_ptr() as usize + next_off, tag, 0xDEAD_BEEF) };
                 assert!(!found3 && empty3, "missing key should see empty 0x80 (cap={groups_n})");
+            }
+        }
+    }
+
+    /// Eight bytes a slot: bases at 0, states at 48, the region's address
+    /// and size at 96 and 104, and the byte at 114.
+    const LAYOUT: FrameHeapGlobals = FrameHeapGlobals {
+        base: 0,
+        state: 48,
+        buffers: 0,
+        buffer_stride: 0,
+        buffer_slots: 0,
+        sizes: 0,
+        counts: 0,
+        written_back: [1, 2, 3],
+        cards: [4],
+        gpupool: 96,
+        gpupool_size: 104,
+        open: 114,
+    };
+    const HEAPS: [(usize, usize); 3] = [(0x20_0000, 0x100), (0x30_0000, 0x200), (0x40_0000, 0x300)];
+    const REGION: (usize, usize) = (0x900_0000, 0x40_0000);
+
+    fn image() -> [AtomicU64; 15] {
+        let image = [const { AtomicU64::new(0) }; 15];
+        for heap in 0..6 {
+            image[heap].store(0x10_0000 * (heap as u64 + 1), Ordering::Relaxed);
+            image[6 + heap].store(0x7_0000_0000 | (0x100 * heap as u64), Ordering::Relaxed);
+        }
+        image[12].store(REGION.0 as u64, Ordering::Relaxed);
+        image[13].store(REGION.1 as u64, Ordering::Relaxed);
+        image
+    }
+
+    fn open(image: &[AtomicU64; 15], open: bool) {
+        // The bytes beside it are not 0.
+        image[14].store(!(0xFF << 16) | u64::from(open) << 16, Ordering::Relaxed);
+    }
+
+    fn changing() -> Opens {
+        let opens = Opens::new();
+        opens.note(false);
+        opens.note(true);
+        opens
+    }
+
+    #[test]
+    fn a_late_frame_sends_what_the_job_has_not() {
+        let (image, marks, opens) = (image(), Marks::new(), changing());
+        let at = image.as_ptr() as usize;
+        let late = |opens: &Opens| unsafe { late_ranges(&LAYOUT, at, &marks, opens) };
+        let job = |range| unsafe { job_range(&LAYOUT, at, (&marks, &opens), range, |_, _| ()) };
+        open(&image, false);
+        assert_eq!(late(&opens), (vec![HEAPS[0], HEAPS[1], HEAPS[2], REGION], false));
+        assert_eq!(late(&Opens::new()), (vec![REGION], false), "a byte not seen to change is not trusted");
+        job(HEAPS[0]);
+        job((HEAPS[1].0, HEAPS[1].1 - 8));
+        job(REGION);
+        assert_eq!(late(&opens).0, [HEAPS[1], HEAPS[2]], "a heap written back in part is sent whole");
+        job(HEAPS[1]);
+        job(HEAPS[2]);
+        assert_eq!(late(&opens).0, []);
+        // The flip: a present for the frame that ended has nothing left.
+        marks.ends(&HEAPS);
+        open(&image, true);
+        assert_eq!(late(&opens), (vec![], true));
+        // A job that had not run by the flip leaves the region to send.
+        marks.ends(&HEAPS);
+        assert_eq!(late(&opens).0, [REGION]);
+        job(REGION);
+        assert_eq!(late(&opens).0, []);
+    }
+
+    #[test]
+    fn a_job_that_reads_heaps_being_filled_leaves_no_mark() {
+        let (image, marks, opens) = (image(), Marks::new(), changing());
+        let at = image.as_ptr() as usize;
+        let sent = Cell::new(0);
+        let job = |opens: &Opens| unsafe { job_range(&LAYOUT, at, (&marks, opens), HEAPS[1], |_, _| sent.set(sent.get() + 1)) };
+        open(&image, true);
+        job(&opens);
+        assert_eq!(marks.job_end(1, HEAPS[1].0), None);
+        job(&Opens::new());
+        assert_eq!(marks.job_end(1, HEAPS[1].0), Some(0x30_0200), "a byte not seen to change withholds nothing");
+        open(&image, false);
+        job(&opens);
+        assert_eq!(marks.job_end(1, HEAPS[1].0), Some(0x30_0200));
+        assert_eq!(sent.get(), 3);
+    }
+
+    #[test]
+    fn material_binding_batch_read_matches_scalar_loads() {
+        let mut buf = [0u8; 64];
+        buf[4] = 0xAA;
+        buf[9] = 0x03;
+        buf[15] = 0x07;
+        let ptr = buf.as_ptr() as usize;
+        let scalar = unsafe {
+            (
+                load::<u8>(ptr + 4),
+                load::<u8>(ptr + 9),
+                usize::from(load::<u8>(ptr + 15)),
+            )
+        };
+        let mut hdr = [0u8; 64];
+        unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, hdr.as_mut_ptr(), 16) };
+        let batched = parse_material_header(&hdr[..16], 4, 9, 15);
+        assert_eq!(batched, scalar);
+    }
+
+    #[test]
+    fn enqueue_batch_read_matches_scalars_and_handles_unmapped_faults() {
+        // 1. Entry header batch read matches scalar reads (offsets 0x60, 0x68, 0x70).
+        let mut entry = [0u8; 0x80];
+        entry[0x60..0x68].copy_from_slice(&0x1111_2222_3333_4444usize.to_ne_bytes());
+        entry[0x68..0x70].copy_from_slice(&0x5555_6666_7777_8888usize.to_ne_bytes());
+        entry[0x70..0x78].copy_from_slice(&0x9999_AAAA_BBBB_CCCCusize.to_ne_bytes());
+        let ep = entry.as_ptr() as usize;
+        let got_entry = unsafe { read_entry_heads_batch(ep, 0x68, 0x60, 0x70, true) };
+        let scalar_entry = unsafe { read_entry_heads_batch(ep, 0x68, 0x60, 0x70, false) };
+        assert_eq!(got_entry, scalar_entry);
+        assert_eq!(
+            got_entry,
+            Some((0x5555_6666_7777_8888, 0x1111_2222_3333_4444, 0x9999_AAAA_BBBB_CCCC))
+        );
+
+        // 2. Page record batch read matches scalar reads (offsets 0x10, 0x38).
+        let mut rec = [0u8; 0x48];
+        rec[0x10..0x18].copy_from_slice(&0x0000_0001_0002_0000usize.to_ne_bytes());
+        rec[0x38..0x40].copy_from_slice(&0x0000_0003_0004_0000usize.to_ne_bytes());
+        let rp = rec.as_ptr() as usize;
+        let got_rec = unsafe { read_page_record_batch(rp, 0x10, 0x38, true) };
+        let scalar_rec = unsafe { read_page_record_batch(rp, 0x10, 0x38, false) };
+        assert_eq!(got_rec, scalar_rec);
+        assert_eq!(got_rec, Some((0x0000_0001_0002_0000, 0x0000_0003_0004_0000)));
+
+        // 3. Context page state batch read matches scalar reads (offsets 0x88, 0x90, 0x98).
+        let mut cmdbuf = [0u8; 0xA0];
+        cmdbuf[0x88..0x90].copy_from_slice(&0xDEAD_BEEF_CAFE_0000usize.to_ne_bytes());
+        cmdbuf[0x90..0x98].copy_from_slice(&0xDEAD_BEEF_CAFE_1280usize.to_ne_bytes());
+        cmdbuf[0x98..0x9C].copy_from_slice(&0x400u32.to_ne_bytes());
+        let cp = cmdbuf.as_ptr() as usize;
+        let got_state = unsafe { read_page_state_batch(cp, 0x88, 0x90, 0x98, true) };
+        let scalar_state = unsafe { read_page_state_batch(cp, 0x88, 0x90, 0x98, false) };
+        assert_eq!(got_state, scalar_state);
+        assert_eq!(
+            got_state,
+            Some((0xDEAD_BEEF_CAFE_0000, 0xDEAD_BEEF_CAFE_1280, 0x400))
+        );
+
+        // 4. Null / unmapped addresses fail cleanly with None (no AV crash).
+        assert_eq!(unsafe { read_entry_heads_batch(0, 0x68, 0x60, 0x70, true) }, None);
+        assert_eq!(unsafe { read_page_record_batch(0x1000, 0x10, 0x38, true) }, None);
+        assert_eq!(unsafe { read_page_state_batch(0x1000, 0x88, 0x90, 0x98, true) }, None);
+
+        // 5. Partial-fault page boundary: committed page followed by MEM_RESERVE page.
+        //    Straddling read must fault cleanly, fall back per-field, and return None
+        //    when the trailing field sits inside the unmapped page.
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{
+                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            };
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_READWRITE);
+                assert!(!base.is_null());
+                let page0 = VirtualAlloc(base, 4096, MEM_COMMIT, PAGE_READWRITE);
+                assert_eq!(page0, base);
+                // Put page_memory_at (0x10) inside committed page0 and page_next_at (0x38)
+                // inside reserved/uncommitted page1.
+                let straddle = base as usize + 4096 - 0x20;
+                ((straddle + 0x10) as *mut usize).write_unaligned(0xCAFE_BABE);
+                assert_eq!(read_guarded_usize(straddle + 0x10), Some(0xCAFE_BABE));
+                assert_eq!(read_page_record_batch(straddle, 0x10, 0x38, true), None);
+                // Single-word guarded read across unmapped page returns false.
+                let mut tmp = [0u8; 48];
+                assert!(!heapfeed::read_title_guarded(straddle + 0x10, &mut tmp));
+                VirtualFree(base, 0, MEM_RELEASE);
             }
         }
     }

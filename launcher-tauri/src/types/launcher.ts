@@ -1,4 +1,4 @@
-export type MainTabId = 'play' | 'tuning' | 'mods' | 'sdks' | 'performance'
+export type MainTabId = 'play' | 'tuning' | 'mods' | 'sdks' | 'performance' | 'virage'
 
 export type TuningSubTabId = 'visuals' | 'advanced-f10' | 'input'
 
@@ -101,6 +101,8 @@ export interface HardwareInfo {
   freeDiskGb: number
   nvShaderHeapMib: 512 | 1024 | 2048
   dlssdDllPresent: boolean
+  pageFileSmall: boolean
+  cppRuntime: boolean
   recommendedTier: 'Low Spec' | 'Balanced' | 'High 1440p'
 }
 
@@ -204,23 +206,52 @@ export interface F10ItemSchema {
 export type F10Values = Record<string, string>
 
 // --- Controls & Input (controls.ini + menu_style.ini) ---
+export type AutoOffOn = 'Auto' | 'Off' | 'On'
+
 export interface ControlsConfig {
-  // Mouse & Keyboard (7)
+  // Mouse & Keyboard (Core)
+  inputPriority: 'Auto' | 'Mouse & Keyboard' | 'Controller'
   mouseSensitivity: number // 0.25 .. 3.0
+  adsSensitivity: number // 0.25 .. 2.0
+  walkScale: number // 0.2 .. 0.8
   keyboardLayout: 'Auto' | 'QWERTY' | 'AZERTY' | 'QWERTZ'
   mouseCameraMode: 'Direct (1:1)' | 'Right-Stick'
-  vehicleAutoCenter: 'Auto (1.5s hold)' | 'On' | 'Off'
   scrollWheelScopeZoom: boolean
   invertMouseY: boolean
   invertMouseWheel: boolean
+  aimToggle: boolean
+  sprintToggle: boolean
+  lmbMelee: boolean
 
-  // DualSense & Overlay (8)
+  // Driving, Aircraft & Map
+  keyboardDriving: boolean
+  vehicleAutoCenter: 'Auto (1.5s hold)' | 'On' | 'Off'
+  vehicleAutoCenterDelay: number // 0.5 .. 5.0
+  flightMouse: boolean
+  invertYFlight: AutoOffOn
+  invertYDrag: AutoOffOn
+  stickDragRange: number // 100 .. 1200
+  mapMouse: boolean
+  mapWheelInvert: boolean
+  mapDragInvert: boolean
+  mapDragSens: number // 0.5 .. 8.0
+
+  // Weapon Wheel & Menus
+  menuControls: boolean
+  weaponWheelMouse: boolean
+  wheelScrollReverse: boolean
+  wheelSlotKeys: boolean
+  wheelSlotCycle: boolean
+
+  // DualSense & Overlay
   buttonPrompts: 'Auto' | 'Keyboard & Mouse' | 'Xbox' | 'PlayStation'
   adaptiveTriggers: 'Auto' | 'On' | 'Off'
   triggerStrength: 'Strong' | 'Medium' | 'Weak' | 'Off'
   lightbarMode: 'Dynamic' | 'Off' | 'Blue' | 'Red' | 'Amber' | 'Magenta' | 'White'
+  dualsenseHaptics: 'Auto' | 'On' | 'Off'
   hapticsGainDb: number // 0 .. 14
   performanceOverlayF3: boolean
+  performanceOverlayCompact: boolean
   startupAdvisor: boolean
   stretchToFill: boolean
 }
@@ -286,6 +317,14 @@ export interface StorageBucket {
 export interface StorageStats {
   totalBytes: number
   buckets: StorageBucket[]
+}
+
+export interface SaveBackup {
+  id: string
+  epochS: number
+  /** The player's own, before a session, or before saves were replaced. */
+  kind: 'manual' | 'automatic' | 'replaced'
+  bytes: number
 }
 
 export interface InstalledBuild {
@@ -370,4 +409,115 @@ export interface ToastItem {
   tone: 'info' | 'success' | 'warn' | 'error'
   title: string
   detail?: string
+}
+
+// --- VIrage Benchmark Integration ---
+export interface VirageRouteInfo {
+  relPath: string
+  name: string
+  kind: 'flight' | 'track' | string
+}
+
+export interface VirageStatus {
+  installed: boolean
+  version: string
+  virageDir: string
+  modsDir: string
+  appExe: string
+  outputsDir: string
+  routes: VirageRouteInfo[]
+  running: boolean
+  missingFiles: string[]
+}
+
+export interface VirageIdleReport {
+  idle: boolean
+  exitCode: number
+  summary: string
+}
+
+export type VirageRunMode = 'same_session' | 'restart_after_prewarm' | 'fresh_process_per_run'
+
+export interface VirageRunRequest {
+  route: string
+  preset: string
+  measuredRuns: number
+  warmupRuns: 'auto' | '0' | '1'
+  betweenRunsPauseS: number
+  runMode: VirageRunMode
+  label: string
+  proofScreenshots: boolean
+  strictSysPause: boolean
+  maxStreamingPauseMs: number
+  waitForIdle: boolean
+}
+
+export interface VirageProgressEvent {
+  running: boolean
+  queueIndex: number
+  queueTotal: number
+  stepIndex: number
+  stepTotal: number
+  stage: string
+  route: string
+  preset: string
+  seriesDir: string
+}
+
+export interface VirageLogEvent {
+  level: string
+  message: string
+}
+
+export interface VirageFinishedEvent {
+  cancelled: boolean
+  completed: number
+  failed: number
+  lastSeriesDir: string
+  summary: string
+}
+
+export interface VirageVerifyOutcome {
+  passed: boolean
+  exitCode: number
+  output: string
+}
+
+export interface VirageResultSummary {
+  id: string
+  name: string
+  dir: string
+  timestamp: string
+  route: string
+  preset: string
+  label: string
+  passCount: number
+  validRuns: number
+  measuredRuns: number
+  hasPrewarm: boolean
+  valid: boolean
+  invalidReason: string | null
+  avgFps: number | null
+  low1pctFps: number | null
+  low01pctFps: number | null
+  p50Ms: number | null
+  p95Ms: number | null
+  p99Ms: number | null
+  worstMs: number | null
+  stutterPct: number | null
+  hitches50: number
+  hitches100: number
+  hitches250: number
+  peakVramMb: number | null
+  seal: string
+  rated: boolean
+  fgStatus: string
+  bgVerdict: string
+  upscalers: string[]
+  baseProfile: string
+  renderSize: string
+  outputSize: string
+  hasReportHtml: boolean
+  reportPath: string
+  screenshotsCount: number
 }

@@ -1,5 +1,5 @@
 //! Issue #2806: the shadow-mask atlas of the constant-cost local shadows is
-//! written and read as `round(63 sqrt(v)) << 2 | min(class, 3)` by every
+//! written and read as `round(63 v) << 2 | min(class, 3)` by every
 //! program of it, so that the tiled lighting's byte / 255 reads the
 //! visibility. The translated writers' rules store the value above the class,
 //! and no replacement of the atlas keeps the console's `class << 6 | value`.
@@ -59,11 +59,13 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
     assert_eq!(
         text(&rule_words("0x342a_9848_c7dc_1377")),
         [
+            "v_mov_b32 v9, v9",
             "s_and_b32 s39, s80, exec_lo",
             "s_mov_b32 s36, exec_lo",
             "v_fma_f32 v9, lit(0x427c0000), v9, 0.5",
             "v_cvt_u32_f32 v5, v9",
             "v_lshlrev_b32 v5, 2, v5",
+            "v_mov_b32 v6, v7",
             "v_lshl_or_b32 v6, v6, 2, v7",
         ]
     );
@@ -83,6 +85,7 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
     assert_eq!(
         text(&rule_words("0x40c3_10aa_bce1_82f4")),
         [
+            "v_mov_b32 v5, v5",
             "s_mov_b64 s[36:37], exec",
             "v_fma_f32 v5, lit(0x427c0000), v5, 0.5",
             "v_cvt_u32_f32 v5, v5",
@@ -122,6 +125,8 @@ fn replacements_keep_the_visibility_in_the_high_bits() {
             stores > 0 && stores == ours,
             "{hash}: {ours} of {stores} stores ours"
         );
+        let rooted = code.iter().any(|l| l.contains("mad(63.0f") && l.contains("sqrt("));
+        assert!(!rooted, "{hash} stores the root of the visibility");
         let class_at_6 = code.iter().any(|l| l.contains(">> 6u) & 3u"));
         assert!(!class_at_6, "{hash} reads the class at bit 6");
     }

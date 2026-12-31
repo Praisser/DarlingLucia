@@ -73,18 +73,24 @@ pub(crate) fn priority_enabled() -> bool {
     })
 }
 
+#[inline]
+fn written_first_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| priority_flag_on(std::env::var_os("LARP_OPT_WRITTEN_FIRST").as_deref()))
+}
+
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
 /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
 /// default `NORMAL` priority.
 #[inline]
-pub(crate) const fn for_texture_flags(flags: u32) -> Option<Priority> {
+pub(crate) fn for_texture_flags(flags: u32) -> Option<Priority> {
     const ALLOW_RENDER_TARGET: u32 = 1;
     const ALLOW_DEPTH_STENCIL: u32 = 2;
     const ALLOW_UNORDERED_ACCESS: u32 = 4;
     if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
         Some(Priority::Critical)
     } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
-        Some(Priority::Elevated)
+        Some(if written_first_enabled() { Priority::Critical } else { Priority::Elevated })
     } else {
         None
     }
@@ -101,6 +107,35 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
         set_pageable(device, &pageable, priority);
     }
+}
+
+/// Sets the WDDM residency priority of the title's graphics heap
+/// (`LARP_RESIDENCY_TITLE_HEAP`, default ON; `0`/`off`/`false`/`no` disables)
+/// so Windows does not page it to system RAM under VRAM pressure.
+pub(crate) fn title_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if !title_heap_enabled() {
+        return;
+    }
+    set_heap(device, heap, Priority::Critical);
+}
+
+#[inline]
+fn title_heap_wanted(all: bool, own: bool) -> bool {
+    all && own
+}
+
+#[inline]
+pub(crate) fn title_heap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let own = priority_flag_on(std::env::var_os("LARP_RESIDENCY_TITLE_HEAP").as_deref());
+        let on = title_heap_wanted(priority_enabled(), own);
+        tracing::info!(
+            on,
+            "residency: title graphics heap HIGH priority (LARP_RESIDENCY_TITLE_HEAP)"
+        );
+        on
+    })
 }
 
 /// Sets the WDDM residency priority of an `ID3D12Heap` (covering all resources
@@ -199,6 +234,14 @@ mod priority_tests {
     }
 
     #[test]
+    fn title_heap_requires_both_global_and_own_flags() {
+        assert!(title_heap_wanted(true, true));
+        assert!(!title_heap_wanted(false, true));
+        assert!(!title_heap_wanted(true, false));
+        assert!(!title_heap_wanted(false, false));
+    }
+
+    #[test]
     fn texture_flags_classify_targets_uavs_and_read_only_textures() {
         assert_eq!(for_texture_flags(0), None);
         assert_eq!(for_texture_flags(0x8), None);
@@ -206,7 +249,10 @@ mod priority_tests {
         assert_eq!(for_texture_flags(0x2), Some(Priority::Critical));
         assert_eq!(for_texture_flags(0x1 | 0x4), Some(Priority::Critical));
         assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+        assert_eq!(
+            for_texture_flags(0x4),
+            Some(if written_first_enabled() { Priority::Critical } else { Priority::Elevated })
+        );
     }
 
     #[test]

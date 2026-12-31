@@ -961,6 +961,19 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
 /// calls.
 static PAGER_GLOBALS: std::sync::OnceLock<PagerGlobals> = std::sync::OnceLock::new();
 
+/// The title's allocation of a mip job, as it was.
+static MIP_JOB_ALLOC: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's allocation of a mip job: the same call, told of no
+/// more free bytes than the job can hold (`larp_gpu::pager::raise`).
+extern "system" fn mip_job_alloc(free: i64, b: u64, c: u64, d: u64) -> usize {
+    // SAFETY: the address the detour stored, of the function's moved start,
+    // with its arguments as they came.
+    let alloc: extern "system" fn(i64, u64, u64, u64) -> usize =
+        unsafe { std::mem::transmute(MIP_JOB_ALLOC.load(Ordering::Acquire)) };
+    alloc(larp_hle::pager::raise::job_free_bytes(free), b, c, d)
+}
+
 struct PagerGlobals {
     window_a: usize,
     window_size: usize,
@@ -1221,6 +1234,15 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
                               half replaced", f.rva),
         }
     }
+    if larp_hle::pager::raise::asked() {
+        let f = &p.mip_job_alloc;
+        let hook = mip_job_alloc as *const () as usize;
+        // SAFETY: as above; `detour` compares the entry's bytes itself.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_JOB_ALLOC) } {
+            Ok(()) => larp_hle::pager::raise::hooked(),
+            Err(e) => tracing::warn!("hook: the mip job's allocation at title+{:#x} not placed: {e}", f.rva),
+        }
+    }
     Ok(())
 }
 
@@ -1397,8 +1419,32 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const GLOBAL_TABLE_SHARDS: usize = 64;
+#[repr(align(64))]
+struct GlobalTableShard(std::sync::Mutex<()>);
+static GLOBAL_TABLE_LOCKS: [GlobalTableShard; GLOBAL_TABLE_SHARDS] =
+    [const { GlobalTableShard(std::sync::Mutex::new(())) }; GLOBAL_TABLE_SHARDS];
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[inline]
+fn parse_global_table_lockfree(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+#[inline]
+fn global_table_lockfree_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_global_table_lockfree(std::env::var("LARP_GLOBAL_TABLE_LOCKFREE").ok().as_deref()))
+}
+
+#[inline]
+fn global_table_lock_for(index: usize, sharded: bool) -> &'static std::sync::Mutex<()> {
+    let shard = if sharded { index & (GLOBAL_TABLE_SHARDS - 1) } else { 0 };
+    &GLOBAL_TABLE_LOCKS[shard].0
+}
 thread_local! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
@@ -1453,7 +1499,10 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     if is_block_written(index) || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+    // A part of a split lighting may leave the block to an earlier one; not with the lock held.
+    crate::lighting_split::before_first_bind(index);
+    let shard_lock = global_table_lock_for(index, global_table_lockfree_on());
+    let held = match shard_lock.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -1471,7 +1520,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            shard_lock.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
     if is_block_written(index) {
@@ -1485,7 +1534,13 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     GLOBAL_TABLE_INSIDE.set(false);
     drop(drained);
     drop(held);
+    crate::lighting_split::after_first_bind(index);
     result
+}
+
+/// This thread is inside a global block's first bind, with the lock held.
+pub fn in_global_table_bind() -> bool {
+    GLOBAL_TABLE_INSIDE.get()
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -1534,6 +1589,10 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
+    // A graphics context's; async compute is off where the lighting is split.
+    if N == 0 {
+        crate::lighting_split::before_fill(block, layout);
+    }
     let result = original(block, layout, table);
     larp_hle::tablefill::filled(table, layout);
     result
@@ -2031,6 +2090,32 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     h
 }
 
+const SAMPLER_KEY_BIAS_RVA: usize = 0x12B_9680;
+const SAMPLER_KEY_BIAS_ENTRY: &[u8] = &[
+    0x80, 0x39, 0x00, 0x74, 0x14, 0xC5, 0xFA, 0x10, 0x05, 0x93, 0x9A, 0x2F, 0x06,
+];
+static SAMPLER_TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn upscaler_mip_bias_hook(render_w: u32, output_w: u32) -> f32 {
+    larp_gpu::sampler::upscaler_mip_bias(render_w, output_w)
+}
+
+unsafe extern "system" fn sampler_key_bias(key: *mut u8) {
+    let base = SAMPLER_TITLE_BASE.load(Ordering::Relaxed);
+    // SAFETY: the matched title function receives a writable 36-byte key,
+    // and the global flag at `base + 0x75B_311C` matches the original operand.
+    unsafe {
+        if key.read() == 0
+            || ((base + 0x75B_311C) as *const u8).read_volatile() == 1 && key.add(8).read() & 0x20 == 0
+        {
+            return;
+        }
+        let global = ((base + 0x75B_3120) as *const f32).read_volatile();
+        let secondary = key.add(4).cast::<f32>();
+        secondary.write_unaligned(larp_gpu::sampler::sampler_key_bias(secondary.read_unaligned(), global));
+    }
+}
+
 /// Detours the title's upscaler pick in the image at `base` so that the
 /// FidelityFX path is taken (`LARP_UPSCALER`), and that path's render size;
 /// false if not placed, which leaves the pick as it was. Call before the
@@ -2083,6 +2168,31 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
                     f.rva
                 ),
             }
+            let f = &mode.mip_bias;
+            let mip_hook = upscaler_mip_bias_hook as *const () as usize;
+            // SAFETY: exact build match at `base`, no title threads running yet.
+            match unsafe { larp_loader::replace(base + f.rva, f.entry, mip_hook) } {
+                Ok(()) => {
+                    tracing::info!(rva = f.rva, "upscaler mip bias: title function replaced");
+                    if f.rva == 0x28F_19D0 {
+                        SAMPLER_TITLE_BASE.store(base, Ordering::Relaxed);
+                        // SAFETY: verified build and entry bytes before title threads start.
+                        if let Err(error) = unsafe {
+                            larp_loader::replace(
+                                base + SAMPLER_KEY_BIAS_RVA,
+                                SAMPLER_KEY_BIAS_ENTRY,
+                                sampler_key_bias as *const () as usize,
+                            )
+                        } {
+                            tracing::warn!(%error, "upscaler mip bias: native sampler easing unavailable");
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(rva = f.rva, %error, "upscaler mip bias: title function not replaced");
+                }
+            }
+            crate::upscaler_masks::install(base, &mode.masks);
             true
         }
         Err(e) => {
@@ -2123,6 +2233,23 @@ extern "system" fn bvh_freed(memory: u64) -> u64 {
     original(memory)
 }
 
+/// The title's choice of its ray-tracing sizes as it was, and the address of the arena's.
+static BVH_ROOM: AtomicUsize = AtomicUsize::new(0);
+static BVH_ROOM_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's choice of its ray-tracing sizes: the choice as it was, then the
+/// arena's size as `larp_gpu::bvh::arena_size` has it.
+extern "system" fn bvh_room(quality: u32) {
+    // SAFETY: the function as it was, which takes the quality level and returns nothing; the
+    // size is an aligned qword of the title's image that it stores on this thread.
+    unsafe {
+        let original: extern "system" fn(u32) = std::mem::transmute(BVH_ROOM.load(Ordering::Acquire));
+        original(quality);
+        let size = BVH_ROOM_SIZE.load(Ordering::Acquire) as *mut u64;
+        size.write(larp_hle::bvh::arena_size(size.read()));
+    }
+}
+
 /// Detours `xmem_alloc_wc_256_or_break` and `xmem_free_bvh` in the image at `base`, both or
 /// neither (both entries compared first), and gives `larp_gpu::bvh` the structure arena's
 /// global and the allocation-failure counts. True when both are in place: only then may the
@@ -2160,6 +2287,16 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
                 tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
                 return false;
             }
+        }
+    }
+    // The arena's size too; without it the title's own size stands.
+    if let Some(room) = hooks.and_then(|h| h.bvh_room) {
+        BVH_ROOM_SIZE.store(base + room.size, Ordering::Release);
+        let f = room.choose;
+        // SAFETY: as above; the detour compares the entry itself before it writes.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, bvh_room as *const () as usize, &BVH_ROOM) } {
+            Ok(()) => tracing::debug!("hook: the ray-tracing sizes at title+{:#x} (host ray tracing)", f.rva),
+            Err(e) => tracing::warn!("hook: the ray-tracing sizes at title+{:#x} not placed: {e}", f.rva),
         }
     }
     true
@@ -2221,8 +2358,11 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
+///
+/// Behind an upscaler the distance is first put back to the output's
+/// (`larp_hle::cardmem::stream_distance`).
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let x = d2 * scale * larp_hle::cardmem::stream_distance();
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0
@@ -2243,7 +2383,8 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
 /// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "the texture detail option does nothing";
-    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
+    let hooks = larp_game::hooks::hooks(blake3_hex);
+    let Some(f) = hooks.and_then(|h| h.stream_band) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
         return;
     };
@@ -2252,6 +2393,11 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     match unsafe { larp_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
         Ok(()) => {
             larp_hle::cardmem::texture_drop_placed();
+            if let Some(m) = hooks.and_then(|h| h.mip_counts) {
+                // SAFETY: the fourth of the title's four scales, its bands' own for an upscaler, in the
+                // image of this exact build, which stays mapped.
+                unsafe { larp_hle::cardmem::title_term_at(base + m.scales + 3 * size_of::<f32>()) };
+            }
             tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);
         }
         Err(e) => tracing::warn!("hook: tex_stream_band_from_thresholds at title+{:#x} not replaced: {e}; {WITHOUT}", f.rva),
@@ -3140,7 +3286,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::fence_reached;
+    use super::{fence_reached, global_table_lock_for, parse_global_table_lockfree};
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3148,5 +3294,32 @@ mod tests {
         assert!(!fence_reached(41, 42));
         assert!(fence_reached(1, u64::MAX - 1));
         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn global_table_lock_sharding_isolates_blocks_and_serializes_same_block() {
+        assert!(parse_global_table_lockfree(None));
+        assert!(!parse_global_table_lockfree(Some("0")));
+        assert!(!parse_global_table_lockfree(Some("off")));
+        assert!(std::ptr::eq(global_table_lock_for(1, false), global_table_lock_for(2, false)));
+        assert!(!std::ptr::eq(global_table_lock_for(1, true), global_table_lock_for(2, true)));
+        assert!(std::ptr::eq(global_table_lock_for(5, true), global_table_lock_for(69, true)));
+
+        let shared = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let shared = std::sync::Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..64usize {
+                    let _g = global_table_lock_for(t, true).lock().unwrap();
+                    shared.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _same = (iter & 1) == 0;
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(shared.load(std::sync::atomic::Ordering::Relaxed), 256);
     }
 }

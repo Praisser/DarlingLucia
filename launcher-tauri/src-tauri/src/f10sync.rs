@@ -202,7 +202,14 @@ pub fn apply_changes(g: &mut GraphicsConfig, changes: &BTreeMap<String, String>)
             }
             .map(|l| g.lod_scale = l.into()),
             "display_mode" => matches!(v, "windowed" | "borderless").then(|| g.window_mode = v.into()),
-            "dlss_rr" => on_off(v).or_else(|| is_default(v).then_some(false)).map(|on| g.dlss_ray_reconstruction = on),
+            "dlss_rr" => on_off(v).or_else(|| is_default(v).then_some(false)).map(|on| {
+                g.dlss_ray_reconstruction = on;
+            }),
+            "ray_denoiser" => match v {
+                "beer_rr" => { g.dlss_ray_reconstruction = true; Some(()) }
+                "off" | "raw" | "nrd_reblur" | "ffx" => { g.dlss_ray_reconstruction = false; Some(()) }
+                _ => None,
+            },
             "nvapi_cvv" => on_off(v).or_else(|| is_default(v).then_some(false)).map(|on| g.nvapi_cvv = on),
             "hdr" => on_off(v).map(|on| g.hdr_output = on),
             "console" => matches!(v, "series-s" | "series-x").then(|| g.console_profile = v.into()),
@@ -393,8 +400,12 @@ pub struct F10MenuConfig {
     pub fsr_version: String,
     pub fsr_fg_version: String,
     pub perf_overlay: bool,
+    #[serde(default)]
+    pub perf_overlay_compact: bool,
     pub advisor: bool,
     pub stretch: bool,
+    #[serde(default)]
+    pub controls: String,
     pub prompts: String,
     pub ds_triggers: String,
     pub ds_trigger_strength: String,
@@ -409,6 +420,46 @@ pub struct F10MenuConfig {
     pub keyboard_layout: String,
     pub vehicle_auto_center: String,
     pub mouse_camera: String,
+    #[serde(default)]
+    pub keyboard_driving: bool,
+    #[serde(default)]
+    pub menu_controls: bool,
+    #[serde(default)]
+    pub weapon_wheel_mouse: bool,
+    #[serde(default)]
+    pub wheel_scroll_reverse: bool,
+    #[serde(default)]
+    pub wheel_slot_keys: bool,
+    #[serde(default)]
+    pub wheel_slot_cycle: bool,
+    #[serde(default)]
+    pub lmb_melee: bool,
+    #[serde(default)]
+    pub aim_toggle: bool,
+    #[serde(default)]
+    pub sprint_toggle: bool,
+    #[serde(default)]
+    pub walk_scale: String,
+    #[serde(default)]
+    pub ads_sensitivity: String,
+    #[serde(default)]
+    pub flight_mouse: bool,
+    #[serde(default)]
+    pub stick_drag_range: String,
+    #[serde(default)]
+    pub map_mouse: bool,
+    #[serde(default)]
+    pub map_wheel_invert: bool,
+    #[serde(default)]
+    pub map_drag_invert: bool,
+    #[serde(default)]
+    pub map_drag_sens: String,
+    #[serde(default)]
+    pub invert_y_flight: String,
+    #[serde(default)]
+    pub invert_y_drag: String,
+    #[serde(default)]
+    pub vehicle_auto_center_delay: String,
 }
 
 fn get_or(map: &BTreeMap<String, String>, key: &str, def: &str) -> String {
@@ -450,8 +501,10 @@ pub fn load_f10_menu() -> F10MenuConfig {
         fsr_version: get_or(&m, "fsr_version", "auto"),
         fsr_fg_version: get_or(&m, "fsr_fg_version", "auto"),
         perf_overlay: get_bool(&m, "perf_overlay", false),
+        perf_overlay_compact: get_bool(&m, "perf_overlay_compact", false),
         advisor: get_bool(&m, "advisor", true),
         stretch: get_bool(&m, "stretch", false),
+        controls: get_or(&m, "controls", "auto"),
         prompts: get_or(&m, "prompts", "auto"),
         ds_triggers: get_or(&m, "ds_triggers", "auto"),
         ds_trigger_strength: get_or(&m, "ds_trigger_strength", "strong"),
@@ -465,6 +518,26 @@ pub fn load_f10_menu() -> F10MenuConfig {
         keyboard_layout: get_or(&c, "keyboard_layout", "auto"),
         vehicle_auto_center: get_or(&c, "vehicle_auto_center", "auto"),
         mouse_camera: get_or(&c, "mouse_camera", "direct"),
+        keyboard_driving: get_bool(&c, "keyboard_driving", false),
+        menu_controls: get_bool(&c, "menu_controls", true),
+        weapon_wheel_mouse: get_bool(&c, "weapon_wheel_mouse", true),
+        wheel_scroll_reverse: get_bool(&c, "wheel_scroll_reverse", false),
+        wheel_slot_keys: get_bool(&c, "wheel_slot_keys", true),
+        wheel_slot_cycle: get_bool(&c, "wheel_slot_cycle", true),
+        lmb_melee: get_bool(&c, "lmb_melee", false),
+        aim_toggle: get_bool(&c, "aim_toggle", false),
+        sprint_toggle: get_bool(&c, "sprint_toggle", false),
+        walk_scale: get_or(&c, "walk_scale", "0.4"),
+        ads_sensitivity: get_or(&c, "ads_sensitivity", "1"),
+        flight_mouse: get_bool(&c, "flight_mouse", false),
+        stick_drag_range: get_or(&c, "stick_drag_range", "400"),
+        map_mouse: get_bool(&c, "map_mouse", true),
+        map_wheel_invert: get_bool(&c, "map_wheel_invert", false),
+        map_drag_invert: get_bool(&c, "map_drag_invert", false),
+        map_drag_sens: get_or(&c, "map_drag_sens", "2.5"),
+        invert_y_flight: get_or(&c, "invert_y_flight", "-1"),
+        invert_y_drag: get_or(&c, "invert_y_drag", "-1"),
+        vehicle_auto_center_delay: get_or(&c, "vehicle_auto_center_delay", "1.5"),
     }
 }
 
@@ -489,8 +562,10 @@ fn save_controls(settings: &crate::config::LauncherSettings, cfg: F10MenuConfig)
             ("fsr_version", &cfg.fsr_version),
             ("fsr_fg_version", &cfg.fsr_fg_version),
             ("perf_overlay", b(cfg.perf_overlay)),
+            ("perf_overlay_compact", b(cfg.perf_overlay_compact)),
             ("advisor", b(cfg.advisor)),
             ("stretch", b(cfg.stretch)),
+            ("controls", &cfg.controls),
             ("prompts", &cfg.prompts),
             ("ds_triggers", &cfg.ds_triggers),
             ("ds_trigger_strength", &cfg.ds_trigger_strength),
@@ -511,6 +586,26 @@ fn save_controls(settings: &crate::config::LauncherSettings, cfg: F10MenuConfig)
             ("keyboard_layout", &cfg.keyboard_layout),
             ("vehicle_auto_center", &cfg.vehicle_auto_center),
             ("mouse_camera", &cfg.mouse_camera),
+            ("keyboard_driving", b(cfg.keyboard_driving)),
+            ("menu_controls", b(cfg.menu_controls)),
+            ("weapon_wheel_mouse", b(cfg.weapon_wheel_mouse)),
+            ("wheel_scroll_reverse", b(cfg.wheel_scroll_reverse)),
+            ("wheel_slot_keys", b(cfg.wheel_slot_keys)),
+            ("wheel_slot_cycle", b(cfg.wheel_slot_cycle)),
+            ("lmb_melee", b(cfg.lmb_melee)),
+            ("aim_toggle", b(cfg.aim_toggle)),
+            ("sprint_toggle", b(cfg.sprint_toggle)),
+            ("walk_scale", &cfg.walk_scale),
+            ("ads_sensitivity", &cfg.ads_sensitivity),
+            ("flight_mouse", b(cfg.flight_mouse)),
+            ("stick_drag_range", &cfg.stick_drag_range),
+            ("map_mouse", b(cfg.map_mouse)),
+            ("map_wheel_invert", b(cfg.map_wheel_invert)),
+            ("map_drag_invert", b(cfg.map_drag_invert)),
+            ("map_drag_sens", &cfg.map_drag_sens),
+            ("invert_y_flight", &cfg.invert_y_flight),
+            ("invert_y_drag", &cfg.invert_y_drag),
+            ("vehicle_auto_center_delay", &cfg.vehicle_auto_center_delay),
         ],
         None,
     )?;
@@ -586,9 +681,24 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     // 4 Engine, Audio & Runtime Levers
     lever("console", "launcher_env", "key", "Console Profile", "Target console asset and memory budget profile chosen at startup.", &["series-s", "series-x"], "start", Some("Requires restart to switch console asset pool."), Some("LARP_CONSOLE"), Some("series-s"), Some("-2.2 GB VRAM & smoother streaming on 8-12 GB GPUs.")),
     lever("stream_budget", "launcher_env", "textures", "Stream Budget (MiB)", "Memory ceiling for world asset streaming (2048-4096 MiB recommended).", &["2048", "2500", "3072", "4096", "4608", "6144"], "start", Some("Safe floor is 2048 MiB on 16 GB RAM."), Some("LARP_STREAM_BUDGET_MB"), Some("2048"), Some("Bounds streaming VRAM and prevents commit spikes on 16 GB RAM.")),
-    lever("LARP_SUBRENDER_WORKERS", "launcher_env", "key", "Subrender Workers", "Command-list recording worker threads (6 recommended on 6C/8C CPUs).", &["4", "5", "6", "7", "8", "12"], "start", Some("Applied at startup."), Some("LARP_SUBRENDER_WORKERS"), Some("6"), Some("Lowest p99 stutter without oversubscribing 6C/8C CPUs.")),
+    lever("LARP_SUBRENDER_WORKERS", "launcher_env", "key", "Subrender Workers", "Command-list recording worker threads (3 to 8; 5 keeps side-by-side compute active).", &["3", "4", "5", "6", "7", "8"], "start", Some("Applied at startup."), Some("LARP_SUBRENDER_WORKERS"), Some("5"), Some("Valid range is 3-8; 5 threads keeps the title's async compute active.")),
     lever("LARP_DSP_CONVOLVE", "launcher_env", "key", "Audio Reverb DSP", "Audio convolution reverb mode (dry recommended to reduce CPU overhead).", &["dry", "on", "off"], "start", Some("Applied at startup."), Some("LARP_DSP_CONVOLVE"), Some("dry"), Some("Saves CPU FFT convolution (+1-2.8 FPS) with full stem loudness.")),
     item("LARP_HOLD_FPS", "launcher_env", "world", "Hold 30 FPS (Experimental)", "Draws detailed objects less far away while the game runs under 30 FPS, and brings your own distance back when there is time to spare (default OFF).", &["0","1"], "start", Some("LARP_HOLD_FPS")),
+    item("LARP_STREAM_POOL_RAISE", "launcher_env", "textures", "Larger Texture Pool (Experimental)", "Keeps more textures loaded than the console does. For cards of 16 GB or more in a PC with 24 GB of RAM or more, with the Series X profile and Stream Budget on Auto. Uses more memory (default OFF).", &["0","1"], "start", Some("LARP_STREAM_POOL_RAISE")),
+    item("perf_overlay", "launcher_env", "display", "Performance Overlay at Start (F3)", "Selects the F3 native frosted-glass performance overlay tier (0, bar, 2, 3).", &["0","bar","1","2","3"], "now", Some("LARP_PERF_OVERLAY")),
+    item("perf_overlay_compact", "launcher_env", "display", "Compact FPS-Only Overlay (F3)", "Shows only a small single-line FPS and frame-time bar when the F3 performance overlay is open (default OFF).", &["0","1"], "now", Some("LARP_PERF_OVERLAY_COMPACT")),
+    item("interface_blur", "launcher_env", "display", "Interface Blur", "Dual-filter Kawase blur behind Standard HUD, Expert HUD, and Settings modal.", &["1","0"], "now", None),
+    item("expert_layout", "launcher_env", "display", "Expert HUD Layout", "Places Tier 3 Diagnostic card Adjacent or Split.", &["adjacent","split"], "now", None),
+    item("controller_overlay_shortcuts", "launcher_env", "display", "Controller Overlay Shortcuts", "Hold RB + D-Pad Up/Down/X for overlay, settings, and CSV logging.", &["1","0"], "now", None),
+    item("dstorage_disk_cache", "launcher_env", "textures", "Disk Decompression Cache", "Fixed-8 GB one-time hot-hash DirectStorage SSD cache or Off (Zero SSD).", &["hot_hash","off"], "now", Some("LARP_DSTORAGE_HOT_HASH")),
+    item("advisor", "launcher_env", "display", "In-Game Performance Advisor", "Shows short tips in-game when a setting or memory limit is holding frame rate back (default ON).", &["1","0"], "start", Some("LARP_NO_ADVISOR")),
+    item("stretch", "launcher_env", "display", "Stretch Aspect Ratio", "Stretches the rendered picture to fill ultrawide or non-16:9 displays instead of letterboxing.", &["0","1"], "start", Some("LARP_STRETCH")),
+    item("fg_backend", "launcher_env", "upscaling", "DLSS Frame Gen Backend", "Selects NGX or Streamline backend for NVIDIA frame generation (default Auto).", &["auto","ngx","streamline"], "start", Some("LARP_FG_BACKEND")),
+    item("fsr_version", "launcher_env", "upscaling", "FSR Upscaler Version", "Selects AMD FSR 3.1 or FSR 4.0 upscaler when FSR is active (default Auto).", &["auto","3.1","4.0"], "start", Some("LARP_FSR_VERSION")),
+    item("fsr_fg_version", "launcher_env", "upscaling", "FSR Frame Gen Version", "Selects AMD FSR 3.1 or FSR 4.0 frame generation when FSR FG is active (default Auto).", &["auto","3.1","4.0"], "start", Some("LARP_FSR_FG_VERSION")),
+    item("card_budget", "launcher_env", "textures", "GPU VRAM Budget (MiB)", "Overrides the VRAM ceiling reported to the texture pager (leave Default unless troubleshooting).", &["4096","6144","8192","10240","12288"], "start", Some("LARP_CARD_BUDGET_MB")),
+    item("ds_trigger_strength", "launcher_env", "key", "DualSense Trigger Strength", "Adaptive trigger resistance intensity on DualSense controllers.", &["strong","medium","weak","off"], "now", Some("LARP_DS_TRIGGER_STRENGTH")),
+    item("haptics_gain", "launcher_env", "key", "DualSense Haptics Gain (dB)", "Boosts or lowers DualSense actuator haptic audio loudness (default +8 dB).", &["0","4","6","8","10","12","14"], "now", Some("LARP_HAPTICS_GAIN_DB")),
 
     // Display & Upscaling (22)
     item("language", "picture", "display", "Menu Language", "Display language for the menu, performance overlay and advisor.", &["en","de","fr","pl","tr","zh-CN","zh-TW","es","pt-BR"], "now", Some("LARP_LANGUAGE")),
@@ -596,7 +706,11 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     lever("frame_rate", "picture", "display", "Frame-Rate Cap", "Frames a second the title aims for and minimum game clock step.", &["30","40","60","90","120","144","1000"], "now", None, Some("LARP_FRAME_RATE"), Some("30"), Some("30-60 FPS cap stabilizes frame pacing on mid-range GPUs.")),
     lever("upscaler", "picture", "upscaling", "Upscaler", "Upscaling backend: NVIDIA DLSS, AMD FSR, DittoSR, Intel XeSS, or title's own (off).", &["off","dlss","fsr","dittosr","xess"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER"), Some("dlss"), Some("DLSS Preset K removes water/edge shimmer on NVIDIA GPUs.")),
     lever("upscaler_mode", "picture", "upscaling", "Upscaler Mode", "Internal render scale while DLSS, FSR, DittoSR or XeSS upscales.", &["native","ultra quality","quality","balanced","performance","ultra performance"], "reset", Some("Applies on launch / renderer reset."), Some("LARP_UPSCALER_SCALE"), Some("performance"), Some("Performance (~50% render scale) saves ~30-35% GPU fragment time.")),
-    item("dlss_rr", "picture", "upscaling", "DLSS Ray Reconstruction", "Off by default. Replaces RT denoisers with DLSS-RR when supported; can cause heavy FPS loss on some RTX 20/30 cards unless paired with INT8 acceleration. Requires RT ON + DLSS.", SW, "now", Some("LARP_DLSS_RR")),
+    item("ray_denoiser", "picture", "upscaling", "Ray Denoiser", "Unified ray denoiser backend (Off, Raw, Beer RR / DLSS-RR, embedded NRD ReBLUR, embedded AMD FidelityFX 1.3). Only Beer RR requires RT ON + DLSS + nvngx_dlssd.dll.", &["off","raw","beer_rr","nrd_reblur","ffx"], "now", Some("LARP_RAY_DENOISER")),
+    item("rr_preset", "picture", "upscaling", "DLSS-RR Preset", "NVIDIA DLSS Ray Reconstruction preset (Auto, D, E, F). Recreates NGX RR feature live.", &["auto","d","e","f"], "reset", Some("LARP_RR_PRESET")),
+    item("beer_rr_scope", "picture", "upscaling", "Beer RR Scope", "Scope for Beer RR (DLSS-RR) denoising. Reflections Only avoids static-surface GI flicker.", &["reflections","reflections_gi","full"], "now", Some("LARP_BEER_RR_SCOPE")),
+    item("denoise_skip_title", "picture", "upscaling", "Skip Title Denoiser", "Bypasses redundant title spatial filters when an external denoiser is active. Auto keeps TemporalResolve2 active for camera matrices.", &["spatial","off","aggressive"], "now", Some("LARP_DENOISE_SKIP_TITLE")),
+    item("dlss_rr", "picture", "upscaling", "DLSS Ray Reconstruction (Legacy)", "Legacy alias mapped to Ray Denoiser = Beer RR when Ray Denoiser is unset.", SW, "now", Some("LARP_DLSS_RR")),
     item("upscaler_sharpening", "picture", "upscaling", "Upscaler Sharpening", "Sharpening of the upscaled picture (FSR or NVIDIA Image Scaling).", &["off","0.1","0.2","0.3","0.4","0.5","0.6","0.7","0.8","0.9","1"], "now", Some("LARP_SHARPENING")),
     item("exposure", "picture", "lighting", "Exposure (EV)", "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV).", &["-2.0","-1.5","-1.0","-0.75","-0.5","-0.25","0.0","+0.25","+0.5","+0.75","+1.0","+1.5","+2.0"], "now", Some("LARP_EXPOSURE")),
     item("frame_generation", "picture", "upscaling", "Frame Generation", "Generated frames inserted between title frames (2x to 4x).", &["off","2x","3x","4x"], "now", Some("LARP_FRAME_GENERATION")),
@@ -649,13 +763,16 @@ pub const F10_SCHEMA: &[F10SchemaItem] = &[
     item("world_height_shadow_quality", "untested", "shadows_rt", "Height-Map Shadow Quality", "Quality of world height-map shadows.", N03, "now", None),
     item("async_compute_enabled", "untested", "shadows_rt", "Asynchronous Compute", "Lets the title schedule work on its async compute queue.", SW, "now", None),
 
-    // Lighting, Reflections & Atmosphere (11)
+    // Lighting, Reflections & Atmosphere (14)
     lever("global_illumination_quality", "untested", "lighting", "Global Illumination", "Quality of indirect global illumination.", Q, "reset", Some("Applies on launch / renderer reset - avoid toggling mid-world."), None, Some("low"), Some("Major GPU frame-time lever; requires renderer reset.")),
     lever("reflection_quality", "untested", "lighting", "Reflection Quality", "Quality of world reflections.", Q, "reset", Some("Applies on launch / renderer reset."), None, Some("low"), Some("Cuts SSR/probe pass cost in wet urban scenes.")),
     lever("volumetrics_quality", "untested", "lighting", "Volumetrics Quality", "Quality of volumetric effects (fog, light shafts).", Q, "now", None, None, Some("low"), Some("Reduces volumetric raymarch overhead ~8-12%.")),
     item("volumetrics_lighting_quality", "untested", "lighting", "Volumetric Lighting", "Quality of lighting evaluated inside volumetrics.", Q, "reset", None),
+    item("volumetrics_raymarch_quality", "untested", "lighting", "Fog Detail", "Steps taken through fog and light shafts. The game itself uses Medium.", Q, "reset", None),
     item("volumetrics_raymarch_resolution_unclamped", "untested", "lighting", "Volumetric Full Resolution", "Ray marching of volumetric effects at unclamped resolution.", SW, "reset", None),
+    item("ambient_lighting_quality", "untested", "lighting", "Ambient Lighting", "Quality of indirect ambient light. The game itself uses Medium.", Q, "reset", None),
     item("lighting_quality", "untested", "lighting", "Lighting Quality", "Quality of direct lighting.", Q, "now", None),
+    item("particle_lighting_quality", "untested", "lighting", "Particle Lighting", "Quality of the light on smoke, dust and spray. The game itself uses Low.", Q, "reset", None),
     item("mirror_quality", "untested", "lighting", "Mirror Quality", "Quality of mirror reflections.", Q, "reset", None),
     item("ssro_sample_count", "untested", "lighting", "Screen-Space Samples", "Samples for screen-space reflection and occlusion.", &["1","2","4","8"], "now", None),
     item("subsurface_scatter_quality", "untested", "lighting", "Subsurface Scattering", "Quality of subsurface scattering on skin and foliage.", Q, "reset", None),
@@ -907,9 +1024,9 @@ pub(crate) fn apply_overrides(cfg: &mut crate::config::LauncherSettings, values:
             let item = F10_SCHEMA.iter().find(|it| it.key == k)?;
             if item.page == "launcher_env" {
                 let value = match (k.as_str(), v.as_str()) {
-                    ("reflex_with_xefg" | "LARP_HOLD_FPS", "on") => "1",
-                    ("reflex_with_xefg" | "LARP_HOLD_FPS", "off") => "0",
-                    ("stream_budget", "auto") => "default",
+                    ("reflex_with_xefg" | "LARP_HOLD_FPS" | "LARP_STREAM_POOL_RAISE" | "perf_overlay" | "perf_overlay_compact" | "advisor" | "stretch", "on") => "1",
+                    ("reflex_with_xefg" | "LARP_HOLD_FPS" | "LARP_STREAM_POOL_RAISE" | "perf_overlay" | "perf_overlay_compact" | "advisor" | "stretch", "off") => "0",
+                    ("stream_budget" | "card_budget", "auto") => "default",
                     _ => v.trim(),
                 };
                 (is_default(value) || item.choices.contains(&value)).then(|| (k, value.to_owned()))
@@ -981,7 +1098,7 @@ mod tests_catalog {
         for item in F10_SCHEMA {
             assert!(keys.insert(item.key), "duplicate F10 key: {}", item.key);
         }
-        assert_eq!(F10_SCHEMA.len(), 117);
+        assert_eq!(F10_SCHEMA.len(), 139);
     }
 }
 

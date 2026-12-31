@@ -281,6 +281,63 @@ pub(crate) fn mfg_unlocker_present() -> bool {
     find_mfg_unlocker().is_some()
 }
 
+/// Default MFG Unlocker overlay toggle key: `End` (`VK_END` = `0x23` = `35`),
+/// replacing MFG Unlocker's built-in `Backspace` default which conflicts with
+/// back navigation in menus.
+const MFG_UI_SETTINGS: &str = "MFG-Unlocker\\RTX40MFG-UI.ini";
+const MFG_DEFAULT_TOGGLE_KEY: u32 = 0x23;
+
+fn mfg_toggle_key_in(text: &str) -> (Option<&str>, Option<usize>) {
+    let (mut section, mut inside) = (None, false);
+    for (at, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = section.is_none() && line.eq_ignore_ascii_case("[Overlay]");
+            if inside {
+                section = Some(at);
+            }
+        } else if inside
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("ToggleKey")
+        {
+            return (Some(value.trim()), section);
+        }
+    }
+    (None, section)
+}
+
+fn with_mfg_default_toggle_key(text: &str) -> Option<String> {
+    let (None, section) = mfg_toggle_key_in(text) else { return None };
+    let own = format!("ToggleKey={MFG_DEFAULT_TOGGLE_KEY}");
+    let mut lines: Vec<&str> = text.lines().collect();
+    match section {
+        Some(at) => lines.insert(at + 1, &own),
+        None => lines.extend(["[Overlay]", &own]),
+    }
+    Some(lines.join("\r\n") + "\r\n")
+}
+
+/// Ensures `MFG-Unlocker\RTX40MFG-UI.ini` beside the executable sets
+/// `[Overlay] ToggleKey=35` (`End`) before `MFGUnlocker.dll` reads its config,
+/// unless the user already configured a custom `ToggleKey`.
+fn ensure_mfg_menu_key() {
+    let Some(path) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(MFG_UI_SETTINGS))) else {
+        return;
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
+    let Some(updated) = with_mfg_default_toggle_key(&text) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, updated);
+}
+
 /// Loads `MFGUnlocker.dll` (MIT, optional) once before NVIDIA NGX or Streamline
 /// initializes, unlocking DLSS Frame Generation (2x–6x) on RTX 20, 30, and 40 GPUs.
 /// Disabled by `LARP_MFG_UNLOCK=0|off|false|no`.
@@ -299,6 +356,7 @@ pub(crate) fn load_mfg_unlocker() {
         let Some(dll) = find_mfg_unlocker().map(crate::mfgtrust::Approved::path) else {
             return;
         };
+        ensure_mfg_menu_key();
         let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: NUL-terminated full path to the user-installed optional DLL.
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
@@ -932,6 +990,15 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    dispatched_with_vectors(list, title_list, d, None);
+}
+
+pub(crate) fn dispatched_with_vectors(
+    list: &HostList,
+    title_list: This,
+    d: &Dispatched,
+    clean_vectors: Option<&ID3D12Resource>,
+) {
     // Streamline (`crate::slfg`) and Intel XeSS (`crate::xefg`) tag the same copies,
     // and Reflex 2 Frame Warp (`crate::framewarp`) consumes the depth + view.
     if crate::host::presenter::current().reserve() == 0
@@ -940,13 +1007,19 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+    let Some(depth) = crate::resource::host_resource(d.depth) else {
+        return;
+    };
+    let title_vectors = crate::resource::host_resource(d.vectors);
+    let Some(vectors) = clean_vectors.or(title_vectors) else {
         return;
     };
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
+    if clean_vectors.is_none() {
+        crate::list::uses(list, d.vectors, COPY_SOURCE);
+    }
     crate::cardzones::own(list, CARD_INPUTS);
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
@@ -2494,6 +2567,8 @@ pub(crate) struct ForStreamline {
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
     projection: StreamlineProjection,
+    view: Option<View>,
+    earlier: Option<View>,
     jitter: [f32; 2],
     vectors_scale: [f32; 2],
     reset: bool,
@@ -2583,11 +2658,15 @@ fn streamline_projection_rejects_invalid_inputs() {
     assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
 }
 
+static STREAMLINE_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+static STREAMLINE_TIMING: Mutex<(Option<Instant>, Option<Duration>)> = Mutex::new((None, None));
+
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     let inputs = held(&SUBMITTED).take()?;
     if !enabled {
+        *held(&STREAMLINE_EARLIER) = None;
         return None;
     }
     for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
@@ -2602,6 +2681,46 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };
+    let view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+    let now = Instant::now();
+    let gap_reset = {
+        let mut t = held(&STREAMLINE_TIMING);
+        if let Some(last) = t.0.replace(now) {
+            let step = now.duration_since(last);
+            let is_long = step > Duration::from_millis(100)
+                || t.1.is_some_and(|u| step > u.saturating_mul(3) && step > Duration::from_millis(45));
+            if is_long {
+                t.1 = None;
+            } else {
+                let clamped = step.clamp(Duration::from_millis(4), Duration::from_millis(100));
+                t.1 = Some(t.1.map_or(clamped, |u| (u * 3 + clamped) / 4));
+            }
+            is_long
+        } else {
+            false
+        }
+    };
+    let (earlier, reset_now) = {
+        let mut slot = held(&STREAMLINE_EARLIER);
+        let cut = match (*slot, view) {
+            (Some(a), Some(b)) => {
+                let ap = [a.to_world[3][0], a.to_world[3][1], a.to_world[3][2]];
+                let bp = [b.to_world[3][0], b.to_world[3][1], b.to_world[3][2]];
+                let dist_sq = (bp[0] - ap[0]).powi(2) + (bp[1] - ap[1]).powi(2) + (bp[2] - ap[2]).powi(2);
+                let dot_z = a.to_world[2][0] * b.to_world[2][0]
+                    + a.to_world[2][1] * b.to_world[2][1]
+                    + a.to_world[2][2] * b.to_world[2][2];
+                dist_sq > 25.0 * 25.0
+                    || dot_z < 0.5
+                    || (a.fov > 0.0 && ((b.fov - a.fov).abs() / a.fov) > 0.25)
+            }
+            _ => false,
+        };
+        let reset = inputs.reset || gap_reset || cut;
+        let prev = if reset { None } else { *slot };
+        *slot = view;
+        (prev, reset)
+    };
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
         depth: inputs.copies.depth.clone(),
@@ -2609,9 +2728,11 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         projection,
+        view,
+        earlier,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset,
+        reset: reset_now,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
@@ -2619,39 +2740,88 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
 }
 
 impl ForStreamline {
-    /// Leave camera motion to the title's vectors. Using the title's
-    /// clip-to-clip transforms here can cause edge ghosting during camera cuts.
+    /// Builds Streamline DLSS-G constants using the title's real camera pose and
+    /// clip-to-previous-clip transforms when available (falling back to identity
+    /// only on history resets or missing camera state) so optical flow accurately
+    /// separates camera motion from moving vehicles and flying birds.
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let reset = self.reset || reset_history;
+        let (to_clip, from_clip, clip_to_prev, prev_to_clip, [right, up, fwd, pos], near, far, fov, aspect) =
+            if let Some(view) = self.view {
+                let (c2p, p2c) = if let Some(prev) = self.earlier.filter(|_| !reset) {
+                    (single(&view.clip_to_clip_of(&prev)), single(&prev.clip_to_clip_of(&view)))
+                } else {
+                    (identity, identity)
+                };
+                (
+                    single(&view.to_clip),
+                    single(&view.from_clip),
+                    c2p,
+                    p2c,
+                    view.axes(),
+                    view.near,
+                    view.far,
+                    view.fov,
+                    view.aspect,
+                )
+            } else {
+                (
+                    self.projection.to_clip,
+                    self.projection.from_clip,
+                    identity,
+                    identity,
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]],
+                    self.projection.near,
+                    self.projection.far,
+                    self.projection.fov,
+                    self.projection.aspect,
+                )
+            };
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
-            camera_view_to_clip: self.projection.to_clip,
-            clip_to_camera_view: self.projection.from_clip,
+            camera_view_to_clip: to_clip,
+            clip_to_camera_view: from_clip,
             clip_to_lens_clip: identity,
-            clip_to_prev_clip: identity,
-            prev_clip_to_clip: identity,
+            clip_to_prev_clip: clip_to_prev,
+            prev_clip_to_clip: prev_to_clip,
             jitter_offset: self.jitter,
             mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i] as f32),
             camera_pinhole_offset: [0.0, 0.0],
-            camera_pos: [0.0, 0.0, 0.0],
-            camera_up: [0.0, 1.0, 0.0],
-            camera_right: [1.0, 0.0, 0.0],
-            camera_fwd: [0.0, 0.0, 1.0],
-            camera_near: self.projection.near,
-            camera_far: self.projection.far,
-            camera_fov: self.projection.fov,
-            camera_aspect_ratio: self.projection.aspect,
+            camera_pos: pos,
+            camera_up: up,
+            camera_right: right,
+            camera_fwd: fwd,
+            camera_near: near,
+            camera_far: far,
+            camera_fov: fov,
+            camera_aspect_ratio: aspect,
             motion_vectors_invalid_value: 0.0,
             depth_inverted: abi::boolean(self.depth_inverted),
             camera_motion_included: abi::TRUE,
             motion_vectors_3d: abi::FALSE,
-            reset: abi::boolean(self.reset || reset_history),
+            reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod mfg_menu_key_tests {
+    use super::with_mfg_default_toggle_key;
+
+    #[test]
+    fn defaults_toggle_key_to_end_when_absent() {
+        assert_eq!(with_mfg_default_toggle_key("").as_deref(), Some("[Overlay]\r\nToggleKey=35\r\n"));
+        assert_eq!(
+            with_mfg_default_toggle_key("[Diagnostics]\nLogging=0\n[overlay]\nLayoutScale=1.0\n").as_deref(),
+            Some("[Diagnostics]\r\nLogging=0\r\n[overlay]\r\nToggleKey=35\r\nLayoutScale=1.0\r\n")
+        );
+        assert_eq!(with_mfg_default_toggle_key("[Overlay]\nToggleKey=120\n"), None);
     }
 }

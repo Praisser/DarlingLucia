@@ -6,12 +6,18 @@
 mod advisor;
 mod agility;
 mod census;
+#[cfg(windows)]
+mod clock;
 mod copyback;
 mod deps;
 mod heap_events;
 mod hooks;
 mod host_name;
 mod inspect;
+#[cfg(windows)]
+mod job_packets;
+mod job_waits;
+mod lighting_split;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -21,9 +27,14 @@ mod play;
 mod run;
 mod shader;
 mod subrender;
+mod title_opt;
 mod translate;
+mod upscaler_masks;
 mod version;
+mod rain;
 mod weather;
+#[cfg(windows)]
+mod world_loader;
 mod ziplogs;
 
 mod embedded_shaders {
@@ -472,6 +483,12 @@ pub fn run_cli() -> Result<()> {
         include_bytes!(concat!(env!("OUT_DIR"), "/gi2.dxil")),
         include_bytes!(concat!(env!("OUT_DIR"), "/gi3.dxil")),
     ]);
+    larp_hle::modules::d3d12x::shader_replace::set_light_plain([
+        include_bytes!(concat!(env!("OUT_DIR"), "/light-plain.dxil")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/light-plain-fast.dxil")),
+    ]);
+    larp_hle::modules::d3d12x::shader_replace::set_sun_leaf(embedded_shaders::EMBEDDED_SUN_LEAF);
+    larp_hle::modules::d3d12x::shader_replace::set_fast(embedded_shaders::EMBEDDED_FAST);
     larp_hle::modules::d3d12x::shader_replace::set_embedded(
         embedded_shaders::EMBEDDED_SHADER_REPLACE,
     );
@@ -779,20 +796,20 @@ mod tests {
         let b_8_4k = resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_8gb).0.unwrap();
         let b_8_1440 = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_8gb).0.unwrap();
         let b_8_1080 = resolve_run_auto_stream_budget_res(true, true, true, Some(1920 * 1080), None, None, vram_8gb).0.unwrap();
-        assert!(b_8_1080 > b_8_1440 && b_8_1440 > b_8_4k && b_8_4k == 1930);
+        assert!(b_8_1080 > b_8_1440 && b_8_1440 > b_8_4k && b_8_4k == 2145);
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_12gb)
                 .0,
-            Some(4437)
+            Some(6163)
         );
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, false, Some(3840 * 2160), None, None, vram_12gb)
                 .0,
-            Some(4761)
+            Some(6613)
         );
         let b_12_1440_on = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_12gb).0.unwrap();
         let b_12_1440_off = resolve_run_auto_stream_budget_res(true, true, false, Some(2560 * 1440), None, None, vram_12gb).0.unwrap();
-        assert!(b_12_1440_off > b_12_1440_on && b_12_1440_on > 4437);
+        assert!(b_12_1440_off > b_12_1440_on && b_12_1440_on > 6163);
         // Explicit overrides remain untouched even at 4K.
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), Some(0), None, |_| {
@@ -810,5 +827,15 @@ mod tests {
         )
         .expect("all embedded replacement shaders must parse without refusal");
         assert!(count > 0);
+        let leaves = super::embedded_shaders::EMBEDDED_SUN_LEAF;
+        let count = larp_hle::modules::d3d12x::shader_replace::validate_embedded(leaves)
+            .expect("the leaf build of the sun's shadow programs must parse without refusal");
+        assert_eq!(count, 20);
+        for (name, _) in leaves {
+            assert!(super::embedded_shaders::EMBEDDED_SHADER_REPLACE.iter().any(|(n, _)| n == name), "{name}");
+        }
+        let count = larp_hle::modules::d3d12x::shader_replace::validate_embedded(super::embedded_shaders::EMBEDDED_FAST)
+            .expect("the faster programs must parse without refusal");
+        assert_eq!(count, 10);
     }
 }

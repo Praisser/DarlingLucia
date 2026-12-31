@@ -262,6 +262,10 @@ pub const USER_ZERO: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
+    /// EnableMinPrecision (metadata `ShaderFlags` bit 5, paired with `NATIVE_LOW_PRECISION`).
+    pub const MIN_PRECISION: u64 = 1 << 5;
+    /// NativeLowPrecision (metadata bit 23; `SFI0` `0x4_0000`).
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
@@ -369,6 +373,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
     pub ordered_views: bool,
+    /// Compute: a wave of the group that jumps over waits gets as many (`Module::even_waits`).
+    pub even_waits: bool,
     /// Every UAV globally coherent (`lower::coherent_views_enabled`).
     pub coherent_views: bool,
     /// A compute shader with this thread-group size.
@@ -460,6 +466,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
+            even_waits: false,
             coherent_views: false,
             threads: None,
             wave_size: None,
@@ -868,6 +875,38 @@ impl Shader {
         self.finish_with_flags().0
     }
 
+    /// Several of the group's lanes in one thread, for the mesh programs that gain by it
+    /// (`bitcode/weave.rs`), and the clean-up of what that leaves. Before the features the code
+    /// uses are read: the clean-up may add a wave operation.
+    fn join_mesh_lanes(&mut self, passes: u32) {
+        let lanes = super::by_hash::lanes_in_one(super::by_hash::current_hash());
+        if lanes > 1
+            && self.mesh.is_some()
+            && let Some([threads, 1, 1]) = self.threads
+        {
+            let ext = super::by_hash::mesh_pack_ext_on();
+            let chosen = if ext && lanes == 4 && threads % 4 != 0 && threads % 2 == 0 {
+                2
+            } else {
+                lanes
+            };
+            let mut joined_lanes = chosen;
+            let mut joined = self.m.weave(chosen, threads);
+            if ext && joined.is_err() && chosen == 4 && threads % 2 == 0 {
+                let retry = self.m.weave(2, threads);
+                if retry.is_ok() {
+                    joined_lanes = 2;
+                    joined = retry;
+                }
+            }
+            super::count_woven(joined.is_ok());
+            if joined.is_ok() {
+                self.threads = Some([threads / joined_lanes as u32, 1, 1]);
+                self.m.optimise(passes);
+            }
+        }
+    }
+
     pub fn finish_with_flags(mut self) -> (Vec<u8>, u64) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
@@ -890,6 +929,7 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            self.join_mesh_lanes(passes);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -899,6 +939,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION, used.native_fp16),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -906,6 +947,9 @@ impl Shader {
             }
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
+            }
+            if used.native_fp16 {
+                self.flags |= flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION;
             }
             if self.can_recover_early_depth(&used) && early_depth_recover() {
                 self.flags |= flags::EARLY_DEPTH;
@@ -1223,6 +1267,9 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if self.even_waits {
+            self.m.even_waits();
+        }
         self.m.single_latches();
         self.m.shape_loops();
         let bitcode = self.m.write();
@@ -1271,6 +1318,9 @@ impl Shader {
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = program_signature(&self.inputs, true);

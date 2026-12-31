@@ -82,6 +82,14 @@ pub fn mount_at(letter: char, root: &Path) {
     drives.push((letter as u16, root_wide(root)));
 }
 
+/// Returns the host root directory mounted at virtual drive `letter`, if any.
+pub(crate) fn drive_root(letter: char) -> Option<String> {
+    let target = u16::from(letter.to_ascii_uppercase() as u8);
+    let drives = drives();
+    let (_, wide) = drives.iter().find(|&&(l, _)| l == target)?;
+    Some(String::from_utf16_lossy(wide))
+}
+
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
 /// keeps its own).
 fn root_wide(root: &Path) -> Vec<u16> {
@@ -251,22 +259,7 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 type Handle = *mut c_void;
 type File = *mut c_void;
 
-static SKIP_BINK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-pub(crate) fn set_skip_bink_live(on: bool) {
-    SKIP_BINK_OVERRIDE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn skip_bink_live() -> bool {
-    skip_bink_enabled()
-}
-
 fn skip_bink_enabled() -> bool {
-    match SKIP_BINK_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => return false,
-        2 => return true,
-        _ => {}
-    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LARP_SKIP_BINK").is_ok_and(|v| {

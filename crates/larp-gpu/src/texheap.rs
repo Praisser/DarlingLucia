@@ -70,6 +70,14 @@ unsafe extern "C" {
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
     fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64, max_release: u64) -> i32;
+    fn larp_d3d12ma_heap_of(tex: *mut c_void) -> u64;
+    fn larp_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        src: *mut c_void,
+        out_bytes: *mut u64,
+        out_tex: *mut *mut c_void,
+    ) -> HRESULT;
 }
 
 /// Default size of a heap of the pools' (`64 MiB`): used on adapters with
@@ -298,6 +306,38 @@ pub(crate) fn keep_spares(count: usize) {
         // serializes every `larp_d3d12ma_spares` call.
         unsafe { larp_d3d12ma_spares(alloc.0, target as u64, MAX_SHED_PER_TICK) != 0 }
     });
+}
+
+/// Returns the underlying `ID3D12Heap` pointer ID for a pool-placed texture,
+/// or `0` if committed or unmanaged.
+pub(crate) fn heap_of(tex: &ID3D12Resource) -> u64 {
+    // SAFETY: `tex` is a live COM resource; `larp_d3d12ma_heap_of` only queries private data.
+    unsafe { larp_d3d12ma_heap_of(tex.as_raw()) }
+}
+
+/// Relocates `src` into a *different* existing pool heap without allocating a new heap.
+/// Returns `None` if no other existing heap has space. The returned texture starts in
+/// `D3D12_RESOURCE_STATE_COPY_DEST`.
+pub(crate) fn relocate(host: &crate::host::Host, src: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
+    let alloc = allocator(host)?;
+    let mut out_bytes = 0u64;
+    let mut out_raw: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `alloc.0`, `host.device`, and `src` are valid live pointers.
+    let hr = unsafe {
+        larp_d3d12ma_relocate(
+            alloc.0,
+            host.device.as_raw(),
+            src.as_raw(),
+            &mut out_bytes,
+            &mut out_raw,
+        )
+    };
+    if hr.is_err() || out_raw.is_null() {
+        return None;
+    }
+    // SAFETY: `CreatePlacedResource` returned a freshly owned COM pointer.
+    let tex = unsafe { ID3D12Resource::from_raw(out_raw) };
+    Some((tex, out_bytes))
 }
 
 #[cfg(test)]

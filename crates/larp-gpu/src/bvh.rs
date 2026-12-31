@@ -184,6 +184,53 @@ pub fn now_hooked(console_prebuild: usize) {
     );
 }
 
+/// The least room for the title's ray-tracing structures: what it takes on its larger console.
+const ROOM: u64 = 500 << 20;
+
+/// The size in bytes of the title's structure arena, which chose `title`: at least [`ROOM`]
+/// where the host builds the structures. The 250 MiB of the smaller console's settings are full
+/// in the city; what does not fit is left out of ray tracing, not the same each frame, so far
+/// buildings come and go in water, glass and the bounced light. `LARP_RT_ROOM=0`: the title's.
+pub fn arena_size(title: u64) -> u64 {
+    // (the host first: asked without one, ray tracing would stay off)
+    let Some(host) = crate::host::host() else { return title };
+    if !crate::rt::on() || !crate::switch_on("LARP_RT_ROOM") {
+        return title;
+    }
+    let size = room(title, crate::sparse::reserves_structures(&host.device), host.adapter_memory());
+    tracing::info!(title_mb = title >> 20, mb = size >> 20, "ray tracing: room for the title's structures");
+    size
+}
+
+/// [`arena_size`] on a card of `card` bytes. A reserved buffer takes memory only where
+/// structures lie; a whole one takes all of it, which only a card of 10 GiB or more is asked.
+fn room(title: u64, reserved: bool, card: u64) -> u64 {
+    if reserved || card >= 10 << 30 { title.max(ROOM) } else { title }
+}
+
+#[test]
+fn small_cards_with_whole_buffers_keep_the_titles_room() {
+    let small = 250 << 20;
+    assert_eq!(room(small, true, 8 << 30), ROOM);
+    assert_eq!(room(small, false, 8 << 30), small);
+    assert_eq!(room(small, false, 12 << 30), ROOM);
+    assert_eq!(room(600 << 20, true, 8 << 30), 600 << 20);
+}
+
+/// Says when the title found no room for a structure (`frame`: once in 600 title frames).
+pub(crate) fn room_tick(frame: u64) {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !frame.is_multiple_of(600) || !hooked() {
+        return;
+    }
+    if let Some(failed) = alloc_failures()
+        && failed != SEEN.swap(failed, Ordering::Relaxed)
+        && failed != 0
+    {
+        tracing::info!(failed, "ray tracing: no room for structures the title asked for (its count)");
+    }
+}
+
 /// The title's global that holds its ray-tracing structure arena (`g_mem_bvh_arena_q`, an
 /// allocator object or null), in the image (0: not known for this build).
 static ARENA: AtomicUsize = AtomicUsize::new(0);
@@ -253,7 +300,6 @@ pub(crate) fn in_arena(at: u64) -> bool {
 /// The title's count of failed allocations of structure memory since its start (the larger of
 /// its two qwords: `rt_scene_render_update` copies the one into the other at each update and
 /// the allocators add to one); `None` where not known for this build.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn alloc_failures() -> Option<u64> {
     let at = FAILURES.load(Ordering::Acquire) as u64;
     if at == 0 {

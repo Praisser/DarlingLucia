@@ -156,6 +156,7 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
+    apart::opened(base as u64, slots * LARGE);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -233,6 +234,8 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// Lock-free read-apart written state shared with `apart::Table`.
+    marks: Arc<apart::Marks>,
     /// Submission number that took an upload copy for this piece (0 if none).
     copy_sub: u64,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
@@ -407,7 +410,7 @@ impl State {
         }
         // Views staged there answer no more.
         let start = slot_address(slot);
-        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+        crate::descriptor::stage::changed_buffer(start, start + u64::from(b.slots) * LARGE);
         Some(SettledDrop::Buffer(b))
     }
 
@@ -517,7 +520,7 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
-            crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+            crate::descriptor::stage::changed_buffer(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse, empty_at: None });
@@ -583,6 +586,7 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        apart::leaves(address, p.len);
         self.by_id.remove(&p.id);
         // Drop any pending unsubmitted uploads for this piece before resting/unmapping.
         let before = self.copies.len();
@@ -798,6 +802,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
+        let marks = apart::Marks::new(false);
         s.pieces.insert(
             address,
             Piece {
@@ -811,12 +816,14 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                marks: marks.clone(),
                 copy_sub: 0,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
         );
+        apart::stands(address, plen, system, &marks);
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
@@ -1107,6 +1114,17 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
+    if apart::on() {
+        let Some((system, written)) = apart::at(at, |system, marks| (system, marks.written())) else {
+            add(READ_NO_PIECE, 1);
+            return at;
+        };
+        add(READS + reader as usize, 1);
+        if written {
+            add(READS_WRITTEN + reader as usize, 1);
+        }
+        return system;
+    }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
@@ -1125,6 +1143,19 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
 pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u64> {
     if !holds(at, len) {
         return Some(at);
+    }
+    if apart::on() {
+        return match apart::at(at, |system, marks| (!marks.written()).then_some(system)) {
+            Some(Some(system)) => {
+                add(READS + reader as usize, 1);
+                Some(system)
+            }
+            Some(None) => None,
+            None => {
+                add(READ_NO_PIECE, 1);
+                Some(at)
+            }
+        };
     }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
@@ -1151,6 +1182,7 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
+    p.marks.write();
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -1653,6 +1685,172 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+/// Per-64 KiB-page sharded `RwLock` lookup table for piece reads (`LARP_PIECES_READ_APART`,
+/// default ON), avoiding the global pieces lock on recording threads.
+mod apart {
+    use std::ffi::OsStr;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering::Acquire, Ordering::Release};
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    use super::{LARGE, UNIT};
+
+    const SWITCH: &str = "LARP_PIECES_READ_APART";
+    const PLACE: u64 = 1 << 16;
+    const PLACES: usize = (LARGE / PLACE) as usize;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::perf_flags::parse_default_on_flag(
+                std::env::var_os(SWITCH).as_deref().map(OsStr::new),
+            );
+            tracing::info!(
+                on,
+                "pieces: per-64 KiB sharded read lookup ({SWITCH})"
+            );
+            on
+        })
+    }
+
+    #[derive(Default)]
+    pub(super) struct Marks {
+        written: AtomicBool,
+    }
+
+    impl Marks {
+        pub(super) fn new(written: bool) -> Arc<Marks> {
+            Arc::new(Marks { written: written.into() })
+        }
+
+        pub(super) fn write(&self) {
+            self.written.store(true, Release);
+        }
+
+        pub(super) fn written(&self) -> bool {
+            self.written.load(Acquire)
+        }
+    }
+
+    struct Standing {
+        from: u64,
+        to: u64,
+        system: u64,
+        marks: Arc<Marks>,
+    }
+
+    type Place = RwLock<Vec<Standing>>;
+
+    pub(super) struct Table {
+        base: u64,
+        slots: Box<[OnceLock<Box<[Place]>>]>,
+    }
+
+    impl Table {
+        pub(super) fn new(base: u64, len: u64) -> Table {
+            Table {
+                base,
+                slots: (0..len / LARGE).map(|_| OnceLock::new()).collect(),
+            }
+        }
+
+        fn place(&self, address: u64) -> Option<&Place> {
+            let place = (address.checked_sub(self.base)? / PLACE) as usize;
+            self.slots.get(place / PLACES)?.get()?.get(place % PLACES)
+        }
+
+        fn each(&self, from: u64, len: u64, mut change: impl FnMut(&mut Vec<Standing>)) {
+            let Some(from) = from.checked_sub(self.base) else { return };
+            for place in (from / PLACE) as usize..(from + len.max(UNIT)).div_ceil(PLACE) as usize {
+                let Some(slot) = self.slots.get(place / PLACES) else { return };
+                let places = slot.get_or_init(|| (0..PLACES).map(|_| Place::default()).collect());
+                change(&mut places[place % PLACES].write().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+
+        pub(super) fn stands(&self, from: u64, len: u64, system: u64, marks: &Arc<Marks>) {
+            self.each(from, len, |there| {
+                there.retain(|piece| piece.from != from);
+                there.push(Standing {
+                    from,
+                    to: from + len.max(UNIT),
+                    system,
+                    marks: marks.clone(),
+                });
+            });
+        }
+
+        pub(super) fn leaves(&self, from: u64, len: u64) {
+            self.each(from, len, |there| there.retain(|piece| piece.from != from));
+        }
+
+        pub(super) fn at<T>(&self, address: u64, of: impl FnOnce(u64, &Marks) -> T) -> Option<T> {
+            let there = self.place(address)?.read().unwrap_or_else(|e| e.into_inner());
+            let nearest = there.iter().filter(|piece| piece.from <= address).max_by_key(|piece| piece.from)?;
+            (address < nearest.to).then(|| of(nearest.system + (address - nearest.from), &nearest.marks))
+        }
+    }
+
+    static TABLE: AtomicPtr<Table> = AtomicPtr::new(std::ptr::null_mut());
+
+    pub(super) fn opened(base: u64, len: u64) {
+        if on() {
+            TABLE.store(Box::leak(Box::new(Table::new(base, len))), Release);
+        }
+    }
+
+    fn table() -> Option<&'static Table> {
+        // SAFETY: `TABLE` points to a leaked `Table` initialized in `opened`.
+        unsafe { TABLE.load(Acquire).as_ref() }
+    }
+
+    pub(super) fn stands(from: u64, len: u64, system: usize, marks: &Arc<Marks>) {
+        if let Some(table) = table() {
+            table.stands(from, len, system as u64, marks);
+        }
+    }
+
+    pub(super) fn leaves(from: u64, len: u64) {
+        if let Some(table) = table() {
+            table.leaves(from, len);
+        }
+    }
+
+    pub(super) fn at<T>(address: u64, of: impl FnOnce(u64, &Marks) -> T) -> Option<T> {
+        table()?.at(address, of)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn table_tracks_stands_cross_page_reads_writes_and_leaves() {
+            assert!(on());
+            let base = 0x10_0000_0000u64;
+            let table = Table::new(base, 2 * LARGE);
+            let marks = Marks::new(false);
+            // Piece spanning across two 64 KiB places
+            let start = base + PLACE - 256;
+            let len = 1024;
+            table.stands(start, len, 0x2000_0000, &marks);
+
+            assert_eq!(table.at(start, |s, m| (s, m.written())), Some((0x2000_0000, false)));
+            assert_eq!(
+                table.at(start + 512, |s, m| (s, m.written())),
+                Some((0x2000_0200, false))
+            );
+            assert!(table.at(start + len, |_, _| ()).is_none());
+
+            marks.write();
+            assert_eq!(table.at(start + 512, |s, m| (s, m.written())), Some((0x2000_0200, true)));
+
+            table.leaves(start, len);
+            assert!(table.at(start, |_, _| ()).is_none());
+            assert!(table.at(start + 512, |_, _| ()).is_none());
         }
     }
 }

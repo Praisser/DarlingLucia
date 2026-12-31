@@ -102,7 +102,7 @@ pub(crate) mod bitcode;
 #[cfg(test)]
 mod widen_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, packs_halves, per_shader_profile_tag, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -136,6 +136,20 @@ pub use lower::{
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, host_is_amd as host_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
+
+/// Mesh programs translated since the start with several lanes in one thread, and those named
+/// for it whose rewrite was refused ([`mesh_lanes_tally`]).
+static WOVEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn count_woven(done: bool) {
+    WOVEN[usize::from(!done)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// For the log: mesh programs translated by this run with several of the console's lanes in one
+/// thread, and those left as they were because the rewrite refused them.
+pub fn mesh_lanes_tally() -> [u64; 2] {
+    [0, 1].map(|n: usize| WOVEN[n].load(std::sync::atomic::Ordering::Relaxed))
+}
 
 static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -502,6 +516,56 @@ pub fn translate_pruned(
         }),
         || translate(container),
     )
+}
+
+/// [`translate_pruned`] of a mesh or pixel program, as the variant that hands the 16-bit values
+/// between them over two to a 32-bit value (`lower::with_packed_halves`). The two variants only
+/// go with each other. Masks of all ones prune nothing.
+pub fn translate_packed(
+    container: &[u8],
+    kept_vtx_mask: u64,
+    kept_prim_mask: u64,
+) -> Result<HostShader, ShaderError> {
+    lower::with_packed_halves(|| translate_pruned(container, kept_vtx_mask, kept_prim_mask))
+}
+
+/// Whether two translations of one program take the same bindings, in the same places and forms.
+/// The draws fill a pipeline's bindings by its programs' plain translations, whichever form of
+/// them it runs.
+pub fn same_bindings(a: &HostShader, b: &HostShader) -> bool {
+    a.user_data == b.user_data
+        && a.samplers == b.samplers
+        && a.static_samplers == b.static_samplers
+        && a.root_cbvs == b.root_cbvs
+        && a.root_srvs == b.root_srvs
+        && a.root_uavs == b.root_uavs
+        && a.root_indexed_views == b.root_indexed_views
+        && a.half_views == b.half_views
+        && a.slot_views == b.slot_views
+}
+
+/// Whether every input of the pixel program `ps` that a mesh program gives is an output of `ms`
+/// of the same name, register, type and columns (translations' containers): a host takes two
+/// that are not without a word.
+pub fn signatures_agree(ms: &[u8], ps: &[u8]) -> bool {
+    let part = |container, name| -> Option<Vec<container::SigElement>> {
+        match Container::parse(container).ok()?.part(name) {
+            Some(part) => signature(part.data).ok(),
+            None => Some(Vec::new()),
+        }
+    };
+    let (Some(mut outputs), Some(prims), Some(inputs)) =
+        (part(ms, FourCC::OSG1), part(ms, FourCC::PSG1), part(ps, FourCC::ISG1))
+    else {
+        return false;
+    };
+    outputs.extend(prims);
+    inputs.iter().filter(|i| i.kind == 0).all(|i| {
+        outputs.iter().any(|o| {
+            (&o.name, o.index, o.kind, o.comp, o.row, o.col) == (&i.name, i.index, i.kind, i.comp, i.row, i.col)
+                && o.cols >= i.cols
+        })
+    })
 }
 
 /// [`translate_quad_masked`] with a deterministic mesh-output prune mask.

@@ -45,6 +45,8 @@
 *.bin
 # The one exception (docs/asset-policy.md): the BCPack format's constant tables.
 !crates/larp-formats/src/bcpack-tables.bin
+# Pre-captured 8 GiB DirectStorage hot-hash manifest embedded via include_bytes!
+!crates/larp-hle/assets/hot_hashes.bin
 *.dat
 *.pak
 *.rpf

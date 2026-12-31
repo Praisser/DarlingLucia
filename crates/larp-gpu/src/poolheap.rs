@@ -255,9 +255,14 @@ fn max_host_overlap_bytes(
     lim_a.min(lim_b)
 }
 
+/// Whether two members are kept apart for their format: an R11G11B10 one
+/// shares with no other, one of its own format included. Water samples the
+/// last frame's picture of that format; where the title has two share only
+/// some pages, the bytes they have in common lie elsewhere on the host, and
+/// the other's writes could reach texels the console keeps.
 fn fmt26_conflicts(a_format: i32, b_format: i32, isolate: bool) -> bool {
     const DXGI_FORMAT_R11G11B10_FLOAT: i32 = 26;
-    isolate && (a_format == DXGI_FORMAT_R11G11B10_FLOAT || b_format == DXGI_FORMAT_R11G11B10_FLOAT) && a_format != b_format
+    isolate && (a_format == DXGI_FORMAT_R11G11B10_FLOAT || b_format == DXGI_FORMAT_R11G11B10_FLOAT)
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
@@ -266,53 +271,53 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         return None;
     }
     let placement = crate::regions::pool_placements();
-    let mut stale_to_retire: Vec<Layout> = Vec::new();
+    // Detach and release superseded layouts BEFORE laying out a replacement
+    // pool (e.g. mid-game resolution or upscaler switch) so old and new alias
+    // pools never overlap in WDDM VRAM simultaneously; live resources still
+    // hold their `ID3D12Heap` until GPU retirement.
+    let stale_before: Vec<Layout> = {
+        let mut g = state();
+        let s = g.as_mut()?;
+        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+            let live = crate::regions::pool_ranges();
+            let mut keep = Vec::with_capacity(s.layouts.len());
+            let mut stale = Vec::new();
+            for l in s.layouts.drain(..) {
+                if l.placement == placement && live.contains(&l.range) {
+                    keep.push(l);
+                } else {
+                    stale.push(l);
+                }
+            }
+            s.layouts = keep;
+            s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+            stale
+        } else {
+            Vec::new()
+        }
+    };
+    drop(stale_before);
+
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // Retire superseded layouts after the current GPU fence settles (#367)
-        // instead of dropping or leaking old alias-pool heaps on live resets.
-        let live = crate::regions::pool_ranges();
-        let mut keep = Vec::with_capacity(s.layouts.len());
-        for l in s.layouts.drain(..) {
-            if l.placement == placement && live.contains(&l.range) {
-                keep.push(l);
-            } else {
-                stale_to_retire.push(l);
-            }
-        }
-        s.layouts = keep;
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
-            drop(g);
-            if !stale_to_retire.is_empty() {
-                crate::host::retire(stale_to_retire);
-            }
             return None;
         }
         match lay_out(&s.members, range, placement) {
             Ok(layout) => s.layouts.push(layout),
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
-                drop(g);
-                if !stale_to_retire.is_empty() {
-                    crate::host::retire(stale_to_retire);
-                }
                 return None;
             }
             Err(Why::NoHeap) => {
                 COUNT[NO_HEAP].fetch_add(1, Relaxed);
                 s.refused.push((range.0, range.1, placement));
-                drop(g);
-                if !stale_to_retire.is_empty() {
-                    crate::host::retire(stale_to_retire);
-                }
                 return None;
             }
         }
     }
-    let result = s
-        .layouts
+    s.layouts
         .iter()
         .find(|l| l.range == range && l.placement == placement)
         .and_then(|layout| {
@@ -325,12 +330,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
                 return None;
             }
             Some((layout.heaps[place.heap].clone(), place.offset))
-        });
-    drop(g);
-    if !stale_to_retire.is_empty() {
-        crate::host::retire(stale_to_retire);
-    }
-    result
+        })
 }
 
 /// Drops layouts (and their `ID3D12Heap` references) from earlier pool placements or freed
@@ -536,6 +536,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 continue;
             };
             crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+            // The title's render targets and depth buffers lie here. With
+            // memory of their own they have this priority each
+            // (`residency::for_texture_flags`); left at the default one, the
+            // heap is what Windows moves off a full card first, and every
+            // pass then reads it over the bus.
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
             let heap_slot = heaps.len();
             crate::host::name(&heap, || {
                 format!("the alias pool {:#x}+{:#x}, heap {n}.{chunk_idx}", range.0, range.1 - range.0)
@@ -570,11 +576,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         baseline_held >> 20,
         saved_mb,
     );
-    if saved_mb > 0 {
-        tracing::info!("{msg}");
-    } else {
-        tracing::debug!("{msg}");
-    }
+    tracing::info!("{msg}");
     let places = ones
         .iter()
         .enumerate()
@@ -959,10 +961,10 @@ mod tests {
     }
 
     #[test]
-    fn fmt26_conflicts_with_other_formats_when_enabled() {
+    fn fmt26_conflicts_with_every_format_when_enabled() {
         assert!(fmt26_conflicts(26, 87, true));
         assert!(fmt26_conflicts(87, 26, true));
-        assert!(!fmt26_conflicts(26, 26, true));
+        assert!(fmt26_conflicts(26, 26, true));
         assert!(!fmt26_conflicts(87, 87, true));
         assert!(!fmt26_conflicts(26, 87, false));
     }

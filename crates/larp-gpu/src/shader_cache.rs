@@ -242,6 +242,17 @@ pub(crate) fn host_shader_pruned(
         }
         .map_err(|e| e.to_string())
     };
+    pruned_translation(container, id, kept_vtx_mask, kept_prim_mask, translate)
+}
+
+/// [`translation`] of a variant whose key takes its masks in.
+fn pruned_translation(
+    container: &[u8],
+    id: &'static str,
+    kept_vtx_mask: u64,
+    kept_prim_mask: u64,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
     match CACHE.get() {
         Some(cache) => {
             let mut h = blake3::Hasher::new();
@@ -263,6 +274,19 @@ pub(crate) fn host_shader_pruned(
         }
         None => translate(container),
     }
+}
+
+/// The packed variant of a mesh or pixel program (`larp_shader::emit::translate_packed`), pruned
+/// by the masks as [`host_shader_pruned`]: an entry of its own.
+pub(crate) fn host_shader_packed(
+    container: &[u8],
+    kept_vtx_mask: u64,
+    kept_prim_mask: u64,
+) -> Result<HostShader, String> {
+    let translate = move |c: &[u8]| {
+        larp_shader::emit::translate_packed(c, kept_vtx_mask, kept_prim_mask).map_err(|e| e.to_string())
+    };
+    pruned_translation(container, "shader-packed.dxil", kept_vtx_mask, kept_prim_mask, translate)
 }
 
 fn translation(

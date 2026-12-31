@@ -2,6 +2,46 @@
 
 use super::*;
 
+fn hold_once_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_HOLD_ONCE")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "list views: a list holds each resource its views show once (LARP_HOLD_ONCE)"
+        );
+        on
+    })
+}
+
+#[derive(Default)]
+struct HoldCache {
+    list_id: u64,
+    last_kept: usize,
+    seen: std::collections::HashSet<usize>,
+}
+
+thread_local! {
+    static HOLD_CACHE: std::cell::RefCell<HoldCache> = std::cell::RefCell::new(HoldCache::default());
+}
+
+fn depth_twin_dirty_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_OPT_DEPTH_TWIN_DIRTY")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -194,7 +234,13 @@ impl HostList {
     /// list's last submission finished.
     pub(super) fn clear(&self) {
         self._alive.used();
-        self.id.store(fresh_id(), Ordering::Relaxed);
+        let old_id = self.id.swap(fresh_id(), Ordering::Relaxed);
+        HOLD_CACHE.with_borrow_mut(|c| {
+            if c.list_id == old_id {
+                c.last_kept = 0;
+                c.seen.clear();
+            }
+        });
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -223,6 +269,7 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.last_used_pipeline.store(0, Ordering::Relaxed);
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).reuse();
+        self.card_copy_wait.store(true, Ordering::Relaxed);
         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).reuse();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).reuse();
@@ -430,7 +477,7 @@ impl HostList {
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        unsafe { crate::barriers::record_legacy_barriers(&self.list, &[barrier]) };
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -451,7 +498,7 @@ impl HostList {
             .collect();
         if !barriers.is_empty() {
             // SAFETY: an open list and live textures (`away`).
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            unsafe { crate::barriers::record_legacy_barriers(&self.list, &barriers) };
         }
     }
 
@@ -502,6 +549,17 @@ impl HostList {
         true
     }
 
+    /// Records an audited write/invalidation against `depth`'s twin sync epoch
+    /// on this command list (`LARP_OPT_DEPTH_TWIN_DIRTY`).
+    pub(crate) fn note_depth_write(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        kind: crate::barriers::DepthWriteKind,
+    ) {
+        let key = std::sync::Arc::as_ptr(depth) as usize;
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).twin_sync.note_write(key, kind);
+    }
+
     /// Behind a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` into UNORDERED_ACCESS: its twin, which the
     /// shaders write and read from here, is given what the texture holds.
@@ -511,7 +569,16 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        let key = std::sync::Arc::as_ptr(depth) as usize;
+        {
+            let mut rec = self.record.lock().unwrap_or_else(|e| e.into_inner());
+            if rec.twin_sync.should_skip_twin_in(key, sub, depth_twin_dirty_on()) {
+                rec.twin_sync.record_twin_in(key, sub);
+                return;
+            }
+        }
         if self.twin_copy(depth, twin, sub, true) {
+            self.record.lock().unwrap_or_else(|e| e.into_inner()).twin_sync.record_twin_in(key, sub);
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
@@ -539,6 +606,8 @@ impl HostList {
         if !self.twin_copy(depth, twin, sub, false) {
             return;
         }
+        let key = std::sync::Arc::as_ptr(depth) as usize;
+        self.record.lock().unwrap_or_else(|e| e.into_inner()).twin_sync.record_twin_out(key, sub);
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = twin.plane_if_made() else { return };
@@ -666,7 +735,7 @@ impl HostList {
                     .iter()
                     .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, read_state))
                     .collect();
-                list.ResourceBarrier(&read);
+                crate::barriers::record_legacy_barriers(list, &read);
                 crate::cardzones::layer_close(list);
                 list.Close()
             })
@@ -808,6 +877,13 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+        self.barrier_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// What the arguments of an indirect draw on this list hold with: it changes with an indirect
+    /// dispatch, a barrier and a refresh of the host's copies.
+    pub(crate) fn arguments_epoch(&self) -> (u64, u64, u64) {
+        (self.indirect_epoch(), self.barrier_epoch.load(Ordering::Relaxed), self.refresh_key().1)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -905,6 +981,19 @@ impl HostList {
         Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
     }
 
+    /// Marks that shaders bound on this list may write buffers before the next
+    /// card-side copy, so [`crate::barriers::card_copy_before`] emits one wait.
+    #[inline]
+    pub(crate) fn owe_card_copy_wait(&self) {
+        self.card_copy_wait.store(true, Ordering::Relaxed);
+    }
+
+    /// Consumes the pending card-copy wait flag for [`crate::barriers::card_copy_before`].
+    #[inline]
+    pub(crate) fn take_card_copy_wait(&self) -> bool {
+        self.card_copy_wait.swap(false, Ordering::Relaxed)
+    }
+
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
     /// bytes) the copy is at: what a raw view of the bytes is made from (a
     /// table's constants, `crate::draw`).
@@ -949,15 +1038,22 @@ impl HostList {
                 }
             };
             if *readable {
-                self.list.ResourceBarrier(&[
-                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                    uav,
-                ]);
+                crate::barriers::record_legacy_barriers(
+                    &self.list,
+                    &[
+                        transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
+                        uav,
+                    ],
+                );
             } else {
-                self.list.ResourceBarrier(&[uav]);
+                crate::barriers::record_legacy_barriers(&self.list, &[uav]);
             }
+            crate::barriers::card_copy_before(self);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            crate::barriers::record_legacy_barriers(
+                &self.list,
+                &[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)],
+            );
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
@@ -1383,17 +1479,23 @@ impl HostList {
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
+            crate::barriers::record_legacy_barriers(
+                &self.list,
+                &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )],
+            );
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            crate::barriers::record_legacy_barriers(
+                &self.list,
+                &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )],
+            );
         }
     }
 
@@ -1412,18 +1514,24 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
+            crate::barriers::record_legacy_barriers(
+                &self.list,
+                &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )],
+            );
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
             self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            crate::barriers::record_legacy_barriers(
+                &self.list,
+                &[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )],
+            );
         }
     }
 
@@ -1579,13 +1687,44 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let raw = object.as_raw() as usize;
+        if hold_once_on() {
+            let lid = self.id.load(Ordering::Relaxed);
+            let hit = HOLD_CACHE.with_borrow_mut(|c| {
+                if c.list_id != lid {
+                    c.list_id = lid;
+                    c.last_kept = 0;
+                    c.seen.clear();
+                }
+                if c.last_kept == raw {
+                    return true;
+                }
+                if c.seen.contains(&raw) {
+                    c.last_kept = raw;
+                    return true;
+                }
+                false
+            });
+            if hit {
+                return;
+            }
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        if deferred.kept_ids.insert(raw)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
+        }
+        if hold_once_on() {
+            let lid = self.id.load(Ordering::Relaxed);
+            HOLD_CACHE.with_borrow_mut(|c| {
+                if c.list_id == lid {
+                    c.last_kept = raw;
+                    c.seen.insert(raw);
+                }
+            });
         }
     }
 

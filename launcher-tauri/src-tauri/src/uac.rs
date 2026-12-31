@@ -99,59 +99,8 @@ fn apply_nv_shader_heap_sync(runtime_exe: String, heap_mb: u32) -> Result<String
                  or run `DarlingLucia.exe nv-profile --mb {heap_mb} --exe victory.exe` in an Admin terminal."
             )
         })?;
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
-        use windows::Win32::System::Threading::{
-            GetExitCodeProcess, WaitForSingleObject, INFINITE,
-        };
-        use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-
-        let verb: Vec<u16> = OsStr::new("runas").encode_wide().chain(Some(0)).collect();
-        let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-        let params_str = format!("nv-profile --mb {heap_mb} --exe victory.exe");
-        let params: Vec<u16> = OsStr::new(&params_str)
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        let dir_wide: Vec<u16> = exe
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-
-        let mut sei = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS,
-            lpVerb: PCWSTR(verb.as_ptr()),
-            lpFile: PCWSTR(file.as_ptr()),
-            lpParameters: PCWSTR(params.as_ptr()),
-            lpDirectory: PCWSTR(dir_wide.as_ptr()),
-            nShow: SW_HIDE.0,
-            ..Default::default()
-        };
-
-        let ok = unsafe { ShellExecuteExW(&mut sei) };
-        if ok.is_err() {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_CANCELLED {
-                return Err("Administrator prompt was cancelled by user.".into());
-            }
-            return Err(format!("Failed to launch elevated nv-profile (error {}).", err.0));
-        }
-
-        let mut exit_code = 1u32;
-        if !sei.hProcess.is_invalid() {
-            unsafe {
-                WaitForSingleObject(sei.hProcess, INFINITE);
-                let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
-                let _ = CloseHandle(sei.hProcess);
-            }
-        }
+        let params = format!("nv-profile --mb {heap_mb} --exe victory.exe");
+        let exit_code = run_elevated(exe, &params, exe.parent().unwrap_or_else(|| Path::new(".")))?;
         if exit_code == 0 {
             Ok(format!(
                 "NVIDIA shader heap raised to {heap_mb} MiB (0x001ABC0F). Restart the game for it to apply."
@@ -165,4 +114,48 @@ fn apply_nv_shader_heap_sync(runtime_exe: String, heap_mb: u32) -> Result<String
     {
         Err("NVIDIA DRS shader heap profile is only supported on Windows.".into())
     }
+}
+
+/// Runs `exe` with administrator rights, which Windows asks the player for,
+/// and returns its exit code. The caller answers for `exe` being one that no
+/// other account could have put there.
+#[cfg(windows)]
+pub(crate) fn run_elevated(exe: &Path, params: &str, dir: &Path) -> Result<u32, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
+    let (file, params, dir) = (wide(exe.as_os_str()), wide(OsStr::new(params)), wide(dir.as_os_str()));
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        lpDirectory: PCWSTR(dir.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    if unsafe { ShellExecuteExW(&mut sei) }.is_err() {
+        let err = unsafe { GetLastError() };
+        return Err(if err == ERROR_CANCELLED {
+            "Administrator prompt was cancelled by user.".into()
+        } else {
+            format!("Failed to start with administrator rights (error {}).", err.0)
+        });
+    }
+    let mut exit_code = 1u32;
+    if !sei.hProcess.is_invalid() {
+        unsafe {
+            WaitForSingleObject(sei.hProcess, INFINITE);
+            let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+            let _ = CloseHandle(sei.hProcess);
+        }
+    }
+    Ok(exit_code)
 }

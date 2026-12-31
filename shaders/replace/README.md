@@ -12,6 +12,11 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
+- `fast/` holds faster programs for some of the same hashes, compiled into `target/shader-replace-fast/` and
+  embedded in a table of their own. On NVIDIA cards they come before the files here (`LARP_FAST_PROGRAMS`); a
+  replacement folder named by hand does without them.
+- A file that includes `sun_leaf.hlsli` is compiled twice, the second time with `LARP_SUN_LEAF_ALPHA` defined, into
+  `target/shader-replace-sun-leaf/` under the same name. The run-time switch of that name picks the second build.
 
 ## The one rule: you replace the code, not the interface
 

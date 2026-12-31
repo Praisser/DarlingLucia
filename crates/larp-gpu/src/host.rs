@@ -3038,6 +3038,9 @@ pub(crate) struct HostList {
     compute: bool,
     /// Bumped whenever commands that may mutate indirect-argument buffers run on this list.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Bumped with every buffer or global barrier: what earlier commands wrote may be read after
+    /// one, so nothing expanded from a title's draw arguments before it holds.
+    barrier_epoch: std::sync::atomic::AtomicU64,
     /// True after the list has been opened for recording and not yet cleared
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
@@ -3086,6 +3089,9 @@ pub(crate) struct HostList {
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
     card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// Whether the next card-side copy on this list owes an Enhanced Barrier
+    /// ordering preceding shader UAV writes (`barriers::card_copy_before`).
+    card_copy_wait: std::sync::atomic::AtomicBool,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -3868,8 +3874,27 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them.
+/// The most bytes of chunks kept while no list holds them (32 MiB on <9 GiB GPUs,
+/// 128 MiB otherwise; `LARP_OPT_BIND_SPARE_MB` overrides).
 const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST_SMALL_CARD: u64 = 32 << 20;
+
+fn bind_spare_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        if let Some(mb) = std::env::var("LARP_OPT_BIND_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            return mb.min(512) << 20;
+        }
+        let small = host().is_some_and(|h| {
+            let mem = h.adapter_memory();
+            mem > 0 && mem < (9u64 << 30)
+        });
+        if small { SPARE_MOST_SMALL_CARD } else { SPARE_MOST }
+    })
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3970,7 +3995,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, bind_spare_most()) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -7634,6 +7659,7 @@ impl Host {
                 title: false,
                 compute,
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                barrier_epoch: std::sync::atomic::AtomicU64::new(0),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
@@ -7647,6 +7673,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
+                card_copy_wait: std::sync::atomic::AtomicBool::new(true),
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
@@ -13873,6 +13900,7 @@ unsafe fn record_targeted_uav_barriers<'a>(
                 ..Default::default()
             }]);
         }
+        crate::barriers::card_copy_before_on(list);
         return;
     }
     let mut raws = [std::ptr::null_mut::<std::ffi::c_void>(); 16];
@@ -13891,6 +13919,7 @@ unsafe fn record_targeted_uav_barriers<'a>(
                     ..Default::default()
                 }]);
             }
+            crate::barriers::card_copy_before_on(list);
             return;
         }
         raws[n] = raw;
@@ -13900,6 +13929,7 @@ unsafe fn record_targeted_uav_barriers<'a>(
     if n > 0 {
         unsafe { list.ResourceBarrier(&barriers[..n]) };
     }
+    crate::barriers::card_copy_before_on(list);
 }
 
 #[inline]

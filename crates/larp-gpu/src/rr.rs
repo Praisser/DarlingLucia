@@ -9,7 +9,7 @@
 mod convert;
 pub(crate) mod gbuffer;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -65,26 +65,68 @@ pub fn ask(on: Option<bool>) {
     };
     ASKED_OVERRIDE.store(code, Relaxed);
     if !asked() {
-        release_guides();
+        // Keep allocated 5-guide textures alive across quick Off <-> Beer RR toggles
+        // when resolution is unchanged; only reset per-frame resource pointers.
+        reset_guides(None);
     }
 }
 
 pub fn asked() -> bool {
-    match ASKED_OVERRIDE.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| {
-                env_flag("LARP_DLSS_RR")
-                    .or_else(|| env_flag("LARP_RR"))
-                    .unwrap_or(false)
-            })
-        }
-    }
+    crate::denoise::mode() == crate::denoise::RayDenoiserMode::BeerRr
 }
 
-pub(crate) fn ready() -> bool {
+pub(crate) fn any_external_denoiser() -> bool {
+    crate::denoise::mode() != crate::denoise::RayDenoiserMode::Off
+}
+
+/// Reuses `rr::gbuffer` + `rr::convert` to supply linearized `Normals+Roughness`,
+/// optional matching `Depth`, and latest `View` matrices for `NRD ReBLUR` / `FidelityFX 1.3`.
+pub(crate) fn latest_denoise_guides(
+    list: &HostList,
+    want_size: [u32; 2],
+) -> Option<(ID3D12Resource, Option<std::sync::Arc<crate::resource::HostTexture>>, Option<View>)> {
+    let map = map()?.ok()?;
+    let now = crate::queue::presented() + 1;
+    let bound = gbuffer::latest_for(want_size)?;
+    let limit = fresh_frames();
+    let fresh = now.saturating_sub(limit)..=now;
+    if !fresh.contains(&bound.frame) {
+        return None;
+    }
+    let mut held = Vec::new();
+    let get_slot = |slot: usize, name: &str, held: &mut Vec<crate::resource::Held>| -> Option<ID3D12Resource> {
+        let &addr = bound.slots.get(slot)?;
+        prepared_texture(list, addr, name, held, [1, 1]).ok()
+    };
+    let albedo_in = get_slot(map.albedo, "albedo", &mut held)?;
+    let normals_in = get_slot(map.normals, "normals", &mut held)?;
+    let rough_in = get_slot(map.roughness_slot(), "roughness", &mut held)?;
+    let specular_in = get_slot(map.specular, "specular", &mut held)?;
+    let inputs = [
+        convert::Input { texture: &albedo_in, view_format: map.pass[map.albedo] },
+        convert::Input { texture: &normals_in, view_format: map.pass[map.normals] },
+        convert::Input { texture: &rough_in, view_format: map.pass[map.roughness_slot()] },
+        convert::Input { texture: &specular_in, view_format: map.pass[map.specular] },
+    ];
+    if map.plain_normals_refused(convert::view_format(&inputs[1]).0 as u32).is_some() {
+        return None;
+    }
+    let view = view(&fresh);
+    let made = convert::record(list, bound.size, convert::Kinds::of(map), &inputs, None, None, None, None, None, view).ok()?;
+    let depth_copy = (bound.depth != 0)
+        .then(|| crate::resource::host_copy(bound.depth as crate::object::This))
+        .flatten();
+    Some((made.normals, depth_copy, view))
+}
+
+pub(crate) fn latest_hit_resource() -> Option<usize> {
+    let now = crate::queue::presented() + 1;
+    let fresh = now.saturating_sub(fresh_frames())..=now;
+    let &(res, frame) = HIT.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?;
+    fresh.contains(&frame).then_some(res)
+}
+
+pub fn ready() -> bool {
     asked()
         && crate::rt::active()
         && crate::dlss::upscaler() == crate::dlss::DLSS
@@ -111,26 +153,73 @@ pub fn status() -> String {
     }
 }
 
+const RR_PRESET_UNSET: u32 = u32::MAX;
+static RR_PRESET: AtomicU32 = AtomicU32::new(RR_PRESET_UNSET);
+
+pub(crate) fn parse_rr_preset(raw: &str) -> u32 {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" => 0,
+        "d" | "4" => 4,
+        "e" | "5" => 5,
+        "f" | "6" | "auto" | "" => 6,
+        _ => 6,
+    }
+}
+
+pub fn preset_from_setting(raw: Option<&str>) -> Option<u32> {
+    let s = raw?.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "auto" => Some(6),
+        "d" | "4" => Some(4),
+        "e" | "5" => Some(5),
+        "f" | "6" => Some(6),
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+pub fn preset_ini_value(p: u32) -> &'static str {
+    match p {
+        4 => "d",
+        5 => "e",
+        6 => "f",
+        _ => "auto",
+    }
+}
+
+pub fn preset_letter() -> &'static str {
+    match preset() {
+        4 => "D",
+        5 => "E",
+        6 => "F",
+        _ => "Auto",
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn reset_refusal_latch() {
+    GIVEN_UP.store(false, Relaxed);
+    FAILED_IN_A_ROW.store(0, Relaxed);
+}
+
+pub fn set_preset(p: u32) {
+    let clamped = match p {
+        0 | 4 | 5 | 6 => p,
+        _ => 6,
+    };
+    RR_PRESET.store(clamped, Release);
+    reset_refusal_latch();
+    tracing::info!(preset = preset_letter(), "Ray Reconstruction: preset updated");
+}
+
 pub(crate) fn preset() -> u32 {
-    static PRESET: OnceLock<u32> = OnceLock::new();
-    *PRESET.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "default" => 0,
-            "a" => 1,
-            "b" => 2,
-            "c" => 3,
-            "d" => 4,
-            "e" => 5,
-            "f" => 6,
-            "g" => 7,
-            "j" => 10,
-            "k" => 11,
-            "l" => 12,
-            "m" => 13,
-            _ => 6,
-        }
-    })
+    let cur = RR_PRESET.load(Acquire);
+    if cur != RR_PRESET_UNSET {
+        return cur;
+    }
+    let val = parse_rr_preset(&std::env::var("LARP_RR_PRESET").unwrap_or_default());
+    let _ = RR_PRESET.compare_exchange(RR_PRESET_UNSET, val, Release, Acquire);
+    RR_PRESET.load(Acquire)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,17 +420,28 @@ impl View {
         if !(rotation_rows && no_translation && transposed) {
             return None;
         }
-        let position = [w(48), w(49), w(50)];
+        let position = [-w(48), -w(49), -w(50)];
         if !position.iter().all(|p| p.is_finite()) {
             return None;
         }
         let mut world_to_view = rotation;
-        // Row-vector convention (`v_row * M`): row 3 holds `-pos * R` so `[pos, 1] * WTV == [0, 0, 0, 1]`.
+        // Convert RH (-Z forward) to LH (+Z forward) matching view_to_clip[2][3] = +1.0.
+        for r in 0..3 {
+            world_to_view[r][2] = -world_to_view[r][2];
+        }
+        // Row-vector convention (`v_row * M`): row 3 holds `-pos * R` in f64 so `[pos, 1] * WTV == [0, 0, 0, 1]`.
         for j in 0..3 {
-            world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
+            let dot = f64::from(position[0]) * f64::from(world_to_view[0][j])
+                + f64::from(position[1]) * f64::from(world_to_view[1][j])
+                + f64::from(position[2]) * f64::from(world_to_view[2][j]);
+            world_to_view[3][j] = (-dot) as f32;
         }
         world_to_view[3][3] = 1.0;
-        Some(View { world_to_view, view_to_world: inverse, position, scale })
+        let mut view_to_world = inverse;
+        for c in 0..3 {
+            view_to_world[2][c] = -view_to_world[2][c];
+        }
+        Some(View { world_to_view, view_to_world, position, scale })
     }
 }
 
@@ -449,6 +549,22 @@ pub(crate) fn release_guides() {
 }
 
 pub(crate) fn eval_failed(code: u32) {
+    const NGX_INVALID_PARAM: u32 = 0xBAD0_000A;
+    if code == NGX_INVALID_PARAM && preset() < 6 {
+        let prev = preset_letter();
+        set_preset(6);
+        FAILED_IN_A_ROW.store(0, Relaxed);
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Relaxed) {
+            tracing::warn!(
+                from = prev,
+                to = "F",
+                code = format_args!("{code:#x}"),
+                "Ray Reconstruction: EvaluateFeature returned 0xbad0000a on non-default preset; falling back to Preset F"
+            );
+        }
+        return;
+    }
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
         tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run");
@@ -462,6 +578,7 @@ pub(crate) struct Guides {
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
     pub reactive: Option<ID3D12Resource>,
+    pub sanitized_color: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     #[allow(dead_code)] // set where the guides are made; nothing reads it yet
@@ -514,6 +631,9 @@ pub(crate) fn gather(
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
+    depth: Option<&ID3D12Resource>,
+    reactive_in: Option<&ID3D12Resource>,
+    transparency_in: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -598,12 +718,23 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let made = match convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &inputs,
+            hit_tex.as_ref(),
+            color,
+            depth,
+            reactive_in,
+            transparency_in,
+            view,
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
         // The hit distance and reactive mask are made only where their input is.
-        let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
+        let convert::Outputs { albedo, specular, normals, hit, reactive, sanitized_color } = made;
         return Some(Guides {
             albedo,
             specular,
@@ -611,6 +742,7 @@ pub(crate) fn gather(
             roughness: None,
             hit,
             reactive,
+            sanitized_color,
             specular_mv,
             packed: true,
             converted: true,
@@ -650,6 +782,7 @@ pub(crate) fn gather(
         roughness,
         hit,
         reactive: None,
+        sanitized_color: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,
@@ -725,6 +858,31 @@ mod tests {
     }
 
     #[test]
+    fn test_rr_preset_parsing_d_e_f_and_auto() {
+        assert_eq!(parse_rr_preset("auto"), 6);
+        assert_eq!(parse_rr_preset("d"), 4);
+        assert_eq!(parse_rr_preset("D"), 4);
+        assert_eq!(parse_rr_preset("e"), 5);
+        assert_eq!(parse_rr_preset("f"), 6);
+        // Never allow SR presets J/K/L/M to leak into RR preset selection.
+        assert_eq!(parse_rr_preset("k"), 6);
+        assert_eq!(parse_rr_preset("m"), 6);
+        assert_eq!(preset_from_setting(Some("auto")), Some(6));
+        assert_eq!(preset_from_setting(Some("d")), Some(4));
+        assert_eq!(preset_from_setting(Some("e")), Some(5));
+        assert_eq!(preset_from_setting(Some("f")), Some(6));
+        assert_eq!(preset_from_setting(Some("k")), None);
+
+        // Changing preset clears any 30-refusal fallback latch.
+        GIVEN_UP.store(true, Relaxed);
+        FAILED_IN_A_ROW.store(30, Relaxed);
+        set_preset(4);
+        assert!(!GIVEN_UP.load(Relaxed));
+        assert_eq!(FAILED_IN_A_ROW.load(Relaxed), 0);
+        set_preset(6);
+    }
+
+    #[test]
     fn view_world_to_view_maps_camera_position_to_origin() {
         // 90-deg yaw rotation around Z: view_to_world rows, world_to_view = transpose.
         let r = [
@@ -739,7 +897,7 @@ mod tests {
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, 0.0, 1.0],
         ];
-        let pos = [12.5f32, -34.25, 7.75];
+        let eye = [12.5f32, -34.25, 7.75];
         let mut words = vec![0u32; 51];
         for row in 0..4 {
             for col in 0..4 {
@@ -749,12 +907,16 @@ mod tests {
         }
         words[16] = 1.0f32.to_bits();
         words[21] = 1.0f32.to_bits();
-        words[48] = pos[0].to_bits();
-        words[49] = pos[1].to_bits();
-        words[50] = pos[2].to_bits();
+        // Title CBV stores `-eye` in words[48..51].
+        words[48] = (-eye[0]).to_bits();
+        words[49] = (-eye[1]).to_bits();
+        words[50] = (-eye[2]).to_bits();
 
         let view = View::of_constants(&words).expect("valid camera constants");
-        let p = [pos[0], pos[1], pos[2], 1.0f32];
+        assert_eq!(view.position, eye);
+        assert_eq!(view.world_to_view[2][2], -1.0, "RH->LH column 2 negated");
+        assert_eq!(view.view_to_world[2][2], -1.0, "RH->LH row 2 negated");
+        let p = [eye[0], eye[1], eye[2], 1.0f32];
         let mut transformed = [0.0f32; 4];
         for j in 0..4 {
             transformed[j] = (0..4).map(|i| p[i] * view.world_to_view[i][j]).sum();
@@ -778,5 +940,16 @@ mod tests {
         release_guides();
         assert!(HIT.lock().unwrap().is_none());
         assert!(VIEW.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn eval_failed_0xbad0000a_on_preset_d_falls_back_to_preset_f_without_latch() {
+        set_preset(4);
+        FAILED_IN_A_ROW.store(0, Relaxed);
+        GIVEN_UP.store(false, Relaxed);
+        eval_failed(0xBAD0_000A);
+        assert_eq!(preset(), 6);
+        assert_eq!(FAILED_IN_A_ROW.load(Relaxed), 0);
+        assert!(!GIVEN_UP.load(Relaxed));
     }
 }

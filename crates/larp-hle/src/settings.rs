@@ -34,8 +34,9 @@ use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
-    BACK, CLEAR_KEYS, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, NEXT_SECTION, PREV_PAGE, PREV_SECTION, REMOVE_KEY, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open, is_rebind_active,
+    BACK, CLEAR_KEYS, CONFIRM, DOWN, FAST_DOWN, FAST_UP, FIRST_PERSON, LEFT, NEXT_PAGE,
+    NEXT_SECTION, PREV_PAGE, PREV_SECTION, REMOVE_KEY, RESET, RESET_ALL, RIGHT, SEARCH, TOGGLE,
+    UP, from_pad, input_with_state, is_open, is_rebind_active, set_preview_peek,
 };
 /// Every option, as of a file that sets none.
 #[cfg(test)]
@@ -99,8 +100,18 @@ impl Opt {
         }
     }
 
+    /// Whether the title keeps something here that is no level of a hidden
+    /// quality field, so the place is not ours to write.
+    fn no_level(&self) -> bool {
+        larp_game::settings::HIDDEN_QUALITY.contains(&self.def.key)
+            && self.title.is_some_and(|v| ![0.0, 1.0, 2.0, 3.0].contains(&v))
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        if self.no_level() {
+            return None;
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -205,72 +216,6 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F1 / F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
-
-fn live_option_text(opt: &Opt) -> String {
-    opt.queued
-        .map(|pick| opt.text(pick))
-        .or_else(|| opt.env.as_ref().map(|(text, _)| text.clone()))
-        .unwrap_or_else(|| opt.text(opt.running))
-}
-
-pub(crate) fn test_frame_cap_status() -> Option<String> {
-    let state = state();
-    let s = state.as_ref().filter(|s| s.live && s.applied)?;
-    let opt = s.opts.iter().find(|opt| opt.def.key == "frame_rate")?;
-    Some(live_option_text(opt))
-}
-
-/// Route the test overlay through the same live settings queue as F10.
-pub(crate) fn test_set_frame_cap(step: i32, fixed: Option<u32>) -> Result<String, &'static str> {
-    let mut state = state();
-    let s = state.as_mut().filter(|s| s.live && s.applied).ok_or("Live settings are unavailable")?;
-    let index = s.opts.iter().position(|opt| opt.def.key == "frame_rate").ok_or("Frame cap is unavailable")?;
-    let opt = &mut s.opts[index];
-    let choices = opt.def.choices;
-    let pick = if let Some(value) = fixed {
-        choices.iter().position(|choice| choice.value == f64::from(value)).ok_or("Unsupported frame cap")?
-    } else {
-        let current = opt.queued.flatten().map(|i| choices[i].value).or_else(|| opt.written()).or(opt.title);
-        let index = choices.iter().position(|choice| Some(choice.value) == current);
-        match index {
-            Some(index) => (index as i32 + if step < 0 { -1 } else { 1 }).rem_euclid(choices.len() as i32) as usize,
-            None if step < 0 => choices.len() - 1,
-            None => 0,
-        }
-    };
-    // An explicit test-menu action takes over from the launcher's initial cap.
-    opt.env = None;
-    if opt.wanted == Some(pick) {
-        opt.queued = Some(Some(pick));
-        QUEUED.store(true, Ordering::Release);
-    } else {
-        menu::change(s, index, Some(pick));
-    }
-    Ok(choices[pick].text.to_owned())
-}
-
-pub(crate) fn lod_scale_status() -> Option<String> {
-    let state = state();
-    let s = state.as_ref().filter(|s| s.live && s.applied)?;
-    let opt = s.opts.iter().find(|opt| opt.def.key == "lod_scale")?;
-    Some(live_option_text(opt))
-}
-
-pub(crate) fn cycle_lod_scale(step: i32) -> Result<String, &'static str> {
-    let mut state = state();
-    let s = state.as_mut().filter(|s| s.live && s.applied).ok_or("Live settings are unavailable")?;
-    let index = s.opts.iter().position(|opt| opt.def.key == "lod_scale").ok_or("LOD scale is unavailable")?;
-    let opt = &s.opts[index];
-    if opt.env.is_some() {
-        return Err("LOD scale is set by the launcher or environment");
-    }
-    let choices = opt.def.choices;
-    let current = opt.queued.unwrap_or(opt.wanted).map(|i| i as i32).unwrap_or(-1);
-    let next = (current + if step < 0 { -1 } else { 1 } + 1).rem_euclid(choices.len() as i32 + 1) - 1;
-    let pick = usize::try_from(next).ok();
-    menu::change(s, index, pick);
-    Ok(pick.map_or("Default", |i| choices[i].text).to_owned())
-}
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
@@ -456,13 +401,13 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.667)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
-        Target::DlssRr => larp_gpu::dlss::ask_rr(value.is_some_and(|v| v >= 0.5)),
+        Target::DlssRr => larp_gpu::dlss::ask_rr_from_legacy_setting(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::Language => {
@@ -741,6 +686,31 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let saved_menu = menu_values(&path);
+    if let Some(v) = saved_menu.get("interface_blur") {
+        larp_gpu::overlay::scene::set_interface_blur(v != "0");
+    }
+    if let Some(v) = saved_menu.get("expert_layout") {
+        larp_gpu::overlay::scene::set_expert_layout(
+            larp_gpu::overlay::scene::ExpertLayout::from_setting(Some(v)),
+        );
+    }
+    if let Some(v) = saved_menu.get("controller_overlay_shortcuts") {
+        set_controller_shortcuts(v != "0");
+    }
+    if std::env::var_os("LARP_PERF_OVERLAY").is_none_or(|v| v.is_empty())
+        && let Some(t) = saved_menu
+            .get("perf_overlay")
+            .and_then(|v| larp_gpu::overlay::scene::PerfTier::from_setting(Some(v)))
+    {
+        larp_gpu::overlay::perf::set_tier(t);
+    }
+    crate::modules::dstorage::init_disk_cache_from_settings(
+        saved_menu.get("dstorage_disk_cache").map(String::as_str),
+    );
+    // Telemetry logging never persists across restarts.
+    larp_gpu::overlay::scene::set_telemetry_logging_state(false, 0);
+
     let sync = sync::SyncLog::new(&path, sync_on);
     *state() = Some(State {
         path,
@@ -758,6 +728,25 @@ pub fn load(path: PathBuf) {
             crate::modules::gameinput::mouse::handle_window_message,
         ));
     }
+}
+
+/// Persists the F3 overlay tier to `menu_style.ini` when toggled in play.
+pub fn persist_perf_tier(tier: larp_gpu::overlay::scene::PerfTier) {
+    if let Some(mut guard) = state().as_mut() {
+        let val = (tier != larp_gpu::overlay::scene::PerfTier::Off).then_some(tier.as_setting());
+        menu::set_value(&mut guard, "perf_overlay", val);
+    }
+}
+
+static CONTROLLER_SHORTCUTS_ON: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn controller_shortcuts_on() -> bool {
+    CONTROLLER_SHORTCUTS_ON.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_controller_shortcuts(on: bool) {
+    CONTROLLER_SHORTCUTS_ON.store(on, std::sync::atomic::Ordering::Release);
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -1156,18 +1145,18 @@ unsafe fn applying_state(s: &mut State, block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first {
+            o.title = Some(was);
+        }
         match o.written() {
             // (a field the draw scale moves keeps the title's value it was
             // scaled from, not the scaled one the block holds since)
             None => {
-                if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                if o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
                     o.title = Some(was);
                 }
             }
             Some(v) => {
-                if first {
-                    o.title = Some(was);
-                }
                 if o.def.key == "taa"
                     && v == 0.0
                     && upscaler_active
@@ -1317,6 +1306,7 @@ pub unsafe fn asking(manager: usize) {
             redraw_scale = true;
             given.push(format!("draw_scale={}", pick.map_or("default", |i| o.def.choices[i].text)));
         } else if o.def.target.in_block()
+            && !o.no_level()
             && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
@@ -1462,6 +1452,28 @@ mod tests {
         assert_eq!(apply(None), (Some(TITLE), Some(TITLE)));
         for (i, c) in taa.choices.iter().enumerate() {
             assert_eq!(apply(Some(i)), (Some(c.value), Some(TITLE)), "taa {}", c.text);
+        }
+    }
+
+    #[test]
+    fn a_hidden_quality_field_is_written_only_over_one_of_its_levels() {
+        for key in larp_game::settings::HIDDEN_QUALITY {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            let opt = |title| Opt {
+                def,
+                wanted: Some(3),
+                running: Some(3),
+                queued: None,
+                title,
+                env: None,
+                env_locked: false,
+            };
+            for own in [None, Some(0.0), Some(1.0), Some(2.0), Some(3.0)] {
+                assert_eq!(opt(own).written(), Some(3.0), "{key} over {own:?}");
+            }
+            for own in [-1.0, 4.0, 640.0] {
+                assert_eq!(opt(Some(own)).written(), None, "{key} over {own}");
+            }
         }
     }
 

@@ -111,6 +111,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+pub mod raise;
+
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
 const SLOT: usize = 4 << 10;
@@ -161,9 +163,46 @@ const LOAN_STEP: u64 = 64 << 20;
 
 /// The most a burst ([`Locked::burst`]) raises the lowered budget by.
 const BURST: u64 = 512 << 20;
-/// How long a burst's budget stands after it was last raised, in
-/// milliseconds; then it steps back with the use, as a loan does.
+/// How long a burst's budget stands after it was raised, in milliseconds;
+/// then it steps back with the use, as a loan does.
 const BURST_HOLD_MS: u64 = 15_000;
+/// Initial settle window before any burst is allowed so fixed card memory
+/// (alias pool, render targets, upscaler) lands first.
+const BURST_SETTLE_MS: u64 = 45_000;
+/// Default rest period between bursts when VRAM is tight (`LARP_BURST_REST_MS` overrides; `0` disables).
+const BURST_REST_DEFAULT_MS: u64 = 60_000;
+/// Shorter rest period when the card still has at least [`BURST_ROOMY_BYTES`] of free headroom.
+const BURST_REST_ROOMY_MS: u64 = 15_000;
+const BURST_ROOMY_BYTES: u64 = 256 << 20;
+
+fn burst_rest_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_BURST_REST_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(BURST_REST_DEFAULT_MS)
+    })
+}
+
+fn stream_budget_render_size_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_OPT_PROFILE_BUDGET").as_deref() == Ok("1"))
+}
+
+fn env_upscaler_render_scale() -> f64 {
+    if let Ok(raw) = std::env::var("LARP_UPSCALER_SCALE") {
+        if let Ok(v) = raw.trim().parse::<f64>() {
+            if v.is_finite() && v > 0.0 {
+                return v.clamp(0.33, 1.0);
+            }
+        }
+    }
+    let upscaler_on = std::env::var("LARP_UPSCALER")
+        .ok()
+        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "none"));
+    if upscaler_on { 0.67 } else { 1.0 }
+}
 
 /// The title's streaming categories, each with a budget of its own.
 const CATEGORIES: usize = 10;
@@ -215,6 +254,8 @@ static LOANS: AtomicU64 = AtomicU64::new(0);
 /// Until when ([`burst_now`]) a burst's budget stands; 0: no burst.
 /// Written under the title's lock.
 static BURST_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Timestamp (`burst_now`) when the previous burst ended; 0 if none has ended yet.
+static BURST_LAST_END: AtomicU64 = AtomicU64::new(0);
 /// Whether the launch explicitly asked for an uncapped pool (`budget == Some(0)`),
 /// suppressing auto-lowering.
 static EXPLICIT_UNCAPPED: AtomicBool = AtomicBool::new(false);
@@ -231,6 +272,8 @@ pub(crate) enum BudgetSource {
     Title = 1,
     Auto = 2,
     Set = 3,
+    /// Past the title's own ([`raise`]).
+    Raised = 4,
 }
 
 impl BudgetSource {
@@ -239,6 +282,7 @@ impl BudgetSource {
             Self::Title => "title",
             Self::Auto => "auto",
             Self::Set => "set",
+            Self::Raised => "raised",
         }
     }
 
@@ -247,6 +291,7 @@ impl BudgetSource {
             1 => Some(Self::Title),
             2 => Some(Self::Auto),
             3 => Some(Self::Set),
+            4 => Some(Self::Raised),
             _ => None,
         }
     }
@@ -335,6 +380,10 @@ fn explicit_uncapped_env() -> bool {
 /// from available VRAM (`available_vram_bytes`: live DXGI `process_budget`, or
 /// `dedicated * 85%` as startup estimate), hardware ray-tracing state, and output
 /// pixel count (`0` treated as `1920x1080`).
+///
+/// The pool takes a share of what is left after the fixed needs: 80% up to 9000 MiB available,
+/// all of it from 10000 MiB on, in between in proportion. So a 12 GB card keeps the title's own
+/// budget at 4K. The dynamic governor (`crate::cardmem`) lowers detail where that proves too much.
 pub fn compute_auto_stream_budget_bytes(
     available_vram_bytes: u64,
     hw_rt_enabled: bool,
@@ -348,6 +397,8 @@ pub fn compute_auto_stream_budget_bytes(
     const SMALL_CARD_THRESHOLD: u128 = 9000 * MIB;
     const MIN_POOL_SMALL: u128 = 1800 * MIB;
     const MIN_POOL_LARGE: u128 = 2400 * MIB;
+    const SHARE_SMALL: u128 = 80;
+    const FULL_SHARE_FROM: u128 = 10_000 * MIB;
     const DEFAULT_PIXELS: u128 = 1920 * 1080;
 
     let eff_pixels = if pixels == 0 {
@@ -358,14 +409,66 @@ pub fn compute_auto_stream_budget_bytes(
     let rt_overhead = if hw_rt_enabled { RT_OVERHEAD } else { 0 };
     let res_overhead = (eff_pixels.saturating_mul(135 * MIB)) / 1_000_000;
     let fixed_total = BASE_FIXED + rt_overhead + res_overhead + SAFETY_MARGIN;
-    let headroom = u128::from(available_vram_bytes).saturating_sub(fixed_total);
-    let floor = if u128::from(available_vram_bytes) < SMALL_CARD_THRESHOLD {
+    let available = u128::from(available_vram_bytes);
+    let headroom = available.saturating_sub(fixed_total);
+    let ramp = FULL_SHARE_FROM - SMALL_CARD_THRESHOLD;
+    let into_ramp = available.saturating_sub(SMALL_CARD_THRESHOLD).min(ramp);
+    let share = SHARE_SMALL + (100 - SHARE_SMALL) * into_ramp / ramp;
+    let floor = if available < SMALL_CARD_THRESHOLD {
         MIN_POOL_SMALL
     } else {
         MIN_POOL_LARGE
     };
-    let pool = ((headroom * 72) / 100).max(floor);
+    let pool = ((headroom * share) / 100).max(floor);
     (pool.min(u128::from(u64::MAX)) as u64) & !0xFFFF
+}
+
+/// Extends [`compute_auto_stream_budget_bytes`] with Series X profile overhead
+/// and internal render-resolution target overhead so 8 GB cards stay within
+/// their DXGI budget at 4K/Series X (`LARP_STREAM_BUDGET_RENDER_SIZE=0` reverts).
+fn compute_auto_stream_budget_profile_bytes(
+    available_vram_bytes: u64,
+    hw_rt_enabled: bool,
+    output_pixels: u64,
+    render_scale: f64,
+    series_x: bool,
+) -> u64 {
+    if !stream_budget_render_size_on() {
+        return compute_auto_stream_budget_bytes(available_vram_bytes, hw_rt_enabled, output_pixels);
+    }
+    const MIB: u64 = 1 << 20;
+    const BASELINE_PIXELS: f64 = (1920 * 1080) as f64;
+    let eff_output = if output_pixels == 0 { 1920 * 1080 } else { output_pixels } as f64;
+    let scale = render_scale.clamp(0.33, 1.0);
+    let render_pixels = eff_output * scale * scale;
+    let extra_render_mb = if render_pixels > BASELINE_PIXELS {
+        (((render_pixels - BASELINE_PIXELS) * 280.0) / 1_000_000.0) as u64
+    } else {
+        0
+    };
+    let series_x_mb = if series_x { 350 } else { 0 };
+    let extra_fixed = (extra_render_mb + series_x_mb).saturating_mul(MIB);
+    compute_auto_stream_budget_bytes(
+        available_vram_bytes.saturating_sub(extra_fixed),
+        hw_rt_enabled,
+        output_pixels,
+    )
+}
+
+/// What the desktop and small programs hold beside a game on a PC where the
+/// start budgets fit.
+const OTHERS_USUAL: u64 = 1280 << 20;
+
+/// The part of the system's `budget` to reckon with while `others` is held by
+/// other programs. At the start the system gives nearly the whole card
+/// whatever they hold, and takes it off once the card fills; the title gives
+/// little of a pool back by then. Only what they hold over [`OTHERS_USUAL`]
+/// counts, and a budget that is that low already is left.
+fn beside_others(budget: u64, physical: u64, others: u64) -> u64 {
+    if physical == 0 || others <= OTHERS_USUAL {
+        return budget;
+    }
+    budget.min((physical / 100 * 95).saturating_sub(others - OTHERS_USUAL))
 }
 
 fn parse_resolution_pixels(raw: &str) -> Option<u64> {
@@ -485,7 +588,7 @@ pub(crate) fn scale_category_budgets(
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
-/// the title's leaves the title's.
+/// the title's leaves the title's, but for [`raise`].
 fn resolve_auto_or_asked_target(
     asked: u64,
     auto_marked: bool,
@@ -556,7 +659,18 @@ fn lower_budget() {
     let explicit_uncapped = EXPLICIT_UNCAPPED.load(Relaxed) || explicit_uncapped_env();
     let auto_marked = BUDGET_AUTO_MARKED.load(Relaxed);
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    let process = crate::cardmem::figures().map_or(0, |f| {
+        let others = crate::neighbours::others(f.used).unwrap_or(0);
+        let left = beside_others(f.budget, physical, others);
+        tracing::info!(
+            others_mb = others >> 20,
+            budget_mb = f.budget >> 20,
+            reckoned_mb = left >> 20,
+            "card memory: what the other programs hold at the start; the system takes it off the budget once the card fills"
+        );
+        left
+    });
+    crate::neighbours::say("at the start".to_owned());
     let hw_rt_enabled = env_hw_rt_enabled();
     let pixels = resolved_output_pixels();
     if asked_raw == 0 && explicit_uncapped {
@@ -583,15 +697,30 @@ fn lower_budget() {
         }
         return;
     }
-    let target = resolve_auto_or_asked_target(
-        asked_raw,
-        auto_marked,
-        process,
-        physical,
-        hw_rt_enabled,
-        pixels,
-    );
+    let series_x = own >= (4u64 << 30);
+    let render_scale = env_upscaler_render_scale();
+    let target = if asked_raw != 0 && !auto_marked {
+        asked_raw
+    } else if process > 0 {
+        compute_auto_stream_budget_profile_bytes(process, hw_rt_enabled, pixels, render_scale, series_x)
+    } else if asked_raw != 0 {
+        asked_raw
+    } else if physical > 0 {
+        compute_auto_stream_budget_profile_bytes(
+            physical.saturating_mul(85) / 100,
+            hw_rt_enabled,
+            pixels,
+            render_scale,
+            series_x,
+        )
+    } else {
+        0
+    };
     let is_auto = asked_raw == 0 || auto_marked;
+    let room = resolve_auto_or_asked_target(0, false, process, physical, hw_rt_enabled, pixels);
+    if raise::raise(own, if is_auto { 0 } else { asked_raw }, physical, room) {
+        return;
+    }
     let source_label = if is_auto { "auto for this card's memory" } else { "--stream-budget" };
     if own == 0 || target == 0 || target >= own {
         if target != 0 && (own == 0 || target >= own) {
@@ -627,26 +756,15 @@ fn lower_budget() {
         }
         return;
     }
-    let Some((effective, effective_source)) = resolve_effective_budget(
-        asked_raw,
-        explicit_uncapped,
-        auto_marked,
-        process,
-        physical,
-        hw_rt_enabled,
-        pixels,
-        own,
-    ) else {
-        return;
-    };
+    let effective_source = if is_auto { BudgetSource::Auto } else { BudgetSource::Set };
     // SAFETY: the title's live pool usage, eight bytes in its mapped image.
     let live_used = unsafe { (t.used as *const u64).read_volatile() };
     let live_floor = live_used.saturating_add(192 * 1024 * 1024).min(own);
-    let effective = effective.max(live_floor);
+    let effective = target.max(live_floor);
     if auto_marked && asked_raw != 0 && effective != asked_raw {
         tracing::info!(
             estimate_mb = asked_raw >> 20,
-            live_dxgi_mb = effective >> 20,
+            effective_mb = effective >> 20,
             process_budget_mb = process >> 20,
             "streamed memory: auto stream budget refined from {} MB startup estimate to {} MB for live DXGI process budget ({} MB)",
             asked_raw >> 20,
@@ -845,13 +963,30 @@ impl Locked {
     /// so the title's fit still brings the use back down. False (refused as
     /// before) where that is not enough or the system gives no figures.
     fn burst(&self, asked: u64, room: u64, now: u64) -> bool {
+        let rest = burst_rest_ms();
+        if rest > 0 {
+            if now < BURST_SETTLE_MS {
+                return false;
+            }
+            let last_end = BURST_LAST_END.load(Relaxed);
+            if last_end != 0 {
+                let needed_rest = if room != u64::MAX && room >= BURST_ROOMY_BYTES {
+                    rest.min(BURST_REST_ROOMY_MS)
+                } else {
+                    rest
+                };
+                if now < last_end.saturating_add(needed_rest) {
+                    return false;
+                }
+            }
+        }
         let (lowered, budget) = (LOWERED.load(Relaxed), self.budget());
         let to = burst_budget(lowered, OWN.load(Relaxed), budget, room);
         if to <= budget || self.used().checked_add(asked).is_none_or(|need| need > to) {
             return false;
         }
         self.set_budget(to);
-        if BURST_UNTIL.swap(now + BURST_HOLD_MS, Relaxed) == 0 {
+        if BURST_UNTIL.compare_exchange(0, now + BURST_HOLD_MS, Relaxed, Relaxed).is_ok() {
             tracing::info!(
                 used_mb = self.used() >> 20,
                 room_mb = room >> 20,
@@ -869,10 +1004,14 @@ impl Locked {
     fn repay(&self) {
         let until = BURST_UNTIL.load(Relaxed);
         if until != 0 {
-            if burst_now() < until {
+            let now = burst_now();
+            if now < until {
                 return;
             }
             BURST_UNTIL.store(0, Relaxed);
+            if burst_rest_ms() > 0 {
+                BURST_LAST_END.store(now, Relaxed);
+            }
         }
         let lowered = LOWERED.load(Relaxed);
         if lowered == 0 || (CEILING.load(Relaxed) == 0 && self.budget() <= lowered) || self.streaming_pause() {
@@ -2050,6 +2189,17 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     #[test]
+    fn a_crowded_card_starts_with_less() {
+        const MB: u64 = 1 << 20;
+        let left = |budget: u64, others: u64| beside_others(budget * MB, 8000 * MB, others * MB) / MB;
+        assert_eq!(left(7250, 0), 7250);
+        assert_eq!(left(7250, 1280), 7250, "a usual desktop changes nothing");
+        assert_eq!(left(7250, 2280), 6600);
+        assert_eq!(left(5000, 2280), 5000, "taken off by the system already");
+        assert_eq!(beside_others(7250, 0, u64::MAX), 7250);
+    }
+
+    #[test]
     fn continuous_dxgi_physics_formula_scales_smoothly_across_gpus_resolutions_and_rt() {
         let px_1080 = 1920 * 1080;
         let px_1440 = 2560 * 1440;
@@ -2064,25 +2214,26 @@ mod tests {
         let b_8g_1080 = compute_auto_stream_budget_bytes(6678 * MIB, false, px_1080);
         let b_8g_1440 = compute_auto_stream_budget_bytes(6678 * MIB, false, px_1440);
         let b_8g_4k = compute_auto_stream_budget_bytes(6678 * MIB, false, px_4k);
-        assert_eq!(b_8g_1080 >> 20, 2653);
-        assert_eq!(b_8g_1440 >> 20, 2497);
-        assert_eq!(b_8g_4k >> 20, 2049);
+        assert_eq!(b_8g_1080 >> 20, 2948);
+        assert_eq!(b_8g_1440 >> 20, 2774);
+        assert_eq!(b_8g_4k >> 20, 2277);
         assert!(b_8g_1080 > b_8g_1440 && b_8g_1440 > b_8g_4k);
 
         // 8 GB live DXGI (7181 MiB) @ 1080p / 4K RT-On stays well above city/building starvation floors
         let b_8g_1080_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_1080);
         let b_8g_4k_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_4k);
-        assert_eq!(b_8g_1080_rt >> 20, 2692);
-        assert_eq!(b_8g_4k_rt >> 20, 2087);
-        assert_eq!(compute_auto_stream_budget_bytes(7181 * MIB, false, px_4k) >> 20, 2411);
+        assert_eq!(b_8g_1080_rt >> 20, 2991);
+        assert_eq!(b_8g_4k_rt >> 20, 2319);
+        assert_eq!(compute_auto_stream_budget_bytes(7181 * MIB, false, px_4k) >> 20, 2679);
 
-        // 12 GB @ 4K RT-On (process = 10591 MiB, 450 MiB RT overhead) -> 4542 MiB
+        // 12 GB @ 4K RT-On (process = 10591 MiB, 450 MiB RT overhead) -> 6309 MiB >= 6236 MiB (uncapped)
         let b_12g_4k_rt = compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k);
-        assert_eq!(b_12g_4k_rt >> 20, 4542);
+        assert_eq!(b_12g_4k_rt >> 20, 6309);
+        assert!(b_12g_4k_rt >= 6236 * MIB);
 
-        // 16 GB+ @ 4K RT-On (process = 14800 MiB, 450 MiB RT overhead) -> 7573 MiB >= 6236 MiB (uncapped)
+        // 16 GB+ @ 4K RT-On (process = 14800 MiB, 450 MiB RT overhead) -> 10518 MiB >= 6236 MiB (uncapped)
         let b_16g_4k_rt = compute_auto_stream_budget_bytes(14800 * MIB, true, px_4k);
-        assert_eq!(b_16g_4k_rt >> 20, 7573);
+        assert_eq!(b_16g_4k_rt >> 20, 10518);
         assert!(b_16g_4k_rt >= 6236 * MIB);
 
         // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 1800 MiB; no u64::MAX overflow.
@@ -2115,17 +2266,22 @@ mod tests {
             resolve_effective_budget(0, true, false, 6678 * MIB, 8 * GIB, false, px_4k, title_own),
             Some((title_own, BudgetSource::Title))
         );
-        // 16 GB+ live DXGI (14800 MiB) @ 4K RT-On gives 7573 MiB >= 6236 MiB -> leaves title's own uncapped.
+        // 16 GB+ live DXGI (14800 MiB) @ 4K RT-On gives 10518 MiB >= 6236 MiB -> leaves title's own uncapped.
         assert_eq!(
             resolve_effective_budget(6373 * MIB, false, true, 14800 * MIB, 16 * GIB, true, px_4k, title_own),
             Some((title_own, BudgetSource::Title))
         );
-        // 12 GB live DXGI (10591 MiB) @ 4K RT-On refines startup estimate directly from live DXGI.
+        // 12 GB live DXGI (10591 MiB) @ 4K RT-On leaves the title's own too, whatever the startup estimate was.
+        assert_eq!(
+            resolve_effective_budget(6163 * MIB, false, true, 10591 * MIB, 12 * GIB, true, px_4k, title_own),
+            Some((title_own, BudgetSource::Title))
+        );
+        // With less of it free (9500 MiB) the startup estimate is refined from live DXGI.
         let (eff_12g, src_12g) = resolve_effective_budget(
-            4437 * MIB,
+            6163 * MIB,
             false,
             true,
-            10591 * MIB,
+            9500 * MIB,
             12 * GIB,
             true,
             px_4k,
@@ -2135,7 +2291,7 @@ mod tests {
         assert_eq!(src_12g, BudgetSource::Auto);
         assert_eq!(
             eff_12g,
-            compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k)
+            compute_auto_stream_budget_bytes(9500 * MIB, true, px_4k)
         );
 
         // Live DXGI (7181 MiB) on an 8 GB card is used directly without an artificial 85% clamp.
@@ -2155,9 +2311,9 @@ mod tests {
             compute_auto_stream_budget_bytes(7181 * MIB, true, px_1080)
         );
 
-        // 8 GB live DXGI (6678 MiB) @ 1080p RT-Off refines startup estimate to 2653 MiB.
+        // 8 GB live DXGI (6678 MiB) @ 1080p RT-Off refines startup estimate to 2948 MiB.
         let (eff_8g, src_8g) = resolve_effective_budget(
-            2800 * MIB,
+            3100 * MIB,
             false,
             true,
             6678 * MIB,
@@ -2168,7 +2324,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(src_8g, BudgetSource::Auto);
-        assert_eq!(eff_8g >> 20, 2653);
+        assert_eq!(eff_8g >> 20, 2948);
 
         // Zero DXGI process_budget falls back to startup estimate (if auto_marked) or physical*85%.
         assert_eq!(
@@ -2412,19 +2568,21 @@ mod tests {
         USED.store(1900 * MIB, Relaxed);
         t.repay();
         assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
-        // The pool full while the game runs: a burst, held for its time.
+        // The pool full while the game runs: refused during settle window, then a burst held for its time.
         USED.store(2000 * MIB, Relaxed);
-        assert!(!t.burst(4 * MIB, u64::MAX, burst_now()), "no figures, no burst");
-        assert!(!t.burst(4 * MIB, 2 * MIB, burst_now()), "no room on the card");
+        let settled = burst_now().saturating_add(BURST_SETTLE_MS);
+        assert!(!t.burst(4 * MIB, 3000 * MIB, 1), "no burst before settle window");
+        assert!(!t.burst(4 * MIB, u64::MAX, settled), "no figures, no burst");
+        assert!(!t.burst(4 * MIB, 2 * MIB, settled), "no room on the card");
         assert_eq!(BUDGET.load(Relaxed), 2000 * MIB);
-        assert!(t.burst(4 * MIB, 3000 * MIB, burst_now()));
+        assert!(t.burst(4 * MIB, 3000 * MIB, settled));
         assert_eq!(BUDGET.load(Relaxed), 2512 * MIB);
         USED.store(1900 * MIB, Relaxed);
         t.repay();
         assert_eq!(BUDGET.load(Relaxed), 2512 * MIB);
         // Past the most a burst gives: refused.
         USED.store(2510 * MIB, Relaxed);
-        assert!(!t.burst(4 * MIB, 3000 * MIB, burst_now()));
+        assert!(!t.burst(4 * MIB, 3000 * MIB, settled));
         // Its time over: down with the use to the lowered budget.
         BURST_UNTIL.store(1, Relaxed);
         std::thread::sleep(Duration::from_millis(2));

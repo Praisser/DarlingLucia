@@ -83,7 +83,7 @@ fn cached_cache_sizes_mb(cache_dir: &Path) -> Option<(u64, u64)> {
     None
 }
 
-fn invalidate_cache_sizes() {
+pub(crate) fn invalidate_cache_sizes() {
     if let Ok(mut guard) = CACHED_SIZES.lock() {
         guard.generation += 1;
         guard.directory = None;
@@ -536,6 +536,23 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         );
     }
 
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut ms = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut ms) }.is_ok() {
+            let avail_phys_gb = (ms.ullAvailPhys as f64) / (1024.0 * 1024.0 * 1024.0);
+            if avail_phys_gb < 6.0 {
+                issues.push(format!(
+                    "Low free RAM ({avail_phys_gb:.1} GB available). Close browsers/editors/background apps before playing to prevent 1-4 s streaming freezes."
+                ));
+            }
+        }
+    }
+
     let s = crate::config::load_settings().unwrap_or_default();
     if s.graphics.fg_enabled && rtss_running() {
         issues.push(
@@ -623,12 +640,11 @@ pub fn toggle_mod(file: String) -> Result<bool, String> {
     if !current.is_file() {
         return Err("Mod file not found.".into());
     }
-    let (next_name, now_enabled) = if let Some(stripped) = file.strip_suffix(".disabled") {
-        (stripped.to_string(), true)
-    } else {
-        (format!("{file}.disabled"), false)
+    let (name, now_enabled) = match file.strip_suffix(".disabled") {
+        Some(name) => (name, true),
+        None => (file.as_str(), false),
     };
-    fs::rename(&current, mods_dir.join(next_name)).map_err(|e| e.to_string())?;
+    crate::mod_sets::switch(&mods_dir, name, now_enabled)?;
     Ok(now_enabled)
 }
 
@@ -641,6 +657,7 @@ pub async fn clean_pipeline_cache() -> Result<u64, String> {
 }
 
 fn clean_pipeline_cache_blocking() -> Result<u64, String> {
+    crate::cache_move::check_idle()?;
     let pipe_dir = crate::config::current_cache_dir().join("pipelines");
     let freed_mb = dir_size_bytes(&pipe_dir) / (1024 * 1024);
     let cleaned = (|| {
@@ -742,6 +759,7 @@ pub fn open_folder(path: String) -> Result<(), String> {
 pub fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     let allowed = trimmed == "https://fluxer.gg/i0J9ggEM"
+        || trimmed == "https://aka.ms/vs/17/release/vc_redist.x64.exe"
         || trimmed.starts_with("https://github.com/Praisser/DarlingLucia");
     if !allowed {
         return Err("Refused to open untrusted external URL.".into());

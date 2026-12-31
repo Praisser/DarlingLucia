@@ -46,7 +46,11 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod outputdetail;
 pub(crate) mod placeline;
+pub(crate) mod reserve;
+
+pub use outputdetail::{stream_distance, title_term_at};
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -263,7 +267,10 @@ pub(crate) fn spare_blocks_for_block_with_rt(figures: Option<Figures>, block: u6
             let headroom = f.target().saturating_sub(f.used);
             ((headroom / 2 / block) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
         }
-        _ => SPARES_TIGHT,
+        // Over VRAM target: release empty streamed-texture heaps back to WDDM
+        // immediately so idle empty blocks do not push the card over budget.
+        Some(_) => 0,
+        None => SPARES_TIGHT,
     }
 }
 
@@ -290,7 +297,7 @@ pub(crate) fn spare_blocks_with_hysteresis_for_block(
         return SPARES_TIGHT;
     };
     if f.used > f.target() {
-        return SPARES_TIGHT;
+        return 0;
     }
     let headroom = f.target().saturating_sub(f.used);
     let padded = (((headroom + SPARE_HYSTERESIS_BYTES) / 2 / block) as usize)
@@ -344,6 +351,15 @@ const RECOVERY_HOLD: Duration = Duration::from_secs(15);
 const RECOVERY_COOLDOWN: Duration = Duration::from_secs(10);
 const RECOVERY_MARGIN_MIN: u64 = 512 << 20;
 const RECOVERY_MARGIN_MAX: u64 = 1024 << 20;
+const TRIAL_RECOVERY_BASE_HOLD: Duration = Duration::from_secs(45);
+const TRIAL_FAIL_WINDOW: Duration = Duration::from_secs(30);
+const NO_PROGRESS_CLIMB_COOLDOWN: Duration = Duration::from_secs(30);
+const MIN_STEP_RELIEF_BYTES: u64 = 64 << 20;
+
+fn governor_recovery_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_GOVERNOR_RECOVERY").as_deref() != Ok("0"))
+}
 
 /// Maps governor `stage` (`0..=4`) to `(auto_max_tex_dim, auto_texture_drop)`:
 /// - `0` (Healthy): `(0, 0)`
@@ -370,7 +386,11 @@ struct DynamicGovernor {
     over_budget_since: Option<Instant>,
     over_target_since: Option<Instant>,
     under_recovery_since: Option<Instant>,
+    calm_since: Option<Instant>,
     last_change: Option<Instant>,
+    last_trial_down: Option<Instant>,
+    stage_entry_used: u64,
+    trial_backoff: u32,
 }
 
 impl DynamicGovernor {
@@ -380,7 +400,11 @@ impl DynamicGovernor {
             over_budget_since: None,
             over_target_since: None,
             under_recovery_since: None,
+            calm_since: None,
             last_change: None,
+            last_trial_down: None,
+            stage_entry_used: 0,
+            trial_backoff: 1,
         }
     }
 
@@ -388,6 +412,7 @@ impl DynamicGovernor {
         self.over_budget_since = None;
         self.over_target_since = None;
         self.under_recovery_since = None;
+        self.calm_since = None;
     }
 
     fn cooldown_elapsed(&self, now: Instant, cooldown: Duration) -> bool {
@@ -400,6 +425,15 @@ impl DynamicGovernor {
         figures: Option<Figures>,
         now: Instant,
     ) -> Option<(u32, u32, &'static str)> {
+        self.step_inner(figures, now, governor_recovery_enabled())
+    }
+
+    fn step_inner(
+        &mut self,
+        figures: Option<Figures>,
+        now: Instant,
+        recovery_on: bool,
+    ) -> Option<(u32, u32, &'static str)> {
         let Some(f) = figures.filter(|f| f.budget > 0) else {
             self.reset_sustained();
             return None;
@@ -408,14 +442,31 @@ impl DynamicGovernor {
         let target = f.target();
         if f.used > f.budget {
             self.under_recovery_since = None;
+            self.calm_since = None;
             self.over_target_since.get_or_insert(now);
+            if recovery_on
+                && self.last_trial_down.is_some_and(|t| now.saturating_duration_since(t) <= TRIAL_FAIL_WINDOW)
+            {
+                self.trial_backoff = (self.trial_backoff.saturating_mul(2)).min(4);
+                self.last_trial_down = None;
+            }
             let since = *self.over_budget_since.get_or_insert(now);
+            let climb_cooldown = if recovery_on
+                && self.stage >= 3
+                && self.stage_entry_used > 0
+                && f.used.saturating_add(MIN_STEP_RELIEF_BYTES) >= self.stage_entry_used
+            {
+                NO_PROGRESS_CLIMB_COOLDOWN
+            } else {
+                HARD_OVER_BUDGET_COOLDOWN
+            };
             if self.stage < MAX_DYNAMIC_STAGE
                 && now.saturating_duration_since(since) >= HARD_OVER_BUDGET_HOLD
-                && self.cooldown_elapsed(now, HARD_OVER_BUDGET_COOLDOWN)
+                && self.cooldown_elapsed(now, climb_cooldown)
             {
                 let old = self.stage;
                 self.stage += 1;
+                self.stage_entry_used = f.used;
                 self.reset_sustained();
                 self.last_change = Some(now);
                 return Some((old, self.stage, "over DXGI budget"));
@@ -426,44 +477,76 @@ impl DynamicGovernor {
         if f.used > target {
             self.over_budget_since = None;
             self.under_recovery_since = None;
-            if self.stage >= SOFT_MAX_DYNAMIC_STAGE {
-                self.over_target_since = None;
-                return None;
-            }
-            let since = *self.over_target_since.get_or_insert(now);
-            if now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
-                && self.cooldown_elapsed(now, SOFT_OVER_TARGET_COOLDOWN)
+            self.calm_since = None;
+            if recovery_on
+                && self.last_trial_down.is_some_and(|t| now.saturating_duration_since(t) <= TRIAL_FAIL_WINDOW)
             {
-                let old = self.stage;
-                self.stage += 1;
-                self.reset_sustained();
-                self.last_change = Some(now);
-                return Some((old, self.stage, "sustained over VRAM target"));
+                self.trial_backoff = (self.trial_backoff.saturating_mul(2)).min(4);
+                self.last_trial_down = None;
             }
-            return None;
-        }
-
-        self.over_budget_since = None;
-        self.over_target_since = None;
-        let recovery_margin = (f.budget / 6).clamp(RECOVERY_MARGIN_MIN, RECOVERY_MARGIN_MAX);
-        if f.used.saturating_add(recovery_margin) <= f.budget {
-            if self.stage > 0 {
-                let since = *self.under_recovery_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= RECOVERY_HOLD
-                    && self.cooldown_elapsed(now, RECOVERY_COOLDOWN)
+            if self.stage < SOFT_MAX_DYNAMIC_STAGE {
+                let since = *self.over_target_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
+                    && self.cooldown_elapsed(now, SOFT_OVER_TARGET_COOLDOWN)
                 {
                     let old = self.stage;
-                    self.stage -= 1;
-                    self.under_recovery_since = None;
+                    self.stage += 1;
+                    self.stage_entry_used = f.used;
+                    self.reset_sustained();
                     self.last_change = Some(now);
-                    return Some((old, self.stage, "VRAM headroom recovered"));
+                    return Some((old, self.stage, "sustained over VRAM target"));
+                }
+            } else {
+                self.over_target_since = None;
+            }
+            return None;
+        } else {
+            self.over_budget_since = None;
+            self.over_target_since = None;
+            let recovery_margin = (f.budget / 6).clamp(RECOVERY_MARGIN_MIN, RECOVERY_MARGIN_MAX);
+            if f.used.saturating_add(recovery_margin) <= f.budget {
+                if self.stage > 0 {
+                    let since = *self.under_recovery_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= RECOVERY_HOLD
+                        && self.cooldown_elapsed(now, RECOVERY_COOLDOWN)
+                    {
+                        let old = self.stage;
+                        self.stage -= 1;
+                        self.stage_entry_used = f.used;
+                        self.under_recovery_since = None;
+                        self.calm_since = None;
+                        self.last_trial_down = None;
+                        self.trial_backoff = 1;
+                        self.last_change = Some(now);
+                        return Some((old, self.stage, "VRAM headroom recovered"));
+                    }
+                } else {
+                    self.under_recovery_since = None;
                 }
             } else {
                 self.under_recovery_since = None;
             }
+        }
+
+        // Trial step-down after 45s (× backoff) under DXGI budget so an 8 GB
+        // card does not stay permanently locked at a degraded texture stage.
+        if recovery_on && self.stage > 0 {
+            let since = *self.calm_since.get_or_insert(now);
+            let trial_hold = TRIAL_RECOVERY_BASE_HOLD.saturating_mul(self.trial_backoff);
+            if now.saturating_duration_since(since) >= trial_hold
+                && self.cooldown_elapsed(now, RECOVERY_COOLDOWN)
+            {
+                let old = self.stage;
+                self.stage -= 1;
+                self.stage_entry_used = f.used;
+                self.calm_since = None;
+                self.under_recovery_since = None;
+                self.last_trial_down = Some(now);
+                self.last_change = Some(now);
+                return Some((old, self.stage, "VRAM governor trial recovery"));
+            }
         } else {
-            // Neutral band (`<= target`, headroom < recovery_margin): hold steady.
-            self.under_recovery_since = None;
+            self.calm_since = None;
         }
         None
     }
@@ -693,6 +776,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    crate::bvh::room_tick(frame);
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen) = &mut *g;
@@ -975,6 +1059,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let detail_note = outputdetail::note();
     let dyn_note = match dynamic_stage() {
         0 => String::new(),
         stage => format!(
@@ -987,7 +1072,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{dyn_note}",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{dyn_note}{detail_note}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
@@ -1043,8 +1128,8 @@ mod tests {
     fn few_heaps_are_kept_once_the_use_passes_the_target_or_without_figures() {
         let target = figures(16 * GB, 0).unwrap().target();
         assert_eq!(spare_blocks(figures(16 * GB, target)), SPARES_TIGHT);
-        assert_eq!(spare_blocks(figures(16 * GB, target + 1)), SPARES_TIGHT);
-        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB)), SPARES_TIGHT);
+        assert_eq!(spare_blocks(figures(16 * GB, target + 1)), 0);
+        assert_eq!(spare_blocks(figures(16 * GB, 16 * GB)), 0);
         assert_eq!(spare_blocks(None), SPARES_TIGHT);
     }
 
@@ -1065,9 +1150,9 @@ mod tests {
         cur = spare_blocks_with_hysteresis(figures(16 * GB, target - 1350 * MB), cur);
         assert_eq!(cur, 11);
 
-        // Crossing over target immediately drops to SPARES_TIGHT.
+        // Crossing over target immediately drops spares to 0 so empty heaps return to WDDM.
         cur = spare_blocks_with_hysteresis(figures(16 * GB, target + 1), cur);
-        assert_eq!(cur, SPARES_TIGHT);
+        assert_eq!(cur, 0);
     }
 
     #[test]
@@ -1225,15 +1310,15 @@ mod tests {
             Some((2, 3, "over DXGI budget"))
         );
         cur_t += Duration::from_secs(4);
-        assert_eq!(gov.step(over_budget, cur_t + Duration::from_secs(1)), None);
+        assert_eq!(gov.step_inner(over_budget, cur_t + Duration::from_secs(1), false), None);
         assert_eq!(
-            gov.step(over_budget, cur_t + Duration::from_secs(4)),
+            gov.step_inner(over_budget, cur_t + Duration::from_secs(4), false),
             Some((3, 4, "over DXGI budget"))
         );
 
         // Capped at MAX_DYNAMIC_STAGE (4).
         let t_end = cur_t + Duration::from_secs(4);
-        assert_eq!(gov.step(over_budget, t_end + Duration::from_secs(10)), None);
+        assert_eq!(gov.step_inner(over_budget, t_end + Duration::from_secs(10), false), None);
         assert_eq!(gov.stage, MAX_DYNAMIC_STAGE);
     }
 
@@ -1270,10 +1355,10 @@ mod tests {
         let over_budget = figures(budget, budget + 64 * MB);
         let mut cur_t = t_hold + Duration::from_secs(31);
         for expected in [(1, 2), (2, 3), (3, 4)] {
-            assert_eq!(gov.step(over_budget, cur_t), None);
+            assert_eq!(gov.step_inner(over_budget, cur_t, false), None);
             cur_t += Duration::from_secs(4);
             assert_eq!(
-                gov.step(over_budget, cur_t),
+                gov.step_inner(over_budget, cur_t, false),
                 Some((expected.0, expected.1, "over DXGI budget"))
             );
             cur_t += Duration::from_secs(1);
@@ -1294,38 +1379,73 @@ mod tests {
         // Drive governor to stage 4.
         let mut t = t0;
         for expected in [(0, 1), (1, 2), (2, 3), (3, 4)] {
-            assert_eq!(gov.step(figures(budget, budget + MB), t), None);
+            assert_eq!(gov.step_inner(figures(budget, budget + MB), t, false), None);
             t += Duration::from_secs(4);
             assert_eq!(
-                gov.step(figures(budget, budget + MB), t),
+                gov.step_inner(figures(budget, budget + MB), t, false),
                 Some((expected.0, expected.1, "over DXGI budget"))
             );
         }
 
-        // Neutral band holds steady with zero oscillation even over 60 seconds.
+        // With trial recovery disabled, neutral band holds steady even over 60 seconds.
         let t1 = t + Duration::from_secs(1);
-        assert_eq!(gov.step(neutral, t1), None);
-        assert_eq!(gov.step(neutral, t1 + Duration::from_secs(60)), None);
+        assert_eq!(gov.step_inner(neutral, t1, false), None);
+        assert_eq!(gov.step_inner(neutral, t1 + Duration::from_secs(60), false), None);
         assert_eq!(gov.stage, 4);
 
         // Interruption by neutral band resets the 15s recovery timer.
         let t2 = t1 + Duration::from_secs(61);
-        assert_eq!(gov.step(recovered, t2), None);
-        assert_eq!(gov.step(recovered, t2 + Duration::from_secs(14)), None);
-        assert_eq!(gov.step(neutral, t2 + Duration::from_secs(14) + Duration::from_millis(500)), None);
+        assert_eq!(gov.step_inner(recovered, t2, false), None);
+        assert_eq!(gov.step_inner(recovered, t2 + Duration::from_secs(14), false), None);
+        assert_eq!(gov.step_inner(neutral, t2 + Duration::from_secs(14) + Duration::from_millis(500), false), None);
 
         // Continuous 15s recovery steps 4 -> 3 -> 2 -> 1 -> 0 cleanly.
         let mut rec_t = t2 + Duration::from_secs(15);
         for expected in [(4, 3), (3, 2), (2, 1), (1, 0)] {
-            assert_eq!(gov.step(recovered, rec_t), None);
-            assert_eq!(gov.step(recovered, rec_t + Duration::from_secs(14)), None);
+            assert_eq!(gov.step_inner(recovered, rec_t, false), None);
+            assert_eq!(gov.step_inner(recovered, rec_t + Duration::from_secs(14), false), None);
             assert_eq!(
-                gov.step(recovered, rec_t + Duration::from_secs(15)),
+                gov.step_inner(recovered, rec_t + Duration::from_secs(15), false),
                 Some((expected.0, expected.1, "VRAM headroom recovered"))
             );
             rec_t += Duration::from_secs(15);
         }
         assert_eq!(gov.stage, 0);
+
+        // With trial recovery enabled, 45 calm seconds under budget steps down 1 -> 0.
+        let mut trial_gov = DynamicGovernor::new();
+        assert_eq!(trial_gov.step_inner(figures(budget, budget + MB), t0, true), None);
+        assert_eq!(
+            trial_gov.step_inner(figures(budget, budget + MB), t0 + Duration::from_secs(2), true),
+            Some((0, 1, "over DXGI budget"))
+        );
+        let calm_start = t0 + Duration::from_secs(3);
+        assert_eq!(trial_gov.step_inner(neutral, calm_start, true), None);
+        assert_eq!(trial_gov.step_inner(neutral, calm_start + Duration::from_secs(44), true), None);
+        assert_eq!(
+            trial_gov.step_inner(neutral, calm_start + Duration::from_secs(45), true),
+            Some((1, 0, "VRAM governor trial recovery"))
+        );
+        assert_eq!(trial_gov.stage, 0);
+
+        // Trial recovery must NEVER step down while VRAM is still over target,
+        // even after 60+ seconds at stage 1.
+        let mut over_target_gov = DynamicGovernor::new();
+        let over_target_under_budget = figures(budget, target + 64 * MB);
+        assert_eq!(over_target_gov.step_inner(over_target_under_budget, t0, true), None);
+        assert_eq!(
+            over_target_gov.step_inner(over_target_under_budget, t0 + Duration::from_secs(6), true),
+            Some((0, 1, "sustained over VRAM target"))
+        );
+        assert_eq!(
+            over_target_gov.step_inner(over_target_under_budget, t0 + Duration::from_secs(60), true),
+            None
+        );
+        assert_eq!(
+            over_target_gov.step_inner(over_target_under_budget, t0 + Duration::from_secs(120), true),
+            None
+        );
+        assert_eq!(over_target_gov.stage, 1);
 
         // Zero or missing figures clear sustained timers and do nothing.
         assert_eq!(gov.step(None, rec_t + Duration::from_secs(1)), None);

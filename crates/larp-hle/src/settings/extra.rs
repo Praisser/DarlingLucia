@@ -144,6 +144,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
         first: Some("LARP_PROMPTS"),
     },
+    Start { key: "pad_vibration", store: Store::Menu, values: ON_OFF, first: Some("LARP_PAD_VIBRATION") },
     Start {
         key: "ds_triggers",
         store: Store::Menu,
@@ -197,6 +198,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start { key: "weather_fix", store: Store::Menu, values: OFF_ON, first: Some("LARP_WEATHER_FIX") },
+    Start { key: "rain_fix", store: Store::Menu, values: OFF_ON, first: Some("LARP_RAIN_FIX") },
     Start {
         key: "fg_backend",
         store: Store::Menu,
@@ -216,7 +218,55 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_FSR_FG_VERSION"),
     },
     Start { key: "reflex_sleep", store: Store::Menu, values: ON_OFF, first: Some("LARP_REFLEX_SLEEP") },
-    Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
+    Start {
+        key: "ray_denoiser",
+        store: Store::Menu,
+        values: &[
+            ("off", "Off (Title)"),
+            ("raw", "Raw (No Denoise)"),
+            ("beer_rr", "Beer RR (DLSS-RR)"),
+            ("nrd_reblur", "NRD ReBLUR"),
+            ("ffx", "FidelityFX 1.3"),
+        ],
+        first: Some("LARP_RAY_DENOISER"),
+    },
+    Start {
+        key: "rr_preset",
+        store: Store::Menu,
+        values: &[
+            ("auto", "Auto"),
+            ("d", "D (Transformer v1)"),
+            ("e", "E (DoF + SSS)"),
+            ("f", "F (DLSS 4.5 Gen 2)"),
+        ],
+        first: Some("LARP_RR_PRESET"),
+    },
+    Start {
+        key: "beer_rr_scope",
+        store: Store::Menu,
+        values: &[
+            ("reflections", "Reflections Only"),
+            ("reflections_gi", "Reflections + GI"),
+            ("full", "Full"),
+        ],
+        first: Some("LARP_BEER_RR_SCOPE"),
+    },
+    Start {
+        key: "denoise_skip_title",
+        store: Store::Menu,
+        values: &[
+            ("spatial", "Auto (Spatial Only)"),
+            ("off", "Off (Keep Title)"),
+            ("aggressive", "Aggressive (Spatial + Temporal)"),
+        ],
+        first: Some("LARP_DENOISE_SKIP_TITLE"),
+    },
+    Start {
+        key: "perf_overlay",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("bar", "Bar"), ("2", "Standard"), ("3", "Expert")],
+        first: Some("LARP_PERF_OVERLAY"),
+    },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "display_mode",
@@ -457,7 +507,17 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::MouseCamera => false,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "reflex_sleep"
+            "display_mode"
+                | "pad_vibration"
+                | "ds_trigger_strength"
+                | "ds_lightbar"
+                | "haptics_gain"
+                | "reflex_sleep"
+                | "perf_overlay"
+                | "ray_denoiser"
+                | "rr_preset"
+                | "beer_rr_scope"
+                | "denoise_skip_title"
         ) || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
             || (o.key == "prompts" && crate::modules::gameinput::prompt_style_mode_live()),
     }
@@ -601,6 +661,25 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
         Store::MouseCamera => usize::from(!mouse::mouse_camera_direct()),
         Store::Menu => match o.key {
             "reflex_sleep" => usize::from(!larp_gpu::reflex::sleep_enabled()),
+            "perf_overlay" => larp_gpu::overlay::perf::tier() as usize,
+            "ray_denoiser" => larp_gpu::denoise::mode() as usize,
+            "rr_preset" => {
+                let raw = menu::value(s, "rr_preset");
+                match raw.as_deref().map(str::trim) {
+                    Some("d" | "D") => 1,
+                    Some("e" | "E") => 2,
+                    Some("f" | "F") => 3,
+                    Some("auto") => 0,
+                    _ => match std::env::var("LARP_RR_PRESET").ok().as_deref().map(str::trim) {
+                        Some("d" | "D") => 1,
+                        Some("e" | "E") => 2,
+                        Some("f" | "F") => 3,
+                        _ => 0,
+                    },
+                }
+            }
+            "beer_rr_scope" => larp_gpu::denoise::beer_rr_scope() as usize,
+            "denoise_skip_title" => larp_gpu::denoise::bypass_mode() as usize,
             "prompts" if crate::modules::gameinput::prompt_style_mode_live() => {
                 let live = crate::modules::gameinput::prompt_style_mode_value();
                 o.values.iter().position(|(v, _)| *v == live).unwrap_or(0)
@@ -615,6 +694,7 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
                             | "hdr"
                             | "mfg_unlocker"
                             | "weather_fix"
+                            | "rain_fix"
                             | "fg_backend"
                             | "fsr_version"
                             | "fsr_fg_version"
@@ -706,10 +786,47 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     s.menu.edited_starts.insert(o.key);
     menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value));
     s.sync.record(o.key, value);
+    if o.key == "perf_overlay" {
+        if let Some(t) = larp_gpu::overlay::scene::PerfTier::from_setting(Some(value)) {
+            larp_gpu::overlay::perf::set_tier(t);
+        }
+        return;
+    }
+    if o.key == "ray_denoiser" {
+        if let Some(m) = larp_gpu::denoise::RayDenoiserMode::from_setting(Some(value)) {
+            larp_gpu::denoise::set_mode(m);
+            // Keep legacy dlss_rr key in sync so older tools see the change cleanly.
+            menu::set_value(s, "dlss_rr", Some(if m == larp_gpu::denoise::RayDenoiserMode::BeerRr { "on" } else { "off" }));
+        }
+        return;
+    }
+    if o.key == "rr_preset" {
+        if let Some(p) = larp_gpu::rr::preset_from_setting(Some(value)) {
+            larp_gpu::rr::set_preset(p);
+        }
+        return;
+    }
+    if o.key == "beer_rr_scope" {
+        if let Some(sc) = larp_gpu::denoise::BeerRrScope::from_setting(Some(value)) {
+            larp_gpu::denoise::set_beer_rr_scope(sc);
+        }
+        return;
+    }
+    if o.key == "denoise_skip_title" {
+        if let Some(bp) = larp_gpu::denoise::TitleDenoiserBypass::from_setting(Some(value)) {
+            larp_gpu::denoise::set_bypass_mode(bp);
+        }
+        return;
+    }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        return;
+    }
+    if o.key == "pad_vibration" {
+        crate::modules::gameinput::set_vibration(value != "0");
+        println!("settings       menu: pad_vibration -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_trigger_strength" {

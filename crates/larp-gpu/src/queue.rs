@@ -564,9 +564,71 @@ fn coalesce_held_runs_with(
     merged
 }
 
+fn extract_ready_held(held: &mut std::collections::VecDeque<Held>, all: bool, ready: &mut Vec<Held>) -> bool {
+    let mut at_value = false;
+    loop {
+        let met = match held.front() {
+            None => break,
+            Some(Held::Wait(fence, value)) if !all && crate::fence::value(fence.as_this()) < *value => {
+                break;
+            }
+            Some(Held::Value(wait)) => match value_met(wait) {
+                None if !all => {
+                    at_value = true;
+                    break;
+                }
+                met => met,
+            },
+            Some(_) => None,
+        };
+        let mut item = held.pop_front().unwrap();
+        match &mut item {
+            Held::Wait(..) => {}
+            Held::Value(wait) => {
+                if let Some(after) = met
+                    && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                {
+                    for (b, a) in behind.iter_mut().zip(after) {
+                        *b = (*b).max(a);
+                    }
+                }
+                if all && met.is_none() {
+                    static SEEN: AtomicU64 = AtomicU64::new(0);
+                    if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            ?wait,
+                            "queues: a wait for a memory value was not met at a present; the queue runs on"
+                        );
+                    }
+                }
+            }
+            Held::Run(lists, order, after) => {
+                coalesce_held_runs_with(held, lists, order, after, all, queue_coalesce_on(), |h| match h {
+                    Held::Wait(fence, value) => {
+                        if crate::fence::value(fence.as_this()) >= *value {
+                            WaitCheck::Met([0; 2])
+                        } else {
+                            WaitCheck::Unmet
+                        }
+                    }
+                    Held::Value(wait) => match value_met(wait) {
+                        Some(val_after) => WaitCheck::Met(val_after),
+                        None => WaitCheck::Unmet,
+                    },
+                    _ => WaitCheck::NotWait,
+                });
+            }
+            Held::Signal(..) => {}
+        }
+        ready.push(item);
+    }
+    at_value
+}
+
 fn drain_held(all: bool) {
     thread_local! {
         static QUEUES_TLS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+        static READY_TLS: std::cell::RefCell<Vec<Held>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
@@ -582,155 +644,87 @@ fn drain_held(all: bool) {
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
-            let held = unsafe { &(*(q as *const Queue)).held };
-            let mut held = lock(held);
+            let held_mutex = unsafe { &(*(q as *const Queue)).held };
             // SAFETY: a live queue, as above.
             let to = crate::queues::for_kind(unsafe { (*(q as *const Queue)).kind });
-            // Parts taken off this line and not sent yet: none is left
-            // when the line is let go.
-            let mut together = join::Together::default();
-            loop {
-                let met = match held.front() {
-                    None => break,
-                    // Looked at again once what is before it is sent: a
-                    // flight's write may meet it, a part not sent is none.
-                    Some(Held::Value(wait)) if !together.is_empty() && !wait.met() => {
-                        together.send(to, join::Why::Value);
-                        continue;
-                    }
-                    Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
-                    {
-                        break;
-                    }
-                    Some(Held::Value(wait)) => match value_met(wait) {
-                        None if !all => {
-                            at_value = true;
-                            break;
-                        }
-                        met => met,
-                    },
-                    Some(_) => None,
-                };
-                match held.pop_front().unwrap() {
-                    Held::Wait(..) => {}
-                    Held::Value(wait) => {
-                        // The part behind the wait goes behind the write
-                        // that meets it, on whichever host queue.
-                        if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
-                        {
-                            for (b, a) in behind.iter_mut().zip(after) {
-                                *b = (*b).max(a);
-                            }
-                        }
-                        // Passed at a present without being met: what the
-                        // queue stood at.
-                        if all && met.is_none() {
-                            static SEEN: AtomicU64 = AtomicU64::new(0);
-                            if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
-                                tracing::warn!(
-                                    queue = format_args!("{q:#x}"),
-                                    ?wait,
-                                    "queues: a wait for a memory value was not met at a present; the queue runs on"
-                                );
-                            }
-                        }
-                    }
-                    Held::Run(mut lists, mut order, mut after) => {
-                        coalesce_held_runs_with(&mut held, &mut lists, &mut order, &mut after, all, queue_coalesce_on(), |h| {
-                            match h {
-                                Held::Wait(fence, value) => {
-                                    if crate::fence::value(fence.as_this()) >= *value {
-                                        WaitCheck::Met([0; 2])
-                                    } else {
-                                        WaitCheck::Unmet
-                                    }
-                                }
-                                Held::Value(wait) => match value_met(wait) {
-                                    Some(val_after) => WaitCheck::Met(val_after),
-                                    None => WaitCheck::Unmet,
-                                },
-                                _ => WaitCheck::NotWait,
-                            }
-                        });
-                        // Diagnostics: the fed heap's check names the
-                        // lists a released part (`crate::heapfeed::Released`).
-                        #[cfg(feature = "diagnostics")]
-                        let _released = crate::heapfeed::Released::part();
-                        #[cfg(feature = "diagnostics")]
-                        crate::capture::op(q, || {
-                            format!(
-                                "RUN held submission of {} lists (forced {all})",
-                                order.len()
-                            )
-                        });
-                        // Diagnostics: the part behind this one stands at
-                        // waits that are met already, so the two could have
-                        // been one host submission (one wait for the card,
-                        // each range shaders write compared once).
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
-                            if waits > 0
-                                && matches!(held.get(waits), Some(Held::Run(..)))
-                                && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.met()))
-                            {
-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
-                            }
-                        }
-                        if joining {
-                            together.add(lists, order, after, to);
-                        } else if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            host.execute_late(lists, order, to, after);
-                        } else {
-                            let _ = after;
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle(lists, &order);
-                            }
-                        }
-                        if all {
+            let mut ready = READY_TLS.with(|cell| cell.take());
+            ready.clear();
+            let (q_at_value, now_empty) = {
+                let mut held = lock(held_mutex);
+                let q_at_value = extract_ready_held(&mut held, all, &mut ready);
+                let now_empty = held.is_empty();
+                (q_at_value, now_empty)
+            };
+            // `held_mutex` is dropped BEFORE any `host.execute`, `late_signal`,
+            // `fence::set`, or `Held` `Drop` runs, so `queue::signal` -> `hold()`
+            // on the serial submit thread never contends with `larp-drain-held`.
+            if now_empty {
+                lock(&WAITING).retain(|&w| w != q);
+            }
+            if q_at_value {
+                at_value = true;
+            }
+            if !ready.is_empty() {
+                moved = true;
+                let mut together = join::Together::default();
+                for item in ready.drain(..) {
+                    match item {
+                        Held::Wait(..) | Held::Value(..) => {}
+                        Held::Run(lists, order, after) => {
                             #[cfg(feature = "diagnostics")]
-                            crate::copystat::add(crate::copystat::C::Forced, 1);
-                            static ONCE: AtomicBool = AtomicBool::new(false);
-                            if !ONCE.swap(true, Ordering::Relaxed) {
-                                tracing::warn!(
-                                    "queues: a queue still held a submission at a present; its fence was not reached"
-                                );
+                            let _released = crate::heapfeed::Released::part();
+                            #[cfg(feature = "diagnostics")]
+                            crate::capture::op(q, || {
+                                format!(
+                                    "RUN held submission of {} lists (forced {all})",
+                                    order.len()
+                                )
+                            });
+                            if joining {
+                                together.add(lists, order, after, to);
+                            } else if crate::host::late()
+                                && let Some(host) = crate::host::host()
+                            {
+                                host.execute_late(lists, order, to, after);
+                            } else {
+                                let _ = after;
+                                let ran = {
+                                    let runs: Vec<&crate::host::HostList> =
+                                        order.iter().map(|&i| lists[i].host()).collect();
+                                    match crate::host::host() {
+                                        Some(host) => {
+                                            host.execute(&runs);
+                                            true
+                                        }
+                                        None => false,
+                                    }
+                                };
+                                if ran {
+                                    crate::list::recycle(lists, &order);
+                                }
+                            }
+                            if all {
+                                #[cfg(feature = "diagnostics")]
+                                crate::copystat::add(crate::copystat::C::Forced, 1);
+                                static ONCE: AtomicBool = AtomicBool::new(false);
+                                if !ONCE.swap(true, Ordering::Relaxed) {
+                                    tracing::warn!(
+                                        "queues: a queue still held a submission at a present; its fence was not reached"
+                                    );
+                                }
                             }
                         }
-                    }
-                    // Behind what was sent to the card and not waited
-                    // for, if anything was.
-                    Held::Signal(fence, value) => {
-                        together.send(to, join::Why::Signal);
-                        if !crate::host::late_signal(fence.as_this(), value) {
-                            crate::fence::set(fence.as_this(), value);
+                        Held::Signal(fence, value) => {
+                            together.send(to, join::Why::Signal);
+                            if !crate::host::late_signal(fence.as_this(), value) {
+                                crate::fence::set(fence.as_this(), value);
+                            }
                         }
                     }
                 }
-                moved = true;
+                together.send(to, if q_at_value { join::Why::Value } else { join::Why::End });
             }
-            together.send(to, join::Why::End);
-            if held.is_empty() {
-                lock(&WAITING).retain(|&w| w != q);
-            }
+            READY_TLS.with(|cell| *cell.borrow_mut() = ready);
         }
         QUEUES_TLS.with(|cell| {
             let mut slot = cell.borrow_mut();
@@ -751,7 +745,83 @@ fn drain_held(all: bool) {
 /// list's bottom-of-pipe write may be into a fence), never from inside
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
+const DRAIN_HELD_BACKPRESSURE_QUEUES: usize = 16;
+
+fn async_drain_held_from(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn async_drain_held_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| async_drain_held_from(std::env::var("LARP_ASYNC_DRAIN_HELD").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainRoute {
+    Empty,
+    Offload,
+    Sync,
+}
+
+fn drain_route_for(
+    async_on: bool,
+    all: bool,
+    by: Releaser,
+    waiting_len: usize,
+    backpressure_cap: usize,
+) -> DrainRoute {
+    if waiting_len == 0 {
+        return DrainRoute::Empty;
+    }
+    if async_on && !all && matches!(by, Releaser::Queue | Releaser::Helper) && waiting_len <= backpressure_cap {
+        DrainRoute::Offload
+    } else {
+        DrainRoute::Sync
+    }
+}
+
+static DRAIN_WORKER_STATE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+fn ensure_drain_held_worker() -> bool {
+    static STARTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("larp-drain-held".into())
+            .spawn(|| {
+                crate::host::frame_thread();
+                loop {
+                    {
+                        let mut pending = lock(&DRAIN_WORKER_STATE.0);
+                        while !*pending {
+                            pending = DRAIN_WORKER_STATE.1.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *pending = false;
+                    }
+                    release_held_sync(false, Releaser::Watcher);
+                }
+            })
+            .is_ok()
+    })
+}
+
 pub(crate) fn release_held(all: bool, by: Releaser) {
+    let waiting_len = lock(&WAITING).len();
+    match drain_route_for(async_drain_held_on(), all, by, waiting_len, DRAIN_HELD_BACKPRESSURE_QUEUES) {
+        DrainRoute::Empty => return,
+        DrainRoute::Offload if ensure_drain_held_worker() => {
+            let mut pending = lock(&DRAIN_WORKER_STATE.0);
+            *pending = true;
+            drop(pending);
+            DRAIN_WORKER_STATE.1.notify_one();
+            return;
+        }
+        DrainRoute::Offload | DrainRoute::Sync => {}
+    }
+    release_held_sync(all, by);
+}
+
+fn release_held_sync(all: bool, by: Releaser) {
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -798,10 +868,51 @@ fn release_held_at_present(late: bool) {
     if late {
         drain_held(false);
     }
+    send_late_heaps();
     drain_held(true);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
+    }
+}
+
+/// Whether something held stands behind a memory value that nothing has
+/// stored yet, or has sent the card to store.
+fn behind_a_value<'a>(held: impl IntoIterator<Item = &'a Held>, met: impl Fn(&crate::list::ValueWait) -> bool) -> bool {
+    held.into_iter().any(|h| matches!(h, Held::Value(wait) if !met(wait)))
+}
+
+/// At a present, before the waits are passed unmet: a queue that still
+/// stands behind a memory value may stand at the title's gate, whose job
+/// writes the frame's heaps back and then stores the value. The frame would
+/// run on what the card had at those addresses two or three frames before.
+/// The bytes are final by then, so what the job has not announced yet is
+/// announced here (`crate::heapfeed::send_late`); nothing waits. Call with
+/// [`RELEASING`] held.
+fn send_late_heaps() {
+    let queues = lock(&WAITING).clone();
+    let behind = queues.into_iter().any(|q| {
+        // SAFETY: a live queue: one is freed and taken off the list only
+        // with `RELEASING` held, which the caller holds ([`release`]).
+        let queue = unsafe { &*(q as *const Queue) };
+        behind_a_value(lock(&queue.held).iter(), |wait| value_met(wait).is_some())
+    });
+    if !behind {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let Some(sent) = crate::heapfeed::send_late() else { return };
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if times <= 4 || times.is_power_of_two() {
+        tracing::info!(
+            times,
+            next_open = sent.next_open,
+            bytes = sent.bytes,
+            us = started.elapsed().as_micros() as u64,
+            "queues: a present came before the title's job that writes the frame's heaps back; the present sent them to \
+             the card (said four times, then at each power of two)"
+        );
     }
 }
 
@@ -1146,6 +1257,34 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     S_OK
 }
 
+fn parse_queue_wait_dedup(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+/// `LARP_QUEUE_WAIT_DEDUP=0|off|false|no` disables monotonic redundant
+/// `Wait` deduplication in `queue::wait_now` (default ON).
+fn queue_wait_dedup_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_queue_wait_dedup(std::env::var("LARP_QUEUE_WAIT_DEDUP").ok().as_deref()))
+}
+
+/// Strictly monotonic wait check for one `(dst_queue, src_fence)` pair:
+/// skips only when the live fence has already reached `value` (`now >= value`)
+/// or a queued wait in `held` already waits for `>= value`. Never skips when
+/// `value` exceeds both `now` and `existing_max_for_fence`.
+#[inline]
+fn should_skip_queued_wait(
+    dedup_on: bool,
+    now: u64,
+    value: u64,
+    existing_max_for_fence: Option<u64>,
+) -> bool {
+    dedup_on && (now >= value || existing_max_for_fence.is_some_and(|waited| value <= waited))
+}
+
 fn wait_now(this: This, fence: This, value: u64) {
     if !this.is_null() {
         let now = crate::fence::value(fence);
@@ -1158,13 +1297,28 @@ fn wait_now(this: This, fence: This, value: u64) {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
+        let dedup_on = queue_wait_dedup_on();
         let behind = {
             let mut held = lock(&queue(this).held);
-            let behind = !held.is_empty() || now < value;
-            if behind {
-                held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+            let existing_max = dedup_on
+                .then(|| {
+                    held.iter()
+                        .filter_map(|item| match item {
+                            Held::Wait(f, v) if f.as_this() == fence => Some(*v),
+                            _ => None,
+                        })
+                        .max()
+                })
+                .flatten();
+            if should_skip_queued_wait(dedup_on, now, value, existing_max) {
+                false
+            } else {
+                let behind = !held.is_empty() || now < value;
+                if behind {
+                    held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
+                }
+                behind
             }
-            behind
         };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -1340,6 +1494,7 @@ extern "system" fn present(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     crate::submitahead::drain(crate::submitahead::Drain::Present);
+    crate::copyback::flush_frame_end();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1366,7 +1521,9 @@ extern "system" fn present(
     // present, everything a queue still holds, the wait passed unmet. A
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
-    // still held a submission at a present" (once).
+    // still held a submission at a present" (once). What the late job would
+    // have announced is announced first ([`send_late_heaps`]), so the frame
+    // is drawn from its own bytes all the same.
     release_held_at_present(crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
@@ -1704,6 +1861,50 @@ mod tests {
         assert_eq!(release_com(gate), 0);
     }
 
+    #[test]
+    fn extract_ready_held_leaves_unmet_tail_and_releases_queue_lock() {
+        let make_fence = |initial: u64| -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(
+                    std::ptr::null(),
+                    initial,
+                    0,
+                    &crate::fence::FENCE_IIDS[0],
+                    &mut out,
+                ),
+                S_OK
+            );
+            out
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let gate = make_fence(0);
+        let sig = make_fence(0);
+        let mut q = std::collections::VecDeque::new();
+        q.push_back(Held::Signal(crate::fence::FenceRef::retain(sig), 1));
+        q.push_back(Held::Wait(crate::fence::FenceRef::retain(gate), 1));
+        q.push_back(Held::Signal(crate::fence::FenceRef::retain(sig), 2));
+
+        let mut ready = Vec::new();
+        assert!(!extract_ready_held(&mut q, false, &mut ready));
+        assert_eq!(ready.len(), 1, "only ready prefix before unmet wait is extracted");
+        assert_eq!(q.len(), 2, "unmet wait and trailing signal remain queued");
+        drop(ready);
+        crate::fence::set(gate, 1);
+
+        let mut ready2 = Vec::new();
+        assert!(!extract_ready_held(&mut q, false, &mut ready2));
+        assert_eq!(ready2.len(), 2);
+        assert!(q.is_empty());
+        drop(ready2);
+        assert_eq!(release_com(gate), 0);
+        assert_eq!(release_com(sig), 0);
+    }
+
     /// Suspend returns only once what was sent to the card has landed: with
     /// a flight being landed, it waits for the landing to end.
     #[test]
@@ -1777,5 +1978,105 @@ mod tests {
 
         let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*fence).table().add(2)) };
         let _ = rel(fence);
+    }
+
+    #[test]
+    fn async_drain_held_routing_respects_toggle_backpressure_and_sync_releasers() {
+        use super::{DRAIN_HELD_BACKPRESSURE_QUEUES, DrainRoute, Releaser, async_drain_held_from, drain_route_for};
+
+        assert!(async_drain_held_from(None));
+        assert!(async_drain_held_from(Some("1")));
+        assert!(!async_drain_held_from(Some("0")));
+        assert!(!async_drain_held_from(Some("off")));
+
+        assert_eq!(
+            drain_route_for(true, false, Releaser::Queue, 0, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Empty
+        );
+        assert_eq!(
+            drain_route_for(true, false, Releaser::Queue, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Offload
+        );
+        assert_eq!(
+            drain_route_for(true, false, Releaser::Helper, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Offload
+        );
+        // Backpressure cap triggers synchronous drain.
+        assert_eq!(
+            drain_route_for(
+                true,
+                false,
+                Releaser::Queue,
+                DRAIN_HELD_BACKPRESSURE_QUEUES + 1,
+                DRAIN_HELD_BACKPRESSURE_QUEUES
+            ),
+            DrainRoute::Sync
+        );
+        // Fence, Present, Watcher, and `all == true` always stay synchronous.
+        assert_eq!(
+            drain_route_for(true, false, Releaser::Fence, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Sync
+        );
+        assert_eq!(
+            drain_route_for(true, false, Releaser::Present, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Sync
+        );
+        assert_eq!(
+            drain_route_for(true, true, Releaser::Queue, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Sync
+        );
+        // LARP_ASYNC_DRAIN_HELD=0 restores prior synchronous path.
+        assert_eq!(
+            drain_route_for(false, false, Releaser::Queue, 4, DRAIN_HELD_BACKPRESSURE_QUEUES),
+            DrainRoute::Sync
+        );
+    }
+
+    #[test]
+    fn queue_wait_dedup_is_strictly_monotonic_and_resets_when_queue_clears() {
+        use super::{Held, parse_queue_wait_dedup, should_skip_queued_wait};
+
+        assert!(!parse_queue_wait_dedup(None));
+        assert!(parse_queue_wait_dedup(Some("1")));
+        assert!(!parse_queue_wait_dedup(Some("0")));
+        assert!(!parse_queue_wait_dedup(Some("off")));
+
+        // Monotonicity: skip <= already waited or <= live completed value, never > both.
+        assert!(!should_skip_queued_wait(true, 0, 1, None));
+        assert!(should_skip_queued_wait(true, 10, 10, None));
+        assert!(should_skip_queued_wait(true, 10, 5, None));
+        assert!(!should_skip_queued_wait(true, 10, 11, None));
+        assert!(should_skip_queued_wait(true, 0, 8, Some(10)));
+        assert!(should_skip_queued_wait(true, 0, 10, Some(10)));
+        assert!(!should_skip_queued_wait(true, 0, 11, Some(10)));
+        // Disabled switch never skips via dedup.
+        assert!(!should_skip_queued_wait(false, 10, 5, Some(10)));
+
+        // Live Held queue: distinct fences stay independent; higher value is never skipped;
+        // clearing held (queue reset/release) drops prior wait watermark.
+        let mut f1: This = std::ptr::null_mut();
+        let mut f2: This = std::ptr::null_mut();
+        assert_eq!(crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f1), S_OK);
+        assert_eq!(crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f2), S_OK);
+        let mut held = std::collections::VecDeque::new();
+        held.push_back(Held::Wait(crate::fence::FenceRef::retain(f1), 10));
+        let max_for = |q: &std::collections::VecDeque<Held>, target: This| {
+            q.iter()
+                .filter_map(|item| match item {
+                    Held::Wait(f, v) if f.as_this() == target => Some(*v),
+                    _ => None,
+                })
+                .max()
+        };
+        assert!(should_skip_queued_wait(true, 0, 9, max_for(&held, f1)));
+        assert!(!should_skip_queued_wait(true, 0, 11, max_for(&held, f1)));
+        assert!(!should_skip_queued_wait(true, 0, 1, max_for(&held, f2)));
+        held.clear();
+        assert!(!should_skip_queued_wait(true, 0, 9, max_for(&held, f1)));
+
+        let rel1: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*f1).table().add(2)) };
+        let rel2: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*f2).table().add(2)) };
+        let _ = rel1(f1);
+        let _ = rel2(f2);
     }
 }

@@ -27,6 +27,9 @@ const MADE_STRIPES: usize = 64;
 const MADE_BLOCK_SHIFT: usize = if MADE_STRIPES >= 128 { 5 } else { 4 };
 const KEPT_STRIPES: usize = 64;
 
+mod srv_batch;
+pub(crate) use srv_batch::RemakeBatch;
+
 #[inline]
 pub(crate) fn mirror_batch_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2127,9 +2130,13 @@ impl HostHeap {
     /// [`HostHeap::mirror_by`], with the record taken for changed
     /// ([`HostHeap::make_from`]'s `again`).
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
+        self.remake_in(index, handle, by, None);
+    }
+
+    pub(crate) fn remake_in(&self, index: u32, handle: u64, by: By, batch: Option<&mut RemakeBatch>) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from_in(index, handle, by, true, batch);
     }
 
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
@@ -2143,7 +2150,17 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.mirror_in(index, handle, by, None)
+    }
+
+    pub(crate) fn mirror_in(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        batch: Option<&mut RemakeBatch>,
+    ) -> Option<View> {
+        self.make_from_in(index, handle, by, false, batch)
     }
 
     /// Mirrors contiguous title slots `[base_index, base_index + count)` with
@@ -2159,11 +2176,11 @@ impl HostHeap {
         for_each_made_block(base_index, in_bounds, base_handle, step, |start, len, handle| {
             let _made_guard = self.made_lock(start).lock().unwrap_or_else(|e| e.into_inner());
             for j in 0..len {
-                let _ = self.make_from_locked(start + j, handle + u64::from(j) * step, by, false);
+                let _ = self.make_from_locked(start + j, handle + u64::from(j) * step, by, false, None);
             }
         });
         for tail in in_bounds..count {
-            let _ = self.make_from(base_index + tail, base_handle + u64::from(tail) * step, by, false);
+            let _ = self.make_from_in(base_index + tail, base_handle + u64::from(tail) * step, by, false, None);
         }
     }
 
@@ -2182,7 +2199,14 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from_in(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+        batch: Option<&mut RemakeBatch>,
+    ) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -2227,10 +2251,17 @@ impl HostHeap {
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
-        self.make_from_locked(index, handle, by, again)
+        self.make_from_locked(index, handle, by, again, batch)
     }
 
-    fn make_from_locked(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from_locked(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+        batch: Option<&mut RemakeBatch>,
+    ) -> Option<View> {
         let for_draw = by == By::Draw;
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
@@ -2450,7 +2481,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let event = make_event_found(self.cpu(index), found.take(), batch);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -2692,14 +2723,8 @@ macro_rules! once_debug {
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
     words[0] = crate::resource::pc_format(words[0]);
-    // Promote single cubes to 1-cube arrays so all RDNA2 `dim = 3` image ops
-    // lower uniformly as DXIL `TextureCubeArray`.
-    if words[1] == D3D12_SRV_DIMENSION_TEXTURECUBE.0 as u32 {
-        words[1] = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
-        words[8] = words[6];
-        words[6] = 0;
-        words[7] = 1;
-    }
+    // (A cube stays a cube: every program reads it as `TextureCube`, translated or replaced, and
+    // a view of another kind than the program names is undefined.)
     // SAFETY: 40 bytes in the host's layout.
     unsafe {
         std::ptr::from_ref(&words)
@@ -4131,7 +4156,7 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, crate::texevents::lookup(view), None)
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
@@ -4140,6 +4165,7 @@ fn make_event(
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    batch: Option<&mut RemakeBatch>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -4170,8 +4196,41 @@ fn make_event_found(
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
-    // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    let tex_ptr = windows::core::Interface::as_raw(texture) as usize;
+    if let Some(cache) = batch.and_then(|b| b.cache.as_mut()) {
+        let scratch = &cache.scratch;
+        srv_batch::write_batch_srv(
+            &mut cache.entries,
+            (tex_ptr, words),
+            &hosted,
+            at,
+            |i| {
+                scratch
+                    .get_or_init(|| srv_batch::make_scratch(&host.device))
+                    .as_ref()
+                    .map(|s| s.at(i))
+            },
+            |cpu| {
+                // SAFETY: a live texture and a slot of our scratch or host heap.
+                unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), cpu) };
+                Some(())
+            },
+            |dst, src, _| {
+                // SAFETY: both handles belong to non-shader-visible CBV/SRV/UAV heaps on `host.device`.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        dst,
+                        src,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            },
+        )?;
+    } else {
+        // SAFETY: a live texture and a slot of our heap.
+        unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }
@@ -4964,7 +5023,7 @@ mod tests {
             assert!(super::super::write_record(handle, view.clone()));
             for by in [By::Write, By::Draw, By::Drain] {
                 // (It gives the record's view, whatever the slot got.)
-                let read = heap.make_from(index + 8, handle, by, false);
+                let read = heap.make_from_in(index + 8, handle, by, false, None);
                 assert!(matches!(read, Some(View::Sampler(_) | View::ConsoleSampler(_))), "{read:?}");
                 assert_eq!(host.log_messages(), None, "make_from by {by:?} of {view:?}");
             }

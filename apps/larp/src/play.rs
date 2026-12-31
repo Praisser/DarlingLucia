@@ -2186,8 +2186,8 @@ mod tests {
         // Exact check on 12 GB startup estimate (`12 GiB * 85% = 10444.8 MiB`) @ 4K RT on vs off:
         let est_12_4k_on = auto_stream_budget_for_vram_rt_res(12u64 << 30, true, px_4k).unwrap();
         let est_12_4k_off = auto_stream_budget_for_vram_rt_res(12u64 << 30, false, px_4k).unwrap();
-        assert_eq!(est_12_4k_on, 4437);
-        assert_eq!(est_12_4k_off, 4761);
+        assert_eq!(est_12_4k_on, 6163);
+        assert_eq!(est_12_4k_off, 6613);
     }
 
     #[test]
@@ -2196,7 +2196,7 @@ mod tests {
         let vram_12gb = |_: Option<&str>| Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30));
         let base = BTreeMap::new();
 
-        // Stock zero-flag 4K play run on 12 GB GPU -> ~4437 MB (RT on) / ~4761 MB (RT off) startup estimate
+        // Stock zero-flag 4K play run on 12 GB GPU -> ~6163 MB (RT on) / ~6613 MB (RT off) startup estimate
         let TestCmd::Play(args_12gb_4k) =
             TestCli::parse_from(["DarlingLucia", "play", "title.exe", "--res", "4k", "--dlss", "quality"])
                 .cmd;
@@ -2243,7 +2243,7 @@ mod tests {
         assert!(plan_1440.auto_stream_budget);
         // The 8 GB startup estimate leaves both resolutions above the small-card floor.
         assert!(plan_1440.stream_budget > plan_4k.stream_budget);
-        assert_eq!(plan_4k.stream_budget, Some(1930));
+        assert_eq!(plan_4k.stream_budget, Some(2145));
 
         let TestCmd::Play(args_uw) = TestCli::parse_from([
             "DarlingLucia",

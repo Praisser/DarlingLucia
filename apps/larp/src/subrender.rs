@@ -1,5 +1,5 @@
-//! More recording threads than the title's build has: eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! More or fewer recording threads than the title's build has: 3 to 8 via
+//! `LARP_SUBRENDER_WORKERS` (5 leaves the title as it is).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -47,7 +47,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -64,6 +64,14 @@ struct Live {
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
+
+/// The title makes more recording threads than the build's five.
+static MORE: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`recording_threads`] gave the title more threads.
+pub fn more_threads() -> bool {
+    MORE.load(Ordering::Acquire)
+}
 
 /// The element of an added thread (its number among the added ones, its
 /// index byte) in an array addressed by `by`.
@@ -236,44 +244,6 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
     }
     view
-}
-
-/// `LARP_LIGHTING_SPLIT`: strictly OFF by default (`0`) to prevent
-/// a beach/sand flicker race.
-#[allow(dead_code)]
-fn lighting_split_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_LIGHTING_SPLIT")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
-    })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-enum LptMode {
-    Dynamic,
-    All,
-    TopN(usize),
-    Off,
-}
-
-#[allow(dead_code)]
-fn parse_lpt_mode(raw: Option<&str>) -> LptMode {
-    let Some(raw) = raw else {
-        return LptMode::Dynamic;
-    };
-    let t = raw.trim().to_ascii_lowercase();
-    match t.as_str() {
-        "" | "dynamic" | "dyn" | "auto" => LptMode::Dynamic,
-        "0" | "off" | "false" | "no" => LptMode::Off,
-        "all" => LptMode::All,
-        _ => {
-            let n = t.strip_prefix("top").unwrap_or(&t).parse::<usize>().ok();
-            n.map_or(LptMode::Dynamic, |k| LptMode::TopN(k.min(32)))
-        }
-    }
 }
 
 unsafe extern "C" {
@@ -551,6 +521,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
         larp_loader::replay_for(live.added);
     });
+    crate::lighting_split::before_phases(list);
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     original(list, b, c, d)
@@ -736,25 +707,34 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `BUILT` (5) on <= 12T CPUs or `most`
-/// on wider CPUs.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-        if cpus <= 12 {
-            return None;
-        }
-        return (most > BUILT).then_some(most);
+/// Default recording thread count when `LARP_SUBRENDER_WORKERS` is unset:
+/// `4` on `<= 12T` CPUs, or `most` on wider CPUs.
+fn default_workers_for_cpus(cpus: usize, most: usize) -> Option<usize> {
+    let want = if cpus <= 12 { most.min(4) } else { most };
+    (want != BUILT).then_some(want)
+}
+
+/// The recording threads to run, if different from the build's: what
+/// `LARP_SUBRENDER_WORKERS` asks for (`3..=most`), else `4` (clamped to `most`)
+/// on `<= 12T` CPUs or `most` on wider CPUs.
+fn asked_from(raw: Option<&str>, cpus: usize, most: usize) -> Option<usize> {
+    let Some(text) = raw else {
+        return default_workers_for_cpus(cpus, most);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
+        Ok(n) if (3..=most).contains(&n) => Some(n),
         _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not 3 to {most}; the title keeps its {BUILT}");
             None
         }
     }
+}
+
+fn asked(most: usize) -> Option<usize> {
+    let env = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    asked_from(env.as_deref(), cpus, most)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -768,7 +748,26 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        let how = std::env::var("LARP_SUBRENDER_WORKERS").unwrap_or_else(|_| "default".into());
+        tracing::info!("recording threads: {BUILT} (title built-in; LARP_SUBRENDER_WORKERS={how})");
+        return;
+    };
+    if threads < BUILT {
+        let c = &s.count;
+        let mut new = c.old.to_vec();
+        let at = new.len() - 4;
+        new[at..].copy_from_slice(&(threads as u32).to_le_bytes());
+        // SAFETY: exact image hash match at `base`, bytes verified before patch, no title threads running yet.
+        match unsafe { larp_loader::patch(base + c.rva, c.old, &new) } {
+            Ok(()) => tracing::info!("recording threads: {threads} (reduced from title's {BUILT})"),
+            Err(e) => tracing::warn!(
+                "recording threads: count at title+{:#x} not patched: {e}; the title keeps its {BUILT}",
+                c.rva
+            ),
+        }
+        return;
+    }
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -802,9 +801,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
+        Ok(replayed) => {
+            MORE.store(true, Ordering::Release);
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            );
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
@@ -930,4 +932,28 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{asked_from, default_workers_for_cpus};
+
+    #[test]
+    fn default_workers_picks_four_on_twelve_threads() {
+        assert_eq!(default_workers_for_cpus(6, 8), Some(4));
+        assert_eq!(default_workers_for_cpus(12, 8), Some(4));
+        assert_eq!(default_workers_for_cpus(12, 5), Some(4));
+        assert_eq!(default_workers_for_cpus(16, 8), Some(8));
+    }
+
+    #[test]
+    fn asked_accepts_three_four_five_and_six() {
+        assert_eq!(asked_from(None, 12, 8), Some(4));
+        assert_eq!(asked_from(Some("3"), 12, 8), Some(3));
+        assert_eq!(asked_from(Some("4"), 12, 8), Some(4));
+        assert_eq!(asked_from(Some("5"), 12, 8), None);
+        assert_eq!(asked_from(Some("6"), 12, 8), Some(6));
+        assert_eq!(asked_from(Some("2"), 12, 8), None);
+        assert_eq!(asked_from(Some("9"), 12, 8), None);
+    }
 }

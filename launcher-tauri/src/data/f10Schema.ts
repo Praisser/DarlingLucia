@@ -208,17 +208,78 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     description: 'Internal render resolution scale factor.',
   },
   {
-    key: 'dlss_rr',
-    label: 'DLSS Ray Reconstruction',
+    key: 'ray_denoiser',
+    label: 'Ray Denoiser',
     group: 'Upscaling & Frame Gen',
-    kind: 'toggle',
-    defaultValue: 'false',
+    kind: 'select',
+    defaultValue: 'off',
+    recommended: true,
     requiresDlssd: true,
-    applyTiming: 'reset',
+    options: [
+      { value: 'off', label: 'Off (Title)' },
+      { value: 'raw', label: 'Raw (No Denoise)' },
+      { value: 'beer_rr', label: 'Beer RR (DLSS-RR)' },
+      { value: 'nrd_reblur', label: 'NRD ReBLUR' },
+      { value: 'ffx', label: 'FidelityFX 1.3' },
+    ],
+    applyTiming: 'now',
     perfImpact: 'Medium',
     iniSection: 'Upscaling',
-    iniKey: 'dlss_rr',
-    description: 'Replaces spatial/temporal RT denoisers. Requires nvngx_dlssd.dll, RT On, and DLSS.',
+    iniKey: 'ray_denoiser',
+    description: 'Selects ray denoiser backend. Raw, NRD ReBLUR & FidelityFX 1.3 work on all GPUs/upscalers; only Beer RR requires nvngx_dlssd.dll + RT + DLSS.',
+  },
+  {
+    key: 'rr_preset',
+    label: 'DLSS-RR Preset',
+    group: 'Upscaling & Frame Gen',
+    kind: 'select',
+    defaultValue: 'auto',
+    requiresDlssd: true,
+    options: [
+      { value: 'auto', label: 'Auto' },
+      { value: 'd', label: 'D (Transformer v1)' },
+      { value: 'e', label: 'E (DoF + SSS)' },
+      { value: 'f', label: 'F (DLSS 4.5 Gen 2)' },
+    ],
+    applyTiming: 'reset',
+    perfImpact: 'Low',
+    iniSection: 'Upscaling',
+    iniKey: 'rr_preset',
+    description: 'NVIDIA DLSS Ray Reconstruction preset (recreates NGX RR feature live).',
+  },
+  {
+    key: 'beer_rr_scope',
+    label: 'Beer RR Scope',
+    group: 'Upscaling & Frame Gen',
+    kind: 'select',
+    defaultValue: 'reflections',
+    options: [
+      { value: 'reflections', label: 'Reflections Only' },
+      { value: 'reflections_gi', label: 'Reflections + GI' },
+      { value: 'full', label: 'Full' },
+    ],
+    applyTiming: 'now',
+    perfImpact: 'Low',
+    iniSection: 'Upscaling',
+    iniKey: 'beer_rr_scope',
+    description: 'Controls what Beer RR (DLSS-RR) denoises. Reflections Only prevents static-surface GI flicker.',
+  },
+  {
+    key: 'denoise_skip_title',
+    label: 'Skip Title Denoiser',
+    group: 'Upscaling & Frame Gen',
+    kind: 'select',
+    defaultValue: 'spatial',
+    options: [
+      { value: 'spatial', label: 'Auto (Spatial Only)' },
+      { value: 'off', label: 'Off (Keep Title)' },
+      { value: 'aggressive', label: 'Aggressive (Spatial + Temporal)' },
+    ],
+    applyTiming: 'now',
+    perfImpact: 'Low',
+    iniSection: 'Upscaling',
+    iniKey: 'denoise_skip_title',
+    description: 'Bypasses redundant title spatial filters when an external denoiser is active. Auto keeps TemporalResolve2 active for camera matrices.',
   },
   gameRow('upscaler_sharpening', 'Upscaler Sharpening', 'Upscaling & Frame Gen', 'now', 'Low', ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1'], 'Sharpening of the upscaled picture (FSR or NVIDIA Image Scaling).'),
   {
@@ -262,6 +323,241 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     description: 'Selects swapchain interpolation provider.',
   },
   gameRow('reflex', 'NVIDIA Reflex', 'Upscaling & Frame Gen', 'now', 'Low', ['off', 'on', 'boost'], 'Low-latency pacing mode for NVIDIA GPUs.', true),
+  {
+    key: 'perf_overlay',
+    label: 'Performance Overlay at Start (F3)',
+    group: 'Display & Picture',
+    kind: 'select',
+    defaultValue: '0',
+    recommended: true,
+    options: [
+      { value: '0', label: 'Off (Press F3 in-game)' },
+      { value: 'bar', label: 'Tier 1: Compact Bar' },
+      { value: '2', label: 'Tier 2: Standard HUD' },
+      { value: '3', label: 'Tier 3: Expert Diagnostics' },
+    ],
+    applyTiming: 'now',
+    perfImpact: 'Low',
+    iniSection: 'Display',
+    iniKey: 'perf_overlay',
+    envVar: 'LARP_PERF_OVERLAY',
+    description: 'Selects the F3 native frosted-glass performance overlay tier (F3 still cycles in-game).',
+  },
+  {
+    key: 'interface_blur',
+    label: 'Interface Blur (Kawase Glass)',
+    group: 'Display & Picture',
+    kind: 'toggle',
+    defaultValue: '1',
+    options: [
+      { value: '1', label: 'On (Frosted Glass)' },
+      { value: '0', label: 'Off (Solid Glass)' },
+    ],
+    applyTiming: 'now',
+    perfImpact: 'Low',
+    iniSection: 'Display',
+    iniKey: 'interface_blur',
+    description: 'Dual-filter Kawase blur behind Standard HUD, Expert HUD, and Settings modal.',
+  },
+  {
+    key: 'expert_layout',
+    label: 'Expert HUD Layout (Tier 3)',
+    group: 'Display & Picture',
+    kind: 'select',
+    defaultValue: 'adjacent',
+    options: [
+      { value: 'adjacent', label: 'Adjacent (Beside Standard HUD)' },
+      { value: 'split', label: 'Split (Top-Right Corner)' },
+    ],
+    applyTiming: 'now',
+    perfImpact: 'Low',
+    iniSection: 'Display',
+    iniKey: 'expert_layout',
+    description: 'Docking position for the Tier 3 Diagnostic module.',
+  },
+  {
+    key: 'controller_overlay_shortcuts',
+    label: 'Controller Overlay Shortcuts',
+    group: 'Display & Picture',
+    kind: 'toggle',
+    defaultValue: '1',
+    options: [
+      { value: '1', label: 'On (RB Chords)' },
+      { value: '0', label: 'Off' },
+    ],
+    applyTiming: 'now',
+    perfImpact: 'Low',
+    iniSection: 'Display',
+    iniKey: 'controller_overlay_shortcuts',
+    description: 'Enables RB + D-Pad Up (F3), RB + D-Pad Down (Settings), and RB + X (CSV log).',
+  },
+  {
+    key: 'perf_overlay_compact',
+    label: 'Compact FPS-Only Overlay (F3)',
+    group: 'Display & Picture',
+    kind: 'toggle',
+    defaultValue: '0',
+    recommended: true,
+    options: [
+      { value: '0', label: 'Full Stats Panel' },
+      { value: '1', label: 'Compact FPS Only' },
+    ],
+    applyTiming: 'now',
+    perfImpact: 'Low',
+    iniSection: 'Display',
+    iniKey: 'perf_overlay_compact',
+    envVar: 'LARP_PERF_OVERLAY_COMPACT',
+    description: 'Shows only a tiny single-line FPS & frame-time counter when F3 is open instead of the full stats box.',
+  },
+  {
+    key: 'advisor',
+    label: 'In-Game Performance Advisor',
+    group: 'Display & Picture',
+    kind: 'toggle',
+    defaultValue: '1',
+    options: [
+      { value: '1', label: 'On' },
+      { value: '0', label: 'Off' },
+    ],
+    applyTiming: 'start',
+    perfImpact: 'Low',
+    iniSection: 'Display',
+    iniKey: 'advisor',
+    envVar: 'LARP_NO_ADVISOR',
+    description: 'Shows short in-game tips when a setting or memory limit is holding frame rate back.',
+  },
+  {
+    key: 'stretch',
+    label: 'Stretch Aspect Ratio',
+    group: 'Display & Picture',
+    kind: 'toggle',
+    defaultValue: '0',
+    options: [
+      { value: '0', label: 'Off (Keep Aspect)' },
+      { value: '1', label: 'On (Stretch to Fill)' },
+    ],
+    applyTiming: 'start',
+    perfImpact: 'Low',
+    iniSection: 'Display',
+    iniKey: 'stretch',
+    envVar: 'LARP_STRETCH',
+    description: 'Stretches the rendered picture to fill ultrawide or non-16:9 displays instead of letterboxing.',
+  },
+  {
+    key: 'fg_backend',
+    label: 'DLSS Frame Gen Backend',
+    group: 'Upscaling & Frame Gen',
+    kind: 'select',
+    defaultValue: 'auto',
+    options: [
+      { value: 'auto', label: 'Auto' },
+      { value: 'ngx', label: 'NGX' },
+      { value: 'streamline', label: 'Streamline' },
+    ],
+    applyTiming: 'start',
+    perfImpact: 'Low',
+    iniSection: 'Upscaling',
+    iniKey: 'fg_backend',
+    envVar: 'LARP_FG_BACKEND',
+    description: 'Selects NGX or Streamline backend for NVIDIA frame generation.',
+  },
+  {
+    key: 'fsr_version',
+    label: 'FSR Upscaler Version',
+    group: 'Upscaling & Frame Gen',
+    kind: 'select',
+    defaultValue: 'auto',
+    options: [
+      { value: 'auto', label: 'Auto' },
+      { value: '3.1', label: 'FSR 3.1' },
+      { value: '4.0', label: 'FSR 4.0' },
+    ],
+    applyTiming: 'start',
+    perfImpact: 'Low',
+    iniSection: 'Upscaling',
+    iniKey: 'fsr_version',
+    envVar: 'LARP_FSR_VERSION',
+    description: 'Selects AMD FSR 3.1 or FSR 4.0 when FSR upscaling is active.',
+  },
+  {
+    key: 'fsr_fg_version',
+    label: 'FSR Frame Gen Version',
+    group: 'Upscaling & Frame Gen',
+    kind: 'select',
+    defaultValue: 'auto',
+    options: [
+      { value: 'auto', label: 'Auto' },
+      { value: '3.1', label: 'FSR 3.1' },
+      { value: '4.0', label: 'FSR 4.0' },
+    ],
+    applyTiming: 'start',
+    perfImpact: 'Low',
+    iniSection: 'Upscaling',
+    iniKey: 'fsr_fg_version',
+    envVar: 'LARP_FSR_FG_VERSION',
+    description: 'Selects AMD FSR 3.1 or FSR 4.0 when FSR frame generation is active.',
+  },
+  {
+    key: 'card_budget',
+    label: 'GPU VRAM Budget (MiB)',
+    group: 'Textures & Streaming',
+    kind: 'select',
+    defaultValue: 'default',
+    options: [
+      { value: 'default', label: 'Default (Auto)' },
+      { value: '4096', label: '4096 MiB' },
+      { value: '6144', label: '6144 MiB' },
+      { value: '8192', label: '8192 MiB' },
+      { value: '10240', label: '10240 MiB' },
+      { value: '12288', label: '12288 MiB' },
+    ],
+    applyTiming: 'start',
+    perfImpact: 'Medium',
+    iniSection: 'Streaming',
+    iniKey: 'card_budget',
+    description: 'Overrides the GPU VRAM budget reported to the texture pager.',
+  },
+  {
+    key: 'ds_trigger_strength',
+    label: 'DualSense Trigger Strength',
+    group: 'Display & Picture',
+    kind: 'select',
+    defaultValue: 'strong',
+    options: [
+      { value: 'strong', label: 'Strong' },
+      { value: 'medium', label: 'Medium' },
+      { value: 'weak', label: 'Weak' },
+      { value: 'off', label: 'Off' },
+    ],
+    applyTiming: 'now',
+    perfImpact: 'Low',
+    iniSection: 'Input',
+    iniKey: 'ds_trigger_strength',
+    envVar: 'LARP_DS_TRIGGER_STRENGTH',
+    description: 'Adaptive trigger resistance intensity on DualSense controllers.',
+  },
+  {
+    key: 'haptics_gain',
+    label: 'DualSense Haptics Gain (dB)',
+    group: 'Display & Picture',
+    kind: 'select',
+    defaultValue: '8',
+    options: [
+      { value: '0', label: '0 dB' },
+      { value: '4', label: '+4 dB' },
+      { value: '6', label: '+6 dB' },
+      { value: '8', label: '+8 dB (Default)' },
+      { value: '10', label: '+10 dB' },
+      { value: '12', label: '+12 dB' },
+      { value: '14', label: '+14 dB' },
+    ],
+    applyTiming: 'now',
+    perfImpact: 'Low',
+    iniSection: 'Input',
+    iniKey: 'haptics_gain',
+    envVar: 'LARP_HAPTICS_GAIN_DB',
+    description: 'Adjusts DualSense haptic actuator audio loudness.',
+  },
   {
     key: 'reflex_with_xefg',
     label: 'Force Reflex With XeSS FG',
@@ -369,7 +665,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     recommended: true,
     options: [
       { value: 'default', label: 'Default (Auto)' },
-      ...['4', '5', '6', '7', '8', '12'].map(value => ({ value, label: value + ' Threads' })),
+      ...['3', '4', '5', '6', '7', '8'].map(value => ({ value, label: value + ' Threads' })),
     ],
     applyTiming: 'start',
     perfImpact: 'High',
@@ -419,8 +715,11 @@ export const F10_SCHEMA: F10ItemSchema[] = [
   gameRow('reflection_quality', 'Reflection Quality', 'Lighting & Volumetrics', 'reset', 'High', Q, 'Quality of world reflections.'),
   gameRow('volumetrics_quality', 'Volumetrics Quality', 'Lighting & Volumetrics', 'now', 'High', Q, 'Quality of volumetric effects (fog, light shafts).', true),
   gameRow('volumetrics_lighting_quality', 'Volumetric Lighting', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Quality of lighting evaluated inside volumetrics.'),
+  gameRow('volumetrics_raymarch_quality', 'Fog Detail', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Steps taken through fog and light shafts. The game itself uses Medium.'),
   gameRow('volumetrics_raymarch_resolution_unclamped', 'Volumetric Full Resolution', 'Lighting & Volumetrics', 'reset', 'High', SW, 'Ray marching of volumetric effects at unclamped resolution.'),
+  gameRow('ambient_lighting_quality', 'Ambient Lighting', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Quality of indirect ambient light. The game itself uses Medium.'),
   gameRow('lighting_quality', 'Lighting Quality', 'Lighting & Volumetrics', 'now', 'Medium', Q, 'Quality of direct lighting.'),
+  gameRow('particle_lighting_quality', 'Particle Lighting', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Quality of the light on smoke, dust and spray. The game itself uses Low.'),
   gameRow('mirror_quality', 'Mirror Quality', 'Lighting & Volumetrics', 'reset', 'Medium', Q, 'Quality of mirror reflections.'),
   gameRow('ssro_sample_count', 'Screen-Space Samples', 'Lighting & Volumetrics', 'now', 'Medium', ['1', '2', '4', '8'], 'Samples for screen-space reflection and occlusion.'),
   gameRow('subsurface_scatter_quality', 'Subsurface Scattering', 'Lighting & Volumetrics', 'reset', 'Low', Q, 'Quality of subsurface scattering on skin and foliage.'),
@@ -473,6 +772,37 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     iniKey: 'stream_budget',
     envVar: 'LARP_STREAM_BUDGET_MB',
     description: 'Residency pool cap. Over-allocating triggers PCIe paging stutter.',
+  },
+  {
+    key: 'dstorage_disk_cache',
+    label: 'Disk Decompression Cache (8 GB)',
+    group: 'Textures & Streaming',
+    kind: 'select',
+    defaultValue: 'hot_hash',
+    recommended: true,
+    options: [
+      { value: 'hot_hash', label: 'Hot-Hash 8 GB (Recommended)' },
+      { value: 'off', label: 'Off (Zero SSD I/O)' },
+    ],
+    applyTiming: 'now',
+    perfImpact: 'High',
+    iniSection: 'Memory',
+    iniKey: 'dstorage_disk_cache',
+    envVar: 'LARP_DSTORAGE_HOT_HASH',
+    description: 'Fixed-8 GB one-time hot-hash DirectStorage SSD cache (locks permanently read-only once full).',
+  },
+  {
+    key: 'LARP_STREAM_POOL_RAISE',
+    label: 'Larger Texture Pool (Experimental)',
+    group: 'Textures & Streaming',
+    kind: 'toggle',
+    defaultValue: '0',
+    applyTiming: 'start',
+    perfImpact: 'High',
+    iniSection: 'LauncherEnv',
+    iniKey: 'stream_pool_raise',
+    envVar: 'LARP_STREAM_POOL_RAISE',
+    description: 'Keeps more textures loaded than the console does. For cards of 16 GB or more in a PC with 24 GB of RAM or more, with the Series X profile and Stream Budget on Auto. Uses more memory.',
   },
   {
     key: 'texture_detail',
@@ -629,6 +959,12 @@ export function buildPresetF10Values(
     base.resolution = '2560x1440'
     base.frame_rate = '60'
     base.upscaler_mode = 'quality'
+    if (vram >= FULL_PICTURE_VRAM_GB) {
+      // Each one level above the game's own, which its quality levels never raise.
+      base.volumetrics_raymarch_quality = 'high'
+      base.ambient_lighting_quality = 'high'
+      base.particle_lighting_quality = 'medium'
+    }
   } else if (effective === 'testing') {
     // PortWatch Lab's rule: 4K output upscaled from 1440p (DLSS or FSR on Quality),
     // ray tracing on, no frame generation, compared with the Series X picture.
@@ -637,6 +973,7 @@ export function buildPresetF10Values(
     base.frame_rate = '1000'
     base.upscaler_mode = 'quality'
     base.dlss_rr = 'off'
+    base.directional_shadow_quality = 'default'
   }
   base.desired_fps = ['30', '40', '60'].includes(base.frame_rate) ? base.frame_rate : 'default'
   return base
@@ -837,6 +1174,88 @@ export function deriveQuickDockPatchFromF10(
     }
   }
   return patch
+}
+
+const PRESET_FORMAT = 'darlinglucia-preset'
+
+/** What belongs to a PC or its player and not to a set of picture settings. */
+const OWN_ROWS = new Set(['language', 'display_mode', 'hdr', 'nvapi_cvv'])
+
+export interface PresetFile {
+  values: F10Values
+  rayTracing: boolean
+  dlssPreset: LauncherSettings['dlssPreset']
+}
+
+export function writePresetFile(values: F10Values, settings: LauncherSettings): string {
+  const rows: F10Values = {}
+  for (const item of F10_SCHEMA) {
+    if (!OWN_ROWS.has(item.key)) rows[item.key] = values[item.key] ?? item.defaultValue
+  }
+  return JSON.stringify(
+    {
+      format: PRESET_FORMAT,
+      version: 1,
+      rayTracing: settings.rayTracing,
+      dlssPreset: settings.dlssPreset,
+      values: rows,
+    },
+    null,
+    2,
+  )
+}
+
+function isValidRow(item: F10ItemSchema, value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  if (value === 'default' || value === item.defaultValue) return true
+  if (item.kind === 'toggle') return ['on', 'off', 'true', 'false', '1', '0'].includes(value)
+  if (item.options) return item.options.some((option) => option.value === value)
+  const number = value.trim() === '' ? NaN : Number(value)
+  return number >= (item.min ?? -Infinity) && number <= (item.max ?? Infinity)
+}
+
+/**
+ * The settings of a preset file on top of `current`. Rows the file lacks get
+ * their default, so that a preset looks the same on every PC; rows this
+ * version does not know, or values it does not have, are left out and counted.
+ */
+export function readPresetFile(
+  text: string,
+  current: F10Values,
+  settings: LauncherSettings,
+): PresetFile & { left: number } {
+  let file: Record<string, unknown>
+  try {
+    file = JSON.parse(text.replace(/^\uFEFF/, ''))
+  } catch {
+    throw new Error('This file is not a preset.')
+  }
+  const rows = file?.values
+  if (file?.format !== PRESET_FORMAT || !rows || typeof rows !== 'object') {
+    throw new Error('This file is not a preset.')
+  }
+  if (file.version !== 1) throw new Error('This preset needs a newer launcher.')
+  const given = new Map(Object.entries(rows))
+  const values: F10Values = { ...current }
+  let used = 0
+  for (const item of F10_SCHEMA) {
+    if (OWN_ROWS.has(item.key)) {
+      given.delete(item.key)
+      continue
+    }
+    const value = given.get(item.key)
+    const valid = isValidRow(item, value)
+    values[item.key] = valid ? value : item.defaultValue
+    if (valid) used += 1
+  }
+  if (used === 0) throw new Error('This preset has no settings this version knows.')
+  const letter = String(file.dlssPreset)
+  return {
+    values,
+    rayTracing: typeof file.rayTracing === 'boolean' ? file.rayTracing : settings.rayTracing,
+    dlssPreset: /^[KJEDCA]$/.test(letter) ? (letter as PresetFile['dlssPreset']) : settings.dlssPreset,
+    left: given.size - used,
+  }
 }
 
 export function serializeSettingsIni(

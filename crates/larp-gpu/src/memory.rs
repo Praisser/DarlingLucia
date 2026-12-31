@@ -753,14 +753,16 @@ pub(crate) fn ready(
             WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
-                continue;
-            }
             let (start, len) = c.span();
+            // Check idle BEFORE consuming `list.first_use` so a copy that wakes
+            // up later in the same command list still gets refreshed.
             if c.used.get() + IDLE_FRAMES <= now {
                 if each == 2 {
                     count(W_IDLE, len);
                 }
+                continue;
+            }
+            if !list.first_use(key(each, c.id)) {
                 continue;
             }
             if each == 2 {

@@ -86,6 +86,18 @@ pub(crate) struct Pending {
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
 // elements point into its own names) is only read after creation.
+static WARMUP_DONE_HOOK: OnceLock<fn()> = OnceLock::new();
+
+pub(crate) fn on_warmup_done(f: fn()) {
+    let _ = WARMUP_DONE_HOOK.set(f);
+}
+
+fn fire_warmup_done_hook() {
+    if let Some(f) = WARMUP_DONE_HOOK.get() {
+        f();
+    }
+}
+
 unsafe impl Send for Pending {}
 // SAFETY: as above.
 unsafe impl Sync for Pending {}
@@ -448,6 +460,9 @@ pub(crate) fn key_of_described<'a>(
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
+        if let Some(tag) = larp_shader::emit::per_shader_profile_tag(hash) {
+            key.update(&tag.to_le_bytes());
+        }
     }
     key.update(described.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
@@ -464,6 +479,9 @@ pub(crate) fn key_of_hashed<'a>(
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
+        if let Some(tag) = larp_shader::emit::per_shader_profile_tag(hash) {
+            key.update(&tag.to_le_bytes());
+        }
     }
     if let Some(g) = graphics {
         g.hash_description(&mut key);
@@ -1117,12 +1135,17 @@ fn freeze_guard() -> Option<Duration> {
     })
 }
 
+fn freeze_guard_cold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FREEZE_GUARD_COLD").as_deref() != Ok("0"))
+}
+
 /// Whether the freeze guard may leave out a draw whose pipeline is not made
-/// yet: in play, the scene's own geometry, and a pipeline known from before
-/// (`warmed`: its blob is on disk, so it is soon made). One met for the first
-/// time is still waited for, so a first run on an empty cache draws whole.
+/// yet: in play, the scene's own geometry, and either a warmed pipeline or a
+/// cold scene-geometry pipeline when `LARP_FREEZE_GUARD_COLD` is on (default).
+/// Shadow, bake, screen, and compute passes (`scene == false`) are never skipped.
 fn freeze_guarded(in_world: bool, warmed: bool, quad_variant: bool, scene: bool) -> bool {
-    in_world && warmed && !quad_variant && scene
+    in_world && (warmed || freeze_guard_cold()) && !quad_variant && scene
 }
 
 /// What is left of frame `frame`'s budget. One end for every thread: they
@@ -1152,7 +1175,8 @@ fn wait_guarded(p: &Pending, frame: u64, budget: Duration) {
     }
     let us = started.elapsed().as_micros() as u64;
     BLOCKED_US.fetch_add(us, Ordering::Relaxed);
-    crate::host::hitches::pipeline_completed(frame, us, &p.key, p.warmed.load(Ordering::Relaxed), None);
+    let kind = if p.graphics.is_some() { "graphics" } else { "compute" };
+    crate::host::hitches::pipeline_completed(frame, us, &p.key, kind, p.warmed.load(Ordering::Relaxed), None);
 }
 
 /// A draw with `p` is left out from here until it is made.
@@ -1200,6 +1224,16 @@ fn quad_variant_waits() -> bool {
 
 /// The host pipeline if it is made (or waited on per policy); queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if crate::perf_flags::pipeline_ready_fast()
+        && p.asked.load(Ordering::Relaxed) != u64::MAX
+        && let Some(made) = p.made.get()
+    {
+        return made.as_ref();
+    }
+    ready_slow(p)
+}
+
+fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     record_ask(p, frame);
     if p.made.get().is_none() {
@@ -1462,8 +1496,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    let kind = if p.graphics.is_some() { "graphics" } else { "compute" };
     crate::host::hitches::pipeline_completed(
-        frame, waited.as_micros() as u64, &p.key, p.warmed.load(Ordering::Relaxed), creation,
+        frame, waited.as_micros() as u64, &p.key, kind, p.warmed.load(Ordering::Relaxed), creation,
     );
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2037,6 +2072,25 @@ fn listed() {
         });
         drop(states);
         drop(catalog.list_bytes);
+        // The known ones this install has not listed. Their keys are not
+        // among those read: they are not in the file, and the title's own
+        // creation of one is listed as any other.
+        let known_list = super::created::known_variants();
+        let mut known_states = super::created::GraphicsStates::default();
+        let mut known = 0u64;
+        super::created::visit_listed(&known_list, |listed| {
+            if SHUTDOWN.load(Ordering::Acquire) || disk_keys.contains(&listed.key_cached(&mut known_states)) {
+                return;
+            }
+            let Ok((p, false)) = pending_from_listed(&listed, &mut known_states, &mut stored) else { return };
+            known += 1;
+            other_graphics.push((p, false, false));
+            if opts.batches && other_graphics.len() == listed_batch {
+                segments.push(std::mem::replace(&mut other_graphics, Vec::with_capacity(listed_batch)));
+            }
+        });
+        drop(known_states);
+        drop(known_list);
         let cfg11 = w11::options();
         let bytes = catalog.shader_bytes.len();
         flush_listed_batch(&mut batch, &catalog.used, has_workers, &mut queued, &mut variants, false);
@@ -2142,6 +2196,7 @@ fn listed() {
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
+            known_besides = known,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
@@ -2490,6 +2545,7 @@ fn progress() {
                                 "pipelines: every queued one is made, finishing preload"
                             );
                             crate::bg_throttle::mark_warmup_done();
+                        fire_warmup_done_hook();
                             if hide {
                                 crate::overlay::hide_top();
                             }
@@ -2511,6 +2567,7 @@ fn progress() {
                         // side by side.
                         let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
                         let (abi_wide_fused, lighting_gates_applied, gfx_reg_sunk) = larp_shader::pass_telemetry();
+                        let [mesh_lanes_joined, mesh_lanes_refused] = larp_shader::emit::mesh_lanes_tally();
                         tracing::info!(
                             made,
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
@@ -2530,10 +2587,15 @@ fn progress() {
                             abi_wide_fused,
                             lighting_gates_applied,
                             gfx_reg_sunk,
+                            mesh_lanes_joined,
+                            mesh_lanes_refused,
+                            mesh_packed = super::host::MESH_PACKED_PIPELINES[0].load(Ordering::Relaxed),
+                            mesh_packed_refused = super::host::MESH_PACKED_PIPELINES[1].load(Ordering::Relaxed),
                             worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                             "pipelines: every queued one is made, the title gets its input"
                         );
                         crate::bg_throttle::mark_warmup_done();
+                        fire_warmup_done_hook();
                     }
                     if hide {
                         crate::overlay::hide_top();
@@ -3119,7 +3181,7 @@ fn worker_stack() -> Option<usize> {
     match mb {
         Some(0) => None,
         Some(mb) => Some(mb.min(1024) << 20),
-        None => crate::host::on_wine().then_some(64 << 20),
+        None => Some(if crate::host::on_wine() { 64 << 20 } else { 8 << 20 }),
     }
 }
 
@@ -3643,6 +3705,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pipeline_ready_fast_returns_cached_result_without_slow_path() {
+        assert!(crate::perf_flags::pipeline_ready_fast());
+        let p = Arc::new(Pending::with_key(Vec::new(), None, "fast-path-test".into()));
+        p.asked.store(42, Ordering::Relaxed);
+        let _ = p.made.set(None);
+        assert!(ready(&p).is_none());
+    }
+
+    #[test]
     fn preload_runs_only_when_asked_for() {
         assert!(!preload_asked(None));
         // `set LARP_PRELOAD=0 && larp ...` in cmd keeps the space before `&&`.
@@ -3724,7 +3795,7 @@ mod tests {
     fn the_freeze_guard_leaves_out_only_known_scene_geometry_in_play() {
         assert!(freeze_guarded(true, true, false, true));
         assert!(!freeze_guarded(false, true, false, true), "at the menu or while loading");
-        assert!(!freeze_guarded(true, false, false, true), "first met in this cache");
+        assert_eq!(freeze_guarded(true, false, false, true), freeze_guard_cold(), "cold scene geometry follows LARP_FREEZE_GUARD_COLD");
         assert!(!freeze_guarded(true, true, true, true), "a quad mask variant has its base");
         assert!(!freeze_guarded(true, true, false, false), "a shadow map, bake or screen pass");
     }
@@ -4351,6 +4422,18 @@ mod tests {
         assert_eq!(
             key_of_described(shaders.iter().copied(), &g.describe()),
             legacy(&shaders, Some(&g))
+        );
+    }
+
+    #[test]
+    fn per_hash_profile_invalidates_only_matching_shader_pipeline_key() {
+        let base_a = key_of_hashed([("pixel", "0000000000000001")].into_iter(), None);
+        let prof_a = key_of_hashed([("pixel", "fb93cb23cbe58dc0")].into_iter(), None);
+        let unchanged_b = key_of_hashed([("pixel", "0000000000000002")].into_iter(), None);
+        assert_ne!(base_a, prof_a);
+        assert_eq!(
+            unchanged_b,
+            key_of_hashed([("pixel", "0000000000000002")].into_iter(), None)
         );
     }
 

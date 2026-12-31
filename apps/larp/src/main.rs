@@ -38,8 +38,32 @@ fn mimalloc_purge_delay_ms() -> std::ffi::c_long {
     }
 }
 
+#[cfg(windows)]
+fn apply_wine_vkd3d_defaults() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // Detect Wine/Proton via ntdll!wine_get_version before D3D12/vkd3d-proton loads.
+    // SAFETY: NUL-terminated ASCII literals passed to GetModuleHandleA / GetProcAddress.
+    let on_wine = unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+    };
+    if !on_wine {
+        return;
+    }
+    let keep_hvv = std::env::var("LARP_WINE_UPLOAD_HVV").ok().is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    });
+    if !keep_hvv && std::env::var_os("VKD3D_CONFIG").is_none() {
+        // SAFETY: called at the very start of main() before worker threads are spawned.
+        unsafe { std::env::set_var("VKD3D_CONFIG", "no_upload_hvv") };
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     cpu_guard::require_x86_64_v3();
+    #[cfg(windows)]
+    apply_wine_vkd3d_defaults();
     #[cfg(windows)]
     // SAFETY: updates mimalloc's default option table; `MIMALLOC_*` env vars still override.
     unsafe {

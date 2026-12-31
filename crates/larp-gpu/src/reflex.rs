@@ -141,6 +141,7 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
+static LIFT: AtomicBool = AtomicBool::new(false);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
@@ -178,6 +179,11 @@ pub fn set_sleep_enabled(on: bool) {
     SLEEP_STATE.store(if on { 2 } else { 1 }, Relaxed);
 }
 
+/// Temporarily requests Reflex boost while frames are light (menus / black screens).
+pub(crate) fn lift(on: bool) {
+    LIFT.store(on, Relaxed);
+}
+
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
@@ -193,7 +199,11 @@ fn reflex_with_xefg() -> bool {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = if LIFT.load(Relaxed) {
+        Mode::Boost as u8
+    } else {
+        WANTED.load(Relaxed)
+    };
     if crate::xefg::on() && !reflex_with_xefg() {
         return if wanted != Mode::Off as u8 {
             "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
@@ -222,7 +232,11 @@ pub fn status() -> String {
 /// causes the NVIDIA driver to stall `Present()` at 30 Hz (Issue #14), so
 /// raw NVAPI Reflex stays off unless pre-tick sleep is enabled.
 fn wanted_now() -> u8 {
-    let wanted = WANTED.load(Relaxed);
+    let wanted = if LIFT.load(Relaxed) {
+        Mode::Boost as u8
+    } else {
+        WANTED.load(Relaxed)
+    };
     if crate::xefg::on() && !reflex_with_xefg() {
         if wanted != Mode::Off as u8 {
             static SAID: AtomicBool = AtomicBool::new(false);

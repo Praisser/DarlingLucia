@@ -43,6 +43,8 @@ interface TuningViewProps {
   hardware: HardwareInfo
   modifiedF10Count: number
   onSelectSpecPreset: (preset: SpecPresetId) => void
+  onExportPreset: () => void
+  onImportPreset: () => void
   onUpdateQuickDock: (patch: Partial<LauncherSettings>) => void
   onUpdateSettings: (patch: Partial<LauncherSettings>) => void
   onChangeF10Value: (key: string, value: string) => void
@@ -90,6 +92,8 @@ export default function TuningView({
   hardware,
   modifiedF10Count,
   onSelectSpecPreset,
+  onExportPreset,
+  onImportPreset,
   onUpdateQuickDock,
   onUpdateSettings,
   onChangeF10Value,
@@ -128,6 +132,10 @@ export default function TuningView({
 
   // "Rec" marks what Auto picks for this PC.
   const autoValues = useMemo(() => buildPresetF10Values('auto', hardware), [hardware])
+  const recommendedCount = useMemo(
+    () => F10_SCHEMA.filter((item) => item.recommended).length,
+    [],
+  )
 
   const filteredF10 = useMemo(() => {
     const q = f10Search.trim().toLowerCase()
@@ -189,6 +197,22 @@ export default function TuningView({
               <FileCode2 className="w-3.5 h-3.5 text-[#888888]" />
               <span>Preview INI</span>
             </button>
+            {(
+              [
+                ['Export', 'Save these picture settings as a file', onExportPreset],
+                ['Import', 'Use the picture settings of a file', onImportPreset],
+              ] as const
+            ).map(([label, title, onClick]) => (
+              <button
+                key={label}
+                type="button"
+                title={title}
+                onClick={onClick}
+                className="h-9 px-3.5 rounded-xl bg-[#141414] hover:bg-[#1c1c1c] border border-[#242424] text-[12.5px] text-[#dedede] cursor-pointer"
+              >
+                {label}
+              </button>
+            ))}
             <button
               type="button"
               onClick={() => onSelectSpecPreset('auto')}
@@ -212,7 +236,7 @@ export default function TuningView({
                 const active = f10Category === pill
                 const label =
                   pill === 'Recommended Levers'
-                    ? 'Recommended (14)'
+                    ? `Recommended (${recommendedCount})`
                     : pill === 'All'
                       ? `All Levers (${F10_SCHEMA.length})`
                       : pill
@@ -746,6 +770,44 @@ export default function TuningView({
                   />
                 </div>
               </ConsumerRow>
+
+              <ConsumerRow
+                title="Input Device Priority"
+                description="Choose automatic switching, or lock to Mouse & Keyboard or Controller."
+              >
+                <PillGroup
+                  value={controls.inputPriority}
+                  options={[
+                    { value: 'Auto', label: 'Auto' },
+                    { value: 'Mouse & Keyboard', label: 'M&K' },
+                    { value: 'Controller', label: 'Controller' },
+                  ]}
+                  onChange={(v) =>
+                    onUpdateControls({
+                      inputPriority: v as ControlsConfig['inputPriority'],
+                    })
+                  }
+                />
+              </ConsumerRow>
+
+              <ConsumerRow
+                title="DualSense Haptics (USB / Bluetooth)"
+                description="Enables PlayStation 5 actuator haptic audio feedback on DualSense controllers."
+              >
+                <PillGroup
+                  value={controls.dualsenseHaptics}
+                  options={[
+                    { value: 'Auto', label: 'Auto' },
+                    { value: 'On', label: 'On' },
+                    { value: 'Off', label: 'Off' },
+                  ]}
+                  onChange={(v) =>
+                    onUpdateControls({
+                      dualsenseHaptics: v as ControlsConfig['dualsenseHaptics'],
+                    })
+                  }
+                />
+              </ConsumerRow>
             </section>
 
             {/* Progressive Disclosure: Collapsible Advanced Input & HUD Calibration */}
@@ -888,12 +950,299 @@ export default function TuningView({
 
                     <ConsumerRow
                       title="In-Game Performance Overlay (F3)"
-                      description="Displays compact FPS and frame-time counter."
+                      description="Shows the F3 performance overlay automatically when the game starts."
                     >
                       <CleanSwitch
                         checked={controls.performanceOverlayF3}
                         onChange={(v) =>
                           onUpdateControls({ performanceOverlayF3: v })
+                        }
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Compact FPS-Only Overlay (F3)"
+                      description="Shrinks the F3 overlay to a tiny single-line FPS & frame-time counter."
+                    >
+                      <CleanSwitch
+                        checked={controls.performanceOverlayCompact}
+                        onChange={(v) =>
+                          onUpdateControls({ performanceOverlayCompact: v })
+                        }
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Aim (ADS) Sensitivity"
+                      description="Mouse sensitivity multiplier while aiming down sights (0.25 to 2.0)."
+                    >
+                      <div className="flex items-center gap-3">
+                        <input
+                          type="range"
+                          min={0.25}
+                          max={2}
+                          step={0.25}
+                          value={controls.adsSensitivity}
+                          onChange={(e) =>
+                            onUpdateControls({ adsSensitivity: Number(e.target.value) })
+                          }
+                          className="w-28 accent-white cursor-pointer"
+                        />
+                        <span className="w-12 text-right font-mono tabular-nums text-[12px] text-white">
+                          {controls.adsSensitivity.toFixed(2)}×
+                        </span>
+                      </div>
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Walk Speed Scale"
+                      description="Movement speed while holding the walk key (20% to 80%)."
+                    >
+                      <div className="flex items-center gap-3">
+                        <input
+                          type="range"
+                          min={0.2}
+                          max={0.8}
+                          step={0.1}
+                          value={controls.walkScale}
+                          onChange={(e) =>
+                            onUpdateControls({ walkScale: Number(e.target.value) })
+                          }
+                          className="w-28 accent-white cursor-pointer"
+                        />
+                        <span className="w-12 text-right font-mono tabular-nums text-[12px] text-white">
+                          {Math.round(controls.walkScale * 100)}%
+                        </span>
+                      </div>
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Toggle Aim"
+                      description="Press aim once to stay aimed instead of holding the button."
+                    >
+                      <CleanSwitch
+                        checked={controls.aimToggle}
+                        onChange={(v) => onUpdateControls({ aimToggle: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Toggle Sprint"
+                      description="Press sprint once to keep sprinting instead of holding Shift."
+                    >
+                      <CleanSwitch
+                        checked={controls.sprintToggle}
+                        onChange={(v) => onUpdateControls({ sprintToggle: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Left Mouse Button Melee"
+                      description="Allows attacking with LMB when unarmed or holding a melee weapon."
+                    >
+                      <CleanSwitch
+                        checked={controls.lmbMelee}
+                        onChange={(v) => onUpdateControls({ lmbMelee: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Keyboard Driving Mode"
+                      description="Enables dedicated keyboard throttle/brake/handbrake driving binds."
+                    >
+                      <CleanSwitch
+                        checked={controls.keyboardDriving}
+                        onChange={(v) => onUpdateControls({ keyboardDriving: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Vehicle Auto-Center Delay"
+                      description="Seconds to wait before recentering the vehicle camera (0.5 to 5.0 s)."
+                    >
+                      <CleanSelect
+                        value={String(controls.vehicleAutoCenterDelay)}
+                        options={[
+                          { value: '0.5', label: '0.5 s' },
+                          { value: '1', label: '1.0 s' },
+                          { value: '1.5', label: '1.5 s (Default)' },
+                          { value: '2', label: '2.0 s' },
+                          { value: '3', label: '3.0 s' },
+                          { value: '5', label: '5.0 s' },
+                        ]}
+                        onChange={(v) =>
+                          onUpdateControls({ vehicleAutoCenterDelay: Number(v) })
+                        }
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Mouse Flight Controls"
+                      description="Steers aircraft pitch and roll using mouse movement."
+                    >
+                      <CleanSwitch
+                        checked={controls.flightMouse}
+                        onChange={(v) => onUpdateControls({ flightMouse: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Invert Y in Aircraft"
+                      description="Inverts vertical mouse pitch while flying."
+                    >
+                      <PillGroup
+                        value={controls.invertYFlight}
+                        options={[
+                          { value: 'Auto', label: 'Auto' },
+                          { value: 'Off', label: 'Off' },
+                          { value: 'On', label: 'On' },
+                        ]}
+                        onChange={(v) =>
+                          onUpdateControls({
+                            invertYFlight: v as ControlsConfig['invertYFlight'],
+                          })
+                        }
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Invert Y in Stick Drag Prompts"
+                      description="Inverts vertical mouse direction during stick-drag mini-games and prompts."
+                    >
+                      <PillGroup
+                        value={controls.invertYDrag}
+                        options={[
+                          { value: 'Auto', label: 'Auto' },
+                          { value: 'Off', label: 'Off' },
+                          { value: 'On', label: 'On' },
+                        ]}
+                        onChange={(v) =>
+                          onUpdateControls({
+                            invertYDrag: v as ControlsConfig['invertYDrag'],
+                          })
+                        }
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Stick Drag Range"
+                      description="Mouse pixel travel for full stick deflection in drag prompts (100 to 1200)."
+                    >
+                      <CleanSelect
+                        value={String(controls.stickDragRange)}
+                        options={[
+                          { value: '100', label: '100 px' },
+                          { value: '200', label: '200 px' },
+                          { value: '300', label: '300 px' },
+                          { value: '400', label: '400 px (Default)' },
+                          { value: '600', label: '600 px' },
+                          { value: '800', label: '800 px' },
+                          { value: '1200', label: '1200 px' },
+                        ]}
+                        onChange={(v) =>
+                          onUpdateControls({ stickDragRange: Number(v) })
+                        }
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Keyboard & Mouse in Menus"
+                      description="Enables cursor and keyboard navigation inside in-game menus."
+                    >
+                      <CleanSwitch
+                        checked={controls.menuControls}
+                        onChange={(v) => onUpdateControls({ menuControls: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Weapon Wheel Mouse Selection"
+                      description="Select weapon wheel sectors by moving the mouse."
+                    >
+                      <CleanSwitch
+                        checked={controls.weaponWheelMouse}
+                        onChange={(v) => onUpdateControls({ weaponWheelMouse: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Weapon Wheel Number Keys"
+                      description="Allows pressing number keys to jump directly to weapon wheel slots."
+                    >
+                      <CleanSwitch
+                        checked={controls.wheelSlotKeys}
+                        onChange={(v) => onUpdateControls({ wheelSlotKeys: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Scroll Cycles Weapon Wheel Slots"
+                      description="Uses the mouse wheel to step through items inside the active sector."
+                    >
+                      <CleanSwitch
+                        checked={controls.wheelSlotCycle}
+                        onChange={(v) => onUpdateControls({ wheelSlotCycle: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Reverse Weapon Wheel Scroll"
+                      description="Flips the scroll direction inside the weapon wheel."
+                    >
+                      <CleanSwitch
+                        checked={controls.wheelScrollReverse}
+                        onChange={(v) => onUpdateControls({ wheelScrollReverse: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Mouse Controls on Map"
+                      description="Allows panning and zooming the world map with the mouse."
+                    >
+                      <CleanSwitch
+                        checked={controls.mapMouse}
+                        onChange={(v) => onUpdateControls({ mapMouse: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Invert Map Zoom Wheel"
+                      description="Flips scroll wheel zoom direction on the map."
+                    >
+                      <CleanSwitch
+                        checked={controls.mapWheelInvert}
+                        onChange={(v) => onUpdateControls({ mapWheelInvert: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Invert Map Drag"
+                      description="Flips click-and-drag panning direction on the map."
+                    >
+                      <CleanSwitch
+                        checked={controls.mapDragInvert}
+                        onChange={(v) => onUpdateControls({ mapDragInvert: v })}
+                      />
+                    </ConsumerRow>
+
+                    <ConsumerRow
+                      title="Map Drag Sensitivity"
+                      description="Pan speed when dragging the world map (0.5 to 8.0)."
+                    >
+                      <CleanSelect
+                        value={String(controls.mapDragSens)}
+                        options={[
+                          { value: '0.5', label: '0.5×' },
+                          { value: '1', label: '1.0×' },
+                          { value: '1.5', label: '1.5×' },
+                          { value: '2', label: '2.0×' },
+                          { value: '2.5', label: '2.5× (Default)' },
+                          { value: '3.5', label: '3.5×' },
+                          { value: '5', label: '5.0×' },
+                          { value: '8', label: '8.0×' },
+                        ]}
+                        onChange={(v) =>
+                          onUpdateControls({ mapDragSens: Number(v) })
                         }
                       />
                     </ConsumerRow>
@@ -1117,25 +1466,51 @@ function AdvancedF10Row({
               checked={value === 'on' || value === 'true' || value === '1'}
               onChange={(next) => {
                 if (lockedByDlssRr) return
-                const isEnvToggle = item.iniSection === 'LauncherEnv'
-                onChange(next ? (isEnvToggle ? '1' : 'on') : (isEnvToggle ? '0' : 'off'))
+                const isNumericToggle =
+                  item.iniSection === 'LauncherEnv' ||
+                  (item.options?.some((o) => o.value === '1' || o.value === '0') ?? false)
+                onChange(next ? (isNumericToggle ? '1' : 'on') : (isNumericToggle ? '0' : 'off'))
               }}
             />
           </div>
         )}
 
         {item.kind === 'select' && item.options && (
-          <select
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            className="h-8 min-w-[172px] px-2.5 rounded-lg bg-[#0c0c0c] border border-[#262626] text-[12px] text-white cursor-pointer"
-          >
-            {item.options.map((o) => (
-              <option key={o.value} value={o.value} className="bg-[#141414]">
-                {o.label}
-              </option>
-            ))}
-          </select>
+          <div className="flex items-center gap-2">
+            {lockedByDlssRr && (item.key === 'ray_denoiser' || item.key === 'rr_preset') && (
+              <span
+                title="Only Beer RR (DLSS-RR) requires NVIDIA RTX + DLSS + nvngx_dlssd.dll. Raw, NRD ReBLUR, and FidelityFX 1.3 work on all GPUs and upscalers."
+                className="inline-flex items-center gap-1 text-[11px] text-amber-300"
+              >
+                <Lock className="w-3 h-3" /> {item.key === 'rr_preset' ? 'RR locked' : 'Beer RR locked'}
+              </span>
+            )}
+            <select
+              value={value}
+              disabled={lockedByDlssRr && item.key === 'rr_preset'}
+              onChange={(e) => {
+                if (lockedByDlssRr && item.key === 'ray_denoiser' && e.target.value === 'beer_rr') {
+                  return
+                }
+                onChange(e.target.value)
+              }}
+              className="h-8 min-w-[172px] px-2.5 rounded-lg bg-[#0c0c0c] border border-[#262626] text-[12px] text-white cursor-pointer"
+            >
+              {item.options.map((o) => {
+                const disableBeerRr = lockedByDlssRr && item.key === 'ray_denoiser' && o.value === 'beer_rr'
+                return (
+                  <option
+                    key={o.value}
+                    value={o.value}
+                    disabled={disableBeerRr}
+                    className="bg-[#141414]"
+                  >
+                    {disableBeerRr ? `${o.label} (RT+DLSS required)` : o.label}
+                  </option>
+                )
+              })}
+            </select>
+          </div>
         )}
 
         {item.kind === 'slider' && (

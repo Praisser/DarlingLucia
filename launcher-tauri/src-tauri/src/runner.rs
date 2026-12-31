@@ -295,7 +295,7 @@ fn apply_frame_generation(cmd: &mut Command, settings: &LauncherSettings, mfg_re
     }
 }
 
-fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
+pub(crate) fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
     let g = &settings.graphics;
     let base_dir = crate::config::effective_data_dir(settings);
     let cache_dir = crate::config::effective_cache_dir(settings);
@@ -375,7 +375,11 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| g.recording_workers.clone());
-    if !reset("LARP_SUBRENDER_WORKERS") && recording_workers != "default" && !recording_workers.is_empty() {
+    if !reset("LARP_SUBRENDER_WORKERS")
+        && recording_workers
+            .parse::<u32>()
+            .is_ok_and(|n| (3..=8).contains(&n))
+    {
         cmd.env("LARP_SUBRENDER_WORKERS", &recording_workers);
     }
     let reverb = ov
@@ -394,7 +398,38 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
         cmd.env("LARP_CVV", "1");
     }
     cmd.env("LARP_HW_RT", if g.ray_tracing { "1" } else { "0" });
-    cmd.env("LARP_DLSS_RR", resolve_dlss_rr_env(g, ov, upscaler));
+    let is_dlss_upscaler = ov
+        .get("upscaler")
+        .map(|s| s.trim().eq_ignore_ascii_case("dlss"))
+        .unwrap_or_else(|| upscaler == "dlss");
+    let ray_denoiser_val = match ov.get("ray_denoiser").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("beer_rr") => {
+            if g.ray_tracing && is_dlss_upscaler { "beer_rr" } else { "off" }
+        }
+        Some("raw") => "raw",
+        Some("nrd_reblur") => "nrd_reblur",
+        Some("ffx") => "ffx",
+        Some("off") => "off",
+        _ if resolve_dlss_rr_env(g, ov, upscaler) == "1" => "beer_rr",
+        _ => "off",
+    };
+    cmd.env("LARP_DLSS_RR", if ray_denoiser_val == "beer_rr" { "1" } else { "0" });
+    cmd.env("LARP_RAY_DENOISER", ray_denoiser_val);
+    if let Some(rr_preset) = ov.get("rr_preset").map(|s| s.trim().to_ascii_lowercase()) {
+        if matches!(rr_preset.as_str(), "auto" | "d" | "e" | "f") {
+            cmd.env("LARP_RR_PRESET", rr_preset);
+        }
+    }
+    if let Some(scope) = ov.get("beer_rr_scope").map(|s| s.trim().to_ascii_lowercase()) {
+        if matches!(scope.as_str(), "reflections" | "reflections_gi" | "full") {
+            cmd.env("LARP_BEER_RR_SCOPE", scope);
+        }
+    }
+    if let Some(skip) = ov.get("denoise_skip_title").map(|s| s.trim().to_ascii_lowercase()) {
+        if matches!(skip.as_str(), "spatial" | "off" | "aggressive") {
+            cmd.env("LARP_DENOISE_SKIP_TITLE", skip);
+        }
+    }
     let bin_dir = Path::new(cmd.get_program()).parent().unwrap_or_else(|| Path::new("."));
     let mfg_trust = cmd
         .get_envs()
@@ -428,6 +463,37 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
                 let _ = fs::write(&ini_path, updated);
             }
         }
+        // Default MFG Unlocker overlay hotkey to End (VK_END = 35) instead of Backspace.
+        let ui40_path = mfg_cfg_dir.join("RTX40MFG-UI.ini");
+        let ui40_raw = fs::read_to_string(&ui40_path).unwrap_or_default();
+        let has_toggle = {
+            let mut inside = false;
+            let mut found = false;
+            for line in ui40_raw.lines() {
+                let t = line.trim();
+                if t.starts_with('[') {
+                    inside = t.eq_ignore_ascii_case("[Overlay]");
+                } else if inside {
+                    if let Some((k, _)) = t.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("ToggleKey") {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        };
+        if !has_toggle {
+            let mut lines: Vec<String> = ui40_raw.lines().map(String::from).collect();
+            if let Some(pos) = lines.iter().position(|l| l.trim().eq_ignore_ascii_case("[Overlay]")) {
+                lines.insert(pos + 1, "ToggleKey=35".to_string());
+            } else {
+                lines.push("[Overlay]".to_string());
+                lines.push("ToggleKey=35".to_string());
+            }
+            let _ = fs::write(&ui40_path, lines.join("\r\n") + "\r\n");
+        }
     }
     apply_frame_generation(cmd, settings, mfg_ready);
     if g.skip_intro {
@@ -441,6 +507,46 @@ fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, pre
     }
     if ov.get("LARP_HOLD_FPS").is_some_and(|v| v.trim() == "1") {
         cmd.env("LARP_HOLD_FPS", "1");
+    }
+    if ov.get("LARP_STREAM_POOL_RAISE").is_some_and(|v| v.trim() == "1") {
+        cmd.env("LARP_STREAM_POOL_RAISE", "1");
+    }
+    if let Some(v) = ov.get("perf_overlay").map(|s| s.trim()).filter(|s| matches!(*s, "bar" | "1" | "2" | "3")) {
+        cmd.env("LARP_PERF_OVERLAY", v);
+    }
+    if ov.get("perf_overlay_compact").is_some_and(|v| v.trim() == "1") {
+        cmd.env("LARP_PERF_OVERLAY_COMPACT", "1");
+    }
+    if let Some(v) = ov.get("dstorage_disk_cache").map(|s| s.trim()) {
+        if v == "off" {
+            cmd.env("LARP_DSTORAGE_HOT_HASH", "0");
+        } else if v == "hot_hash" {
+            cmd.env("LARP_DSTORAGE_HOT_HASH", "1");
+        }
+    }
+    if ov.get("advisor").is_some_and(|v| v.trim() == "0") {
+        cmd.env("LARP_NO_ADVISOR", "1");
+    }
+    if ov.get("stretch").is_some_and(|v| v.trim() == "1") {
+        cmd.env("LARP_STRETCH", "1");
+    }
+    if let Some(v) = ov.get("fg_backend").map(|s| s.trim()).filter(|s| matches!(*s, "ngx" | "streamline")) {
+        cmd.env("LARP_FG_BACKEND", v);
+    }
+    if let Some(v) = ov.get("fsr_version").map(|s| s.trim()).filter(|s| matches!(*s, "3.1" | "4.0")) {
+        cmd.env("LARP_FSR_VERSION", v);
+    }
+    if let Some(v) = ov.get("fsr_fg_version").map(|s| s.trim()).filter(|s| matches!(*s, "3.1" | "4.0")) {
+        cmd.env("LARP_FSR_FG_VERSION", v);
+    }
+    if let Some(v) = ov.get("card_budget").map(|s| s.trim()).filter(|s| s.parse::<u64>().is_ok_and(|n| n > 0)) {
+        cmd.args(["--card-budget", v]);
+    }
+    if let Some(v) = ov.get("ds_trigger_strength").map(|s| s.trim()).filter(|s| matches!(*s, "strong" | "medium" | "weak" | "off")) {
+        cmd.env("LARP_DS_TRIGGER_STRENGTH", v);
+    }
+    if let Some(v) = ov.get("haptics_gain").map(|s| s.trim()).filter(|s| s.parse::<u32>().is_ok()) {
+        cmd.env("LARP_HAPTICS_GAIN_DB", v);
     }
     if let Some(value) = ov.get("reflex_with_xefg") {
         cmd.env("LARP_REFLEX_WITH_XEFG", value);
@@ -573,7 +679,7 @@ fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
 /// Creates/refreshes a zero-cost hardlink `victory.exe` beside `DarlingLucia.exe`
 /// (falling back to copy if needed) so PresentMon, CapFrameX, OCAT, and PortWatch
 /// all see the live game process as `victory.exe`.
-fn resolve_launch_exe(rt: &Path) -> std::path::PathBuf {
+pub(crate) fn resolve_launch_exe(rt: &Path) -> std::path::PathBuf {
     let Some(dir) = rt.parent() else {
         return rt.to_path_buf();
     };
@@ -600,6 +706,7 @@ pub fn launch_game(
     preload_only: bool,
 ) -> Result<String, String> {
     let mut pid_guard = state.active_pid.lock().map_err(|e| e.to_string())?;
+    crate::cache_move::check_idle()?;
     if pid_guard.is_some() {
         return Err("A DarlingLucia session is already running.".into());
     }
@@ -625,6 +732,17 @@ pub fn launch_game(
         .open(&log_path)
         .map_err(|e| e.to_string())?;
     let log_file = Arc::new(Mutex::new(file));
+
+    if !preload_only {
+        let (lvl, msg) = match crate::saves::before_session(&settings) {
+            Ok(None) => ("", String::new()),
+            Ok(Some(backup)) => ("INFO", format!("launcher: the saves changed and were backed up ({})", backup.id)),
+            Err(e) => ("WARN", format!("launcher: the saves could not be backed up: {e}")),
+        };
+        if !msg.is_empty() {
+            let _ = app.emit("session-log", LogPayload { lvl: lvl.into(), msg });
+        }
+    }
 
     let launch_exe = resolve_launch_exe(rt);
     let allow_disk_shaders = std::env::var("LARP_SHADER_REPLACE_DISK").as_deref() == Ok("1")
@@ -781,10 +899,8 @@ pub fn launch_game(
         let elapsed = started.elapsed().as_secs();
         let dr = device_removed.lock().map(|g| *g).unwrap_or(false);
         let nv = nv_heap_warned.lock().map(|g| *g).unwrap_or(false);
-        let err_line = last_error
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        let err_line = crate::explain::explain_session_log(Path::new(&log_path_str), code)
+            .or_else(|| last_error.lock().ok().and_then(|g| g.clone()))
             .or_else(|| {
                 if code != 0 {
                     last_line.lock().ok().and_then(|g| g.clone())
@@ -870,6 +986,7 @@ fn run_runtime_tool_sync(
     if args.len() != 1 || !ALLOWED_TOOLS.contains(&args[0].as_str()) {
         return Err("Security check: unsupported runtime tool command.".into());
     }
+    crate::cache_move::check_idle()?;
     let rt = Path::new(&runtime_exe);
     if !rt.is_file()
         || !rt

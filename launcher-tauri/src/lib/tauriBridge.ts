@@ -29,6 +29,7 @@ import type {
   PortWatchValidationReport,
   PreflightReport,
   ReadinessCheckItem,
+  SaveBackup,
   ResolutionQuickId,
   SdkId,
   SdkStatus,
@@ -68,6 +69,8 @@ interface BackendHostHardware {
   storageFreeGb: number
   nvHeapMb: number | null
   nvHeapUnset: boolean
+  pageFileSmall: boolean
+  cppRuntime: boolean
 }
 
 interface BackendGraphicsConfig {
@@ -198,8 +201,10 @@ interface BackendF10MenuConfig {
   fsrVersion: string
   fsrFgVersion: string
   perfOverlay: boolean
+  perfOverlayCompact: boolean
   advisor: boolean
   stretch: boolean
+  controls: string
   prompts: string
   dsTriggers: string
   dsTriggerStrength: string
@@ -213,6 +218,26 @@ interface BackendF10MenuConfig {
   keyboardLayout: string
   vehicleAutoCenter: string
   mouseCamera: string
+  keyboardDriving: boolean
+  menuControls: boolean
+  weaponWheelMouse: boolean
+  wheelScrollReverse: boolean
+  wheelSlotKeys: boolean
+  wheelSlotCycle: boolean
+  lmbMelee: boolean
+  aimToggle: boolean
+  sprintToggle: boolean
+  walkScale: string
+  adsSensitivity: string
+  flightMouse: boolean
+  stickDragRange: string
+  mapMouse: boolean
+  mapWheelInvert: boolean
+  mapDragInvert: boolean
+  mapDragSens: string
+  invertYFlight: string
+  invertYDrag: string
+  vehicleAutoCenterDelay: string
 }
 
 interface BackendStorageStats {
@@ -339,20 +364,45 @@ export const DEFAULT_SETTINGS: LauncherSettings = {
 }
 
 export const DEFAULT_CONTROLS: ControlsConfig = {
+  inputPriority: 'Auto',
   mouseSensitivity: 1.0,
+  adsSensitivity: 1.0,
+  walkScale: 0.4,
   keyboardLayout: 'Auto',
   mouseCameraMode: 'Direct (1:1)',
-  vehicleAutoCenter: 'Auto (1.5s hold)',
   scrollWheelScopeZoom: true,
   invertMouseY: false,
   invertMouseWheel: false,
+  aimToggle: false,
+  sprintToggle: false,
+  lmbMelee: false,
+
+  keyboardDriving: false,
+  vehicleAutoCenter: 'Auto (1.5s hold)',
+  vehicleAutoCenterDelay: 1.5,
+  flightMouse: false,
+  invertYFlight: 'Auto',
+  invertYDrag: 'Auto',
+  stickDragRange: 400,
+  mapMouse: true,
+  mapWheelInvert: false,
+  mapDragInvert: false,
+  mapDragSens: 2.5,
+
+  menuControls: true,
+  weaponWheelMouse: true,
+  wheelScrollReverse: false,
+  wheelSlotKeys: true,
+  wheelSlotCycle: true,
 
   buttonPrompts: 'Auto',
   adaptiveTriggers: 'Auto',
-  triggerStrength: 'Medium',
+  triggerStrength: 'Strong',
   lightbarMode: 'Dynamic',
+  dualsenseHaptics: 'Auto',
   hapticsGainDb: 8,
-  performanceOverlayF3: true,
+  performanceOverlayF3: false,
+  performanceOverlayCompact: false,
   startupAdvisor: true,
   stretchToFill: false,
 }
@@ -583,6 +633,8 @@ function mapBackendHardware(hw: BackendHostHardware): HardwareInfo {
     freeDiskGb: Math.round(hw.storageFreeGb * 10) / 10,
     nvShaderHeapMib,
     dlssdDllPresent: true,
+    pageFileSmall: hw.pageFileSmall,
+    cppRuntime: hw.cppRuntime,
     recommendedTier,
   }
 }
@@ -762,6 +814,8 @@ export async function scanHardware(): Promise<HardwareInfo> {
       freeDiskGb: 100,
       nvShaderHeapMib: 1024,
       dlssdDllPresent: true,
+      pageFileSmall: false,
+      cppRuntime: true,
       recommendedTier: 'Balanced',
     }
   )
@@ -1004,43 +1058,112 @@ export async function loadF10Menu(): Promise<ControlsConfig> {
     try {
       const m = await invoke<BackendF10MenuConfig>('load_f10_menu')
       cachedF10Menu = m
-      return {
-        mouseSensitivity: Number(m.sensitivity) || 1.0,
-        keyboardLayout: (['Auto', 'QWERTY', 'AZERTY', 'QWERTZ'].includes(m.keyboardLayout)
-          ? m.keyboardLayout
-          : 'Auto') as ControlsConfig['keyboardLayout'],
-        mouseCameraMode:
-          m.mouseCamera === 'right_stick' ? 'Right-Stick' : 'Direct (1:1)',
-        vehicleAutoCenter:
-          m.vehicleAutoCenter === 'off'
+      const parseAutoOffOn = (v?: string): ControlsConfig['invertYFlight'] =>
+        v === '1' || v?.toLowerCase() === 'on'
+          ? 'On'
+          : v === '0' || v?.toLowerCase() === 'off'
             ? 'Off'
-            : m.vehicleAutoCenter === 'on'
-              ? 'On'
-              : 'Auto (1.5s hold)',
+            : 'Auto'
+      const parseKb = (v?: string): ControlsConfig['keyboardLayout'] => {
+        const l = (v ?? '').toLowerCase()
+        if (l === 'qwerty') return 'QWERTY'
+        if (l === 'azerty') return 'AZERTY'
+        if (l === 'qwertz') return 'QWERTZ'
+        return 'Auto'
+      }
+      const parseStrength = (v?: string): ControlsConfig['triggerStrength'] => {
+        const l = (v ?? '').toLowerCase()
+        if (l === 'medium') return 'Medium'
+        if (l === 'weak') return 'Weak'
+        if (l === 'off') return 'Off'
+        return 'Strong'
+      }
+      const parseLightbar = (v?: string): ControlsConfig['lightbarMode'] => {
+        const map: Record<string, ControlsConfig['lightbarMode']> = {
+          dynamic: 'Dynamic',
+          off: 'Off',
+          blue: 'Blue',
+          red: 'Red',
+          amber: 'Amber',
+          magenta: 'Magenta',
+          white: 'White',
+        }
+        return map[(v ?? '').toLowerCase()] ?? 'Dynamic'
+      }
+      return {
+        inputPriority:
+          m.controls === 'mnk'
+            ? 'Mouse & Keyboard'
+            : m.controls === 'pad'
+              ? 'Controller'
+              : 'Auto',
+        mouseSensitivity: Number(m.sensitivity) || 1.0,
+        adsSensitivity: Number(m.adsSensitivity) || 1.0,
+        walkScale: Number(m.walkScale) || 0.4,
+        keyboardLayout: parseKb(m.keyboardLayout),
+        mouseCameraMode:
+          m.mouseCamera === 'stick' || m.mouseCamera === 'right_stick'
+            ? 'Right-Stick'
+            : 'Direct (1:1)',
         scrollWheelScopeZoom: !!m.scrollScopeZoom,
         invertMouseY: !!m.invertY,
         invertMouseWheel: !!m.wheelInvert,
+        aimToggle: !!m.aimToggle,
+        sprintToggle: !!m.sprintToggle,
+        lmbMelee: !!m.lmbMelee,
+
+        keyboardDriving: !!m.keyboardDriving,
+        vehicleAutoCenter:
+          m.vehicleAutoCenter === '0' || m.vehicleAutoCenter === 'off'
+            ? 'Off'
+            : m.vehicleAutoCenter === '1' || m.vehicleAutoCenter === 'on'
+              ? 'On'
+              : 'Auto (1.5s hold)',
+        vehicleAutoCenterDelay: Number(m.vehicleAutoCenterDelay) || 1.5,
+        flightMouse: !!m.flightMouse,
+        invertYFlight: parseAutoOffOn(m.invertYFlight),
+        invertYDrag: parseAutoOffOn(m.invertYDrag),
+        stickDragRange: Number(m.stickDragRange) || 400,
+        mapMouse: m.mapMouse ?? true,
+        mapWheelInvert: !!m.mapWheelInvert,
+        mapDragInvert: !!m.mapDragInvert,
+        mapDragSens: Number(m.mapDragSens) || 2.5,
+
+        menuControls: m.menuControls ?? true,
+        weaponWheelMouse: m.weaponWheelMouse ?? true,
+        wheelScrollReverse: !!m.wheelScrollReverse,
+        wheelSlotKeys: m.wheelSlotKeys ?? true,
+        wheelSlotCycle: m.wheelSlotCycle ?? true,
+
         buttonPrompts:
-          m.prompts === 'kbm'
+          m.prompts === 'keys' || m.prompts === 'kbm'
             ? 'Keyboard & Mouse'
             : m.prompts === 'xbox'
               ? 'Xbox'
-              : m.prompts === 'ps'
+              : m.prompts === 'playstation' || m.prompts === 'ps'
                 ? 'PlayStation'
                 : 'Auto',
         adaptiveTriggers:
-          m.dsTriggers === 'on' ? 'On' : m.dsTriggers === 'off' ? 'Off' : 'Auto',
-        triggerStrength: (['Strong', 'Medium', 'Weak', 'Off'].includes(m.dsTriggerStrength)
-          ? m.dsTriggerStrength
-          : 'Medium') as ControlsConfig['triggerStrength'],
-        lightbarMode: (['Dynamic', 'Off', 'Blue', 'Red', 'Amber', 'Magenta', 'White'].includes(
-          m.dsLightbar,
-        )
-          ? m.dsLightbar
-          : 'Dynamic') as ControlsConfig['lightbarMode'],
-        hapticsGainDb: m.hapticsGain === '' || Number.isNaN(Number(m.hapticsGain)) ? 8 : Number(m.hapticsGain),
+          m.dsTriggers === '1' || m.dsTriggers === 'on'
+            ? 'On'
+            : m.dsTriggers === '0' || m.dsTriggers === 'off'
+              ? 'Off'
+              : 'Auto',
+        triggerStrength: parseStrength(m.dsTriggerStrength),
+        lightbarMode: parseLightbar(m.dsLightbar),
+        dualsenseHaptics:
+          m.dsHaptics === '1' || m.dsHaptics === 'on'
+            ? 'On'
+            : m.dsHaptics === '0' || m.dsHaptics === 'off'
+              ? 'Off'
+              : 'Auto',
+        hapticsGainDb:
+          m.hapticsGain === '' || Number.isNaN(Number(m.hapticsGain))
+            ? 8
+            : Number(m.hapticsGain),
         performanceOverlayF3: !!m.perfOverlay,
-        startupAdvisor: !!m.advisor,
+        performanceOverlayCompact: !!m.perfOverlayCompact,
+        startupAdvisor: m.advisor ?? true,
         stretchToFill: !!m.stretch,
       }
     } catch {
@@ -1064,54 +1187,116 @@ export async function saveF10Menu(controls: ControlsConfig): Promise<void> {
       crowdDensity: 'default',
       trafficDensity: 'default',
       weatherFix: false,
-      reflexSleep: false,
+      reflexSleep: true,
       fgBackend: 'auto',
-      fsrVersion: 'default',
-      fsrFgVersion: 'default',
-      perfOverlay: true,
+      fsrVersion: 'auto',
+      fsrFgVersion: 'auto',
+      perfOverlay: false,
+      perfOverlayCompact: false,
       advisor: true,
       stretch: false,
+      controls: 'auto',
       prompts: 'auto',
       dsTriggers: 'auto',
-      dsTriggerStrength: 'Medium',
-      dsLightbar: 'Dynamic',
+      dsTriggerStrength: 'strong',
+      dsLightbar: 'dynamic',
       dsHaptics: 'auto',
       hapticsGain: '8',
-      sensitivity: '1.0',
+      sensitivity: '1',
       invertY: false,
       wheelInvert: false,
       scrollScopeZoom: true,
-      keyboardLayout: 'Auto',
+      keyboardLayout: 'auto',
       vehicleAutoCenter: 'auto',
       mouseCamera: 'direct',
+      keyboardDriving: false,
+      menuControls: true,
+      weaponWheelMouse: true,
+      wheelScrollReverse: false,
+      wheelSlotKeys: true,
+      wheelSlotCycle: true,
+      lmbMelee: false,
+      aimToggle: false,
+      sprintToggle: false,
+      walkScale: '0.4',
+      adsSensitivity: '1',
+      flightMouse: false,
+      stickDragRange: '400',
+      mapMouse: true,
+      mapWheelInvert: false,
+      mapDragInvert: false,
+      mapDragSens: '2.5',
+      invertYFlight: '-1',
+      invertYDrag: '-1',
+      vehicleAutoCenterDelay: '1.5',
     }
+    const toAutoOffOn = (v: ControlsConfig['invertYFlight']) =>
+      v === 'On' ? '1' : v === 'Off' ? '0' : '-1'
     const next: BackendF10MenuConfig = {
       ...base,
+      controls:
+        controls.inputPriority === 'Mouse & Keyboard'
+          ? 'mnk'
+          : controls.inputPriority === 'Controller'
+            ? 'pad'
+            : 'auto',
       sensitivity: String(controls.mouseSensitivity),
-      keyboardLayout: controls.keyboardLayout,
-      mouseCamera: controls.mouseCameraMode === 'Right-Stick' ? 'right_stick' : 'direct',
+      adsSensitivity: String(controls.adsSensitivity),
+      walkScale: String(controls.walkScale),
+      keyboardLayout: controls.keyboardLayout.toLowerCase(),
+      mouseCamera: controls.mouseCameraMode === 'Right-Stick' ? 'stick' : 'direct',
       vehicleAutoCenter:
         controls.vehicleAutoCenter === 'Off'
-          ? 'off'
+          ? '0'
           : controls.vehicleAutoCenter === 'On'
-            ? 'on'
+            ? '1'
             : 'auto',
+      vehicleAutoCenterDelay: String(controls.vehicleAutoCenterDelay),
       scrollScopeZoom: controls.scrollWheelScopeZoom,
       invertY: controls.invertMouseY,
       wheelInvert: controls.invertMouseWheel,
+      aimToggle: controls.aimToggle,
+      sprintToggle: controls.sprintToggle,
+      lmbMelee: controls.lmbMelee,
+      keyboardDriving: controls.keyboardDriving,
+      flightMouse: controls.flightMouse,
+      invertYFlight: toAutoOffOn(controls.invertYFlight),
+      invertYDrag: toAutoOffOn(controls.invertYDrag),
+      stickDragRange: String(controls.stickDragRange),
+      mapMouse: controls.mapMouse,
+      mapWheelInvert: controls.mapWheelInvert,
+      mapDragInvert: controls.mapDragInvert,
+      mapDragSens: String(controls.mapDragSens),
+      menuControls: controls.menuControls,
+      weaponWheelMouse: controls.weaponWheelMouse,
+      wheelScrollReverse: controls.wheelScrollReverse,
+      wheelSlotKeys: controls.wheelSlotKeys,
+      wheelSlotCycle: controls.wheelSlotCycle,
       prompts:
         controls.buttonPrompts === 'Keyboard & Mouse'
-          ? 'kbm'
+          ? 'keys'
           : controls.buttonPrompts === 'Xbox'
             ? 'xbox'
             : controls.buttonPrompts === 'PlayStation'
-              ? 'ps'
+              ? 'playstation'
               : 'auto',
-      dsTriggers: controls.adaptiveTriggers.toLowerCase(),
-      dsTriggerStrength: controls.triggerStrength,
-      dsLightbar: controls.lightbarMode,
+      dsTriggers:
+        controls.adaptiveTriggers === 'On'
+          ? '1'
+          : controls.adaptiveTriggers === 'Off'
+            ? '0'
+            : 'auto',
+      dsTriggerStrength: controls.triggerStrength.toLowerCase(),
+      dsLightbar: controls.lightbarMode.toLowerCase(),
+      dsHaptics:
+        controls.dualsenseHaptics === 'On'
+          ? '1'
+          : controls.dualsenseHaptics === 'Off'
+            ? '0'
+            : 'auto',
       hapticsGain: String(controls.hapticsGainDb),
       perfOverlay: controls.performanceOverlayF3,
+      perfOverlayCompact: controls.performanceOverlayCompact,
       advisor: controls.startupAdvisor,
       stretch: controls.stretchToFill,
     }
@@ -1387,6 +1572,24 @@ export async function runPreflight(
       status: hw.commitFreeGb < 4 ? 'warn' : 'pass',
     },
     {
+      id: 'page-file',
+      label: 'Page file',
+      detail: hw.pageFileSmall
+        ? 'Off or too small: the game can run out of memory and close'
+        : 'Large enough',
+      status: hw.pageFileSmall ? 'warn' : 'pass',
+      actionLabel: hw.pageFileSmall ? 'Let Windows manage it' : undefined,
+      actionId: 'repair-page-file',
+    },
+    {
+      id: 'cpp-runtime',
+      label: 'Microsoft C++ runtime',
+      detail: hw.cppRuntime ? 'Installed' : 'Missing: the game cannot start without it',
+      status: hw.cppRuntime ? 'pass' : 'fail',
+      actionLabel: hw.cppRuntime ? undefined : 'Download from Microsoft',
+      actionId: 'get-cpp-runtime',
+    },
+    {
       id: 'shader-cache',
       label: 'Shader cache',
       detail: warm
@@ -1424,6 +1627,23 @@ export async function toggleMod(modId: string, _enabled: boolean): Promise<ModEn
   return []
 }
 
+export async function listModSets(): Promise<string[]> {
+  return isTauriRuntime() ? invoke<string[]>('list_mod_sets') : []
+}
+
+export async function saveModSet(name: string): Promise<void> {
+  if (isTauriRuntime()) await invoke('save_mod_set', { name })
+}
+
+/** The names of the set's add-ons that are not installed any more. */
+export async function applyModSet(name: string): Promise<string[]> {
+  return isTauriRuntime() ? invoke<string[]>('apply_mod_set', { name }) : []
+}
+
+export async function deleteModSet(name: string): Promise<void> {
+  if (isTauriRuntime()) await invoke('delete_mod_set', { name })
+}
+
 export async function cleanPipelineCache(): Promise<StorageStats> {
   if (isTauriRuntime()) {
     const freed = await invoke<number>('clean_pipeline_cache')
@@ -1431,6 +1651,17 @@ export async function cleanPipelineCache(): Promise<StorageStats> {
     return getStorageStats()
   }
   return getStorageStats()
+}
+
+/** What to tell the player; null when no folder was picked. */
+export async function moveShaderCache(): Promise<string | null> {
+  const path = await pickPathDialog({
+    title: 'Pick a folder for the shader cache',
+    directory: true,
+  })
+  if (!path) return null
+  await latestWrite
+  return invoke<string>('move_shader_cache', { path })
 }
 
 export async function uninstallSdk(sdkId: SdkId): Promise<SdkStatus[]> {
@@ -1532,6 +1763,40 @@ export async function clearOldLogs(): Promise<StorageStats> {
     return getStorageStats()
   }
   return getStorageStats()
+}
+
+export async function repairPageFile(): Promise<string> {
+  return isTauriRuntime() ? invoke<string>('repair_page_file') : ''
+}
+
+/** Whether a file was written; not when the dialog was closed. */
+export async function exportPreset(text: string): Promise<boolean> {
+  return isTauriRuntime() ? invoke<boolean>('export_preset', { text }) : false
+}
+
+export async function importPreset(): Promise<string | null> {
+  return isTauriRuntime() ? invoke<string | null>('import_preset') : null
+}
+
+export async function listSaveBackups(): Promise<SaveBackup[]> {
+  return isTauriRuntime() ? invoke<SaveBackup[]>('list_save_backups') : []
+}
+
+export async function createSaveBackup(): Promise<void> {
+  if (isTauriRuntime()) await invoke('create_save_backup')
+}
+
+export async function restoreSaveBackup(id: string): Promise<void> {
+  if (isTauriRuntime()) await invoke('restore_save_backup', { id })
+}
+
+/** How many saves were taken over; null when no folder was picked. */
+export async function importSaves(): Promise<number | null> {
+  const path = await pickPathDialog({
+    title: "Pick the other build's data or saves folder",
+    directory: true,
+  })
+  return path ? invoke<number>('import_saves', { path }) : null
 }
 
 // ============================================================================
@@ -2264,4 +2529,101 @@ export function formatBytes(bytes: number): string {
   const idx = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
   const val = bytes / 1024 ** idx
   return `${val.toFixed(idx === 0 ? 0 : idx === 3 ? 2 : 1)} ${units[idx]}`
+}
+
+// --- VIrage Benchmark Integration ---
+export async function getVirageStatus(): Promise<import('@/types/launcher').VirageStatus> {
+  if (isTauriRuntime()) {
+    return invoke('get_virage_status')
+  }
+  return {
+    installed: false,
+    version: 'v1.1.2',
+    virageDir: '',
+    modsDir: '',
+    appExe: '',
+    outputsDir: '',
+    routes: [],
+    running: false,
+    missingFiles: ['VIrage-App.exe', 'mods/VIrage.asi'],
+  }
+}
+
+export async function installVirageBundle(): Promise<import('@/types/launcher').VirageStatus> {
+  return invoke('install_virage_bundle')
+}
+
+export async function checkVirageIdle(): Promise<import('@/types/launcher').VirageIdleReport> {
+  return invoke('check_virage_idle')
+}
+
+export async function runVirageBenchmark(
+  queue: import('@/types/launcher').VirageRunRequest[],
+): Promise<string> {
+  return invoke('run_virage_benchmark', { queue })
+}
+
+export async function stopVirageBenchmark(): Promise<void> {
+  return invoke('stop_virage_benchmark')
+}
+
+export async function listVirageResults(): Promise<import('@/types/launcher').VirageResultSummary[]> {
+  if (isTauriRuntime()) {
+    return invoke('list_virage_results')
+  }
+  return []
+}
+
+export async function verifyVirageResult(
+  seriesDir: string,
+): Promise<import('@/types/launcher').VirageVerifyOutcome> {
+  return invoke('verify_virage_result', { seriesDir })
+}
+
+export async function openVirageReport(seriesDirs: string[]): Promise<string> {
+  return invoke('open_virage_report', { seriesDirs })
+}
+
+export async function exportVirageZip(
+  seriesDir: string,
+  includeScreenshots: boolean,
+): Promise<string> {
+  return invoke('export_virage_zip', { seriesDir, includeScreenshots })
+}
+
+export async function deleteVirageResult(seriesDir: string): Promise<void> {
+  return invoke('delete_virage_result', { seriesDir })
+}
+
+export async function subscribeVirageProgress(
+  cb: (ev: import('@/types/launcher').VirageProgressEvent) => void,
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<import('@/types/launcher').VirageProgressEvent>('virage-progress', (ev) =>
+      cb(ev.payload),
+    )
+  }
+  return () => {}
+}
+
+export async function subscribeVirageLogs(
+  cb: (ev: import('@/types/launcher').VirageLogEvent) => void,
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<import('@/types/launcher').VirageLogEvent>('virage-log', (ev) =>
+      cb(ev.payload),
+    )
+  }
+  return () => {}
+}
+
+export async function subscribeVirageFinished(
+  cb: (ev: import('@/types/launcher').VirageFinishedEvent) => void,
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<import('@/types/launcher').VirageFinishedEvent>('virage-finished', (ev) =>
+      cb(ev.payload),
+    )
+  }
+  return () => {}
 }

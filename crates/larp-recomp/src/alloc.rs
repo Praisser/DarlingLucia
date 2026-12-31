@@ -236,6 +236,41 @@ pub extern "win64" fn recomp_alloc_lcm_bump(
     }
 }
 
+#[inline(always)]
+unsafe fn title_tls_allocator_slot(base: usize) -> *mut usize {
+    const TLS_INIT_HELPER_RVA: usize = 0x55d_b994;
+    const TLS_ALLOCATOR_OFFSET: usize = 0x13a8;
+    type TlsInitHelperFn = unsafe extern "win64" fn();
+    // SAFETY: verified against the title's TLS allocator slot helper.
+    unsafe {
+        let tls = super::sync::current_title_tls_block();
+        if tls.add(8).read() == 0 {
+            let init_fn: TlsInitHelperFn = std::mem::transmute(base + TLS_INIT_HELPER_RVA);
+            init_fn();
+        }
+        tls.add(TLS_ALLOCATOR_OFFSET) as *mut usize
+    }
+}
+
+pub extern "win64" fn recomp_set_tls_allocator(alloc: usize) {
+    let base = IMAGE_BASE.load(Relaxed);
+    unsafe {
+        title_tls_allocator_slot(base).write(alloc);
+    }
+}
+
+pub extern "win64" fn recomp_push_scoped_mem_type_heap(out_prev: *mut usize, mem_type: u32) -> *mut usize {
+    const DEFAULT_HEAP_TABLE_RVA: usize = 0x0aad_45b0;
+    let base = IMAGE_BASE.load(Relaxed);
+    unsafe {
+        let slot = title_tls_allocator_slot(base);
+        out_prev.write(slot.read());
+        let heap = ((base + DEFAULT_HEAP_TABLE_RVA + 8 + ((mem_type as u8) as usize) * 8) as *const usize).read();
+        slot.write(heap);
+        out_prev
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(
     base: usize,

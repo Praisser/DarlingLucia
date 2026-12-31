@@ -180,18 +180,40 @@ pub(crate) struct Shadow {
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
-/// The host heap a copy's buffer is placed over, whole, and the buffers
-/// placed in it from a later 64 KiB line on ([`Shadow::on_element`]).
+/// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
+/// and the buffers placed in it from another 64 KiB line on
+/// ([`Shadow::on_element`]).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// The heap's bytes: the copy's buffer's.
+    /// The copy's buffer's bytes; the heap has [`LEAD`] more before them.
     bytes: u64,
-    /// By line: the buffer from that line to the heap's end. Made at the
-    /// first view that needs the line and kept while the copy stands.
+    /// By the heap byte it starts at: the buffer from there to the heap's
+    /// end. Made at the first view that needs it and kept while the copy
+    /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// Write-only CPU mapping when placed in a `D3D12_HEAP_TYPE_GPU_UPLOAD` heap
     /// (`LARP_HEAP_DIRECT`), or `0` for ordinary card memory.
     mapped: usize,
+}
+
+/// Bytes of a fed heap's host heap before its copy's buffer: two 64 KiB
+/// lines, for the typed views in the copy's first lines that are off its
+/// element grid. 12-byte elements move by 4 bytes a line, so two lines
+/// reach every dword ([`grid_start`]).
+const LEAD: u64 = 2 << 16;
+
+/// For a view `offset` bytes into a copy that lies `lead` bytes into its
+/// host heap, of elements of `element` bytes: the heap byte, on a 64 KiB
+/// line and not the copy's own first, from which a buffer has the view
+/// begin a whole number of elements in. Lines of the copy are tried before
+/// those ahead of it, nearest first.
+fn grid_start(offset: u64, element: u64, lead: u64) -> Option<u64> {
+    const LINE: u64 = 1 << 16;
+    let at = lead.checked_add(offset)?;
+    // The grid repeats within `element` lines either way.
+    let inside = (1..element).map(|k| lead + k * LINE);
+    let ahead = (1..element).filter_map(|k| lead.checked_sub(k * LINE));
+    inside.chain(ahead).find(|&from| from <= at && (at - from).is_multiple_of(element))
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2440,15 +2462,16 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         let mapped = crate::heapfeed::direct_wanted()
-            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size))
+            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
             .flatten();
         let (buffer, heap, mapped) = match mapped {
             Some((buffer, heap, data)) => (buffer, heap, data as usize),
             None => {
-                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
                 (buffer, heap, 0)
             }
         };
+        crate::residency::title_heap(&host.device, &heap);
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2487,9 +2510,9 @@ impl Shadow {
     /// the grid by 65,536 mod 12 = 4 bytes, so a buffer from the heap's 0th,
     /// 1st or 2nd line has such a view on an element.
     ///
-    /// The fed heap's copy is placed over a heap of the layer's for this
-    /// ([`Shadow::fed_copy`]): the buffers from its later lines take no
-    /// memory and show the copy's bytes, which
+    /// The fed heap's copy is placed in a heap of the layer's for this
+    /// ([`Shadow::fed_copy`]), [`LEAD`] bytes in: the buffers from its other
+    /// lines take no memory and show the copy's bytes, which
     /// reach the card through the copy's own buffer alone (the feed's
     /// copies, in submissions of their own ahead of the lists'; shaders'
     /// writes). No aliasing barrier is recorded between a list's write
@@ -2498,30 +2521,26 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// A view in the heap's first line (or its first two, where its bytes
-    /// lie 8 past an element) has no line below it to start from, and is
-    /// left null. Every other copy is a buffer of its own with no heap to
-    /// place in: its views off its elements are left null. Unordered views
-    /// off an element use this same placed buffer (`crate::descriptor::host`
-    /// `buffer_uav`).
+    /// A view in the copy's first line (or its first two, where its bytes
+    /// lie 8 past an element) has none of the copy's lines to start from: its
+    /// buffer starts in the [`LEAD`] ahead of the copy, whose bytes no
+    /// view reads. Left null, as it was, the frame's shadow tiles missed every
+    /// entity whenever the title's page fell there. Every other copy is a
+    /// buffer of its own with no heap to place in: its views off its
+    /// elements are left null. Unordered views off an element use this same
+    /// placed buffer (`crate::descriptor::host` `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
-        if element == 0 {
-            return None;
-        }
         let offset = address.checked_sub(self.start)?;
-        let line = 1u64 << 16;
-        // 65,536 mod `element` repeats within `element` lines; line 0 is the
-        // copy's own buffer.
-        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
-        let from = k * line;
-        if from >= lines.bytes {
+        let from = grid_start(offset, element, LEAD)?;
+        let end = LEAD + lines.bytes;
+        if from >= end {
             return None;
         }
-        let bytes = lines.bytes - from;
+        let (bytes, at) = (end - from, LEAD + offset - from);
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = made.iter().find(|m| m.0 == k) {
-            return Some((buffer.1.clone(), offset - from, bytes));
+        if let Some(buffer) = made.iter().find(|m| m.0 == from) {
+            return Some((buffer.1.clone(), at, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -2531,10 +2550,10 @@ impl Shadow {
             "fed graphics heap: a buffer of {} MB placed at {from:#x} of its host heap of {} MB for typed buffer views of \
              {element}-byte elements on its element grid",
             bytes >> 20,
-            lines.bytes >> 20
+            end >> 20
         );
-        made.push((k, buffer.clone()));
-        Some((buffer, offset - from, bytes))
+        made.push((from, buffer.clone()));
+        Some((buffer, at, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -3614,6 +3633,17 @@ impl Shadow {
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
+        if from < to {
+            let (gpu_from, gpu_to) = if self.gpu != 0 {
+                (
+                    self.gpu.saturating_add((from - start) as u64),
+                    self.gpu.saturating_add((to - start) as u64),
+                )
+            } else {
+                (0, 0)
+            };
+            crate::rt::ptlas_invalidate_shadow_upload(from as u64, to as u64, gpu_from, gpu_to);
+        }
         to - from
     }
 
@@ -3926,26 +3956,142 @@ struct Entry {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+    radix: crate::shadow_radix::RadixHandle,
+}
+
+type Buffers = BTreeMap<(u64, usize), Entry>;
+
+struct BufferTable {
+    map: Buffers,
+    writer: crate::shadow_radix::RadixWriter,
+}
+
+impl BufferTable {
+    const fn new() -> Self {
+        Self { map: BTreeMap::new(), writer: crate::shadow_radix::RadixWriter::new() }
+    }
+
+    fn insert(&mut self, key: (u64, usize), mut entry: Entry) -> (Option<Entry>, Option<Arc<Shadow>>) {
+        let old = self.map.remove(&key);
+        let old_radix = old.as_ref().and_then(|prev| self.writer.remove(&RADIX, prev.radix));
+        entry.radix = if crate::shadow_radix::shadow_radix_on() {
+            let fed_kept = entry.object.is_none() && entry.shadow.as_ref().is_some_and(|s| s.fed);
+            self.writer.insert(
+                &RADIX,
+                key.0,
+                entry.end,
+                key.1,
+                entry.object.is_some(),
+                entry.shadow.clone(),
+                fed_kept,
+            )
+        } else {
+            crate::shadow_radix::RadixHandle::Unindexed
+        };
+        self.map.insert(key, entry);
+        (old, old_radix)
+    }
+
+    fn remove(&mut self, key: (u64, usize)) -> (Option<Entry>, Option<Arc<Shadow>>) {
+        let Some(entry) = self.map.remove(&key) else {
+            return (None, None);
+        };
+        let old_radix = self.writer.remove(&RADIX, entry.radix);
+        (Some(entry), old_radix)
+    }
+
+    fn set_shadow(&mut self, key: (u64, usize), copy: Arc<Shadow>) -> (Option<Arc<Shadow>>, Option<Arc<Shadow>>) {
+        let Some(entry) = self.map.get_mut(&key) else {
+            return (None, None);
+        };
+        let fed_kept = entry.object.is_none() && copy.fed;
+        let old_radix = if crate::shadow_radix::shadow_radix_on() {
+            self.writer.set_shadow(&RADIX, &mut entry.radix, copy.clone(), fed_kept)
+        } else {
+            None
+        };
+        let old_entry = entry.shadow.replace(copy);
+        (old_entry, old_radix)
+    }
+
+    fn clear_upload(&mut self, key: &(u64, usize)) {
+        if let Some(entry) = self.map.get_mut(key) {
+            entry.upload = false;
+        }
+    }
+
+    fn mark_taken_upload(&mut self, start: u64, require_readback: bool) -> Option<Option<Arc<Shadow>>> {
+        let entry = self.map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
+        let ready = match &entry.shadow {
+            Some(shadow) if require_readback && shadow.readback.is_some() => Some(shadow.clone()),
+            Some(shadow) if !require_readback && shadow.taken => Some(shadow.clone()),
+            _ => None,
+        };
+        if let Some(shadow) = ready {
+            Some(Some(shadow))
+        } else {
+            entry.upload = true;
+            Some(None)
+        }
+    }
+}
+
+static RADIX: crate::shadow_radix::BufferRadix<Shadow> = crate::shadow_radix::BufferRadix::new();
+
+thread_local! {
+    static RADIX_TLS: std::cell::RefCell<crate::shadow_radix::TlsCache<Shadow>> =
+        const { std::cell::RefCell::new(crate::shadow_radix::TlsCache::new()) };
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
+static BUFFERS: RwLock<BufferTable> = RwLock::new(BufferTable::new());
 
-type Buffers = BTreeMap<(u64, usize), Entry>;
+struct BuffersReadGuard(std::sync::RwLockReadGuard<'static, BufferTable>);
 
-fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
-    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+impl std::ops::Deref for BuffersReadGuard {
+    type Target = Buffers;
+
+    #[inline]
+    fn deref(&self) -> &Buffers {
+        &self.0.map
+    }
 }
 
-fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+struct BuffersWriteGuard(std::sync::RwLockWriteGuard<'static, BufferTable>);
+
+impl std::ops::Deref for BuffersWriteGuard {
+    type Target = Buffers;
+
+    #[inline]
+    fn deref(&self) -> &Buffers {
+        &self.0.map
+    }
+}
+
+impl Drop for BuffersWriteGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            RADIX.mark_poisoned();
+        }
+        RADIX.end_write();
+    }
+}
+
+fn buffers() -> BuffersReadGuard {
+    BuffersReadGuard(BUFFERS.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn buffers_mut() -> BuffersWriteGuard {
+    let table = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    RADIX.begin_write();
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
-    map
+    BuffersWriteGuard(table)
 }
 
 /// How often the table of title buffers was opened for a change
@@ -4144,15 +4290,16 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
                 .map(|(k, _)| *k)
                 .collect();
             for key in over {
-                let gone = map.remove(&key);
+                let (gone, old_radix) = map.0.remove(key);
                 if let Some(entry) = &gone {
-                    crate::descriptor::stage::changed(key.0, entry.end);
+                    crate::descriptor::stage::changed_buffer(key.0, entry.end);
                 }
                 let gone = gone.and_then(|e| e.shadow);
                 if take.is_some() {
                     crate::wcheap::stale_entry(gone.is_some());
                 }
                 stale.extend(gone);
+                stale.extend(old_radix);
             }
         }
         let (taken, upload, object) = match class {
@@ -4161,14 +4308,26 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
         // (a copy the replaced entry held is retired outside the lock, below; larp #5470)
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
+        let (old, old_radix) = map.0.insert(
+            (start, resource),
+            Entry {
+                end,
+                shadow: None,
+                taken,
+                upload,
+                object,
+                radix: crate::shadow_radix::RadixHandle::Unindexed,
+            },
+        );
+        if let Some(old) = old {
             told = told.max(old.end);
             stale.extend(old.shadow);
         }
+        stale.extend(old_radix);
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
-        crate::descriptor::stage::changed(start, told);
+        crate::descriptor::stage::changed_buffer(start, told);
     }
     for shadow in stale {
         crate::host::retire(shadow);
@@ -4198,11 +4357,13 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .map(|(k, _)| *k)
             .collect();
         keys.into_iter()
-            .filter_map(|k| map.remove(&k))
-            .filter_map(|e| {
-                crate::descriptor::stage::changed(start, e.end);
-                e.shadow
+            .filter_map(|k| {
+                let (e, old_radix) = map.0.remove(k);
+                let e = e?;
+                crate::descriptor::stage::changed_buffer(start, e.end);
+                Some(e.shadow.into_iter().chain(old_radix))
             })
+            .flatten()
             .collect()
     };
     for shadow in gone {
@@ -4250,13 +4411,9 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
     }
     let shadow = {
         let mut map = buffers_mut();
-        let entry = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken)?;
-        match &entry.shadow {
-            Some(shadow) if shadow.taken => shadow.clone(),
-            _ => {
-                entry.upload = true;
-                return Some(false);
-            }
+        match map.0.mark_taken_upload(start, false)? {
+            Some(shadow) => shadow,
+            None => return Some(false),
         }
     };
     owned_upload(&shadow, Upload::Written);
@@ -4270,15 +4427,12 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
 pub(crate) fn readback_written(start: u64) -> bool {
     let shadow = {
         let mut map = buffers_mut();
-        let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
+        let Some(res) = map.0.mark_taken_upload(start, true) else {
             return false;
         };
-        match &entry.shadow {
-            Some(shadow) if shadow.readback.is_some() => shadow.clone(),
-            _ => {
-                entry.upload = true;
-                return false;
-            }
+        match res {
+            Some(shadow) => shadow,
+            None => return false,
         }
     };
     owned_upload(&shadow, Upload::Readback);
@@ -4289,20 +4443,22 @@ pub(crate) fn readback_written(start: u64) -> bool {
 /// table with its copy, which the lists that hold it keep alive. Returns
 /// whether one was there.
 pub(crate) fn let_go_taken(start: u64) -> bool {
-    let gone: Vec<Option<Arc<Shadow>>> = {
+    let gone: Vec<Arc<Shadow>> = {
         let mut map = buffers_mut();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
         keys.into_iter()
-            .filter_map(|k| map.remove(&k))
-            .map(|e| {
-                crate::descriptor::stage::changed(start, e.end);
-                e.shadow
+            .filter_map(|k| {
+                let (e, old_radix) = map.0.remove(k);
+                let e = e?;
+                crate::descriptor::stage::changed_buffer(start, e.end);
+                Some(e.shadow.into_iter().chain(old_radix))
             })
+            .flatten()
             .collect()
     };
     let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
+    for shadow in gone {
         crate::host::retire(shadow);
     }
     any
@@ -4602,16 +4758,21 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
 /// a copy still in the table is retired outside the table's write lock
 /// (larp #5470: its last drop no longer stalls every lookup).
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let gone = {
+    let (gone, old_radix) = {
         let mut map = buffers_mut();
         // Another buffer or a window answers for its range from now on (told
         // under the lock).
-        map.remove(&(start, resource)).and_then(|entry| {
-            crate::descriptor::stage::changed(start, entry.end);
+        let (entry, old_radix) = map.0.remove((start, resource));
+        let gone = entry.and_then(|entry| {
+            crate::descriptor::stage::changed_buffer(start, entry.end);
             entry.shadow
-        })
+        });
+        (gone, old_radix)
     };
     if let Some(shadow) = gone {
+        crate::host::retire(shadow);
+    }
+    if let Some(shadow) = old_radix {
         crate::host::retire(shadow);
     }
 }
@@ -4671,6 +4832,26 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Some(Found::Kept(copy));
+    }
+    if crate::shadow_radix::shadow_radix_on() {
+        let opened = RADIX.epoch();
+        match RADIX_TLS.with_borrow_mut(|tls| RADIX.lookup_with_tls(tls, opened, address, end)) {
+            crate::shadow_radix::FastLookup::Hit { copy, has_object } => {
+                let stale_obj =
+                    has_object && copy.uploaded.as_ref().is_some_and(|object| !object.in_class());
+                if !stale_obj {
+                    note_small(&copy);
+                    return Some(Found::Shared(copy));
+                }
+            }
+            crate::shadow_radix::FastLookup::Kept(copy) => {
+                #[cfg(feature = "diagnostics")]
+                KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+                return Some(Found::Kept(copy));
+            }
+            crate::shadow_radix::FastLookup::Miss { .. }
+            | crate::shadow_radix::FastLookup::SlowPath => {}
+        }
     }
     // Not answered: the answers the table's change has ended go, with
     // their copies, whatever this ask finds.
@@ -5227,7 +5408,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         loop {
             let mut map = buffers_mut();
             let entry = match holding(&map, address, end) {
-                Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
+                Some(k) if k == key => map.get(&key).filter(|e| seen.holds(e)),
                 _ => None,
             };
             let Some(entry) = entry else {
@@ -5251,6 +5432,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
+            let entry_end = entry.end;
             let sends = if first && !no_memory {
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
@@ -5275,13 +5457,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 rb.copy_made(&copy);
             }
             if first && copy.uploaded.is_none() {
-                entry.upload = false;
+                map.0.clear_upload(&key);
             }
-            let old = if stale { entry.shadow.take() } else { None };
+            let (old_entry, old_radix) = map.0.set_shadow(key, copy.clone());
+            let (old, retire_extra) = if stale { (old_entry, None) } else { (None, old_entry) };
             if old.is_some() {
-                crate::descriptor::stage::changed(key.0, entry.end);
+                crate::descriptor::stage::changed_buffer(key.0, entry_end);
             }
-            entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
                 Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
@@ -5290,6 +5472,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             if let Some(old) = old {
                 crate::host::retire(old);
+            }
+            if let Some(old_radix) = old_radix {
+                crate::host::retire(old_radix);
+            }
+            if let Some(old_entry) = retire_extra {
+                crate::host::retire(old_entry);
             }
             if copy.card.is_some() {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
@@ -5545,7 +5733,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
         note(&shadow);
         map.insert((start, len), shadow.clone());
-        crate::descriptor::stage::changed(start, start + len);
+        crate::descriptor::stage::changed_buffer(start, start + len);
         return Some(shadow);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
@@ -5600,7 +5788,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let shadow = Arc::new(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
-    crate::descriptor::stage::changed(start, start + len);
+    crate::descriptor::stage::changed_buffer(start, start + len);
     drop(map);
     crate::cardmem::placeline::note(&shadow);
     Some(shadow)
@@ -5643,23 +5831,27 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
             return false;
         }
         let old = std::mem::replace(entry, replacement);
-        crate::descriptor::stage::changed(start, start + len);
+        crate::descriptor::stage::changed_buffer(start, start + len);
         old
     } else {
         let mut map = buffers_mut();
-        let Some(entry) = map
-            .range_mut((start, 0)..=(start, usize::MAX))
-            .map(|(_, entry)| entry)
-            .find(|entry| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, copy)))
+        let Some((key, entry_end)) = map
+            .range((start, 0)..=(start, usize::MAX))
+            .find(|(_, entry)| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, copy)))
+            .map(|(k, e)| (*k, e.end))
         else {
             return false;
         };
         if !copy.place.recent(frame) {
             return false;
         }
-        let old = entry.shadow.replace(replacement.clone()).expect("matched the old shadow");
-        crate::descriptor::stage::changed(start, entry.end);
+        let (old, old_radix) = map.0.set_shadow(key, replacement.clone());
+        let old = old.expect("matched the old shadow");
+        crate::descriptor::stage::changed_buffer(start, entry_end);
         drop(map);
+        if let Some(old_radix) = old_radix {
+            crate::host::retire(old_radix);
+        }
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&replacement));
         old
     };
@@ -5698,6 +5890,22 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod grid_start_tests {
+    use super::{LEAD, grid_start};
+
+    #[test]
+    fn every_dword_of_the_copy_has_a_line_to_start_from() {
+        for offset in (4..1 << 18).step_by(4).filter(|o| o % 12 != 0) {
+            let from = grid_start(offset, 12, LEAD).expect("a line");
+            assert!(from != LEAD && from % (1 << 16) == 0 && from <= LEAD + offset);
+            assert_eq!((LEAD + offset - from) % 12, 0);
+        }
+        assert_eq!(grid_start(18_064, 0, LEAD), None);
+        assert_eq!(grid_start(18_064, 12, 0), None);
+    }
 }
 
 #[cfg(test)]
