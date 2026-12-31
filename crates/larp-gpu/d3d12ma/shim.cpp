@@ -221,3 +221,80 @@ extern "C" BOOL larp_d3d12ma_spares(Heaps* heaps, UINT64 count, UINT64 max_relea
     }
     return has_more ? 1 : 0;
 }
+
+// Returns the underlying `ID3D12Heap*` address (as UINT64) for a pool-placed texture,
+// or 0 if the texture is committed / not managed by `larp_d3d12ma`.
+extern "C" UINT64 larp_d3d12ma_heap_of(ID3D12Resource* tex) {
+    if (!tex) return 0;
+    D3D12MA::Allocation* piece = nullptr;
+    UINT size = sizeof(piece);
+    if (FAILED(tex->GetPrivateData(PIECE, &size, &piece)) || !piece) {
+        return 0;
+    }
+    ID3D12Heap* heap = piece->GetHeap();
+    UINT64 id = reinterpret_cast<UINT64>(heap);
+    piece->Release();
+    return id;
+}
+
+// Relocates a pool-placed non-RT/DS texture into a DIFFERENT existing heap in the same pool
+// using `ALLOCATION_FLAG_NEVER_ALLOCATE` (never grows VRAM). Returns `E_OUTOFMEMORY` if no
+// other existing heap has space. The new texture is created in `D3D12_RESOURCE_STATE_COPY_DEST`.
+extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* src,
+                                         UINT64* out_bytes, ID3D12Resource** out_tex) {
+    *out_tex = nullptr;
+    *out_bytes = 0;
+    if (!heaps || !device || !src) return E_INVALIDARG;
+
+    D3D12MA::Allocation* old_piece = nullptr;
+    UINT psize = sizeof(old_piece);
+    if (FAILED(src->GetPrivateData(PIECE, &psize, &old_piece)) || !old_piece) {
+        return E_INVALIDARG;
+    }
+    ID3D12Heap* old_heap = old_piece->GetHeap();
+    old_piece->Release();
+    if (!old_heap) return E_INVALIDARG;
+
+    D3D12_RESOURCE_DESC desc = src->GetDesc();
+    if ((desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0) {
+        return E_INVALIDARG;
+    }
+    const bool on_small = (desc.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
+    if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes > heaps->block) {
+        return E_OUTOFMEMORY;
+    }
+
+    // Try transient pool [3] first for normal textures (where streamed mip handles live),
+    // or small-aligned pool [2] for 4 KiB textures.
+    const int pool_idx = on_small ? 2 : 3;
+    D3D12MA::ALLOCATION_DESC alloc_desc = {};
+    alloc_desc.CustomPool = heaps->pools[pool_idx];
+    alloc_desc.Flags = D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE | D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+
+    D3D12MA::Allocation* new_piece = nullptr;
+    HRESULT hr = heaps->allocator->AllocateMemory(&alloc_desc, &info, &new_piece);
+    if (FAILED(hr) || !new_piece) return E_OUTOFMEMORY;
+
+    if (new_piece->GetHeap() == old_heap) {
+        new_piece->Release();
+        return E_OUTOFMEMORY;
+    }
+
+    hr = device->CreatePlacedResource(
+        new_piece->GetHeap(), new_piece->GetOffset(), &desc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(out_tex));
+    if (SUCCEEDED(hr)) {
+        hr = (*out_tex)->SetPrivateDataInterface(PIECE, new_piece);
+    }
+    new_piece->Release();
+    if (FAILED(hr)) {
+        if (*out_tex) {
+            (*out_tex)->Release();
+            *out_tex = nullptr;
+        }
+        return hr;
+    }
+    *out_bytes = info.SizeInBytes;
+    return S_OK;
+}

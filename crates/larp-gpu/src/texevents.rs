@@ -679,6 +679,37 @@ impl Hosted {
         Some(Arc::new(hosted))
     }
 
+    /// Creates a pre-placed `Hosted` wrapper for a texture relocated into a
+    /// denser pool heap by `crate::mips::compact`. Starts in `COPY_DEST`
+    /// (`ready = false`) so `Host::mips_send` copies into it and transitions
+    /// it to `from.rest`.
+    pub(crate) fn for_relocated(from: &Hosted, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
+        let made = OnceLock::new();
+        let _ = made.set(Some((texture, bytes)));
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[from.kind].fetch_add(1, Relaxed);
+        Arc::new(Hosted {
+            desc: from.desc,
+            title: from.title,
+            made,
+            kind: from.kind,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            early: Early::new(),
+            early_state: Default::default(),
+            rest: from.rest,
+            transient: from.transient,
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+        })
+    }
+
     #[cfg(test)]
     fn for_test(title: [u32; 14]) -> Arc<Hosted> {
         Arc::new(Hosted {

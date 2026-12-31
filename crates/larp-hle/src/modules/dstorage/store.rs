@@ -110,7 +110,11 @@ fn dstorage_evict_on() -> bool {
 
 fn compact_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_bool_default_on(std::env::var("LARP_DSTORAGE_STORE_COMPACT").ok().as_deref()))
+    *ON.get_or_init(|| match std::env::var("LARP_DSTORAGE_STORE_COMPACT").ok() {
+        Some(v) if !v.trim().is_empty() => parse_bool_default_on(Some(v.as_str())),
+        // Ring-buffer turnover keeps the store fresh in-place without a 6 GB startup rewrite.
+        _ => write_mode() != WriteMode::Always,
+    })
 }
 
 #[inline]
@@ -971,17 +975,46 @@ enum WriteMode {
     Off,
 }
 
-fn parse_write_mode(raw: Option<&str>) -> WriteMode {
+const DEFAULT_SESSION_WRITE_CAP_GB: u64 = 12;
+static SESSION_WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn store_turn_on() -> bool {
+    parse_bool_default_on(std::env::var("LARP_OPT_STORE_TURN").ok().as_deref())
+}
+
+fn parse_session_write_cap_bytes(raw: Option<&str>) -> u64 {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => DEFAULT_SESSION_WRITE_CAP_GB << 30,
+        Some(s) if matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "unlimited") => 0,
+        Some(s) => s
+            .parse::<u64>()
+            .map_or(DEFAULT_SESSION_WRITE_CAP_GB << 30, |gb| gb.saturating_mul(1u64 << 30)),
+    }
+}
+
+fn session_write_cap_bytes() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| parse_session_write_cap_bytes(std::env::var("LARP_OPT_STORE_WRITE_GB").ok().as_deref()))
+}
+
+fn parse_write_mode_with(raw: Option<&str>, turn_default: bool) -> WriteMode {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "always" | "wrap") => WriteMode::Always,
         Some("0" | "off" | "readonly" | "read_only") => WriteMode::Off,
+        Some("grow" | "grow_only") => WriteMode::GrowOnly,
+        _ if turn_default => WriteMode::Always,
         _ => WriteMode::GrowOnly,
     }
 }
 
 fn write_mode() -> WriteMode {
     static MODE: OnceLock<WriteMode> = OnceLock::new();
-    *MODE.get_or_init(|| parse_write_mode(std::env::var("LARP_DSTORAGE_STORE_WRITES").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        parse_write_mode_with(
+            std::env::var("LARP_DSTORAGE_STORE_WRITES").ok().as_deref(),
+            store_turn_on(),
+        )
+    })
 }
 
 /// Disables further writes and drops any queued entries under `store.queue`'s
@@ -1881,6 +1914,22 @@ fn write_one_with(
         OVER_CAP.fetch_add(1, Relaxed);
         return Ok(());
     }
+    let write_cap = session_write_cap_bytes();
+    if mode == WriteMode::Always
+        && write_cap > 0
+        && SESSION_WRITTEN_BYTES.load(Relaxed).saturating_add(len) > write_cap
+    {
+        stop_writing_with(store, &WRITING);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                written_mb = SESSION_WRITTEN_BYTES.load(Relaxed) >> 20,
+                cap_gb = write_cap >> 30,
+                "dstorage store: reached per-session write limit; switched to read-only (SSD protection)"
+            );
+        });
+        return Ok(());
+    }
     let turn = files.head + len > store.cap;
     if turn && mode == WriteMode::GrowOnly {
         stop_writing_with(store, &WRITING);
@@ -1940,6 +1989,7 @@ fn write_one_with(
     write_all_at(&files.data, &files.head_buf, loc.offset)?;
     write_all_at(&files.data, bytes, loc.offset + files.head_buf.len() as u64)?;
     write_all_at(index_file, &loc.index_record(), files.index_end)?;
+    SESSION_WRITTEN_BYTES.fetch_add(len, Relaxed);
     files.head = end;
     files.data_len = files.data_len.max(end);
     files.index_end += INDEX_RECORD as u64;

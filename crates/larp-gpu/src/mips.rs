@@ -235,6 +235,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
 
+mod compact;
+
 const MIN_MAX_TEX_DIM: u32 = 64;
 
 fn parse_max_tex_dim(raw: &str) -> u32 {
@@ -2406,9 +2408,11 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// textures enforce the same limit in `Store::release`. The caller holds
 /// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
-    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
+    let frame = crate::frame::current();
+    if SUBMISSION_TRIMMED.load(Relaxed) <= frame {
         trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
     }
+    compact::maybe_compact(frame);
 }
 
 fn trim_store_for_submission(
