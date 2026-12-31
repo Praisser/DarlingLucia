@@ -498,27 +498,60 @@ fn run_virage_app(app_exe: &Path, args: &[String]) -> Result<(i32, String), Stri
     Ok((code, combined))
 }
 
-#[tauri::command]
-pub fn check_virage_idle() -> Result<VirageIdleReport, String> {
-    let settings = crate::config::load_settings()?;
-    let app_exe = virage_install_dir(&settings).join("VIrage-App.exe");
-    let (code, output) = run_virage_app(
-        &app_exe,
-        &["check-idle".into(), "--timeout".into(), "2".into()],
-    )?;
-    Ok(VirageIdleReport {
-        idle: code == 0,
-        exit_code: code,
-        summary: if output.is_empty() {
-            if code == 0 {
-                "Host is idle and ready for benchmarking.".into()
-            } else {
-                "Background CPU/GPU activity detected.".into()
-            }
+fn format_idle_summary(code: i32, output: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(output) {
+        let status = val.get("status").and_then(|v| v.as_str()).unwrap_or(if code == 0 { "IDLE" } else { "BUSY" });
+        let cpu = val.pointer("/last_sample/background_cpu_pct").and_then(|v| v.as_f64());
+        let gpu = val.pointer("/last_sample/background_gpu_pct").and_then(|v| v.as_f64());
+        let ram_gb = val
+            .pointer("/last_sample/ram_available_mib")
+            .and_then(|v| v.as_f64())
+            .map(|m| m / 1024.0);
+        let reasons: Vec<&str> = val
+            .get("reasons")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+            .unwrap_or_default();
+        let metrics = match (cpu, gpu, ram_gb) {
+            (Some(c), Some(g), Some(r)) => format!("BG CPU {c:.1}% · BG GPU {g:.1}% · Free RAM {r:.1} GB"),
+            _ => String::new(),
+        };
+        if !reasons.is_empty() && !metrics.is_empty() {
+            return format!("{status} ({metrics}) — {}", reasons.join(", "));
+        }
+        if !metrics.is_empty() {
+            return format!("{status} ({metrics})");
+        }
+        return status.to_string();
+    }
+    if output.is_empty() {
+        if code == 0 {
+            "Host is idle and ready for benchmarking.".into()
         } else {
-            output
-        },
+            "Background CPU/GPU activity detected.".into()
+        }
+    } else {
+        output.lines().take(3).collect::<Vec<_>>().join(" ")
+    }
+}
+
+#[tauri::command]
+pub async fn check_virage_idle() -> Result<VirageIdleReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = crate::config::load_settings()?;
+        let app_exe = virage_install_dir(&settings).join("VIrage-App.exe");
+        let (code, output) = run_virage_app(
+            &app_exe,
+            &["check-idle".into(), "--timeout".into(), "2".into()],
+        )?;
+        Ok(VirageIdleReport {
+            idle: code == 0,
+            exit_code: code,
+            summary: format_idle_summary(code, &output),
+        })
     })
+    .await
+    .map_err(|e| format!("Idle check task failed: {e}"))?
 }
 
 /// RAII guard that temporarily writes PortWatch / sealed preset overrides to
@@ -1505,80 +1538,223 @@ pub fn list_virage_results() -> Result<Vec<VirageResultSummary>, String> {
     Ok(results)
 }
 
-#[tauri::command]
-pub fn verify_virage_result(series_dir: String) -> Result<VirageVerifyOutcome, String> {
-    let settings = crate::config::load_settings()?;
-    let app_exe = virage_install_dir(&settings).join("VIrage-App.exe");
-    let (code, output) = run_virage_app(&app_exe, &["verify".into(), series_dir])?;
-    Ok(VirageVerifyOutcome {
-        passed: code == 0,
-        exit_code: code,
-        output,
-    })
+fn collect_pass_subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut passes: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("pass_"))
+                && !collect_run_jsons(p).is_empty()
+        })
+        .collect();
+    passes.sort();
+    passes
+}
+
+fn expand_report_targets(dir: &Path) -> Vec<String> {
+    if !collect_run_jsons(dir).is_empty() {
+        return vec![dir.to_string_lossy().into_owned()];
+    }
+    let passes = collect_pass_subdirs(dir);
+    if !passes.is_empty() {
+        return passes
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+    }
+    vec![dir.to_string_lossy().into_owned()]
+}
+
+fn open_html_in_browser(path: &Path, outputs_root: &Path) -> Result<(), String> {
+    let canon_root = fs::canonicalize(outputs_root).map_err(|e| e.to_string())?;
+    let canon_file = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if !canon_file.starts_with(&canon_root)
+        || !canon_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("html"))
+    {
+        return Err("Refusing to open report outside virage-outputs.".into());
+    }
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", "start", "", &canon_file.to_string_lossy()]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd.spawn()
+        .map_err(|e| format!("Failed to open report in browser: {e}"))?;
+    Ok(())
+}
+
+fn summarize_verify_output(passed: bool, raw: &str) -> String {
+    let mut highlights = Vec::new();
+    let mut pass_sections = 0usize;
+    let mut fail_lines = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("### ") || t.starts_with("RESULT:") || t == "SOME CHECKS FAILED" {
+            if t == "RESULT: PASS" {
+                pass_sections += 1;
+            }
+            highlights.push(t.to_string());
+        } else if t.starts_with("[FAIL]") || t.contains("VALIDATED") {
+            if t.starts_with("[FAIL]") {
+                fail_lines.push(t.to_string());
+            }
+            highlights.push(t.to_string());
+        }
+    }
+    if passed {
+        let header = format!("VERIFIED PASS ({pass_sections} check groups passed)");
+        if highlights.is_empty() {
+            header
+        } else {
+            format!("{header}\n{}", highlights.into_iter().take(18).collect::<Vec<_>>().join("\n"))
+        }
+    } else if !fail_lines.is_empty() {
+        format!(
+            "VERIFY FLAGGED {} ISSUE(S):\n{}",
+            fail_lines.len(),
+            fail_lines.into_iter().take(16).collect::<Vec<_>>().join("\n")
+        )
+    } else if !highlights.is_empty() {
+        highlights.into_iter().take(20).collect::<Vec<_>>().join("\n")
+    } else {
+        raw.lines().take(20).collect::<Vec<_>>().join("\n")
+    }
 }
 
 #[tauri::command]
-pub fn open_virage_report(series_dirs: Vec<String>) -> Result<String, String> {
+pub async fn verify_virage_result(series_dir: String) -> Result<VirageVerifyOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = crate::config::load_settings()?;
+        let app_exe = virage_install_dir(&settings).join("VIrage-App.exe");
+        let (code, output) = run_virage_app(&app_exe, &["verify".into(), series_dir])?;
+        let passed = code == 0;
+        Ok(VirageVerifyOutcome {
+            passed,
+            exit_code: code,
+            output: summarize_verify_output(passed, &output),
+        })
+    })
+    .await
+    .map_err(|e| format!("Verify task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn open_virage_report(series_dirs: Vec<String>) -> Result<String, String> {
     if series_dirs.is_empty() {
         return Err("Select at least one result to open a report.".into());
     }
-    let settings = crate::config::load_settings()?;
-    let app_exe = virage_install_dir(&settings).join("VIrage-App.exe");
-    let outputs_dir = virage_outputs_dir(&settings);
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = crate::config::load_settings()?;
+        let app_exe = virage_install_dir(&settings).join("VIrage-App.exe");
+        let outputs_dir = virage_outputs_dir(&settings);
 
-    let report_file = if series_dirs.len() == 1 {
-        let existing = Path::new(&series_dirs[0]).join("report.html");
-        if existing.is_file() {
-            existing
+        let report_file = if series_dirs.len() == 1 {
+            let dir = Path::new(&series_dirs[0]);
+            let existing = dir.join("report.html");
+            if existing.is_file() {
+                existing
+            } else {
+                let mut args = vec!["report".to_string()];
+                args.extend(expand_report_targets(dir));
+                args.push("--out".into());
+                args.push(existing.to_string_lossy().into_owned());
+                let (code, msg) = run_virage_app(&app_exe, &args)?;
+                if code != 0 && !existing.is_file() {
+                    return Err(format!("Failed generating report.html (exit {code}): {msg}"));
+                }
+                existing
+            }
         } else {
-            let out = existing;
-            let mut args = vec!["report".to_string(), series_dirs[0].clone()];
+            let out = outputs_dir.join(format!("compare-{}.html", utc_stamp_now()));
+            let mut args = vec!["report".to_string()];
+            for d in &series_dirs {
+                args.extend(expand_report_targets(Path::new(d)));
+            }
             args.push("--out".into());
             args.push(out.to_string_lossy().into_owned());
             let (code, msg) = run_virage_app(&app_exe, &args)?;
             if code != 0 && !out.is_file() {
-                return Err(format!("Failed generating report.html (exit {code}): {msg}"));
+                return Err(format!("Failed generating comparison report (exit {code}): {msg}"));
             }
             out
-        }
-    } else {
-        let out = outputs_dir.join(format!("compare-{}.html", utc_stamp_now()));
-        let mut args = vec!["report".to_string()];
-        args.extend(series_dirs);
-        args.push("--out".into());
-        args.push(out.to_string_lossy().into_owned());
-        let (code, msg) = run_virage_app(&app_exe, &args)?;
-        if code != 0 && !out.is_file() {
-            return Err(format!("Failed generating comparison report (exit {code}): {msg}"));
-        }
-        out
-    };
+        };
 
-    crate::preflight::open_folder(report_file.to_string_lossy().into_owned())?;
-    Ok(report_file.to_string_lossy().into_owned())
+        open_html_in_browser(&report_file, &outputs_dir)?;
+        Ok(report_file.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("Report task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn export_virage_zip(series_dir: String, include_screenshots: bool) -> Result<String, String> {
-    let settings = crate::config::load_settings()?;
-    let app_exe = virage_install_dir(&settings).join("VIrage-App.exe");
-    let outputs_dir = virage_outputs_dir(&settings);
-    let stem = Path::new(&series_dir)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("virage-series");
-    let out_zip = outputs_dir.join(format!("{stem}-share.zip"));
-    let mut args = vec!["export-zip".to_string(), series_dir];
-    if include_screenshots {
-        args.push("--screenshots".into());
-    }
-    args.push("--out".into());
-    args.push(out_zip.to_string_lossy().into_owned());
-    let (code, msg) = run_virage_app(&app_exe, &args)?;
-    if code != 0 || !out_zip.is_file() {
-        return Err(format!("VIrage export-zip failed (exit {code}): {msg}"));
-    }
-    Ok(out_zip.to_string_lossy().into_owned())
+pub async fn export_virage_zip(series_dir: String, include_screenshots: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = crate::config::load_settings()?;
+        let app_exe = virage_install_dir(&settings).join("VIrage-App.exe");
+        let outputs_dir = virage_outputs_dir(&settings);
+        let dir = Path::new(&series_dir);
+        let stem = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("virage-series");
+        let out_zip = outputs_dir.join(format!("{stem}-share.zip"));
+
+        // Multi-pass tracks (pass_01..pass_07) hold run documents inside pass_* subfolders,
+        // which `VIrage-App.exe export-zip` does not pack directly; archive the full verified
+        // session folder preserving each pass directory for PortWatch upload.
+        let passes = collect_pass_subdirs(dir);
+        if collect_run_jsons(dir).is_empty() && !passes.is_empty() {
+            let _ = fs::remove_file(&out_zip);
+            let skip_png = if include_screenshots { "$false" } else { "$true" };
+            let script = format!(
+                "Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem; \
+                 $root = (Resolve-Path -LiteralPath '{}').Path; \
+                 $zip = [IO.Compression.ZipFile]::Open('{}', 'Create'); \
+                 try {{ \
+                   Get-ChildItem -LiteralPath $root -File -Recurse | ForEach-Object {{ \
+                     if ({skip_png} -and $_.Extension -ieq '.png') {{ return }} \
+                     $rel = $_.FullName.Substring($root.Length).TrimStart('\\','/').Replace('\\','/'); \
+                     [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, 'Optimal') \
+                   }} \
+                 }} finally {{ $zip.Dispose() }}",
+                dir.display().to_string().replace('\'', "''"),
+                out_zip.display().to_string().replace('\'', "''"),
+            );
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
+            let out = cmd.output().map_err(|e| format!("Failed creating multi-pass ZIP: {e}"))?;
+            if !out.status.success() || !out_zip.is_file() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                return Err(format!("Failed packing multi-pass ZIP: {}", err.trim()));
+            }
+            return Ok(out_zip.to_string_lossy().into_owned());
+        }
+
+        let _ = fs::remove_file(&out_zip);
+        let mut args = vec!["export-zip".to_string(), series_dir];
+        if include_screenshots {
+            args.push("--screenshots".into());
+        }
+        args.push("--out".into());
+        args.push(out_zip.to_string_lossy().into_owned());
+        let (code, msg) = run_virage_app(&app_exe, &args)?;
+        if code != 0 || !out_zip.is_file() {
+            return Err(format!("VIrage export-zip failed (exit {code}): {msg}"));
+        }
+        Ok(out_zip.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("Export ZIP task failed: {e}"))?
 }
 
 #[tauri::command]
