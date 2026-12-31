@@ -892,7 +892,7 @@ fn check_and_lock_hot_hash(store: &Store, entries: u64, data_len: u64) -> bool {
         manifest.entry_count,
         data_len,
         store.cap,
-        compact_on(),
+        compact_on() || write_mode() == WriteMode::Always,
         store_dynamic_again_enabled(),
     ) {
         return false;

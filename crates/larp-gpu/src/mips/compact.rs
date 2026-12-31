@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 const MIN_FREE_IN_HEAPS_BYTES: u64 = 128 << 20;
 const NEAR_TARGET_MARGIN_BYTES: u64 = 300 << 20;
-const MAX_TEXTURES_PER_PASS: usize = 24;
-const MAX_BYTES_PER_PASS: u64 = 16 << 20;
+const MAX_TEXTURES_PER_PASS: usize = 64;
+const MAX_BYTES_PER_PASS: u64 = 24 << 20;
 const CALM_FRAME_STRIDE: u64 = 30;
 const URGENT_FRAME_STRIDE: u64 = 10;
 const REFUSAL_LIMIT: u32 = 4;
@@ -131,6 +131,7 @@ pub(super) fn maybe_compact(frame: u64) {
         };
 
         let mut heap_bytes: HashMap<u64, u64> = HashMap::new();
+        let mut heap_large: HashMap<u64, bool> = HashMap::new();
         let mut raw_cands: Vec<Candidate> = Vec::new();
 
         for (idx, slot) in m.slots.iter().enumerate() {
@@ -157,6 +158,9 @@ pub(super) fn maybe_compact(frame: u64) {
                 continue;
             }
             *heap_bytes.entry(heap_id).or_insert(0) += bytes;
+            if hosted.desc().Alignment != 4096 {
+                heap_large.insert(heap_id, true);
+            }
 
             // Only relocate when unshared or solely owned by this handle in `store`.
             if let Some(name) = rec.shown_name {
@@ -179,13 +183,16 @@ pub(super) fn maybe_compact(frame: u64) {
             });
         }
 
-        // Pick the sparsest heaps (ascending live bytes, below 60% full).
-        let mut sparse_heaps: Vec<(u64, u64)> = heap_bytes
+        // Pick the sparsest heaps below 60% full, prioritizing 32/64 MiB
+        // standard heaps over 8 MiB 4 KiB-aligned heaps so each pass reclaims
+        // megabytes instead of getting capped on tiny 4 KiB textures.
+        let mut sparse_heaps: Vec<(bool, u64, u64)> = heap_bytes
             .into_iter()
             .filter(|&(_, used_b)| used_b > 0 && used_b <= sparse_limit)
+            .map(|(h, used_b)| (heap_large.get(&h).copied().unwrap_or(false), used_b, h))
             .collect();
-        sparse_heaps.sort_by_key(|&(_, used_b)| used_b);
-        let target_heaps: HashSet<u64> = sparse_heaps.into_iter().take(3).map(|(h, _)| h).collect();
+        sparse_heaps.sort_by_key(|&(is_large, used_b, _)| (!is_large, used_b));
+        let target_heaps: HashSet<u64> = sparse_heaps.into_iter().take(3).map(|(_, _, h)| h).collect();
         if target_heaps.is_empty() {
             return;
         }
