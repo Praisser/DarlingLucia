@@ -2530,3 +2530,100 @@ export function formatBytes(bytes: number): string {
   const val = bytes / 1024 ** idx
   return `${val.toFixed(idx === 0 ? 0 : idx === 3 ? 2 : 1)} ${units[idx]}`
 }
+
+// --- VIrage Benchmark Integration ---
+export async function getVirageStatus(): Promise<import('@/types/launcher').VirageStatus> {
+  if (isTauriRuntime()) {
+    return invoke('get_virage_status')
+  }
+  return {
+    installed: false,
+    version: 'v1.1.1',
+    virageDir: '',
+    modsDir: '',
+    appExe: '',
+    outputsDir: '',
+    routes: [],
+    running: false,
+    missingFiles: ['VIrage-App.exe', 'mods/VIrage.asi'],
+  }
+}
+
+export async function installVirageBundle(): Promise<import('@/types/launcher').VirageStatus> {
+  return invoke('install_virage_bundle')
+}
+
+export async function checkVirageIdle(): Promise<import('@/types/launcher').VirageIdleReport> {
+  return invoke('check_virage_idle')
+}
+
+export async function runVirageBenchmark(
+  queue: import('@/types/launcher').VirageRunRequest[],
+): Promise<string> {
+  return invoke('run_virage_benchmark', { queue })
+}
+
+export async function stopVirageBenchmark(): Promise<void> {
+  return invoke('stop_virage_benchmark')
+}
+
+export async function listVirageResults(): Promise<import('@/types/launcher').VirageResultSummary[]> {
+  if (isTauriRuntime()) {
+    return invoke('list_virage_results')
+  }
+  return []
+}
+
+export async function verifyVirageResult(
+  seriesDir: string,
+): Promise<import('@/types/launcher').VirageVerifyOutcome> {
+  return invoke('verify_virage_result', { seriesDir })
+}
+
+export async function openVirageReport(seriesDirs: string[]): Promise<string> {
+  return invoke('open_virage_report', { seriesDirs })
+}
+
+export async function exportVirageZip(
+  seriesDir: string,
+  includeScreenshots: boolean,
+): Promise<string> {
+  return invoke('export_virage_zip', { seriesDir, includeScreenshots })
+}
+
+export async function deleteVirageResult(seriesDir: string): Promise<void> {
+  return invoke('delete_virage_result', { seriesDir })
+}
+
+export async function subscribeVirageProgress(
+  cb: (ev: import('@/types/launcher').VirageProgressEvent) => void,
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<import('@/types/launcher').VirageProgressEvent>('virage-progress', (ev) =>
+      cb(ev.payload),
+    )
+  }
+  return () => {}
+}
+
+export async function subscribeVirageLogs(
+  cb: (ev: import('@/types/launcher').VirageLogEvent) => void,
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<import('@/types/launcher').VirageLogEvent>('virage-log', (ev) =>
+      cb(ev.payload),
+    )
+  }
+  return () => {}
+}
+
+export async function subscribeVirageFinished(
+  cb: (ev: import('@/types/launcher').VirageFinishedEvent) => void,
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<import('@/types/launcher').VirageFinishedEvent>('virage-finished', (ev) =>
+      cb(ev.payload),
+    )
+  }
+  return () => {}
+}

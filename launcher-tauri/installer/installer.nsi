@@ -106,6 +106,14 @@ SetCompressor /SOLID lzma
     !insertmacro Companion ${Action} "\streamline" "sl.pcl.dll" "streamline\sl.pcl.dll"
     !insertmacro Companion ${Action} "\streamline" "sl.reflex.dll" "streamline\sl.reflex.dll"
   !endif
+  !if /FileExists "${BIN_DIR}\virage\VIrage-App.exe"
+    !if "${Action}" == "install"
+      SetOutPath "$INSTDIR\bin\virage"
+      File /r "${BIN_DIR}\virage\*.*"
+    !else
+      RMDir /r "$INSTDIR\bin\virage"
+    !endif
+  !endif
 !macroend
 
 Section "DarlingLucia Launcher & Runtime" SecMain

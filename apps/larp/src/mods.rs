@@ -177,20 +177,23 @@ pub fn load_mods() {
         return;
     }
     let mut dirs = Vec::new();
+    let virage_isolated = std::env::var("VIRAGE_AUTO").is_ok_and(|v| v.trim() == "1");
     // The launcher's own Mods folder (`%LOCALAPPDATA%\DarlingLucia\Mods`) first.
     if let Some(dir) = std::env::var_os("LARP_MODS_DIR").filter(|d| !d.is_empty()) {
         dirs.push(PathBuf::from(dir));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(bin_dir) = exe.parent() {
-            if let Some(root) = bin_dir.parent() {
-                dirs.push(root.join("mods"));
+    if !virage_isolated || dirs.is_empty() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(bin_dir) = exe.parent() {
+                if let Some(root) = bin_dir.parent() {
+                    dirs.push(root.join("mods"));
+                }
+                dirs.push(bin_dir.join("mods"));
             }
-            dirs.push(bin_dir.join("mods"));
         }
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-        dirs.push(local.join("larp").join("mods"));
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            dirs.push(local.join("larp").join("mods"));
+        }
     }
 
     let mut seen_names: HashSet<String> = HashSet::new();

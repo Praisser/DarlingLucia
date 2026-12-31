@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Cpu,
+  Gauge,
   Loader2,
   Minus,
   Play,
@@ -18,7 +19,7 @@ import {
 import { startWindowDrag } from '@/lib/tauriBridge'
 import type { HardwareInfo } from '@/types/launcher'
 
-export type RevampTabId = 'play' | 'graphics' | 'system'
+export type RevampTabId = 'play' | 'graphics' | 'system' | 'virage'
 
 interface TopBarProps {
   activeTab: RevampTabId
@@ -43,6 +44,7 @@ const TABS: Array<{ id: RevampTabId; label: string; icon: typeof Play }> = [
   { id: 'play', label: 'Play', icon: Play },
   { id: 'graphics', label: 'Graphics', icon: SlidersHorizontal },
   { id: 'system', label: 'System', icon: Wrench },
+  { id: 'virage', label: 'VIrage', icon: Gauge },
 ]
 
 export default function TopBar({

@@ -5,6 +5,8 @@ description = "DarlingLucia Desktop Launcher"
 authors = ["DarlingLucia contributors"]
 edition = "2021"
 
+[workspace]
+
 [lib]
 name = "darlinglucia_launcher_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]

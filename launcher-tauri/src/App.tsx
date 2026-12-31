@@ -12,6 +12,7 @@ import TopBar, { type RevampTabId } from '@/components/TopBar'
 import PlayView from '@/components/views/PlayView'
 import SystemHubView, { type SystemSectionId } from '@/components/views/SystemHubView'
 import TuningView from '@/components/views/TuningView'
+import VirageView from '@/components/views/VirageView'
 import {
   applyQuickDockToF10,
   buildDefaultF10Values,
@@ -1044,11 +1045,14 @@ export default function App() {
             ? 'play'
             : activeTab === 'tuning'
               ? 'graphics'
-              : 'system'
+              : activeTab === 'virage'
+                ? 'virage'
+                : 'system'
         }
         onSelectTab={(tab: RevampTabId) => {
           if (tab === 'play') setActiveTab('play')
           else if (tab === 'graphics') setActiveTab('tuning')
+          else if (tab === 'virage') setActiveTab('virage')
           else setActiveTab('sdks')
         }}
         hardware={hardware}
@@ -1071,7 +1075,15 @@ export default function App() {
         <main className="flex-1 min-w-0 h-full overflow-hidden">
           <AnimatePresence mode="wait">
             <motion.div
-              key={activeTab === 'play' ? 'play' : activeTab === 'tuning' ? 'graphics' : 'system'}
+              key={
+                activeTab === 'play'
+                  ? 'play'
+                  : activeTab === 'tuning'
+                    ? 'graphics'
+                    : activeTab === 'virage'
+                      ? 'virage'
+                      : 'system'
+              }
               initial={{ opacity: 0, y: 4 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -4 }}
@@ -1339,6 +1351,15 @@ export default function App() {
                       )
                     })
                   }}
+                />
+              )}
+
+              {activeTab === 'virage' && (
+                <VirageView
+                  settings={settings}
+                  hardware={hardware}
+                  isGameRunning={isGameRunning}
+                  onToast={pushToast}
                 />
               )}
             </motion.div>

@@ -35,3 +35,11 @@ incorporates or links against the following third-party open-source libraries:
    - libopus 1.5.2 (Xiph.Org Foundation, BSD-3-Clause; `third-party/opus-1.5.2/COPYING`)
    - fast-bcpack 0.2.0 (MIT OR Apache-2.0)
    - NVIDIA Image Scaling / NIS (`crates/larp-gpu/src/nis/`, MIT License)
+
+7. VIrage Benchmark Suite
+   - Repository: https://github.com/VIrage-bench/VIrage
+   - License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+   - Usage: Bundled headless benchmark runner (`VIrage.asi`, `VIrage-App.exe`,
+     official routes, and reference tracks) integrated into the launcher's
+     VIrage tab. Ships unchanged with its `LICENSE`, `THIRD_PARTY_LICENSES.txt`,
+     and `SOURCE.txt` files.

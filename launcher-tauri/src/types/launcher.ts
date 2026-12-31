@@ -1,4 +1,4 @@
-export type MainTabId = 'play' | 'tuning' | 'mods' | 'sdks' | 'performance'
+export type MainTabId = 'play' | 'tuning' | 'mods' | 'sdks' | 'performance' | 'virage'
 
 export type TuningSubTabId = 'visuals' | 'advanced-f10' | 'input'
 
@@ -409,4 +409,115 @@ export interface ToastItem {
   tone: 'info' | 'success' | 'warn' | 'error'
   title: string
   detail?: string
+}
+
+// --- VIrage Benchmark Integration ---
+export interface VirageRouteInfo {
+  relPath: string
+  name: string
+  kind: 'flight' | 'track' | string
+}
+
+export interface VirageStatus {
+  installed: boolean
+  version: string
+  virageDir: string
+  modsDir: string
+  appExe: string
+  outputsDir: string
+  routes: VirageRouteInfo[]
+  running: boolean
+  missingFiles: string[]
+}
+
+export interface VirageIdleReport {
+  idle: boolean
+  exitCode: number
+  summary: string
+}
+
+export type VirageRunMode = 'same_session' | 'restart_after_prewarm' | 'fresh_process_per_run'
+
+export interface VirageRunRequest {
+  route: string
+  preset: string
+  measuredRuns: number
+  warmupRuns: 'auto' | '0' | '1'
+  betweenRunsPauseS: number
+  runMode: VirageRunMode
+  label: string
+  proofScreenshots: boolean
+  strictSysPause: boolean
+  maxStreamingPauseMs: number
+  waitForIdle: boolean
+}
+
+export interface VirageProgressEvent {
+  running: boolean
+  queueIndex: number
+  queueTotal: number
+  stepIndex: number
+  stepTotal: number
+  stage: string
+  route: string
+  preset: string
+  seriesDir: string
+}
+
+export interface VirageLogEvent {
+  level: string
+  message: string
+}
+
+export interface VirageFinishedEvent {
+  cancelled: boolean
+  completed: number
+  failed: number
+  lastSeriesDir: string
+  summary: string
+}
+
+export interface VirageVerifyOutcome {
+  passed: boolean
+  exitCode: number
+  output: string
+}
+
+export interface VirageResultSummary {
+  id: string
+  name: string
+  dir: string
+  timestamp: string
+  route: string
+  preset: string
+  label: string
+  passCount: number
+  validRuns: number
+  measuredRuns: number
+  hasPrewarm: boolean
+  valid: boolean
+  invalidReason: string | null
+  avgFps: number | null
+  low1pctFps: number | null
+  low01pctFps: number | null
+  p50Ms: number | null
+  p95Ms: number | null
+  p99Ms: number | null
+  worstMs: number | null
+  stutterPct: number | null
+  hitches50: number
+  hitches100: number
+  hitches250: number
+  peakVramMb: number | null
+  seal: string
+  rated: boolean
+  fgStatus: string
+  bgVerdict: string
+  upscalers: string[]
+  baseProfile: string
+  renderSize: string
+  outputSize: string
+  hasReportHtml: boolean
+  reportPath: string
+  screenshotsCount: number
 }

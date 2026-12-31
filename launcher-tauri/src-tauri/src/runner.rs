@@ -295,7 +295,7 @@ fn apply_frame_generation(cmd: &mut Command, settings: &LauncherSettings, mfg_re
     }
 }
 
-fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
+pub(crate) fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSettings, preload_only: bool) {
     let g = &settings.graphics;
     let base_dir = crate::config::effective_data_dir(settings);
     let cache_dir = crate::config::effective_cache_dir(settings);
@@ -660,7 +660,7 @@ fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
 /// Creates/refreshes a zero-cost hardlink `victory.exe` beside `DarlingLucia.exe`
 /// (falling back to copy if needed) so PresentMon, CapFrameX, OCAT, and PortWatch
 /// all see the live game process as `victory.exe`.
-fn resolve_launch_exe(rt: &Path) -> std::path::PathBuf {
+pub(crate) fn resolve_launch_exe(rt: &Path) -> std::path::PathBuf {
     let Some(dir) = rt.parent() else {
         return rt.to_path_buf();
     };
