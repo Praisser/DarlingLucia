@@ -50,3 +50,7 @@ Xbox, DualShock 4 and DualSense pads work over USB and Bluetooth. A DualSense al
 ## License
 
 GPL-3.0-or-later, see [`LICENSE`](LICENSE). Third-party notices are in [`NOTICE`](NOTICE).
+
+## Credits
+
+Victory, MiniXS, LARP, VIrage, Darner, CGBJ.
