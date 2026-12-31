@@ -1170,7 +1170,6 @@ fn reserved_hotkeys(control_key: &str) -> Vec<(u8, &'static str)> {
         .filter(|m| for_hotkey || matches!(m.key, "settings_menu" | "perf_overlay" | "screenshot"))
         .flat_map(|m| mouse::control_vks(m.key).into_iter().map(|vk| (vk, m.key)))
         .collect();
-    reserved.extend(crate::modmenu::hotkey_vks().iter().copied().map(|vk| (vk, "mod_menu")));
     if for_hotkey {
         reserved.extend(MENU_NAV_VKS.iter().copied().map(|vk| (vk, "menu_nav")));
     }
@@ -1345,7 +1344,6 @@ pub(super) fn step(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8], n
             let vk_text = mouse::vk_name(vk);
             s.menu.note = Some(match owner {
                 "menu_nav" => larp_core::i18n::format("look.rebind.reserved_nav", &[&vk_text]),
-                "mod_menu" => larp_core::i18n::format("look.rebind.reserved_mod_menu", &[&vk_text]),
                 _ => larp_core::i18n::format("look.rebind.reserved_hotkey", &[&vk_text, &control_label(owner)]),
             });
             s.menu.held = held;

@@ -1474,15 +1474,6 @@ unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
     }
 }
 
-pub(crate) fn image_base() -> usize {
-    BASE.load(Ordering::Acquire)
-}
-
-pub(crate) fn in_gameplay() -> bool {
-    let base = BASE.load(Ordering::Acquire);
-    base != 0 && in_play(base)
-}
-
 pub(crate) fn local_player_ptr() -> Option<u64> {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || !in_play(base) {
@@ -1491,15 +1482,6 @@ pub(crate) fn local_player_ptr() -> Option<u64> {
     unsafe {
         let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
         (ptr_ok(player) && ((player + 0x30) as *const u8).read() == ENTITY_TYPE_PED).then_some(player)
-    }
-}
-
-pub(crate) fn current_vehicle_ptr() -> Option<u64> {
-    let base = BASE.load(Ordering::Acquire);
-    let player = local_player_ptr()?;
-    unsafe {
-        let handle = ((player + 0x9c) as *const u32).read_unaligned();
-        vehicle_ped_is_in(base, player, handle)
     }
 }
 

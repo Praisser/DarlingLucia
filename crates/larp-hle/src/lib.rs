@@ -45,7 +45,6 @@ pub mod rainrange;
 pub mod repairguard;
 pub mod runtime;
 pub mod mapmouse;
-pub mod modmenu;
 pub mod vehicle_search;
 mod minigames;
 pub mod settings;

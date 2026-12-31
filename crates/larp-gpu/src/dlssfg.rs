@@ -281,6 +281,63 @@ pub(crate) fn mfg_unlocker_present() -> bool {
     find_mfg_unlocker().is_some()
 }
 
+/// Default MFG Unlocker overlay toggle key: `End` (`VK_END` = `0x23` = `35`),
+/// replacing MFG Unlocker's built-in `Backspace` default which conflicts with
+/// back navigation in menus.
+const MFG_UI_SETTINGS: &str = "MFG-Unlocker\\RTX40MFG-UI.ini";
+const MFG_DEFAULT_TOGGLE_KEY: u32 = 0x23;
+
+fn mfg_toggle_key_in(text: &str) -> (Option<&str>, Option<usize>) {
+    let (mut section, mut inside) = (None, false);
+    for (at, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            inside = section.is_none() && line.eq_ignore_ascii_case("[Overlay]");
+            if inside {
+                section = Some(at);
+            }
+        } else if inside
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("ToggleKey")
+        {
+            return (Some(value.trim()), section);
+        }
+    }
+    (None, section)
+}
+
+fn with_mfg_default_toggle_key(text: &str) -> Option<String> {
+    let (None, section) = mfg_toggle_key_in(text) else { return None };
+    let own = format!("ToggleKey={MFG_DEFAULT_TOGGLE_KEY}");
+    let mut lines: Vec<&str> = text.lines().collect();
+    match section {
+        Some(at) => lines.insert(at + 1, &own),
+        None => lines.extend(["[Overlay]", &own]),
+    }
+    Some(lines.join("\r\n") + "\r\n")
+}
+
+/// Ensures `MFG-Unlocker\RTX40MFG-UI.ini` beside the executable sets
+/// `[Overlay] ToggleKey=35` (`End`) before `MFGUnlocker.dll` reads its config,
+/// unless the user already configured a custom `ToggleKey`.
+fn ensure_mfg_menu_key() {
+    let Some(path) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(MFG_UI_SETTINGS))) else {
+        return;
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return,
+    };
+    let Some(updated) = with_mfg_default_toggle_key(&text) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&path, updated);
+}
+
 /// Loads `MFGUnlocker.dll` (MIT, optional) once before NVIDIA NGX or Streamline
 /// initializes, unlocking DLSS Frame Generation (2x–6x) on RTX 20, 30, and 40 GPUs.
 /// Disabled by `LARP_MFG_UNLOCK=0|off|false|no`.
@@ -299,6 +356,7 @@ pub(crate) fn load_mfg_unlocker() {
         let Some(dll) = find_mfg_unlocker().map(crate::mfgtrust::Approved::path) else {
             return;
         };
+        ensure_mfg_menu_key();
         let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: NUL-terminated full path to the user-installed optional DLL.
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
@@ -2750,5 +2808,20 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod mfg_menu_key_tests {
+    use super::with_mfg_default_toggle_key;
+
+    #[test]
+    fn defaults_toggle_key_to_end_when_absent() {
+        assert_eq!(with_mfg_default_toggle_key("").as_deref(), Some("[Overlay]\r\nToggleKey=35\r\n"));
+        assert_eq!(
+            with_mfg_default_toggle_key("[Diagnostics]\nLogging=0\n[overlay]\nLayoutScale=1.0\n").as_deref(),
+            Some("[Diagnostics]\r\nLogging=0\r\n[overlay]\r\nToggleKey=35\r\nLayoutScale=1.0\r\n")
+        );
+        assert_eq!(with_mfg_default_toggle_key("[Overlay]\nToggleKey=120\n"), None);
     }
 }

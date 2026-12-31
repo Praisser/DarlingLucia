@@ -499,11 +499,7 @@ fn step_hotkey(
 /// press shows or hides the panel. The title is not given the keys.
 fn perf_key(keys: Vec<KeyState>) -> Vec<KeyState> {
     static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let perf_keys: Vec<u8> = mouse::hotkeys()
-        .perf_overlay
-        .into_iter()
-        .filter(|&vk| !(crate::modmenu::uses_f3() && vk == 0x72))
-        .collect();
+    let perf_keys = mouse::hotkeys().perf_overlay;
     let shift_held = keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1));
     let (toggled, keys) = step_hotkey(
         &HELD,
@@ -767,16 +763,6 @@ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState], force_toggle: 
         && (pads.iter().flatten().any(|p| p.left_trigger >= 0.5)
             || raw_vks.iter().any(|&vk| matches!(vk, 0x12 | 0xA4 | 0xA5)));
     menu::set_preview_peek(peek);
-    let hotkeys = mouse::hotkeys();
-    let keyboard_held = menu_keys_held(keys, &hotkeys.settings_menu, &hotkeys.first_person);
-    let anything = !keys.is_empty() || pad_pressed;
-    crate::modmenu::tick_persistent();
-    if !menu::is_open()
-        && !menu::is_rebind_active()
-        && crate::modmenu::input(held, keyboard_held, anything, &raw_vks)
-    {
-        return true;
-    }
     menu::input_with_state(held, pad_buttons, &raw_vks)
 }
 
