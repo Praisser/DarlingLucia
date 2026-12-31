@@ -375,7 +375,11 @@ pub(crate) fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSe
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| g.recording_workers.clone());
-    if !reset("LARP_SUBRENDER_WORKERS") && recording_workers != "default" && !recording_workers.is_empty() {
+    if !reset("LARP_SUBRENDER_WORKERS")
+        && recording_workers
+            .parse::<u32>()
+            .is_ok_and(|n| (3..=8).contains(&n))
+    {
         cmd.env("LARP_SUBRENDER_WORKERS", &recording_workers);
     }
     let reverb = ov
@@ -462,9 +466,24 @@ pub(crate) fn apply_settings_to_command(cmd: &mut Command, settings: &LauncherSe
         // Default MFG Unlocker overlay hotkey to End (VK_END = 35) instead of Backspace.
         let ui40_path = mfg_cfg_dir.join("RTX40MFG-UI.ini");
         let ui40_raw = fs::read_to_string(&ui40_path).unwrap_or_default();
-        let has_toggle = ui40_raw
-            .lines()
-            .any(|l| l.trim().to_ascii_lowercase().starts_with("togglekey="));
+        let has_toggle = {
+            let mut inside = false;
+            let mut found = false;
+            for line in ui40_raw.lines() {
+                let t = line.trim();
+                if t.starts_with('[') {
+                    inside = t.eq_ignore_ascii_case("[Overlay]");
+                } else if inside {
+                    if let Some((k, _)) = t.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("ToggleKey") {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        };
         if !has_toggle {
             let mut lines: Vec<String> = ui40_raw.lines().map(String::from).collect();
             if let Some(pos) = lines.iter().position(|l| l.trim().eq_ignore_ascii_case("[Overlay]")) {

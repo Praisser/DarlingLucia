@@ -611,7 +611,7 @@ fn prepare_preset_settings(
             eff.graphics.ray_tracing = true;
             eff.graphics.fg_enabled = false;
             eff.graphics.dynamic_res = false;
-            eff.graphics.frame_cap = "0".into();
+            eff.graphics.frame_cap = "1000".into();
 
             eff.f10_overrides.insert("console".into(), "series s".into());
             eff.f10_overrides.insert("resolution".into(), "1920x1080".into());
@@ -620,7 +620,7 @@ fn prepare_preset_settings(
             eff.f10_overrides.insert("frame_generation".into(), "off".into());
             eff.f10_overrides.insert("dynamic_resolution".into(), "off".into());
             eff.f10_overrides.insert("motion_blur".into(), "off".into());
-            eff.f10_overrides.insert("frame_rate".into(), "default".into());
+            eff.f10_overrides.insert("frame_rate".into(), "1000".into());
             eff.f10_overrides.insert("rt_directional_shadows".into(), "low".into());
             eff.f10_overrides.insert("rt_local_shadows".into(), "low".into());
             if !eff.f10_overrides.contains_key("perf_overlay") {
@@ -657,7 +657,7 @@ fn prepare_preset_settings(
             eff.graphics.ray_tracing = true;
             eff.graphics.fg_enabled = false;
             eff.graphics.dynamic_res = false;
-            eff.graphics.frame_cap = "0".into();
+            eff.graphics.frame_cap = "1000".into();
 
             eff.f10_overrides.insert("console".into(), "series x".into());
             eff.f10_overrides.insert("resolution".into(), "3840x2160".into());
@@ -666,7 +666,7 @@ fn prepare_preset_settings(
             eff.f10_overrides.insert("frame_generation".into(), "off".into());
             eff.f10_overrides.insert("dynamic_resolution".into(), "off".into());
             eff.f10_overrides.insert("motion_blur".into(), "off".into());
-            eff.f10_overrides.insert("frame_rate".into(), "default".into());
+            eff.f10_overrides.insert("frame_rate".into(), "1000".into());
             eff.f10_overrides.insert("rt_directional_shadows".into(), "ultra".into());
             eff.f10_overrides.insert("rt_local_shadows".into(), "ultra".into());
             if !eff.f10_overrides.contains_key("perf_overlay") {
@@ -700,14 +700,14 @@ fn prepare_preset_settings(
             eff.graphics.resolution = "1080p".into();
             eff.graphics.fg_enabled = false;
             eff.graphics.dynamic_res = false;
-            eff.graphics.frame_cap = "0".into();
+            eff.graphics.frame_cap = "1000".into();
 
             eff.f10_overrides.insert("console".into(), "series s".into());
             eff.f10_overrides.insert("resolution".into(), "1920x1080".into());
             eff.f10_overrides.insert("frame_generation".into(), "off".into());
             eff.f10_overrides.insert("dynamic_resolution".into(), "off".into());
             eff.f10_overrides.insert("motion_blur".into(), "off".into());
-            eff.f10_overrides.insert("frame_rate".into(), "default".into());
+            eff.f10_overrides.insert("frame_rate".into(), "1000".into());
             for k in ["console", "resolution", "frame_generation", "dynamic_resolution", "motion_blur", "frame_rate"] {
                 if let Some(v) = eff.f10_overrides.get(k) {
                     ini.insert(k.into(), v.clone());
@@ -724,14 +724,14 @@ fn prepare_preset_settings(
             eff.graphics.resolution = "1440p".into();
             eff.graphics.fg_enabled = false;
             eff.graphics.dynamic_res = false;
-            eff.graphics.frame_cap = "0".into();
+            eff.graphics.frame_cap = "1000".into();
 
             eff.f10_overrides.insert("console".into(), "series x".into());
             eff.f10_overrides.insert("resolution".into(), "2560x1440".into());
             eff.f10_overrides.insert("frame_generation".into(), "off".into());
             eff.f10_overrides.insert("dynamic_resolution".into(), "off".into());
             eff.f10_overrides.insert("motion_blur".into(), "off".into());
-            eff.f10_overrides.insert("frame_rate".into(), "default".into());
+            eff.f10_overrides.insert("frame_rate".into(), "1000".into());
             for k in ["console", "resolution", "frame_generation", "dynamic_resolution", "motion_blur", "frame_rate"] {
                 if let Some(v) = eff.f10_overrides.get(k) {
                     ini.insert(k.into(), v.clone());
@@ -1611,10 +1611,12 @@ mod tests {
         assert_eq!(eff.graphics.console_profile, "series-s");
         assert_eq!(eff.graphics.resolution, "1080p");
         assert_eq!(eff.graphics.upscaler, "quality");
+        assert_eq!(eff.graphics.frame_cap, "1000");
         assert!(!eff.graphics.fg_enabled);
         assert!(!eff.graphics.dynamic_res);
         assert_eq!(ini.get("resolution").map(String::as_str), Some("1920x1080"));
         assert_eq!(ini.get("upscaler_mode").map(String::as_str), Some("quality"));
+        assert_eq!(ini.get("frame_rate").map(String::as_str), Some("1000"));
         assert_eq!(ini.get("rt_directional_shadows").map(String::as_str), Some("low"));
         assert_eq!(ini.get("rt_local_shadows").map(String::as_str), Some("low"));
         assert_eq!(ini.get("motion_blur").map(String::as_str), Some("off"));
@@ -1633,10 +1635,12 @@ mod tests {
         assert_eq!(eff.graphics.console_profile, "series-x");
         assert_eq!(eff.graphics.resolution, "4k");
         assert_eq!(eff.graphics.upscaler, "fsr-quality");
+        assert_eq!(eff.graphics.frame_cap, "1000");
         assert!(!eff.graphics.fg_enabled);
         assert_eq!(ini.get("resolution").map(String::as_str), Some("3840x2160"));
         assert_eq!(ini.get("upscaler").map(String::as_str), Some("fsr"));
         assert_eq!(ini.get("upscaler_mode").map(String::as_str), Some("quality"));
+        assert_eq!(ini.get("frame_rate").map(String::as_str), Some("1000"));
         assert_eq!(ini.get("rt_directional_shadows").map(String::as_str), Some("ultra"));
         assert_eq!(ini.get("rt_local_shadows").map(String::as_str), Some("ultra"));
         assert_eq!(ini.get("motion_blur").map(String::as_str), Some("off"));

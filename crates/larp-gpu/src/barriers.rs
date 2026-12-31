@@ -1934,7 +1934,14 @@ pub(crate) fn card_copy_before_on(list: &ID3D12GraphicsCommandList) {
         return;
     }
     if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-        record(&list7, &[Wait::CardCopyBefore.global_with(true)], &[]);
+        // SAFETY: `GetType()` is a read-only COM getter on a valid command list.
+        let is_compute = unsafe { list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        let g = if is_compute {
+            sanitize_compute_global(&Wait::CardCopyBefore.global_with(true))
+        } else {
+            Wait::CardCopyBefore.global_with(true)
+        };
+        record(&list7, &[g], &[]);
     }
 }
 

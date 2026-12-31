@@ -78,6 +78,20 @@ impl Timing {
     }
 }
 
+fn host_ram_snapshot_mb() -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: zero-initialized Win32 struct with `dwLength` set to its exact byte size.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+            return (status.ullAvailPhys >> 20, status.ullAvailPageFile >> 20);
+        }
+    }
+    (0, 0)
+}
+
 pub(super) fn report(frame: u64, previous: Option<Instant>, timing: Timing, now: Instant) {
     let limit = threshold_us();
     if limit == 0 { return; }
@@ -87,9 +101,10 @@ pub(super) fn report(frame: u64, previous: Option<Instant>, timing: Timing, now:
     if gap_us <= limit { return; }
     let [before_us, pacing_setup_us, present_us, after_us, generated_us] = timing.phases(previous, now);
     let state = presenter::current();
+    let (free_ram_mb, avail_commit_mb) = host_ram_snapshot_mb();
     tracing::info!(
         frame, gap_us, before_us, pacing_setup_us, present_us, after_us, generated_us,
-        make_peak_us, wait_peak_us, pipeline_thread_us,
+        make_peak_us, wait_peak_us, pipeline_thread_us, free_ram_mb, avail_commit_mb,
         presenter = ?state.owner, accepted_fg = state.accepted + 1, observed_fg = state.observed + 1,
         "larp_stall_v1"
     );

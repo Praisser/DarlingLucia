@@ -13900,6 +13900,7 @@ unsafe fn record_targeted_uav_barriers<'a>(
                 ..Default::default()
             }]);
         }
+        crate::barriers::card_copy_before_on(list);
         return;
     }
     let mut raws = [std::ptr::null_mut::<std::ffi::c_void>(); 16];
@@ -13918,6 +13919,7 @@ unsafe fn record_targeted_uav_barriers<'a>(
                     ..Default::default()
                 }]);
             }
+            crate::barriers::card_copy_before_on(list);
             return;
         }
         raws[n] = raw;

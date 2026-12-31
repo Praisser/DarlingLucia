@@ -665,7 +665,7 @@ export const F10_SCHEMA: F10ItemSchema[] = [
     recommended: true,
     options: [
       { value: 'default', label: 'Default (Auto)' },
-      ...['4', '5', '6', '7', '8', '12'].map(value => ({ value, label: value + ' Threads' })),
+      ...['3', '4', '5', '6', '7', '8'].map(value => ({ value, label: value + ' Threads' })),
     ],
     applyTiming: 'start',
     perfImpact: 'High',

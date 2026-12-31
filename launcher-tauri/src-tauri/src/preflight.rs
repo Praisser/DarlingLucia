@@ -536,6 +536,23 @@ fn run_preflight_sync(runtime_exe: String, game_dir: String) -> PreflightReport 
         );
     }
 
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut ms = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut ms) }.is_ok() {
+            let avail_phys_gb = (ms.ullAvailPhys as f64) / (1024.0 * 1024.0 * 1024.0);
+            if avail_phys_gb < 6.0 {
+                issues.push(format!(
+                    "Low free RAM ({avail_phys_gb:.1} GB available). Close browsers/editors/background apps before playing to prevent 1-4 s streaming freezes."
+                ));
+            }
+        }
+    }
+
     let s = crate::config::load_settings().unwrap_or_default();
     if s.graphics.fg_enabled && rtss_running() {
         issues.push(
