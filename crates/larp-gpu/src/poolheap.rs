@@ -271,53 +271,53 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         return None;
     }
     let placement = crate::regions::pool_placements();
-    let mut stale_to_retire: Vec<Layout> = Vec::new();
+    // Detach and release superseded layouts BEFORE laying out a replacement
+    // pool (e.g. mid-game resolution or upscaler switch) so old and new alias
+    // pools never overlap in WDDM VRAM simultaneously; live resources still
+    // hold their `ID3D12Heap` until GPU retirement.
+    let stale_before: Vec<Layout> = {
+        let mut g = state();
+        let s = g.as_mut()?;
+        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+            let live = crate::regions::pool_ranges();
+            let mut keep = Vec::with_capacity(s.layouts.len());
+            let mut stale = Vec::new();
+            for l in s.layouts.drain(..) {
+                if l.placement == placement && live.contains(&l.range) {
+                    keep.push(l);
+                } else {
+                    stale.push(l);
+                }
+            }
+            s.layouts = keep;
+            s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+            stale
+        } else {
+            Vec::new()
+        }
+    };
+    drop(stale_before);
+
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-        // Retire superseded layouts after the current GPU fence settles (#367)
-        // instead of dropping or leaking old alias-pool heaps on live resets.
-        let live = crate::regions::pool_ranges();
-        let mut keep = Vec::with_capacity(s.layouts.len());
-        for l in s.layouts.drain(..) {
-            if l.placement == placement && live.contains(&l.range) {
-                keep.push(l);
-            } else {
-                stale_to_retire.push(l);
-            }
-        }
-        s.layouts = keep;
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
-            drop(g);
-            if !stale_to_retire.is_empty() {
-                crate::host::retire(stale_to_retire);
-            }
             return None;
         }
         match lay_out(&s.members, range, placement) {
             Ok(layout) => s.layouts.push(layout),
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
-                drop(g);
-                if !stale_to_retire.is_empty() {
-                    crate::host::retire(stale_to_retire);
-                }
                 return None;
             }
             Err(Why::NoHeap) => {
                 COUNT[NO_HEAP].fetch_add(1, Relaxed);
                 s.refused.push((range.0, range.1, placement));
-                drop(g);
-                if !stale_to_retire.is_empty() {
-                    crate::host::retire(stale_to_retire);
-                }
                 return None;
             }
         }
     }
-    let result = s
-        .layouts
+    s.layouts
         .iter()
         .find(|l| l.range == range && l.placement == placement)
         .and_then(|layout| {
@@ -330,12 +330,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
                 return None;
             }
             Some((layout.heaps[place.heap].clone(), place.offset))
-        });
-    drop(g);
-    if !stale_to_retire.is_empty() {
-        crate::host::retire(stale_to_retire);
-    }
-    result
+        })
 }
 
 /// Drops layouts (and their `ID3D12Heap` references) from earlier pool placements or freed

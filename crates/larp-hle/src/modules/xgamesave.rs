@@ -365,11 +365,14 @@ fn commit(
     display: &str,
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
-    let staged = dir.join(format!("v{number}.new"));
-    match retry_transient_fs(|| std::fs::remove_dir_all(&staged)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    // Choose a free staging directory; if a previous `v<N>.new` is held open
+    // by a scanner or backup tool, pick `v<N>.new.<k>` instead of failing the save.
+    let mut staged = dir.join(format!("v{number}.new"));
+    if staged.exists() && retry_transient_fs(|| std::fs::remove_dir_all(&staged)).is_err() {
+        staged = (1..1000u32)
+            .map(|k| dir.join(format!("v{number}.new.{k}")))
+            .find(|p| !p.exists())
+            .ok_or(std::io::ErrorKind::AlreadyExists)?;
     }
     retry_transient_fs(|| std::fs::create_dir_all(&staged))?;
     let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {

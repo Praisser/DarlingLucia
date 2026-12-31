@@ -899,10 +899,8 @@ pub fn launch_game(
         let elapsed = started.elapsed().as_secs();
         let dr = device_removed.lock().map(|g| *g).unwrap_or(false);
         let nv = nv_heap_warned.lock().map(|g| *g).unwrap_or(false);
-        let err_line = last_error
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        let err_line = crate::explain::explain_session_log(Path::new(&log_path_str), code)
+            .or_else(|| last_error.lock().ok().and_then(|g| g.clone()))
             .or_else(|| {
                 if code != 0 {
                     last_line.lock().ok().and_then(|g| g.clone())

@@ -1,5 +1,6 @@
 mod cache_move;
 mod config;
+mod explain;
 mod settings_store;
 mod f10sync;
 #[cfg(windows)]
