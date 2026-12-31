@@ -2538,7 +2538,7 @@ export async function getVirageStatus(): Promise<import('@/types/launcher').Vira
   }
   return {
     installed: false,
-    version: 'v1.1.1',
+    version: 'v1.1.2',
     virageDir: '',
     modsDir: '',
     appExe: '',

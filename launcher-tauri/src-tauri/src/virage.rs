@@ -16,11 +16,11 @@ use tauri::{AppHandle, Emitter, State};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-pub const VIRAGE_VERSION: &str = "v1.1.1";
+pub const VIRAGE_VERSION: &str = "v1.1.2";
 const VIRAGE_HEADLESS_URL: &str =
-    "https://github.com/VIrage-bench/VIrage/releases/download/v1.1.1/virage-v1.1.1-headless-win-x64.zip";
+    "https://github.com/VIrage-bench/VIrage/releases/download/v1.1.2/virage-v1.1.2-headless-win-x64.zip";
 const VIRAGE_HEADLESS_SHA256: &str =
-    "f40fad8390513efa2aa9063183c0e9fbace63ae14910a0535cf532b4d47d33f8";
+    "ad61aef92d75afbdf7e4d49d50f48e9afc232d759b5cf028362a84e3d6b9a0d3";
 
 #[derive(Default)]
 pub struct VirageState {

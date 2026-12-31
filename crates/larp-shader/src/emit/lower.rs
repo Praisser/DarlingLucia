@@ -13759,8 +13759,31 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        let r = self.traced_compare(inst, r)?;
         self.lane_bits_for(inst, r);
         Ok(())
+    }
+
+    /// For reflection programs named in `by_hash::UNTRACED_RAYS`, tighten
+    /// `v_cmpx_ne_u32 -1, ray` so rays with bit 29 (`NOT_TRACED`) set also
+    /// evaluate false and do not sample stale/unwritten radiance.
+    fn traced_compare(&mut self, inst: &Inst, r: V) -> Result<V, Why> {
+        if super::by_hash::current_lowering().untraced_ray != Some(inst.machine.offset)
+            || inst.name() != "v_cmpx_ne_u32"
+        {
+            return Ok(r);
+        }
+        let Fields::Valu(v) = &inst.fields else { return Ok(r) };
+        let Some(&Operand::Vector { reg, dwords: 1 }) = v.src.get(1) else {
+            return Ok(r);
+        };
+        let ray = inst.read(Reg::V(reg)).ok_or("a ray's word")?;
+        let ray = self.i32_of(ray)?;
+        let (c, m) = (self.cur, &mut self.s.m);
+        let (bit, zero) = (m.i32(super::by_hash::NOT_TRACED), m.i32(0));
+        let marked = m.bin(c, Bin::And, ray, bit);
+        let traced = m.cmp(c, pred::EQ, marked, zero);
+        Ok(m.bin(c, Bin::And, r, traced))
     }
 
     fn lane(&mut self, inst: &Inst, value: Option<bool>) {

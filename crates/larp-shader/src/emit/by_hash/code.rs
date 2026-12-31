@@ -2281,5 +2281,32 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (a list's size)
         ],
     },
+    // Overhead cable cascade sun-shadow programs: clamp cable radius to at
+    // least 3 cm so distant cable shadows on roads stay continuous instead of
+    // breaking into dashes past cascade 0.
+    Code {
+        len: 1856,
+        fnv: 0xb123_78ff_e9f0_4728,
+        from: 0x460,
+        to: 0x468,
+        every_host: true,
+        words: &[0x200A_0AFF, 0x3CF5_C28F], // v_max_f32 v5, lit(0.03), v5
+    },
+    Code {
+        len: 3648,
+        fnv: 0x3387_be80_88dd_650d,
+        from: 0x464,
+        to: 0x46c,
+        every_host: true,
+        words: &[0x201E_08FF, 0x3CF5_C28F], // v_max_f32 v15, lit(0.03), v4
+    },
+    Code {
+        len: 3648,
+        fnv: 0x29ee_ed3d_a617_c470,
+        from: 0x464,
+        to: 0x46c,
+        every_host: true,
+        words: &[0x201E_08FF, 0x3CF5_C28F], // v_max_f32 v15, lit(0.03), v4
+    },
 ]
 }

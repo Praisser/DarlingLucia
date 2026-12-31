@@ -837,6 +837,33 @@ pub(super) fn window_cull_depth(offset: usize) -> bool {
     WINDOW_CULL_DEPTHS.contains(&offset) && current_lowering().window_far
 }
 
+/// Programs behind traced reflections that read a texel's ray and colour
+/// without checking bit 29 (`NOT_TRACED`, marking a ray skipped by the ray
+/// budget) at one compare. Counting such a ray as none prevents sampling stale
+/// or unrelated colours in mirrors and wet roads.
+const UNTRACED_RAYS: &[(u64, usize)] = &[
+    (0x5bd8_c98d_531f_1ffb, 0x1170),
+    (0xc2e7_9432_ea3a_a5fe, 0x34cc),
+    (0xb1ef_93ea_4cf2_4e66, 0x1328),
+    (0xc6e2_5bcb_f786_246b, 0x369c),
+    (0xefa0_8e9c_39dd_660b, 0x1394),
+    (0xa1e3_9804_6e06_4c21, 0x0398),
+    (0x70b2_05a9_bd63_b9f0, 0x1254),
+    (0xcdaa_46da_629c_a631, 0x0268),
+    (0x441c_0b39_40dd_fa2d, 0x03cc),
+    (0x1069_ceb5_74bc_92ca, 0x03d4),
+    (0x3499_2f2b_65a7_89a5, 0x0350),
+];
+
+/// Bit 29 marks a ray skipped by the ray budget (no-ray all-ones has it set too).
+pub(super) const NOT_TRACED: u32 = 1 << 29;
+
+/// `LARP_UNTRACED_RAYS`: on unless `0`, which leaves [`UNTRACED_RAYS`] out.
+fn untraced_rays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_UNTRACED_RAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -872,6 +899,8 @@ pub(super) struct Lowering {
     pub cull_floor: bool,
     /// [`HALVES_MEET`].
     pub halves_meet: &'static [usize],
+    /// [`UNTRACED_RAYS`].
+    pub untraced_ray: Option<usize>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -901,6 +930,10 @@ fn lowering_of(h: u64) -> Lowering {
         sound_muls: SOUND_MULS.contains(&h) && sound_muls_on(),
         cull_floor: cull_floor_of(h),
         halves_meet: halves_meet_of(h),
+        untraced_ray: UNTRACED_RAYS
+            .iter()
+            .find(|e| e.0 == h && untraced_rays_on())
+            .map(|e| e.1),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         // Off by default (LARP_CLASSIFIER_UINT=1 turns it back on): with it on the
         // tiled shadows broke on the RTX 5060 (the scene lost most of its shadows).
@@ -937,6 +970,7 @@ thread_local! {
             sound_muls: false,
             cull_floor: false,
             halves_meet: &[],
+            untraced_ray: None,
             uint_buffer: None,
         }) };
 }
@@ -1140,7 +1174,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, cube_arrays, window_far, water_ray_check, group_fences, sound_muls,
-            cull_floor, halves_meet, uint_buffer,
+            cull_floor, halves_meet, untraced_ray, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1195,6 +1229,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if !halves_meet.is_empty() {
             f.u64(19);
             f.list(halves_meet, |f, &offset| f.usize(offset));
+        }
+        if let Some(at) = untraced_ray {
+            f.u64(21);
+            f.usize(at);
         }
         any = true;
     }
