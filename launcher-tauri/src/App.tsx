@@ -995,7 +995,7 @@ export default function App() {
           else setActiveTab('sdks')
         }}
         hardware={hardware}
-        versionLabel={settings.activeBuildVersion || 'v2.5.7'}
+        versionLabel={settings.activeBuildVersion || 'v2.5.8'}
         actionableChecksCount={preflight.checks.filter((c) => c.status !== 'pass').length}
         newerReleaseTag={newerReleaseTag}
         isSelfUpdating={isSelfUpdating}
