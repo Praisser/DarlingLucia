@@ -383,6 +383,20 @@ Keep the save, route, camera, weather and time fixed. Compare LOD 0.5 with 1.0 f
 | `LARP_STEADY_LIGHTS_PRE` | `0`/`off`/`false`/`no` to disable | `1` (on) | Enables pre-DLSS sub-pixel highlight limiting (`ROOM=4.0`, `GLOW=96.0`) to suppress wire/sky specular flicker. |
 | `LARP_TRIED_SETTINGS_GUARD` | `0`/`off`/`false`/`no` to disable | `1` (on) | Writes `tried_settings.ini` before upscaler/FG/resolution init and clears after 30 successful presents; auto-reverts on startup crash. |
 | `LARP_MENU_120_FPS` | `0`/`off`/`false`/`no` to disable | `1` (on) | Allows pause menu and map screens to run up to 120 FPS under lower gameplay FPS caps. |
+| `LARP_DSTORAGE_AHEAD` | `0`/`off`/`false`/`no` to disable | `1` (on) | Enables Win32 C-SCAN startup load-manifest pre-reading capped by host RAM watermark (1.5 GiB on 24 GB, 512 MiB on 16 GB). |
+| `LARP_NATIVE_RENDERER` | `1`/`on` to enable (experimental) | `0` (off) | Requests the hybrid native D3D12 renderer path; falls back automatically to Classic when unavailable. |
+| `LARP_NATIVE_DECIPHER_MASK` | hex (`0x...`) or decimal bitmask | `0` | Per-batch kill switch/A-B bitmask for Option-2 deciphered RAGE renderer batches (`1<<0` draw/bind, `1<<1` state/RT, `1<<2` copy/barrier, `1<<3` RT/compute). |
+| `LARP_MEMORY_GOVERNOR` | `watch` \| `active` \| `off` | `watch` | Memory governor mode (`watch` logs WDDM residency without aggressive VRAM trims or staging queue stalls). |
+| `LARP_BATCHED_ASYNC_COPY` | `0`/`off` to disable | `1` (on) | Allows Agility 1.620 batched async copies/clears where supported. |
+| `LARP_DISCARD_ZERO` | `0`/`off` to disable | `1` (on) | Prunes redundant zero-clears on discarded transient RT/UAV allocations. |
+| `LARP_LEAN_POST` | `1`/`on` to enable (opt-in) | `0` (off) | Opt-in lean post-processing toggle (skip no-op passes, cache LUTs, 2x2 exposure grid). |
+| `LARP_LEAN_WATER` | `1`/`on` to enable (opt-in) | `0` (off) | Opt-in lean water simulation toggle (single-pass masks, 4-frame static flow cache). |
+| `LARP_BOUNCED_LIGHT_UPDATES` | `full` \| `in_turns` \| `beside_frame` | `full` | Opt-in bounced-light probe cadence mode. |
+| `LARP_GI_RNG_FIX` | `0`/`off` to disable | `1` (on) | Prevents 32-frame repeating GI RNG seed flicker when supported by the native shader pack. |
+| `LARP_RT_RAYWORD_4K_FIX` | `0`/`off` to disable | `1` (on) | Avoids float 2^24 ray-word overflow on lower-third 4K reflections in native shaders. |
+| `LARP_RT_LEAF_CUTOUT` | `0`/`off` to disable | `1` (on) | Enables alpha-cutout leaf rays for RT sun shadows in native shaders. |
+| `LARP_RT_LOCAL_SHADOW_FIX` | `0`/`off` to disable | `1` (on) | Lifts the 16-lamp tile cap and fixes moving-ped mean-vs-sum smoothing in native shaders. |
+| `LARP_XMA_PCM_CACHE` | `1`/`on` to enable (opt-in) | `0` (off) | Opt-in one-time XMA2-only PCM pre-conversion cache (never converts Opus streams). |
 | `LARP_COPYBACK_FRAME_END` | `0`/`off`/`false`/`no` to disable | `1` (on) | Defers fence-free `Case::ReadMap` texture copy-backs until frame-end (or immediately before a `ReadMap` CPU read) while keeping `QueryTarget` and other readbacks on the immediate post-submission path (`0` restores immediate copy-back on every submission). |
 | `LARP_ONE_QUEUE` | `1` to enable | `0` (off) | Routes title compute queues onto the single `GRAPHICS` host queue in submission order (`queues::for_kind`), eliminating cross-queue `Signal`/`Wait` handoffs and `behind a wait for the other queue` stalls. |
 | `LARP_ASYNC_DRAIN_HELD` | `0`, `1` | `1` | Offloads speculative `queue::drain_held` work (`Releaser::Queue`/`Helper`) to `larp-drain-held` with bounded backpressure (`0` runs synchronously). |
