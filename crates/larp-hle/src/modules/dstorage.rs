@@ -33,6 +33,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+pub mod ahead;
 mod destinations;
 mod hot_hash;
 mod inflate_cache;
