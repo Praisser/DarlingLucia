@@ -1428,9 +1428,9 @@ static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sy
 
 #[inline]
 fn parse_global_table_lockfree(raw: Option<&str>) -> bool {
-    !matches!(
+    matches!(
         raw.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
-        Some("0" | "off" | "false" | "no")
+        Some("1" | "on" | "true" | "yes")
     )
 }
 
@@ -3298,7 +3298,9 @@ mod tests {
 
     #[test]
     fn global_table_lock_sharding_isolates_blocks_and_serializes_same_block() {
-        assert!(parse_global_table_lockfree(None));
+        assert!(!parse_global_table_lockfree(None));
+        assert!(parse_global_table_lockfree(Some("1")));
+        assert!(parse_global_table_lockfree(Some("on")));
         assert!(!parse_global_table_lockfree(Some("0")));
         assert!(!parse_global_table_lockfree(Some("off")));
         assert!(std::ptr::eq(global_table_lock_for(1, false), global_table_lock_for(2, false)));
