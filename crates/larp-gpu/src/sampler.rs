@@ -125,7 +125,38 @@ pub(crate) fn rr_mip_bias_enabled() -> bool {
     })
 }
 
-/// NVIDIA DLSS `auto` mip-bias curve for sharp road/surface textures under RR.
+/// Returns whether the coupled negative mip-bias ramp for DLSS SR & FSR is enabled
+/// (`LARP_UPSCALER_MIP_BIAS`, default `1`; `0` falls back to plain `log2(render/output)`).
+pub(crate) fn upscaler_mip_bias_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_UPSCALER_MIP_BIAS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Returns whether streaming mip-reach scales with negative mip bias (`2^-bias`)
+/// (`LARP_STREAM_MIP_REACH`, default `1`; `0` keeps unscaled streaming reach).
+pub fn stream_mip_reach_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_STREAM_MIP_REACH")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Scale factor (`>= 1.0`) for texture streaming mip-selection reach under a
+/// negative sampler LOD bias, ensuring streamed mips match what samplers read.
+#[inline]
+pub fn tex_stream_mip_bias_reach(bias: f32) -> f32 {
+    if !stream_mip_reach_enabled() || bias >= 0.0 || !bias.is_finite() {
+        return 1.0;
+    }
+    2.0f32.powf((-bias).min(3.0))
+}
+
+/// NVIDIA DLSS `auto` mip-bias curve for sharp road/surface textures under RR,
+/// and (when `LARP_UPSCALER_MIP_BIAS` is enabled) DLSS SR / FSR.
 pub(crate) fn dlss_auto_mip_bias(render_w: u32, output_w: u32, rr_active: bool) -> f32 {
     const DLSS_MIP_BIAS_EPSILON: f32 = 0.05;
     const DLAA_SCALE: f32 = 0.99;
@@ -134,7 +165,7 @@ pub(crate) fn dlss_auto_mip_bias(render_w: u32, output_w: u32, rr_active: bool) 
     if render_w == 0 || output_w == 0 {
         return 0.0;
     }
-    if !rr_active {
+    if !rr_active && !upscaler_mip_bias_enabled() {
         return if render_w < output_w {
             (render_w as f32 / output_w as f32).log2().clamp(SHARPEST_BIAS, 0.0)
         } else {
@@ -154,10 +185,17 @@ pub(crate) fn dlss_auto_mip_bias(render_w: u32, output_w: u32, rr_active: bool) 
 pub extern "system" fn upscaler_mip_bias(render_w: u32, output_w: u32) -> f32 {
     let rr_active = crate::rr::ready() && rr_mip_bias_enabled();
     let bias = dlss_auto_mip_bias(render_w, output_w, rr_active);
-    if rr_active && bias < 0.0 {
+    if (rr_active || upscaler_mip_bias_enabled()) && bias < 0.0 {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!(render_w, output_w, bias, "samplers: upscaler texture mip LOD bias active");
+            tracing::info!(
+                render_w,
+                output_w,
+                bias,
+                reach = tex_stream_mip_bias_reach(bias),
+                rr_active,
+                "samplers: upscaler texture mip LOD bias active"
+            );
         }
     }
     bias

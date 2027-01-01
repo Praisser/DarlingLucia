@@ -43,6 +43,7 @@ pub mod lists_of_returns;
 pub mod population;
 pub mod rainrange;
 pub mod repairguard;
+pub mod tried_settings;
 pub mod runtime;
 pub mod mapmouse;
 pub mod vehicle_search;
