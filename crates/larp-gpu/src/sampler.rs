@@ -274,9 +274,12 @@ mod tests {
     fn dlss_auto_mip_bias_sharpens_rr_performance_without_overbias() {
         assert_eq!(dlss_auto_mip_bias(1920, 1920, true), 0.0);
         assert_eq!(dlss_auto_mip_bias(1920, 1920, false), 0.0);
-        assert!((dlss_auto_mip_bias(960, 1920, false) - (-1.0)).abs() < 1e-6);
+        let sr_balanced = dlss_auto_mip_bias(1120, 1920, false);
+        assert!((sr_balanced - (-1.73)).abs() < 0.02, "expected ~-1.73 at Balanced, got {sr_balanced}");
         let perf = dlss_auto_mip_bias(960, 1920, true);
         assert!((perf - (-1.95)).abs() < 0.01, "expected ~-1.95 at 0.5x, got {perf}");
+        assert!((dlss_auto_mip_bias(960, 1920, false) - perf).abs() < 1e-6);
+        assert!(tex_stream_mip_bias_reach(-1.0) > 1.99 && tex_stream_mip_bias_reach(0.0) == 1.0);
         let ultra = dlss_auto_mip_bias(640, 1920, true);
         assert!(ultra >= -3.0 && ultra < perf);
     }
