@@ -190,7 +190,7 @@ unsafe fn critical_section_lock_inner(
     slow_wait: CritSectionWaitFn,
 ) {
     // SAFETY: caller ensures `lock` and `tid_slot` are valid for the title.
-    let mut spin_budget = unsafe { (lock.add(0x1c) as *const u32).read() };
+    let mut spin_budget = unsafe { (lock.add(0x1c) as *const u32).read() }.min(1024);
     let state_atomic = unsafe { &*(lock as *const AtomicU64) };
     let mut state = state_atomic.load(Relaxed);
 
@@ -442,9 +442,13 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
                                 }
                                 break;
                             }
-                            Err(actual) => tail = actual,
+                            Err(actual) => {
+                                core::hint::spin_loop();
+                                tail = actual;
+                            }
                         }
                     } else if diff > 0 {
+                        core::hint::spin_loop();
                         tail = tail_atomic.load(Relaxed);
                     } else {
                         break;
