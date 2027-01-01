@@ -711,6 +711,70 @@ impl BurstControl {
 }
 
 /// Every queue's requests, run by a pool of workers.
+struct ComputeSlots {
+    available: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl ComputeSlots {
+    fn new(limit: usize) -> Self {
+        Self {
+            available: Mutex::new(limit.max(1)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self) {
+        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.cv.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+    }
+
+    fn release(&self) {
+        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.cv.notify_one();
+    }
+}
+
+struct ComputePermit<'a>(&'a ComputeSlots);
+
+impl Drop for ComputePermit<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+thread_local! {
+    static ACTIVE_COMPUTE_SLOTS: std::cell::Cell<Option<&'static ComputeSlots>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn io_yield_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_IO_YIELD")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn with_io_yield<T>(f: impl FnOnce() -> T) -> T {
+    let Some(slots) = ACTIVE_COMPUTE_SLOTS.get() else {
+        return f();
+    };
+    slots.release();
+    struct Reacquire(&'static ComputeSlots);
+    impl Drop for Reacquire {
+        fn drop(&mut self) {
+            self.0.acquire();
+        }
+    }
+    let _reacquire = Reacquire(slots);
+    f()
+}
+
 struct Scheduler {
     lanes: Mutex<Lanes>,
     /// Requests to start, or staging space freed.
@@ -718,6 +782,7 @@ struct Scheduler {
     /// A request finished (for full queues and `close`).
     finished: Condvar,
     burst: BurstControl,
+    compute: ComputeSlots,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -738,6 +803,14 @@ fn waited_first_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         !std::env::var("LARP_DSTORAGE_WAITED_FIRST")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn in_order_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_IN_ORDER")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
 }
@@ -882,6 +955,18 @@ fn scheduler() -> Option<&'static Scheduler> {
                 explicit.is_some(),
                 dstorage_burst_on(),
             );
+            let compute_cap = burst_max;
+            let io_yield = io_yield_enabled() && explicit.is_none();
+            let io_workers_base = if io_yield {
+                (base_workers * 2).min(16)
+            } else {
+                base_workers
+            };
+            let io_workers_max = if io_yield {
+                (burst_max * 2).min(16).max(io_workers_base)
+            } else {
+                burst_max
+            };
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
@@ -899,7 +984,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
-                burst: BurstControl::new(base_workers, burst_max),
+                burst: BurstControl::new(io_workers_base, io_workers_max),
+                compute: ComputeSlots::new(compute_cap),
             })
         })
         .as_ref()?;
@@ -1080,7 +1166,16 @@ fn work(scheduler: &'static Scheduler) {
         sync_worker_priority(&mut cur_prio, larp_gpu::frame::current() >= 120, job.class);
         stats::started(job.queued);
         let started = work::started();
-        let result = execute(&job.request, job.into.as_ref());
+        let result = if io_yield_enabled() {
+            scheduler.compute.acquire();
+            let _permit = ComputePermit(&scheduler.compute);
+            ACTIVE_COMPUTE_SLOTS.set(Some(&scheduler.compute));
+            let res = execute(&job.request, job.into.as_ref());
+            ACTIVE_COMPUTE_SLOTS.set(None);
+            res
+        } else {
+            execute(&job.request, job.into.as_ref())
+        };
         // Once execute() returns, staging bytes are no longer needed; release
         // them before detile/copy work in mips::landed() so queued lanes can proceed.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -1159,9 +1254,9 @@ impl Lanes {
         let staged = self.staged;
         let staging = self.staging;
         let key = |id: u64, l: &Lane, seq: u64| {
-            // `LARP_DSTORAGE_FIFO`: within realtime (class 3), order strictly FIFO by `seq`
-            // so the title's streaming ring never starves behind smaller newer reads.
-            let lane_order = if policy.fifo && l.class == 3 { 0 } else { l.clock };
+            // `LARP_DSTORAGE_FIFO` / `LARP_DSTORAGE_IN_ORDER`: within realtime (class 3),
+            // order strictly FIFO by `seq` so the title's streaming ring never starves.
+            let lane_order = if (policy.fifo || in_order_enabled()) && l.class == REALTIME { 0 } else { l.clock };
             // `LARP_DSTORAGE_BARRIER_PRIO`: tie-break lanes with pending status barriers ahead.
             let barrier_rank = usize::from(!(policy.barrier_prio && !l.statuses.is_empty()));
             // `LARP_DSTORAGE_LAND_PROTECT`: gently protect aged reads (`> 64` sequence lag).
@@ -2155,7 +2250,7 @@ fn retry_zlib_uncached(request: &Request, out: &mut [u8]) -> Option<usize> {
         }
         let pad = buf.as_ptr().align_offset(ALIGN);
         let aligned = buf.get_mut(pad..pad.checked_add(span)?)?;
-        let ok = reader.seek_read(aligned, start).ok().is_some_and(|n| n >= end);
+        let ok = with_io_yield(|| reader.seek_read(aligned, start)).ok().is_some_and(|n| n >= end);
         let res = if ok {
             inflate(&aligned[skip..end], out).ok()
         } else {
@@ -2322,7 +2417,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match with_io_yield(|| file.seek_read(&mut out[done..], request.offset + done as u64)) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
